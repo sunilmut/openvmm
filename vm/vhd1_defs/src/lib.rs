@@ -83,3 +83,74 @@ impl VhdFooter {
                 .sum::<u32>())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::VhdFooter;
+    use guid::Guid;
+    use test_with_tracing::test;
+    use zerocopy::FromBytes;
+    use zerocopy::IntoBytes;
+
+    const FOOTER_LEN: usize = VhdFooter::LEN as usize;
+    const TEST_DISK_SIZE: u64 = 0x1234_5678_9abc_de00;
+    const TEST_GUID: Guid = guid::guid!("11223344-5566-7788-99aa-bbccddeeff00");
+    const TEST_GUID_WIRE_BYTES: [u8; 16] = [
+        0x44, 0x33, 0x22, 0x11, 0x66, 0x55, 0x88, 0x77, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        0x00,
+    ];
+    const EXPECTED_CHECKSUM: u32 = 0xffff_e613;
+    const MUTATED_CHECKSUM: u32 = 0xffff_e513;
+    const STALE_CHECKSUM: u32 = 0x1234_5678;
+    const CHECKSUM_OFFSET: usize = 64;
+    const SAVED_STATE_OFFSET: usize = 84;
+    const LAST_RESERVED_OFFSET: usize = FOOTER_LEN - 1;
+    const SAVED_STATE_ENABLED: u8 = 1;
+    const RESERVED_SENTINEL: u8 = 0xff;
+
+    fn fixed_footer_bytes(size: u64, guid_wire: &[u8; 16], checksum: u32) -> [u8; FOOTER_LEN] {
+        let mut bytes = [0; FOOTER_LEN];
+        bytes[0..8].copy_from_slice(VhdFooter::COOKIE_MAGIC.as_bytes());
+        bytes[8..12].copy_from_slice(&VhdFooter::FEATURE_MASK.to_be_bytes());
+        bytes[12..16].copy_from_slice(&VhdFooter::FILE_FORMAT_VERSION_MAGIC.to_be_bytes());
+        bytes[16..24].copy_from_slice(&VhdFooter::FIXED_DATA_OFFSET.to_be_bytes());
+        bytes[32..36].copy_from_slice(&VhdFooter::CREATOR_VERSION_MAGIC.to_be_bytes());
+        bytes[40..48].copy_from_slice(&size.to_be_bytes());
+        bytes[48..56].copy_from_slice(&size.to_be_bytes());
+        bytes[60..64].copy_from_slice(&VhdFooter::DISK_TYPE_FIXED.to_be_bytes());
+        bytes[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 4].copy_from_slice(&checksum.to_be_bytes());
+        bytes[68..84].copy_from_slice(guid_wire);
+        bytes
+    }
+
+    // Test: Create fixed-disk metadata with a capacity above 32 bits and a
+    //       mixed-byte GUID.
+    // Expected: The entire footer matches the big-endian on-disk fixture,
+    //           including capacity, fixed-disk marker, GUID byte order,
+    //           checksum, and zero padding.
+    #[test]
+    fn fixed_footer_matches_disk_fixture() {
+        let footer = VhdFooter::new_fixed(TEST_DISK_SIZE, TEST_GUID);
+        let expected = fixed_footer_bytes(TEST_DISK_SIZE, &TEST_GUID_WIRE_BYTES, EXPECTED_CHECKSUM);
+        assert_eq!(footer.as_bytes(), &expected);
+    }
+
+    // Test: Recalculate a parsed footer containing a stale checksum, then alter
+    //       its saved-state byte and the last reserved byte.
+    // Expected: The stored checksum is excluded, but both metadata changes are
+    //           included; recalculation does not mutate the on-disk bytes.
+    #[test]
+    fn checksum_excludes_itself_but_includes_entire_footer() {
+        let mut bytes =
+            fixed_footer_bytes(TEST_DISK_SIZE, &TEST_GUID_WIRE_BYTES, EXPECTED_CHECKSUM);
+        bytes[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 4].copy_from_slice(&STALE_CHECKSUM.to_be_bytes());
+        let footer = VhdFooter::read_from_bytes(&bytes).unwrap();
+        assert_eq!(footer.compute_checksum(), EXPECTED_CHECKSUM);
+        assert_eq!(footer.as_bytes(), &bytes);
+        bytes[SAVED_STATE_OFFSET] = SAVED_STATE_ENABLED;
+        bytes[LAST_RESERVED_OFFSET] = RESERVED_SENTINEL;
+        let footer = VhdFooter::read_from_bytes(&bytes).unwrap();
+        assert_eq!(footer.compute_checksum(), MUTATED_CHECKSUM);
+        assert_eq!(footer.as_bytes(), &bytes);
+    }
+}
