@@ -11,12 +11,16 @@
 use disk_backend::Disk;
 use disk_layered::DiskLayer;
 use disk_layered::LayerConfiguration;
+use disk_layered::LayerIo;
 use disk_layered::LayeredDisk;
 use disklayer_ram::RamDiskLayer;
+use guestmem::GuestMemory;
 #[cfg(any(windows, target_os = "linux"))]
 use pal_async::DefaultDriver;
 use pal_async::async_test;
+use scsi_buffers::OwnedRequestBuffers;
 use storage_tests::sector_range::test_disk_sector_range_conformance;
+use storage_tests::sector_range::test_layer_sector_range;
 use test_with_tracing::test;
 
 /// Only the NVMe test needs this, and it is not built everywhere.
@@ -93,4 +97,72 @@ async fn nvme_sector_range_conformance(driver: DefaultDriver) {
     .await;
     let disk = nvme.disk().await;
     test_disk_sector_range_conformance(&disk).await;
+}
+
+const DIRECT_LAYER_SECTOR_SIZES: [u32; 2] = [512, 4096];
+const DIRECT_LAYER_SECTOR_COUNT: u64 = 16;
+const SEEDED_SECTORS: [u64; 2] = [0, 14];
+const SEED_PATTERN: u8 = 0x6d;
+
+async fn seed_layer_sectors(
+    layer: &RamDiskLayer,
+    sector_size: u32,
+    sectors: &[u64],
+    pattern: &[u8],
+) {
+    let memory = GuestMemory::allocate(sector_size as usize);
+    let range = OwnedRequestBuffers::linear(0, sector_size as usize, true);
+    let buffers = range.buffer(&memory);
+    memory.write_at(0, pattern).unwrap();
+    for &sector in sectors {
+        layer.write(&buffers, sector, false).await.unwrap();
+    }
+}
+
+async fn verify_layer_sectors(
+    layer: RamDiskLayer,
+    sector_size: u32,
+    sectors: &[u64],
+    expected: &[u8],
+) {
+    let disk = Disk::new(
+        LayeredDisk::new(
+            false,
+            vec![LayerConfiguration {
+                layer: DiskLayer::new(layer),
+                write_through: false,
+                read_cache: false,
+            }],
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let memory = GuestMemory::allocate(sector_size as usize);
+    let range = OwnedRequestBuffers::linear(0, sector_size as usize, true);
+    let buffers = range.buffer(&memory);
+    let zero_buf = vec![0; sector_size as usize];
+    let mut actual = vec![0; sector_size as usize];
+    for &sector in sectors {
+        memory.write_at(0, &zero_buf).unwrap();
+        disk.read_vectored(&buffers, sector).await.unwrap();
+        memory.read_at(0, &mut actual).unwrap();
+        assert_eq!(actual, expected, "sector {sector}, size {sector_size}");
+    }
+}
+
+// Test: Run the direct layer suite with 512-byte and 4K sectors and seeded
+//       data.
+// Expected: Normal writes, no-overwrite writes, and both unmap formats
+//           reject out-of-range requests without corrupting valid sectors.
+#[async_test]
+async fn direct_layer_suite_preserves_existing_data() {
+    for sector_size in DIRECT_LAYER_SECTOR_SIZES {
+        let size = u64::from(sector_size) * DIRECT_LAYER_SECTOR_COUNT;
+        let layer = RamDiskLayer::new_with_sector_size(size, sector_size).unwrap();
+        let expected = vec![SEED_PATTERN; sector_size as usize];
+        seed_layer_sectors(&layer, sector_size, &SEEDED_SECTORS, &expected).await;
+        test_layer_sector_range(&layer).await;
+        verify_layer_sectors(layer, sector_size, &SEEDED_SECTORS, &expected).await;
+    }
 }
