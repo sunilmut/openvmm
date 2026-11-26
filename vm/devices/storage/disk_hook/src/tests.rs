@@ -663,3 +663,63 @@ async fn wrapper_forwards_resize_notifications_through_disk_adapter() {
     assert_eq!(cloned.sector_count(), 4);
     assert_eq!(cloned.wait_resize(2).await, 4);
 }
+
+const GATED_SECTOR_SIZE: usize = 512;
+const GATED_DISK_SIZE: usize = GATED_SECTOR_SIZE * 2;
+const GATED_TARGET_SECTOR: u64 = 1;
+const GATED_WRITE_PATTERN: u8 = 0xa6;
+
+fn event_gated_disk(backing: Disk, release: Arc<event_listener::Event>) -> Disk {
+    HookDisk::wrap(backing)
+        .with_async_hook(move |_| {
+            let release = release.clone();
+            async move {
+                release.listen().await;
+                Ok(())
+            }
+        })
+        .into_disk()
+}
+
+async fn read_disk_bytes(disk: &Disk, start_sector: u64, byte_len: usize) -> Vec<u8> {
+    let mem = GuestMemory::allocate(byte_len);
+    let read = OwnedRequestBuffers::linear(0, byte_len, true);
+    disk.read_vectored(&read.buffer(&mem), start_sector)
+        .await
+        .unwrap();
+    let mut bytes = vec![0; byte_len];
+    mem.read_at(0, &mut bytes).unwrap();
+    bytes
+}
+
+// Test: Cancel a suspended data write, then release a newly issued write
+//       through the same asynchronous hook.
+// Expected: Public reads of backing storage stay unchanged while either
+//           write is suspended; only the released retry publishes its data.
+#[async_test]
+async fn cancelled_gated_write_leaves_data_unchanged_and_retry_can_commit() {
+    let backing = HookDisk::new(GATED_DISK_SIZE as u64, GATED_SECTOR_SIZE as u32).into_disk();
+    let release = Arc::new(event_listener::Event::new());
+    let disk = event_gated_disk(backing.clone(), release.clone());
+    let mem = GuestMemory::allocate(GATED_SECTOR_SIZE);
+    let pattern = [GATED_WRITE_PATTERN; GATED_SECTOR_SIZE];
+    mem.write_at(0, &pattern).unwrap();
+    let write = OwnedRequestBuffers::linear(0, GATED_SECTOR_SIZE, false);
+    let zeros = vec![0; GATED_DISK_SIZE];
+    {
+        let buffers = write.buffer(&mem);
+        let mut pending = pin!(disk.write_vectored(&buffers, GATED_TARGET_SECTOR, true));
+        assert!(poll!(&mut pending).is_pending());
+        assert_eq!(read_disk_bytes(&backing, 0, GATED_DISK_SIZE).await, zeros);
+    }
+    assert_eq!(read_disk_bytes(&backing, 0, GATED_DISK_SIZE).await, zeros);
+    let buffers = write.buffer(&mem);
+    let mut retry = pin!(disk.write_vectored(&buffers, GATED_TARGET_SECTOR, true));
+    assert!(poll!(&mut retry).is_pending());
+    assert_eq!(read_disk_bytes(&backing, 0, GATED_DISK_SIZE).await, zeros);
+    release.notify(usize::MAX);
+    retry.await.unwrap();
+    let bytes = read_disk_bytes(&backing, 0, GATED_DISK_SIZE).await;
+    assert_eq!(bytes[..GATED_SECTOR_SIZE], [0; GATED_SECTOR_SIZE]);
+    assert_eq!(bytes[GATED_SECTOR_SIZE..], pattern);
+}
