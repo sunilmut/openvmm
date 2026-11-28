@@ -135,20 +135,19 @@ fn mapped(gpa: u64, offset: u64, len: usize) -> Vec<MappingEvent> {
 //       and visible width without changing the caller's trailing bytes.
 #[test]
 fn views_read_shared_pixels_and_apply_format_updates() {
-    let (fb, access) = pair();
+    let backing = alloc_shared_memory(FRAMEBUFFER_SIZE, "shared-pixels").unwrap();
+    let memory = SparseMapping::new(FRAMEBUFFER_SIZE).unwrap();
+    memory
+        .map_file(0, FRAMEBUFFER_SIZE, &backing, 0, true)
+        .unwrap();
+    let (fb, access) = framebuffer(backing, FRAMEBUFFER_SIZE, 0).unwrap();
     let mut view = access.view().unwrap();
     assert_eq!(view.resolution(), (1, 1));
     let mut pixels = [0xaa; 16];
     view.read_line(0, &mut pixels);
     assert_eq!(pixels, [0; 16]);
     let sender = fb.format_send();
-    let memory = SparseMapping::new(FRAMEBUFFER_SIZE).unwrap();
-    let access = view.access();
-    memory
-        .map_file(0, FRAMEBUFFER_SIZE, &access.vram, 0, true)
-        .unwrap();
     memory.write_at(96, b"abcdefghijkl").unwrap();
-    let mut view = access.view().unwrap();
     sender.send(format());
     assert_eq!(view.resolution(), (3, 2));
     pixels.fill(0xaa);
@@ -160,9 +159,10 @@ fn views_read_shared_pixels_and_apply_format_updates() {
     assert_eq!(&short, b"abc");
 }
 
-// Test: Round-trip an accessor with cached and queued formats and a file offset.
-// Expected: The latest format wins, the original backing offset is preserved,
-//       and closing the format sender does not erase the last image.
+// Test: Serialize an accessor with cached and queued formats and a file offset,
+//       then publish another format and overwrite the original shared backing.
+// Expected: The latest format wins, the backing offset and live channel survive
+//       serialization, and closing the sender does not erase the last image.
 #[test]
 fn accessor_round_trips_preserve_offsets_and_pending_updates() {
     let backing = alloc_shared_memory(FRAMEBUFFER_SIZE * 2, "offset-view").unwrap();
@@ -182,13 +182,33 @@ fn accessor_round_trips_preserve_offsets_and_pending_updates() {
     });
     assert_eq!(view.resolution(), (2, 2));
     sender.send(format());
-    let mut restored = view.access().view().unwrap();
-    assert_eq!(restored.resolution(), (3, 2));
-    drop(sender);
+    let (data, resources) = mesh::Message::new(view.access()).serialize();
+    let access: FramebufferAccess = mesh::Message::serialized(&data, resources).parse().unwrap();
+    let mut restored = access.view().unwrap();
     assert_eq!(restored.resolution(), (3, 2));
     let mut pixels = [0; 12];
     restored.read_line(1, &mut pixels);
     assert_eq!(&pixels, b"offset image");
+    writer
+        .write_at(FRAMEBUFFER_SIZE + 96, b"changedimage")
+        .unwrap();
+    sender.send(FramebufferFormat {
+        width: 1,
+        height: 1,
+        bytes_per_line: 4,
+        offset: 96,
+    });
+    assert_eq!(restored.resolution(), (1, 1));
+    drop(sender);
+    assert_eq!(restored.resolution(), (1, 1));
+    pixels.fill(0xaa);
+    restored.read_line(0, &mut pixels);
+    assert_eq!(
+        pixels,
+        [
+            b'c', b'h', b'a', b'n', 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa
+        ]
+    );
 }
 
 // Test: Request a scanline whose stride multiplication or offset addition overflows.
@@ -240,8 +260,19 @@ fn local_controls_share_memory_and_publish_only_active_framebuffer_updates() {
     });
     assert!(mapper.take().is_empty());
     assert_eq!(view.resolution(), (3, 2));
-    extracted.format_send().send(format());
-    assert_eq!(view.resolution(), (3, 2));
+    extracted.format_send().send(FramebufferFormat {
+        width: 1,
+        ..format()
+    });
+    assert_eq!(view.resolution(), (1, 2));
+    pixels.fill(0xaa);
+    view.read_line(1, &mut pixels);
+    assert_eq!(
+        pixels,
+        [
+            b's', b'h', b'a', b'r', 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa
+        ]
+    );
 }
 
 // Test: Remap a full framebuffer to a subrange, unmap twice, then reset a mapping.
@@ -273,18 +304,33 @@ fn mapping_lifecycle_uses_requested_guest_ranges() {
     assert_eq!(view.resolution(), (3, 2));
 }
 
-// Test: Save a mapped device and restore it onto a fresh framebuffer.
+// Test: Serialize a mapped device snapshot and restore it onto another backing.
 // Expected: The destination recreates the guest mapping and publishes the saved
-//       format, while an injected restore failure is returned and retry succeeds.
+//       format without copying source pixels or disturbing the source mapping;
+//       an injected restore failure is returned and retry succeeds.
 #[test]
 fn snapshots_restore_mapping_and_format_and_report_mapping_failures() {
-    let (mut source, _, _) = device();
+    let (mut source, mut source_view, source_mapper) = device();
+    source
+        .control()
+        .memory()
+        .unwrap()
+        .write_at(96, b"source image")
+        .unwrap();
     source
         .control()
         .map(0x20000, Some(MemoryRange::new(4096..8192)));
     source.control().set_format(format());
-    let saved = source.save().unwrap();
+    source_mapper.take();
+    let saved: SavedState =
+        mesh::payload::decode(&mesh::payload::encode(source.save().unwrap())).unwrap();
     let (mut destination, mut view, mapper) = device();
+    destination
+        .control()
+        .memory()
+        .unwrap()
+        .write_at(96, b"target image")
+        .unwrap();
     mapper.fault.store(3, Ordering::SeqCst);
     let error = destination.restore(saved.clone()).unwrap_err();
     assert!(error.to_string().contains("failed to map VRAM to guest"));
@@ -293,6 +339,15 @@ fn snapshots_restore_mapping_and_format_and_report_mapping_failures() {
     destination.restore(saved).unwrap();
     assert_eq!(mapper.take(), mapped(0x20000, 4096, 4096));
     assert_eq!(view.resolution(), (3, 2));
+    let mut pixels = [0; 12];
+    view.read_line(1, &mut pixels);
+    assert_eq!(&pixels, b"target image");
+    assert_eq!(source_view.resolution(), (3, 2));
+    source_view.read_line(1, &mut pixels);
+    assert_eq!(&pixels, b"source image");
+    assert!(source_mapper.take().is_empty());
+    source.control().unmap();
+    assert_eq!(source_mapper.take(), [MappingEvent::Unmap]);
 }
 
 // Test: Create a fixed VTL2 mapping alongside a movable guest mapping.
@@ -334,9 +389,13 @@ fn mapper_failures_propagate_or_allow_clean_retry() {
         mapper.take();
         mapper.fault.store(stage, Ordering::SeqCst);
         control.map(0x20000, None);
-        let events = mapper.take();
-        assert_eq!(events[0], MappingEvent::Unmap);
-        assert_eq!(events.len(), stage as usize + 1);
+        let mut expected = vec![MappingEvent::Unmap];
+        expected.extend(
+            mapped(0x20000, 0, FRAMEBUFFER_SIZE)
+                .into_iter()
+                .take(stage as usize),
+        );
+        assert_eq!(mapper.take(), expected);
         mapper.fault.store(0, Ordering::SeqCst);
         control.map(0x30000, None);
         assert_eq!(mapper.take(), mapped(0x30000, 0, FRAMEBUFFER_SIZE));
@@ -434,4 +493,36 @@ fn scanline_reads_include_the_final_vram_pixel_after_format_changes() {
     view.read_line(0, &mut pixel);
     assert_eq!(&pixel[..4], b"ne!!");
     assert_eq!(&pixel[4..], &[0xcc; 4]);
+}
+
+// Test: Clone local controls, drop one peer and the device, then map and write
+//       through the surviving peer while retaining an earlier memory handle.
+// Expected: The shared framebuffer remains usable; both memory handles and the
+//       view observe complete writes, and the surviving control can unmap it.
+#[test]
+fn cloned_controls_keep_shared_memory_and_mapping_alive() {
+    let (device, mut view, mapper) = device();
+    let first = device.control();
+    let mut peer = first.clone();
+    let memory = first.memory().unwrap();
+    drop(first);
+    drop(device);
+    peer.map(0x50000, Some(MemoryRange::new(4096..8192)));
+    assert_eq!(mapper.take(), mapped(0x50000, 4096, 4096));
+    peer.set_format(format());
+    memory.write_at(96, b"first pixels").unwrap();
+    let peer_memory = peer.memory().unwrap();
+    let mut pixels = [0; 12];
+    peer_memory.read_at(96, &mut pixels).unwrap();
+    assert_eq!(&pixels, b"first pixels");
+    peer_memory.write_at(96, b"other pixels").unwrap();
+    memory.read_at(96, &mut pixels).unwrap();
+    assert_eq!(&pixels, b"other pixels");
+    assert_eq!(view.resolution(), (3, 2));
+    view.read_line(1, &mut pixels);
+    assert_eq!(&pixels, b"other pixels");
+    peer.unmap();
+    assert_eq!(mapper.take(), [MappingEvent::Unmap]);
+    view.read_line(1, &mut pixels);
+    assert_eq!(&pixels, b"other pixels");
 }
