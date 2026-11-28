@@ -507,6 +507,8 @@ impl InspectMut for DebuggerRelay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::AsyncReadExt;
+    use futures::task::AtomicWaker;
     use pal_async::DefaultDriver;
     use pal_async::async_test;
     use std::io::ErrorKind;
@@ -528,6 +530,7 @@ mod tests {
         infinite_read: bool,
         read_polls: usize,
         panic_after_read_polls: Option<usize>,
+        read_error: bool,
         write_zero: bool,
         written: Vec<u8>,
         write_limit: usize,
@@ -540,16 +543,6 @@ mod tests {
         wait_waker: Option<Waker>,
     }
 
-    #[derive(Debug)]
-    struct RelaySnapshot {
-        connected: bool,
-        eof: bool,
-        rx_depth: usize,
-        tx_depth: usize,
-        rx_dropped: u64,
-        tx_dropped: u64,
-    }
-
     impl MockSerialIo {
         fn new() -> (Self, MockHandle) {
             let state = Arc::new(Mutex::new(MockState {
@@ -558,6 +551,7 @@ mod tests {
                 infinite_read: false,
                 read_polls: 0,
                 panic_after_read_polls: None,
+                read_error: false,
                 write_zero: false,
                 written: Vec::new(),
                 write_limit: usize::MAX,
@@ -639,7 +633,11 @@ mod tests {
                         state.read_polls
                     );
                 }
-                if !state.connected {
+                if state.read_error {
+                    state.connected = false;
+                    state.wake_waiter(&mut wakes);
+                    Poll::Ready(Err(ErrorKind::ConnectionReset.into()))
+                } else if !state.connected {
                     state.wake_waiter(&mut wakes);
                     Poll::Ready(Ok(0))
                 } else if state.infinite_read {
@@ -778,6 +776,16 @@ mod tests {
             wakes.wake();
         }
 
+        fn fail_reads(&self) {
+            let mut wakes = WakeList::default();
+            {
+                let mut state = self.state.lock();
+                state.read_error = true;
+                wakes.take(&mut state.read_waker);
+            }
+            wakes.wake();
+        }
+
         /// Makes the backend accept zero bytes on writes (a `Ok(0)` write-zero).
         fn set_write_zero(&self) {
             let mut wakes = WakeList::default();
@@ -824,25 +832,45 @@ mod tests {
 
     /// A `Waker` that counts how many times it was woken, for asserting whether
     /// a future re-armed itself (cooperative yield) or stayed parked (idle).
-    struct CountingWaker(std::sync::atomic::AtomicUsize);
+    struct CountingWaker {
+        count: std::sync::atomic::AtomicUsize,
+        waiter: AtomicWaker,
+    }
 
     impl std::task::Wake for CountingWaker {
         fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.wake_by_ref();
         }
         fn wake_by_ref(self: &Arc<Self>) {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.waiter.wake();
         }
     }
 
     impl CountingWaker {
         fn new() -> (Arc<Self>, Waker) {
-            let arc = Arc::new(CountingWaker(std::sync::atomic::AtomicUsize::new(0)));
+            let arc = Arc::new(CountingWaker {
+                count: std::sync::atomic::AtomicUsize::new(0),
+                waiter: AtomicWaker::new(),
+            });
             let waker = Waker::from(arc.clone());
             (arc, waker)
         }
         fn count(&self) -> usize {
-            self.0.load(std::sync::atomic::Ordering::Relaxed)
+            self.count.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        async fn wait(&self) {
+            poll_fn(|cx| {
+                self.waiter.register(cx.waker());
+                if self.count() > 0 {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await
         }
     }
 
@@ -860,33 +888,6 @@ mod tests {
         }))
     }
 
-    fn snapshot(relay: &DebuggerRelay) -> RelaySnapshot {
-        let state = relay.inner.lock();
-        RelaySnapshot {
-            connected: state.connected,
-            eof: state.eof,
-            rx_depth: state.rx.len(),
-            tx_depth: state.tx.len(),
-            rx_dropped: state.rx_dropped,
-            tx_dropped: state.tx_dropped,
-        }
-    }
-
-    async fn wait_for_relay(
-        relay: &DebuggerRelay,
-        mut predicate: impl FnMut(&RelaySnapshot) -> bool,
-    ) {
-        poll_fn(|cx| {
-            if predicate(&snapshot(relay)) {
-                Poll::Ready(())
-            } else {
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-        })
-        .await
-    }
-
     fn poll_read_now(relay: &mut DebuggerRelay, buf: &mut [u8]) -> Poll<io::Result<usize>> {
         let mut cx = Context::from_waker(Waker::noop());
         Pin::new(relay).poll_read(&mut cx, buf)
@@ -902,18 +903,26 @@ mod tests {
         relay.poll_connect(&mut cx)
     }
 
+    // Test: Fill the relay while the device does not read.
+    // Expected: The backend drains completely and only the oldest ringful
+    //       is delivered, leaving a connected reader pending afterward.
     #[async_test]
     async fn rx_drains_without_reader(driver: DefaultDriver) {
         let (io, handle) = MockSerialIo::new();
-        let relay = DebuggerRelay::new(driver, "rx-drain", Box::new(io));
+        let mut relay = DebuggerRelay::new(driver, "rx-drain", Box::new(io));
         let burst = sequence(RX_RING_CAP + 512);
 
         handle.inject_rx(&burst);
         handle.wait_until(|state| state.read_buf.is_empty()).await;
 
-        let snapshot = snapshot(&relay);
-        assert_eq!(snapshot.rx_depth, RX_RING_CAP);
-        assert_eq!(snapshot.rx_dropped, 512);
+        let mut delivered = vec![0; burst.len()];
+        assert!(matches!(
+            poll_read_now(&mut relay, &mut delivered),
+            Poll::Ready(Ok(RX_RING_CAP))
+        ));
+        assert_eq!(&delivered[..RX_RING_CAP], &burst[..RX_RING_CAP]);
+        assert_eq!(&delivered[RX_RING_CAP..], &[0; 512]);
+        assert!(poll_read_now(&mut relay, &mut [0]).is_pending());
     }
 
     /// With a synchronously always-ready backend and a full RX ring, the pump
@@ -923,6 +932,9 @@ mod tests {
     /// pump returns `Pending` (after bounded work) and re-arms its own waker. The
     /// mock's `panic_after_read_polls` guard turns a regressed spin into a clean
     /// panic instead of a hang.
+    // Test: Manually poll a pump with an always-ready RX backend.
+    // Expected: It drains beyond the ring capacity, returns Pending within
+    //       the guarded scheduling turn, and wakes itself to continue.
     #[test]
     fn pump_yields_instead_of_spinning() {
         let shared = new_shared(true);
@@ -941,7 +953,7 @@ mod tests {
         assert!(fut.as_mut().poll(&mut cx).is_pending());
 
         // It kept draining/dropping the always-ready backend within that poll...
-        assert!(shared.lock().rx_dropped >= RX_RING_CAP as u64);
+        assert!(handle.read_polls() * PUMP_CHUNK >= 2 * RX_RING_CAP);
         // ...and re-armed itself to continue on the next poll (cooperative yield).
         assert!(counter.count() >= 1);
     }
@@ -949,6 +961,8 @@ mod tests {
     /// When there is nothing to do, the pump must park (return Pending) after a
     /// single backend poll WITHOUT re-arming its own waker, otherwise it would
     /// spin at 100% CPU while the guest is idle.
+    // Test: Poll a relay pump whose backend has no data or queued output.
+    // Expected: It polls the backend once and parks without self-waking.
     #[test]
     fn pump_parks_when_idle() {
         let shared = new_shared(true);
@@ -972,6 +986,9 @@ mod tests {
     /// dropping only a bounded amount instead of the whole per-poll budget's
     /// worth. Semantics are unchanged (the ring is still kept full/drained and
     /// the newest bytes are still dropped); only the drop *rate* is bounded.
+    // Test: Poll an always-ready backend with the production throttle timer.
+    // Expected: It drains a ringful but parks before a full poll budget
+    //       can be spent dropping overflow.
     #[async_test]
     async fn pump_throttles_drain_of_full_ring(driver: DefaultDriver) {
         let shared = new_shared(true);
@@ -988,21 +1005,14 @@ mod tests {
 
         assert!(fut.as_mut().poll(&mut cx).is_pending());
 
-        let state = shared.lock();
-        // The ring was filled and is being kept drained...
-        assert_eq!(state.rx.len(), RX_RING_CAP);
-        // ...but the always-ready backend was throttled after filling it, so far
-        // fewer bytes were dropped than the un-throttled spin path would drop in
-        // a single poll (which drops >= RX_RING_CAP; see
-        // `pump_yields_instead_of_spinning`).
-        assert!(
-            state.rx_dropped <= 2 * PUMP_CHUNK as u64,
-            "dropped {} bytes; expected throttled (<= {})",
-            state.rx_dropped,
-            2 * PUMP_CHUNK
-        );
+        let drained = handle.read_polls() * PUMP_CHUNK;
+        assert!(drained >= RX_RING_CAP);
+        assert!(drained <= RX_RING_CAP + 2 * PUMP_CHUNK);
     }
 
+    // Test: Overflow RX and consume the retained bytes in small reads.
+    // Expected: The oldest bytes stay ordered across reads and the dropped
+    //       suffix never reaches the device.
     #[async_test]
     async fn rx_fifo_preserves_oldest_and_drops_newest(driver: DefaultDriver) {
         let (io, handle) = MockSerialIo::new();
@@ -1012,15 +1022,19 @@ mod tests {
         handle.inject_rx(&burst);
         handle.wait_until(|state| state.read_buf.is_empty()).await;
 
-        let mut delivered = vec![0; RX_RING_CAP];
-        assert!(matches!(
-            poll_read_now(&mut relay, &mut delivered),
-            Poll::Ready(Ok(RX_RING_CAP))
-        ));
+        let mut delivered = Vec::new();
+        for len in [3, 1021, RX_RING_CAP - 1024] {
+            let mut chunk = vec![0; len];
+            relay.read_exact(&mut chunk).await.unwrap();
+            delivered.extend(chunk);
+        }
         assert_eq!(delivered, burst[..RX_RING_CAP]);
-        assert_eq!(snapshot(&relay).rx_dropped, 123);
+        assert!(poll_read_now(&mut relay, &mut [0]).is_pending());
     }
 
+    // Test: Disconnect with buffered RX, drain to EOF, and reconnect.
+    // Expected: Buffered input precedes EOF; reconnect clears EOF and new
+    //       payload is delivered without leaking bytes from the old session.
     #[async_test]
     async fn rx_eof_and_reconnect(driver: DefaultDriver) {
         let (io, handle) = MockSerialIo::new();
@@ -1029,7 +1043,8 @@ mod tests {
         handle.inject_rx(&[1, 2, 3]);
         handle.wait_until(|state| state.read_buf.is_empty()).await;
         handle.set_connected(false);
-        wait_for_relay(&relay, |state| !state.connected).await;
+        poll_fn(|cx| relay.poll_disconnect(cx)).await.unwrap();
+        assert!(!relay.is_connected());
 
         let mut delivered = [0; 8];
         assert!(matches!(
@@ -1037,6 +1052,7 @@ mod tests {
             Poll::Ready(Ok(3))
         ));
         assert_eq!(&delivered[..3], &[1, 2, 3]);
+        assert_eq!(&delivered[3..], &[0; 5]);
         assert!(matches!(
             poll_read_now(&mut relay, &mut delivered),
             Poll::Ready(Ok(0))
@@ -1044,11 +1060,19 @@ mod tests {
         assert!(matches!(poll_connect_now(&mut relay), Poll::Pending));
 
         handle.set_connected(true);
-        wait_for_relay(&relay, |state| state.connected && !state.eof).await;
+        poll_fn(|cx| relay.poll_connect(cx)).await.unwrap();
         assert!(matches!(poll_connect_now(&mut relay), Poll::Ready(Ok(()))));
         assert!(relay.is_connected());
+        assert!(poll_read_now(&mut relay, &mut delivered).is_pending());
+        handle.inject_rx(b"new");
+        let mut fresh = [0; 3];
+        relay.read_exact(&mut fresh).await.unwrap();
+        assert_eq!(&fresh, b"new");
     }
 
+    // Test: Overflow TX while the backend stalls, then resume forwarding.
+    // Expected: Every device write completes in full but the backend gets
+    //       only the oldest ringful, in order.
     #[async_test]
     async fn tx_never_blocks_and_drops_overflow(driver: DefaultDriver) {
         let (io, handle) = MockSerialIo::new();
@@ -1064,10 +1088,6 @@ mod tests {
             ));
         }
 
-        let snapshot = snapshot(&relay);
-        assert!(snapshot.tx_depth <= TX_RING_CAP);
-        assert_eq!(snapshot.tx_dropped, 1024);
-
         // Unstall the backend: the retained bytes must be the earliest ones
         // (drop-newest), forwarded in order.
         handle.set_write_limit(usize::MAX);
@@ -1079,6 +1099,9 @@ mod tests {
 
     /// A backend that accepts zero bytes on a non-empty write must be treated as
     /// a disconnect by the pump, not an infinite no-progress loop.
+    // Test: Have the backend accept zero bytes on a nonempty TX write.
+    // Expected: The device write completes but the relay disconnects and
+    //       produces EOF instead of spinning on the stalled output.
     #[async_test]
     async fn tx_write_zero_disconnects(driver: DefaultDriver) {
         let (io, handle) = MockSerialIo::new();
@@ -1091,12 +1114,19 @@ mod tests {
             Poll::Ready(Ok(6))
         ));
         // The pump forwards, receives Ok(0), and disconnects rather than spinning.
-        wait_for_relay(&relay, |state| !state.connected).await;
+        poll_fn(|cx| relay.poll_disconnect(cx)).await.unwrap();
         assert!(!relay.is_connected());
+        assert!(matches!(
+            poll_read_now(&mut relay, &mut [0xaa]),
+            Poll::Ready(Ok(0))
+        ));
     }
 
     /// The relay must wake a device that is blocked in `poll_read` when new RX
     /// arrives. Guards against a lost wakeup that would hang guest input forever.
+    // Test: Register a pending device read, then inject backend input.
+    // Expected: The registered waker fires without polling the device again,
+    //       and the next read returns the exact payload.
     #[async_test]
     async fn device_read_waker_is_woken_on_new_rx(driver: DefaultDriver) {
         let (io, handle) = MockSerialIo::new();
@@ -1113,15 +1143,7 @@ mod tests {
 
         // New RX arrives at the backend; the pump must drain it and wake `waker`.
         handle.inject_rx(b"hi");
-        poll_fn(|cx| {
-            if counter.count() >= 1 {
-                Poll::Ready(())
-            } else {
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-        })
-        .await;
+        counter.wait().await;
 
         // And the bytes are now readable.
         assert!(matches!(
@@ -1129,8 +1151,11 @@ mod tests {
             Poll::Ready(Ok(2))
         ));
         assert_eq!(&buf[..2], b"hi");
+        assert_eq!(&buf[2..], &[0; 2]);
     }
 
+    // Test: Forward a payload through a backend accepting three bytes at a time.
+    // Expected: Every byte reaches the backend once and in FIFO order.
     #[async_test]
     async fn tx_forwards_in_fifo_order(driver: DefaultDriver) {
         let (io, handle) = MockSerialIo::new();
@@ -1149,6 +1174,9 @@ mod tests {
         assert_eq!(handle.written(), data);
     }
 
+    // Test: Make backend TX fail with BrokenPipe.
+    // Expected: The relay reports disconnect and EOF while still accepting
+    //       device writes without backpressure.
     #[async_test]
     async fn tx_error_disconnects_without_blocking(driver: DefaultDriver) {
         let (io, handle) = MockSerialIo::new();
@@ -1159,14 +1187,21 @@ mod tests {
             poll_write_now(&mut relay, b"debug"),
             Poll::Ready(Ok(5))
         ));
-        wait_for_relay(&relay, |state| !state.connected).await;
+        poll_fn(|cx| relay.poll_disconnect(cx)).await.unwrap();
         assert!(!relay.is_connected());
+        assert!(handle.written().is_empty());
+        assert!(matches!(
+            poll_read_now(&mut relay, &mut [0xaa]),
+            Poll::Ready(Ok(0))
+        ));
         assert!(matches!(
             poll_write_now(&mut relay, b"still accepted"),
             Poll::Ready(Ok(14))
         ));
     }
 
+    // Test: Drop a relay whose pump owns a serial backend.
+    // Expected: Cancellation releases that backend without explicit shutdown.
     #[async_test]
     async fn dropping_relay_cancels_pump_and_drops_inner(driver: DefaultDriver) {
         let (io, handle) = MockSerialIo::new();
@@ -1181,6 +1216,9 @@ mod tests {
     /// not depend on executor fairness: within one scheduling turn the pump must
     /// service TX, not drain RX forever. The read-poll guard turns a regressed
     /// spin into a clean panic instead of a hang.
+    // Test: Queue TX while the pump's RX backend is continuously ready.
+    // Expected: One bounded scheduling turn forwards the exact TX payload
+    //       and also drains RX past its capacity without starving output.
     #[test]
     fn tx_is_serviced_even_with_always_ready_rx() {
         let shared = new_shared(true);
@@ -1198,15 +1236,18 @@ mod tests {
 
         // One scheduling turn is enough to forward the queued TX despite the RX
         // firehose.
-        let _ = fut.as_mut().poll(&mut cx);
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
         assert_eq!(handle.written(), b"windbg-tx");
         // And RX was concurrently drained/dropped (both directions ran).
-        assert!(shared.lock().rx_dropped > 0);
+        assert!(handle.read_polls() * PUMP_CHUNK > RX_RING_CAP);
     }
 
     /// A backend that is already disconnected at construction must be reflected:
     /// the relay reports disconnected, reads return EOF, and a later connect is
     /// observable. Guards the `connected`/`eof` initialization in `new`.
+    // Test: Construct from a disconnected backend and then connect it.
+    // Expected: Initial reads return EOF; reconnect reports readiness and
+    //       an empty read waits for new data rather than returning stale EOF.
     #[async_test]
     async fn reflects_backend_disconnected_at_construction(driver: DefaultDriver) {
         let (io, handle) = MockSerialIo::new();
@@ -1223,31 +1264,150 @@ mod tests {
 
         // Once the backend connects, the relay follows.
         handle.set_connected(true);
-        wait_for_relay(&relay, |state| state.connected && !state.eof).await;
+        poll_fn(|cx| relay.poll_connect(cx)).await.unwrap();
         assert!(relay.is_connected());
         assert!(matches!(poll_connect_now(&mut relay), Poll::Ready(Ok(()))));
+        assert!(poll_read_now(&mut relay, &mut buf).is_pending());
     }
 
     /// `apply_debugger_mode` wraps the backend in a relay only when enabled: a
     /// stalled backend blocks device writes when passed through, but the relay
     /// accepts them immediately when debugger mode is on.
+    // Test: Select passthrough and debugger mode with stalled backends.
+    // Expected: Only the relay accepts writes immediately; after resuming,
+    //       each backend receives the entire binary payload exactly once.
     #[async_test]
     async fn apply_debugger_mode_wraps_only_when_enabled(driver: DefaultDriver) {
         let (io, handle) = MockSerialIo::new();
         handle.set_write_limit(0); // backend writes stall
         let mut passthrough = apply_debugger_mode(false, driver.clone(), "serial", Box::new(io));
+        let data: Vec<u8> = (0..=255).collect();
         let mut cx = Context::from_waker(Waker::noop());
         assert!(matches!(
-            Pin::new(&mut passthrough).poll_write(&mut cx, b"x"),
+            Pin::new(&mut passthrough).poll_write(&mut cx, &data),
             Poll::Pending
         ));
+        assert!(handle.written().is_empty());
+        handle.set_write_limit(usize::MAX);
+        assert!(matches!(
+            Pin::new(&mut passthrough).poll_write(&mut cx, &data),
+            Poll::Ready(Ok(256))
+        ));
+        assert_eq!(handle.written(), data);
 
-        let (io, _handle) = MockSerialIo::new();
+        let (io, handle) = MockSerialIo::new();
+        handle.set_write_limit(0);
         let mut wrapped = apply_debugger_mode(true, driver, "serial", Box::new(io));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(matches!(
-            Pin::new(&mut wrapped).poll_write(&mut cx, b"x"),
-            Poll::Ready(Ok(1))
+            Pin::new(&mut wrapped).poll_write(&mut cx, &data),
+            Poll::Ready(Ok(256))
         ));
+        assert!(handle.written().is_empty());
+        handle.set_write_limit(3);
+        handle
+            .wait_until(|state| state.written.len() == data.len())
+            .await;
+        assert_eq!(handle.written(), data);
+    }
+
+    // Test: Cancel a pending device read, then deliver every byte value.
+    // Expected: The abandoned read consumes nothing; a replacement reader
+    //       receives the full payload across differently sized reads.
+    #[async_test]
+    async fn cancelled_read_preserves_binary_payload(driver: DefaultDriver) {
+        let (io, handle) = MockSerialIo::new();
+        let mut relay = DebuggerRelay::new(driver, "cancel-read", Box::new(io));
+        let mut abandoned_buffer = [0xaa; 17];
+        {
+            let read = relay.read(&mut abandoned_buffer);
+            let mut read = std::pin::pin!(read);
+            assert!(
+                read.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        assert_eq!(abandoned_buffer, [0xaa; 17]);
+        let data: Vec<u8> = (0..=255).collect();
+        handle.inject_rx(&data);
+        let mut delivered = [0xaa; 256];
+        relay.read_exact(&mut delivered[..17]).await.unwrap();
+        relay.read_exact(&mut delivered[17..]).await.unwrap();
+        assert_eq!(delivered.as_slice(), data);
+        assert!(poll_read_now(&mut relay, &mut [0xaa]).is_pending());
+    }
+
+    // Test: Fail backend input after a final payload is buffered.
+    // Expected: The relay disconnects but retains the entire buffered
+    //       payload before returning EOF without modifying the read tail.
+    #[async_test]
+    async fn rx_error_preserves_buffered_bytes_before_eof(driver: DefaultDriver) {
+        let (io, handle) = MockSerialIo::new();
+        let mut relay = DebuggerRelay::new(driver, "rx-error", Box::new(io));
+        handle.inject_rx(b"last\0\xff");
+        handle.wait_until(|state| state.read_buf.is_empty()).await;
+        handle.fail_reads();
+        poll_fn(|cx| relay.poll_disconnect(cx)).await.unwrap();
+        assert!(!relay.is_connected());
+        let mut delivered = [0xaa; 8];
+        assert!(matches!(
+            poll_read_now(&mut relay, &mut delivered),
+            Poll::Ready(Ok(6))
+        ));
+        assert_eq!(&delivered[..6], b"last\0\xff");
+        assert_eq!(&delivered[6..], &[0xaa; 2]);
+        assert!(matches!(
+            poll_read_now(&mut relay, &mut delivered),
+            Poll::Ready(Ok(0))
+        ));
+        assert_eq!(&delivered[..6], b"last\0\xff");
+    }
+
+    // Test: Cancel one relay with queued output while a peer remains live,
+    //       then construct a fresh relay on the same driver.
+    // Expected: Only the cancelled backend is released; the peer and fresh
+    //       relay exchange their own payloads without inherited RX or TX.
+    #[async_test]
+    async fn cancellation_preserves_peer_and_fresh_relay(driver: DefaultDriver) {
+        let (io, cancelled) = MockSerialIo::new();
+        cancelled.set_write_limit(0);
+        let mut relay = DebuggerRelay::new(driver.clone(), "cancelled", Box::new(io));
+        assert!(matches!(
+            poll_write_now(&mut relay, b"cancelled-output"),
+            Poll::Ready(Ok(16))
+        ));
+        let (io, peer) = MockSerialIo::new();
+        let mut peer_relay = DebuggerRelay::new(driver.clone(), "peer", Box::new(io));
+        drop(relay);
+        cancelled.wait_until(|state| state.dropped).await;
+        assert!(cancelled.written().is_empty());
+        assert!(!peer.state.lock().dropped);
+        peer.inject_rx(b"peer-input");
+        let mut input = [0; 10];
+        peer_relay.read_exact(&mut input).await.unwrap();
+        assert_eq!(&input, b"peer-input");
+        assert!(matches!(
+            poll_write_now(&mut peer_relay, b"peer-output"),
+            Poll::Ready(Ok(11))
+        ));
+        peer.wait_until(|state| state.written.len() == 11).await;
+        assert_eq!(peer.written(), b"peer-output");
+
+        let (io, fresh) = MockSerialIo::new();
+        let mut fresh_relay = DebuggerRelay::new(driver, "fresh", Box::new(io));
+        assert!(fresh_relay.is_connected());
+        assert!(poll_read_now(&mut fresh_relay, &mut input).is_pending());
+        fresh.inject_rx(b"fresh-data");
+        fresh_relay.read_exact(&mut input).await.unwrap();
+        assert_eq!(&input, b"fresh-data");
+        assert!(matches!(
+            poll_write_now(&mut fresh_relay, b"fresh-output"),
+            Poll::Ready(Ok(12))
+        ));
+        fresh.wait_until(|state| state.written.len() == 12).await;
+        assert_eq!(fresh.written(), b"fresh-output");
+        assert_eq!(peer.written(), b"peer-output");
+        assert!(cancelled.written().is_empty());
     }
 }

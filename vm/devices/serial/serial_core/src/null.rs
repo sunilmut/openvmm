@@ -106,6 +106,9 @@ mod tests {
     use std::task::Waker;
     use test_with_tracing::test;
 
+    // Test: Use the connected null backend for input and output.
+    // Expected: It accepts every output byte, never produces input or
+    //       disconnects, and flush completes.
     #[test]
     fn null_backend_is_connected_and_discards_output() {
         let mut backend = NullSerialBackend;
