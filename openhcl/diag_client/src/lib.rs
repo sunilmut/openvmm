@@ -1098,8 +1098,8 @@ mod capture_tests {
         (stdout, stderr, request)
     }
 
-    // Requests stderr capture without stdout using a local diagnostics transport.
-    // Expects a stderr socket and connection ID, without creating a stdout socket.
+    // Test: Request stderr capture without stdout over a local transport.
+    // Expected: Stderr has a socket and connection ID; stdout has neither.
     #[async_test]
     async fn test_exec_stderr_without_stdout(driver: DefaultDriver) {
         let (stdout, stderr, request) = spawn_with_capture(driver, false, true).await;
@@ -1113,8 +1113,8 @@ mod capture_tests {
         assert_ne!(request.stderr, 0);
     }
 
-    // Requests both output streams to exercise the local data-connection fixture.
-    // Expects separate stdout and stderr sockets with distinct connection IDs.
+    // Test: Request both output streams over a local diagnostics transport.
+    // Expected: Both sockets exist and use distinct connection IDs.
     #[async_test]
     async fn test_exec_captures_stdout_and_stderr(driver: DefaultDriver) {
         let (stdout, stderr, request) = spawn_with_capture(driver, true, true).await;
@@ -1126,8 +1126,8 @@ mod capture_tests {
         assert_ne!(request.stdout, request.stderr);
     }
 
-    // Requests stdout capture with stderr disabled using a local diagnostics transport.
-    // Expects a stdout socket and connection ID, without creating a stderr socket.
+    // Test: Request stdout capture with stderr disabled over a local transport.
+    // Expected: Stdout has a socket and connection ID; stderr has neither.
     #[async_test]
     async fn test_exec_stdout_without_stderr(driver: DefaultDriver) {
         let (stdout, stderr, request) = spawn_with_capture(driver, true, false).await;

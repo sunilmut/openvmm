@@ -308,12 +308,9 @@ async fn stdio_connection_failures_identify_the_failing_stream(driver: DefaultDr
     }
 }
 
-// IGNORED: ExecBuilder::spawn tests with_stdout while allocating stderr, so
-// requesting stderr alone silently omits its socket.
 // Test: Spawn a process with stderr enabled and stdout disabled.
 // Expected: The returned process has stderr but no stdout.
 #[async_test]
-#[ignore = "product bug: stderr allocation depends on stdout instead of stderr"]
 async fn stderr_only_commands_receive_a_stderr_socket(driver: DefaultDriver) {
     let mut fixture = Fixture::new(driver);
     let mut command = fixture.client.exec("example");
@@ -330,11 +327,9 @@ async fn stderr_only_commands_receive_a_stderr_socket(driver: DefaultDriver) {
     assert!(process.stderr.is_some());
 }
 
-// IGNORED: Enabling stdout also allocates stderr even when it was disabled.
 // Test: Spawn a process with stdout enabled and stderr disabled.
 // Expected: The returned process has stdout but no stderr.
 #[async_test]
-#[ignore = "product bug: stdout enables an unwanted stderr socket"]
 async fn stdout_only_commands_do_not_allocate_stderr(driver: DefaultDriver) {
     let mut fixture = Fixture::new(driver);
     let mut command = fixture.client.exec("example");

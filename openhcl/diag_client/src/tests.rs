@@ -16,6 +16,7 @@ use std::sync::atomic::Ordering;
 use unix_socket::UnixListener;
 use unix_socket::UnixStream;
 
+mod diagnostics;
 mod requests;
 mod streams;
 
@@ -23,6 +24,7 @@ struct Fixture {
     client: DiagClient,
     underhill: RpcReceiver<UnderhillDiag>,
     openhcl: RpcReceiver<OpenhclDiag>,
+    inspection: RpcReceiver<inspect_proto::InspectService>,
     data: async_channel::Receiver<(u64, PolledSocket<UnixStream>)>,
     fail_data_at: Arc<AtomicU64>,
     _listener: Task<()>,
@@ -38,6 +40,7 @@ impl Fixture {
         let mut server = mesh_rpc::Server::new();
         let underhill = server.add_service();
         let openhcl = server.add_service();
+        let inspection = server.add_service();
         let server = Arc::new(server);
         let (send_data, data) = async_channel::unbounded();
         let fail_data_at = Arc::new(AtomicU64::new(0));
@@ -92,6 +95,7 @@ impl Fixture {
             client: DiagClient::from_hybrid_vsock(driver, &path),
             underhill,
             openhcl,
+            inspection,
             data,
             fail_data_at,
             _listener: task,
