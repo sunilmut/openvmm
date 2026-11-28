@@ -187,6 +187,10 @@ async fn post_restore_closes_unclaimed_channels_and_drains_saved_gpadls(driver: 
         ));
     }
     server.stop_client(&mut client).await;
+    let saved = client.save().await;
+    assert!(saved.gpadls.is_empty());
+    assert_eq!(saved.channels.len(), 1);
+    assert_eq!(saved.channels[0].state, saved_state::ChannelState::Offered);
 }
 
 // Test: Claim restored channels with invalid, conflicting, and valid event flags.
@@ -675,4 +679,174 @@ async fn concurrent_gpadl_results_remain_bound_to_their_channel_and_handle(drive
         },
     ));
     first.await.unwrap();
+}
+
+// Test: Resolve simultaneous hvsock requests sharing a service in reverse order.
+// Expected: Unmatched and nonfailure results consume neither request; a failure
+//       completes only its endpoint, while a full matching offer completes the
+//       other and ordinary offers remain on the normal offer stream.
+#[async_test]
+async fn public_hvsock_results_preserve_peer_requests_and_offer_payloads(driver: DefaultDriver) {
+    let (mut server, mut client) = test_init(&driver);
+    let mut connection = server.connect(&mut client).await;
+    let first_request = HvsockConnectRequest {
+        service_id: guid::guid!("11111111-2222-3333-4444-555555555555"),
+        endpoint_id: guid::guid!("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+        silo_id: guid::guid!("01234567-89ab-cdef-0123-456789abcdef"),
+        hosted_silo_unaware: false,
+    };
+    let second_request = HvsockConnectRequest {
+        endpoint_id: guid::guid!("99999999-8888-7777-6666-555555555555"),
+        ..first_request
+    };
+    let mut first = Box::pin(client.access().connect_hvsock(first_request));
+    let second = client.access().connect_hvsock(second_request);
+    for request in [first_request, second_request] {
+        check_message(
+            server.next().await.unwrap(),
+            protocol::TlConnectRequest2 {
+                base: protocol::TlConnectRequest {
+                    service_id: request.service_id,
+                    endpoint_id: request.endpoint_id,
+                },
+                silo_id: request.silo_id,
+            },
+        );
+    }
+    for (endpoint_id, status) in [
+        (Guid::ZERO, protocol::STATUS_CONNECTION_REFUSED),
+        (first_request.endpoint_id, protocol::STATUS_SUCCESS),
+        (
+            second_request.endpoint_id,
+            protocol::STATUS_CONNECTION_REFUSED,
+        ),
+    ] {
+        server.send(in_msg(
+            MessageType::TL_CONNECT_REQUEST_RESULT,
+            protocol::TlConnectResult {
+                service_id: first_request.service_id,
+                endpoint_id,
+                status,
+            },
+        ));
+    }
+    assert!(second.await.is_none());
+    assert!(first.as_mut().now_or_never().is_none());
+    let ordinary = protocol::OfferChannel {
+        channel_id: ChannelId(7),
+        interface_id: first_request.service_id,
+        instance_id: first_request.endpoint_id,
+        ..FromZeros::new_zeroed()
+    };
+    server.send(in_msg(MessageType::OFFER_CHANNEL, ordinary));
+    assert_eq!(connection.offer_recv.next().await.unwrap().offer, ordinary);
+    assert!(first.as_mut().now_or_never().is_none());
+    let mut user_defined = UserDefinedData::from([0x5a; 120]);
+    *user_defined.as_hvsock_params_mut() =
+        protocol::HvsockUserDefinedParameters::new(false, true, first_request.silo_id);
+    let socket = protocol::OfferChannel {
+        channel_id: ChannelId(8),
+        flags: OfferFlags::new()
+            .with_named_pipe_mode(true)
+            .with_tlnpi_provider(true),
+        user_defined,
+        connection_id: 0x1234,
+        ..ordinary
+    };
+    server.send(in_msg(MessageType::OFFER_CHANNEL, socket));
+    let offer = first.await.unwrap();
+    assert_eq!(offer.offer, socket);
+    assert!(connection.offer_recv.next().now_or_never().is_none());
+    server.send(in_msg(
+        MessageType::RESCIND_CHANNEL_OFFER,
+        protocol::RescindChannelOffer {
+            channel_id: ChannelId(8),
+        },
+    ));
+    offer.revoke_recv.await.unwrap();
+    drop(offer.request_send);
+    check_message(
+        server.next().await.unwrap(),
+        protocol::RelIdReleased {
+            channel_id: ChannelId(8),
+        },
+    );
+}
+
+// Test: Block an outgoing open using host-controlled message-post permits.
+// Expected: Incoming offers still reach their consumer under backpressure;
+//       releasing a permit sends the exact queued request and opening completes.
+#[async_test]
+async fn public_client_processes_incoming_offers_while_posting_is_blocked(driver: DefaultDriver) {
+    let (permit_send, permit_recv) = mesh::channel();
+    let (blocked_send, mut blocked_recv) = mesh::channel();
+    let (mut server, mut client) = test_init_with_permits(
+        &driver,
+        Some(PostPermits {
+            recv: permit_recv,
+            blocked: blocked_send,
+        }),
+    );
+    for _ in 0..2 {
+        permit_send.send(());
+    }
+    let mut connection = server.get_channels(&mut client, 1).await;
+    let channel = &connection.offers[0];
+    let mut open = Box::pin(
+        channel
+            .request_send
+            .call_failable(ChannelRequest::Open, legacy_open()),
+    );
+    blocked_recv.next().await.unwrap();
+    let offer = protocol::OfferChannel {
+        channel_id: ChannelId(9),
+        interface_id: guid::guid!("11111111-2222-3333-4444-555555555555"),
+        instance_id: guid::guid!("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+        user_defined: UserDefinedData::from([0x39; 120]),
+        ..FromZeros::new_zeroed()
+    };
+    server.send(in_msg(MessageType::OFFER_CHANNEL, offer));
+    assert_eq!(connection.offer_recv.next().await.unwrap().offer, offer);
+    assert!(open.as_mut().now_or_never().is_none());
+    assert!(server.next().now_or_never().is_none());
+    permit_send.send(());
+    check_message(
+        server.next().await.unwrap(),
+        protocol::OpenChannel2 {
+            open_channel: protocol::OpenChannel {
+                channel_id: ChannelId(0),
+                open_id: 0,
+                ring_buffer_gpadl_id: GpadlId(17),
+                target_vp: 3,
+                downstream_ring_buffer_page_offset: 2,
+                user_data: UserDefinedData::default(),
+            },
+            connection_id: 19,
+            event_flag: 7,
+            flags: OpenChannelFlags::new(),
+        },
+    );
+    server.send(in_msg(
+        MessageType::OPEN_CHANNEL_RESULT,
+        protocol::OpenResult {
+            channel_id: ChannelId(0),
+            open_id: 0,
+            status: 0,
+        },
+    ));
+    assert_eq!(open.await.unwrap().redirected_event_flag, None);
+    permit_send.send(());
+    channel
+        .request_send
+        .call(ChannelRequest::Close, ())
+        .await
+        .unwrap();
+    check_message(
+        server.next().await.unwrap(),
+        protocol::CloseChannel {
+            channel_id: ChannelId(0),
+        },
+    );
+    permit_send.send(());
+    server.stop_client(&mut client).await;
 }

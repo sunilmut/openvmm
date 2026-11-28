@@ -1909,11 +1909,8 @@ mod tests {
     use guid::Guid;
     use pal_async::DefaultDriver;
     use pal_async::async_test;
-    use pal_async::timer::PolledTimer;
     use protocol::TargetInfo;
     use std::fmt::Debug;
-    use std::task::ready;
-    use std::time::Duration;
     use test_with_tracing::test;
     use vmbus_core::protocol::MessageHeader;
     use vmbus_core::protocol::MessageType;
@@ -2062,6 +2059,96 @@ mod tests {
             (client_stop, server_stop).join().await;
         }
 
+        async fn open_channel(&mut self, channel: &OfferInfo) {
+            let create = channel.request_send.call_failable(
+                ChannelRequest::Gpadl,
+                GpadlRequest {
+                    id: GpadlId(1),
+                    count: 1,
+                    buf: vec![4 * vmbus_ring::PAGE_SIZE as u64, 0, 1, 2, 3],
+                },
+            );
+            check_message_with_data(
+                self.next().await.unwrap(),
+                protocol::GpadlHeader {
+                    channel_id: channel.offer.channel_id,
+                    gpadl_id: GpadlId(1),
+                    len: 40,
+                    count: 1,
+                },
+                [4 * vmbus_ring::PAGE_SIZE as u64, 0, 1, 2, 3].as_bytes(),
+            );
+            self.send(in_msg(
+                MessageType::GPADL_CREATED,
+                protocol::GpadlCreated {
+                    channel_id: channel.offer.channel_id,
+                    gpadl_id: GpadlId(1),
+                    status: 0,
+                },
+            ));
+            create.await.unwrap();
+            let open = channel.request_send.call_failable(
+                ChannelRequest::Open,
+                OpenRequest {
+                    open_data: OpenData {
+                        ring_gpadl_id: GpadlId(1),
+                        ring_offset: 2,
+                        target_vp: Some(0),
+                        event_flag: channel.offer.channel_id.0 as u16,
+                        connection_id: 19,
+                        user_data: UserDefinedData::default(),
+                    },
+                    incoming_event: None,
+                    use_vtl2_connection_id: false,
+                },
+            );
+            check_message(
+                self.next().await.unwrap(),
+                protocol::OpenChannel2 {
+                    open_channel: protocol::OpenChannel {
+                        channel_id: channel.offer.channel_id,
+                        open_id: 0,
+                        ring_buffer_gpadl_id: GpadlId(1),
+                        target_vp: 0,
+                        downstream_ring_buffer_page_offset: 2,
+                        user_data: UserDefinedData::default(),
+                    },
+                    connection_id: 19,
+                    event_flag: channel.offer.channel_id.0 as u16,
+                    flags: OpenChannelFlags::new(),
+                },
+            );
+            self.send(in_msg(
+                MessageType::OPEN_CHANNEL_RESULT,
+                protocol::OpenResult {
+                    channel_id: channel.offer.channel_id,
+                    open_id: 0,
+                    status: 0,
+                },
+            ));
+            assert_eq!(open.await.unwrap().redirected_event_flag, None);
+        }
+
+        async fn teardown_gpadl(&mut self, channel: &OfferInfo) {
+            let teardown = channel
+                .request_send
+                .call(ChannelRequest::TeardownGpadl, GpadlId(1));
+            check_message(
+                self.next().await.unwrap(),
+                protocol::GpadlTeardown {
+                    channel_id: channel.offer.channel_id,
+                    gpadl_id: GpadlId(1),
+                },
+            );
+            self.send(in_msg(
+                MessageType::GPADL_TORNDOWN,
+                protocol::GpadlTorndown {
+                    gpadl_id: GpadlId(1),
+                },
+            ));
+            teardown.await.unwrap();
+        }
+
         async fn start_client(&mut self, client: &mut VmbusClient) {
             client.start();
             check_message(self.next().await.unwrap(), protocol::Resume);
@@ -2070,42 +2157,39 @@ mod tests {
 
     struct TestServerClient {
         sender: mesh::Sender<OutgoingMessage>,
-        timer: PolledTimer,
-        deadline: Option<pal_async::timer::Instant>,
+        permits: Option<PostPermits>,
+    }
+
+    struct PostPermits {
+        recv: mesh::Receiver<()>,
+        blocked: mesh::Sender<()>,
     }
 
     impl PollPostMessage for TestServerClient {
         fn poll_post_message(
             &mut self,
             cx: &mut Context<'_>,
-            _connection_id: u32,
-            _typ: u32,
+            connection_id: u32,
+            typ: u32,
             msg: &[u8],
         ) -> Poll<()> {
-            loop {
-                if let Some(deadline) = self.deadline {
-                    ready!(self.timer.poll_until(cx, deadline));
-                    self.deadline = None;
-                }
-                // Randomly choose whether to delay the message.
-                //
-                // FUTURE: use some kind of deterministic test framework for this to
-                // allow for reproducible tests.
-                let mut b = [0];
-                getrandom::fill(&mut b).unwrap();
-                if b[0] % 4 == 0 {
-                    self.deadline =
-                        Some(pal_async::timer::Instant::now() + Duration::from_millis(10));
-                } else {
-                    let msg = OutgoingMessage::from_message(msg).unwrap();
-                    tracing::info!(
-                        msg = ?MessageHeader::read_from_prefix(msg.data()),
-                        "sending message"
-                    );
-                    self.sender.send(msg);
-                    break Poll::Ready(());
+            assert_eq!(
+                connection_id,
+                protocol::VMBUS_MESSAGE_REDIRECT_CONNECTION_ID
+            );
+            assert_eq!(typ, 1);
+            if let Some(permits) = &mut self.permits {
+                match permits.recv.poll_recv(cx) {
+                    Poll::Ready(result) => result.unwrap(),
+                    Poll::Pending => {
+                        permits.blocked.send(());
+                        return Poll::Pending;
+                    }
                 }
             }
+            self.sender
+                .send(OutgoingMessage::from_message(msg).unwrap());
+            Poll::Ready(())
         }
     }
 
@@ -2169,6 +2253,13 @@ mod tests {
     }
 
     fn test_init(driver: &DefaultDriver) -> (TestServer, VmbusClient) {
+        test_init_with_permits(driver, None)
+    }
+
+    fn test_init_with_permits(
+        driver: &DefaultDriver,
+        permits: Option<PostPermits>,
+    ) -> (TestServer, VmbusClient) {
         let (msg_send, msg_recv) = mesh::channel();
         let (synic_send, synic_recv) = mesh::channel();
         let server = TestServer {
@@ -2183,8 +2274,7 @@ mod tests {
             },
             TestServerClient {
                 sender: synic_send,
-                deadline: None,
-                timer: PolledTimer::new(driver),
+                permits,
             },
         )
         .build(driver);
@@ -2192,13 +2282,14 @@ mod tests {
         (server, client)
     }
 
+    // Test: Initiate a connection through the public client API.
+    // Expected: The complete Copper contact uses default monitor GPAs and
+    //       advertises the supported features, SINT, and VTL.
     #[async_test]
     async fn test_initiate_contact_success(driver: DefaultDriver) {
-        let (mut server, client) = test_init(&driver);
-        let _recv = client
-            .access
-            .client_request_send
-            .call(ClientRequest::Connect, ConnectRequest::default());
+        let (mut server, mut client) = test_init(&driver);
+        let mut connect = Box::pin(client.connect(0, None, Guid::ZERO));
+        assert!(connect.as_mut().now_or_never().is_none());
         check_message(
             server.next().await.unwrap(),
             protocol::InitiateContact2 {
@@ -2218,6 +2309,9 @@ mod tests {
         );
     }
 
+    // Test: Negotiate Copper and finish the initial offer enumeration.
+    // Expected: Contact and RequestOffers payloads are exact, and the caller
+    //       receives the negotiated version and feature flags.
     #[async_test]
     async fn test_connect_success(driver: DefaultDriver) {
         let (mut server, mut client) = test_init(&driver);
@@ -2266,6 +2360,8 @@ mod tests {
         assert_eq!(connection.version.feature_flags, SUPPORTED_FEATURE_FLAGS);
     }
 
+    // Test: Negotiate with a host supporting only interrupt redirection.
+    // Expected: The connection reports exactly the host's supported features.
     #[async_test]
     async fn test_feature_flags(driver: DefaultDriver) {
         let (mut server, mut client) = test_init(&driver);
@@ -2319,17 +2415,13 @@ mod tests {
         );
     }
 
+    // Test: Initiate a connection with a nonzero public client identity.
+    // Expected: The identity is preserved in the complete Copper contact.
     #[async_test]
     async fn test_client_id(driver: DefaultDriver) {
-        let (mut server, client) = test_init(&driver);
-        let initiate_contact = ConnectRequest {
-            client_id: VMBUS_TEST_CLIENT_ID,
-            ..Default::default()
-        };
-        let _recv = client
-            .access
-            .client_request_send
-            .call(ClientRequest::Connect, initiate_contact);
+        let (mut server, mut client) = test_init(&driver);
+        let mut connect = Box::pin(client.connect(0, None, VMBUS_TEST_CLIENT_ID));
+        assert!(connect.as_mut().now_or_never().is_none());
 
         check_message(
             server.next().await.unwrap(),
@@ -2350,6 +2442,8 @@ mod tests {
         );
     }
 
+    // Test: Retry negotiation after the host rejects Copper.
+    // Expected: Iron uses the legacy contact and no optional features.
     #[async_test]
     async fn test_version_negotiation(driver: DefaultDriver) {
         let (mut server, mut client) = test_init(&driver);
@@ -2420,6 +2514,8 @@ mod tests {
         assert_eq!(connection.version.feature_flags, FeatureFlags::new());
     }
 
+    // Test: Open an offered channel and receive a successful host response.
+    // Expected: Every OpenChannel2 field is preserved and opening succeeds.
     #[async_test]
     async fn test_open_channel_success(driver: DefaultDriver) {
         let (mut server, mut client) = test_init(&driver);
@@ -2470,6 +2566,8 @@ mod tests {
         recv.await.unwrap().unwrap();
     }
 
+    // Test: Receive an unsuccessful host response to an offered channel open.
+    // Expected: The complete open request is sent and the caller gets an error.
     #[async_test]
     async fn test_open_channel_fail(driver: DefaultDriver) {
         let (mut server, mut client) = test_init(&driver);
@@ -2520,13 +2618,13 @@ mod tests {
         recv.await.unwrap().unwrap_err();
     }
 
+    // Test: Forward a target-VP modification and its host response.
+    // Expected: Channel ID and target VP are exact, and status is preserved.
     #[async_test]
     async fn test_modify_channel(driver: DefaultDriver) {
         let (mut server, mut client) = test_init(&driver);
         let channel = server.get_channel(&mut client).await;
-
-        // N.B. A real server requires the channel to be open before sending this, but the test
-        //      server doesn't care.
+        server.open_channel(&channel).await;
         let recv = channel.request_send.call(
             ChannelRequest::Modify,
             ModifyRequest::TargetVp { target_vp: 1 },
@@ -2550,8 +2648,22 @@ mod tests {
 
         let status = recv.await.unwrap();
         assert_eq!(status, protocol::STATUS_SUCCESS);
+        channel
+            .request_send
+            .call(ChannelRequest::Close, ())
+            .await
+            .unwrap();
+        check_message(
+            server.next().await.unwrap(),
+            protocol::CloseChannel {
+                channel_id: channel.offer.channel_id,
+            },
+        );
+        server.teardown_gpadl(&channel).await;
     }
 
+    // Test: Save and restore a stopped connected client without channels.
+    // Expected: The public snapshot round-trips without losing negotiation.
     #[async_test]
     async fn test_save_restore_connected(driver: DefaultDriver) {
         let (mut server, mut client) = test_init(&driver);
@@ -2567,10 +2679,34 @@ mod tests {
         assert_eq!(s0, s1);
     }
 
+    // Test: Save and restore a stopped connected client with an offered channel.
+    // Expected: The snapshot and the complete reissued offer are preserved.
     #[async_test]
     async fn test_save_restore_connected_with_channel(driver: DefaultDriver) {
         let (mut server, mut client) = test_init(&driver);
-        let c0 = server.get_channel(&mut client).await;
+        let offer = protocol::OfferChannel {
+            interface_id: guid::guid!("12345678-1234-5678-9abc-def012345678"),
+            instance_id: guid::guid!("fedcba98-7654-3210-fedc-ba9876543210"),
+            flags: OfferFlags::new()
+                .with_enumerate_device_interface(true)
+                .with_named_pipe_mode(true),
+            mmio_megabytes: 0xfedc,
+            user_defined: UserDefinedData::from(std::array::from_fn(|i| i as u8)),
+            subchannel_index: 0xabcd,
+            mmio_megabytes_optional: 0x9876,
+            channel_id: ChannelId(7),
+            monitor_id: 17,
+            monitor_allocated: 1,
+            is_dedicated: 1,
+            connection_id: 0x8765_4321,
+            ..FromZeros::new_zeroed()
+        };
+        let connection = server
+            .connect_with_channels(&mut client, |server| {
+                server.send(in_msg(MessageType::OFFER_CHANNEL, offer));
+            })
+            .await;
+        assert_eq!(connection.offers[0].offer, offer);
         server.stop_client(&mut client).await;
         let s0 = client.save().await;
         let builder = client.sever().await;
@@ -2578,20 +2714,17 @@ mod tests {
         let connection = client.restore(s0.clone()).await.unwrap().unwrap();
         let s1 = client.save().await;
         assert_eq!(s0, s1);
-        assert_eq!(connection.offers[0].offer, c0.offer);
+        assert_eq!(connection.offers[0].offer, offer);
     }
 
+    // Test: Stop a revoked channel while a modification response is pending.
+    // Expected: Stop drains the response; restore omits the revoked offer and
+    //       sends its channel-ID release on restart.
     #[async_test]
     async fn test_save_restore_connected_with_revoked_channel(driver: DefaultDriver) {
         let (mut server, mut client) = test_init(&driver);
         let c0 = server.get_channel(&mut client).await;
-        server.send(in_msg(
-            MessageType::RESCIND_CHANNEL_OFFER,
-            protocol::RescindChannelOffer {
-                channel_id: ChannelId(0),
-            },
-        ));
-        c0.revoke_recv.await.unwrap();
+        server.open_channel(&c0).await;
         let rpc = c0.request_send.call(
             ChannelRequest::Modify,
             ModifyRequest::TargetVp { target_vp: 1 },
@@ -2605,6 +2738,14 @@ mod tests {
             },
         );
 
+        server.send(in_msg(
+            MessageType::RESCIND_CHANNEL_OFFER,
+            protocol::RescindChannelOffer {
+                channel_id: ChannelId(0),
+            },
+        ));
+        server.teardown_gpadl(&c0).await;
+        c0.revoke_recv.await.unwrap();
         let client_stop = client.stop();
         let server_stop = async {
             server.send(in_msg(
@@ -2637,6 +2778,8 @@ mod tests {
         );
     }
 
+    // Test: Connect an already connected client again.
+    // Expected: The public API returns InvalidState.
     #[async_test]
     async fn test_connect_fails_on_incorrect_state(driver: DefaultDriver) {
         let (mut server, mut client) = test_init(&driver);
@@ -2645,6 +2788,9 @@ mod tests {
         assert!(matches!(err, ConnectError::InvalidState), "{:?}", err);
     }
 
+    // Test: Receive a hot-added offer, rescind it, and release its handle.
+    // Expected: The full offer reaches the consumer and the host receives
+    //       RelIdReleased only after revocation and consumer release.
     #[async_test]
     async fn test_hot_add_remove(driver: DefaultDriver) {
         let (mut server, mut client) = test_init(&driver);
@@ -2689,6 +2835,9 @@ mod tests {
         );
     }
 
+    // Test: Create a GPADL, then tear it down through the channel request API.
+    // Expected: The full range and PFN payload is forwarded; both callers
+    //       complete only after their respective host responses.
     #[async_test]
     async fn test_gpadl_success(driver: DefaultDriver) {
         let (mut server, mut client) = test_init(&driver);
@@ -2698,7 +2847,7 @@ mod tests {
             GpadlRequest {
                 id: GpadlId(1),
                 count: 1,
-                buf: vec![5],
+                buf: vec![vmbus_ring::PAGE_SIZE as u64, 5],
             },
         );
 
@@ -2707,10 +2856,10 @@ mod tests {
             protocol::GpadlHeader {
                 channel_id: ChannelId(0),
                 gpadl_id: GpadlId(1),
-                len: 8,
+                len: 16,
                 count: 1,
             },
-            0x5u64.as_bytes(),
+            [vmbus_ring::PAGE_SIZE as u64, 5].as_bytes(),
         );
 
         server.send(in_msg(
@@ -2746,6 +2895,9 @@ mod tests {
         rpc.await.unwrap();
     }
 
+    // Test: Receive a failed GPADL creation response.
+    // Expected: The complete range and PFN payload is forwarded and the
+    //       requesting caller receives an error.
     #[async_test]
     async fn test_gpadl_fail(driver: DefaultDriver) {
         let (mut server, mut client) = test_init(&driver);
@@ -2755,7 +2907,7 @@ mod tests {
             GpadlRequest {
                 id: GpadlId(1),
                 count: 1,
-                buf: vec![7],
+                buf: vec![vmbus_ring::PAGE_SIZE as u64, 7],
             },
         );
 
@@ -2764,10 +2916,10 @@ mod tests {
             protocol::GpadlHeader {
                 channel_id: ChannelId(0),
                 gpadl_id: GpadlId(1),
-                len: 8,
+                len: 16,
                 count: 1,
             },
-            0x7u64.as_bytes(),
+            [vmbus_ring::PAGE_SIZE as u64, 7].as_bytes(),
         );
 
         server.send(in_msg(
@@ -2782,6 +2934,9 @@ mod tests {
         recv.await.unwrap().unwrap_err();
     }
 
+    // Test: Revoke a channel with GPADL creation and teardown work outstanding.
+    // Expected: Host responses reach their callers, teardown remains usable
+    //       after revocation, and channel-ID release waits for pending work.
     #[async_test]
     async fn test_gpadl_with_revoke(driver: DefaultDriver) {
         let (mut server, mut client) = test_init(&driver);
@@ -2793,7 +2948,7 @@ mod tests {
                 GpadlRequest {
                     id: gpadl_id,
                     count: 1,
-                    buf: vec![3],
+                    buf: vec![vmbus_ring::PAGE_SIZE as u64, 3],
                 },
             );
 
@@ -2802,10 +2957,10 @@ mod tests {
                 protocol::GpadlHeader {
                     channel_id,
                     gpadl_id,
-                    len: 8,
+                    len: 16,
                     count: 1,
                 },
-                0x3u64.as_bytes(),
+                [vmbus_ring::PAGE_SIZE as u64, 3].as_bytes(),
             );
 
             server.send(in_msg(
@@ -2842,7 +2997,7 @@ mod tests {
             GpadlRequest {
                 id: GpadlId(4),
                 count: 1,
-                buf: vec![3],
+                buf: vec![vmbus_ring::PAGE_SIZE as u64, 3],
             },
         );
 
@@ -2851,10 +3006,10 @@ mod tests {
             protocol::GpadlHeader {
                 channel_id,
                 gpadl_id: GpadlId(4),
-                len: 8,
+                len: 16,
                 count: 1,
             },
-            0x3u64.as_bytes(),
+            [vmbus_ring::PAGE_SIZE as u64, 3].as_bytes(),
         );
 
         server.send(in_msg(
@@ -2906,19 +3061,19 @@ mod tests {
         );
     }
 
+    // Test: Modify monitor-page GPAs through the public client access handle.
+    // Expected: Both GPAs and the host's failure status are preserved.
     #[async_test]
     async fn test_modify_connection(driver: DefaultDriver) {
         let (mut server, mut client) = test_init(&driver);
         server.connect(&mut client).await;
-        let call = client.access.client_request_send.call(
-            ClientRequest::Modify,
-            ModifyConnectionRequest {
-                monitor_page: Some(MonitorPageGpas {
-                    child_to_parent: 5,
-                    parent_to_child: 6,
-                }),
-            },
-        );
+        let mut call = Box::pin(client.access().modify(ModifyConnectionRequest {
+            monitor_page: Some(MonitorPageGpas {
+                child_to_parent: 5,
+                parent_to_child: 6,
+            }),
+        }));
+        assert!(call.as_mut().now_or_never().is_none());
 
         check_message(
             server.next().await.unwrap(),
@@ -2935,10 +3090,13 @@ mod tests {
             },
         ));
 
-        let result = call.await.unwrap();
+        let result = call.await;
         assert_eq!(ConnectionState::FAILED_LOW_RESOURCES, result);
     }
 
+    // Test: Forward an hvsock connect request and receive a failure result.
+    // Expected: Service, endpoint, and silo IDs are preserved, and the caller
+    //       receives no offer for the failed request.
     #[async_test]
     async fn test_hvsock(driver: DefaultDriver) {
         let (mut server, mut client) = test_init(&driver);
@@ -2976,6 +3134,9 @@ mod tests {
         assert!(result.is_none());
     }
 
+    // Test: Repeatedly open and close five channels with redirected events.
+    // Expected: Open payloads and returned flags match; closing releases flags
+    //       so subsequent opens can reuse them.
     #[async_test]
     async fn test_synic_event_flags(driver: DefaultDriver) {
         let (mut server, mut client) = test_init(&driver);
@@ -3051,6 +3212,8 @@ mod tests {
         }
     }
 
+    // Test: Attempt to open a channel after its host rescinds the offer.
+    // Expected: Revocation is delivered and the open request fails locally.
     #[async_test]
     async fn test_revoke(driver: DefaultDriver) {
         let (mut server, mut client) = test_init(&driver);
@@ -3086,6 +3249,9 @@ mod tests {
             .unwrap_err();
     }
 
+    // Test: Reoffer a revoked channel ID before its consumer has released it.
+    // Expected: The existing protocol invariant rejects reuse with the
+    //       established channel-exists panic.
     #[async_test]
     #[should_panic(expected = "channel should not exist")]
     async fn test_reoffer_in_use_rel_id(driver: DefaultDriver) {
@@ -3124,6 +3290,9 @@ mod tests {
         connection.offer_recv.next().await;
     }
 
+    // Test: Revoke, release, and then reoffer the same channel ID.
+    // Expected: RelIdReleased precedes reuse and the full fresh offer reaches
+    //       the consumer.
     #[async_test]
     async fn test_revoke_release_and_reoffer(driver: DefaultDriver) {
         let (mut server, mut client) = test_init(&driver);
@@ -3165,9 +3334,12 @@ mod tests {
 
         server.send(in_msg(MessageType::OFFER_CHANNEL, offer));
 
-        connection.offer_recv.next().await.unwrap();
+        assert_eq!(connection.offer_recv.next().await.unwrap().offer, offer);
     }
 
+    // Test: Drop an open channel before revocation, then reoffer its ID.
+    // Expected: Close precedes RelIdReleased and the full fresh offer reaches
+    //       the consumer after reuse.
     #[async_test]
     async fn test_release_revoke_and_reoffer(driver: DefaultDriver) {
         let (mut server, mut client) = test_init(&driver);
@@ -3263,7 +3435,7 @@ mod tests {
         server.send(in_msg(MessageType::OFFER_CHANNEL, offer));
 
         // New offer should come through.
-        connection.offer_recv.next().await.unwrap();
+        assert_eq!(connection.offer_recv.next().await.unwrap().offer, offer);
     }
 
     mod behavior;

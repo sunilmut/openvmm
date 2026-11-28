@@ -82,11 +82,15 @@ impl HvsockRequestTracker {
 mod tests {
     use super::*;
     use guid::Guid;
+    use test_with_tracing::test;
     use vmbus_core::protocol::HvsockUserDefinedParameters;
     use vmbus_core::protocol::OfferFlags;
     use vmbus_core::protocol::UserDefinedData;
     use zerocopy::FromZeros;
 
+    // Test: Match failure results by both service and endpoint IDs.
+    // Expected: Mismatches preserve the request; only its matching failure
+    //       returns it, and a duplicate result cannot complete it twice.
     #[test]
     fn test_check_result() {
         let mut tracker = HvsockRequestTracker::new();
@@ -98,8 +102,6 @@ mod tests {
         };
 
         tracker.add_request(Rpc::detached(request));
-        assert_eq!(1, tracker.pending_requests.len());
-
         // Endpoint ID mismatch.
         let result = protocol::TlConnectResult {
             service_id: request.service_id,
@@ -107,8 +109,7 @@ mod tests {
             status: -1,
         };
 
-        tracker.check_result(&result);
-        assert_eq!(1, tracker.pending_requests.len());
+        assert!(tracker.check_result(&result).is_none());
 
         // Service ID mismatch.
         let result = protocol::TlConnectResult {
@@ -117,8 +118,7 @@ mod tests {
             status: -1,
         };
 
-        tracker.check_result(&result);
-        assert_eq!(1, tracker.pending_requests.len());
+        assert!(tracker.check_result(&result).is_none());
 
         // Match.
         let result = protocol::TlConnectResult {
@@ -126,10 +126,13 @@ mod tests {
             endpoint_id: request.endpoint_id,
             status: -1,
         };
-        tracker.check_result(&result);
-        assert_eq!(0, tracker.pending_requests.len());
+        assert_eq!(*tracker.check_result(&result).unwrap().input(), request);
+        assert!(tracker.check_result(&result).is_none());
     }
 
+    // Test: Match outgoing hvsock offers by service, endpoint, and direction.
+    // Expected: Mismatches, ordinary offers, and guest-accept offers preserve
+    //       the request; a matching offer returns it exactly once.
     #[test]
     fn test_check_offer() {
         let mut tracker = HvsockRequestTracker::new();
@@ -141,13 +144,11 @@ mod tests {
         };
 
         tracker.add_request(Rpc::detached(request));
-        assert_eq!(1, tracker.pending_requests.len());
-
         // Endpoint ID mismatch.
         let offer = create_offer(request.service_id, Guid::new_random(), true, false);
         assert!(tracker.check_offer(&offer).is_none());
 
-        // Endpoint ID mismatch.
+        // Service ID mismatch.
         let offer = create_offer(Guid::new_random(), request.endpoint_id, true, false);
         assert!(tracker.check_offer(&offer).is_none());
 
@@ -163,7 +164,6 @@ mod tests {
         let offer = create_offer(request.service_id, request.endpoint_id, true, false);
         let found = tracker.check_offer(&offer).unwrap();
         assert_eq!(*found.input(), request);
-        assert_eq!(0, tracker.pending_requests.len());
 
         // It no longer exists.
         let offer = create_offer(request.service_id, request.endpoint_id, true, false);

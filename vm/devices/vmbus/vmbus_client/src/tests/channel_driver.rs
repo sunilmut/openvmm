@@ -52,6 +52,8 @@ fn gpadl(request: ChannelRequest) -> (FailableRpc<GpadlRequest, ()>, u64) {
     assert_eq!(rpc.input().count, 1);
     assert_eq!(rpc.input().buf.len(), 5);
     assert_eq!(rpc.input().buf[0], 4 * vmbus_ring::PAGE_SIZE as u64);
+    // These fixtures allocate the entire four-page DMA half of DeviceTestMemory.
+    assert_eq!(&rpc.input().buf[1..], &[0, 1, 2, 3]);
     let gpa = rpc.input().buf[1] * vmbus_ring::PAGE_SIZE as u64;
     (rpc, gpa)
 }
@@ -222,4 +224,61 @@ async fn driver_allocation_failure_does_not_send_host_requests(driver: DefaultDr
     let result = open_channel(driver, offer, params(), memory.dma_client().as_ref()).await;
     assert!(result.is_err());
     assert!(requests.next().await.is_none());
+}
+
+// Test: Cancel the public open future after GPADL creation and host open acceptance.
+// Expected: The detached worker retains DMA until Close and teardown complete,
+//       then releases the pool for a fresh successful open and close.
+#[async_test]
+async fn cancelled_open_keeps_dma_until_host_cleanup_completes(driver: DefaultDriver) {
+    let memory = DeviceTestMemory::new(8, true, "vmbus-cancelled-open");
+    let dma = memory.dma_client();
+    let (offer_info, mut requests, _revoke, _) = offer();
+    let mut open = Box::pin(open_channel(
+        driver.clone(),
+        offer_info,
+        params(),
+        dma.as_ref(),
+    ));
+    assert!(open.as_mut().now_or_never().is_none());
+    let (rpc, _) = gpadl(requests.next().await.unwrap());
+    rpc.complete(Ok(()));
+    let ChannelRequest::Open(rpc) = requests.next().await.unwrap() else {
+        panic!("expected Open")
+    };
+    drop(open);
+    assert!(dma.allocate_dma_buffer(4 * vmbus_ring::PAGE_SIZE).is_err());
+    rpc.complete(Ok(OpenOutput {
+        redirected_event_flag: Some(1),
+    }));
+    let ChannelRequest::Close(rpc) = requests.next().await.unwrap() else {
+        panic!("expected Close after cancelled open")
+    };
+    assert!(dma.allocate_dma_buffer(4 * vmbus_ring::PAGE_SIZE).is_err());
+    rpc.complete(());
+    let ChannelRequest::TeardownGpadl(rpc) = requests.next().await.unwrap() else {
+        panic!("expected GPADL teardown")
+    };
+    assert_eq!(rpc.input().0, (1 << 31) | 7);
+    assert!(dma.allocate_dma_buffer(4 * vmbus_ring::PAGE_SIZE).is_err());
+    rpc.complete(());
+    assert!(requests.next().await.is_none());
+    assert!(dma.allocate_dma_buffer(4 * vmbus_ring::PAGE_SIZE).is_ok());
+    let (offer, mut requests, _revoke, _) = offer();
+    let host = async {
+        let (rpc, _) = gpadl(requests.next().await.unwrap());
+        rpc.complete(Ok(()));
+        let ChannelRequest::Open(rpc) = requests.next().await.unwrap() else {
+            panic!("expected fresh Open")
+        };
+        rpc.complete(Ok(OpenOutput {
+            redirected_event_flag: Some(1),
+        }));
+    };
+    let (channel, ()) = (open_channel(driver, offer, params(), dma.as_ref()), host)
+        .join()
+        .await;
+    drop(channel.unwrap());
+    finish_close(&mut requests, true).await;
+    assert!(dma.allocate_dma_buffer(4 * vmbus_ring::PAGE_SIZE).is_ok());
 }
