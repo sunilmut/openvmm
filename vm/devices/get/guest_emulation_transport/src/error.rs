@@ -105,12 +105,16 @@ mod tests {
     use get_protocol::ProtocolBool;
     use test_with_tracing::test;
 
+    // Test: Convert the two supported wire boolean values.
+    // Expected: Zero is false and one is true.
     #[test]
     fn protocol_bool_valid_values() {
         assert!(!ProtocolBool(0).into_bool().unwrap());
         assert!(ProtocolBool(1).into_bool().unwrap());
     }
 
+    // Test: Convert every other byte value as a protocol boolean.
+    // Expected: Conversion rejects each value and identifies it in the error.
     #[test]
     fn protocol_bool_invalid_values() {
         for value in 2..=u8::MAX {

@@ -231,3 +231,37 @@ async fn canceling_an_inflight_query_does_not_shift_later_responses(driver: Defa
     let (time, ()) = futures::join!(client.host_time(), peer);
     assert_eq!(time.utc, 202);
 }
+
+// Test: Read and write three VMGS sectors using offsets beyond 32 bits.
+// Expected: Literal wire headers retain the full offsets and sector counts,
+//       and every byte of the nonuniform payload survives both directions.
+#[async_test]
+async fn vmgs_multi_sector_io_preserves_full_offsets_and_payload(driver: DefaultDriver) {
+    let (client, mut host, _task) = setup(&driver).await;
+    let payload: Vec<u8> = (0..1536).map(|i| (i % 251) as u8).collect();
+    let write_header = [
+        1, 2, 6, 0, 0, 0, 0, 0, 0xf0, 0xde, 0xbc, 0x9a, 0x78, 0x56, 0x34, 0x12, 3, 0, 0, 0, 0, 0,
+        0, 0,
+    ];
+    host.exchange(
+        client.vmgs_write(0x1234_5678_9abc_def0, payload.clone(), 512),
+        &[write_header.as_slice(), payload.as_slice()].concat(),
+        &[1, 3, 6, 0, 0, 0, 0, 0],
+    )
+    .await
+    .unwrap();
+    let read_header = [
+        1, 2, 5, 0, 0, 0, 0, 0, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 3, 0, 0, 0, 0, 0,
+        0, 0,
+    ];
+    let response = [&[1, 3, 5, 0, 0, 0, 0, 0], payload.as_slice()].concat();
+    let read = host
+        .exchange(
+            client.vmgs_read(0xfedc_ba98_7654_3210, 3, 512),
+            &read_header,
+            &response,
+        )
+        .await
+        .unwrap();
+    assert_eq!(read, payload);
+}

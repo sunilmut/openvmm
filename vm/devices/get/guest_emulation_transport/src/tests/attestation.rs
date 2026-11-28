@@ -32,6 +32,13 @@ async fn attestation_uses_shared_memory_without_blocking_primary_requests(driver
         request.message_header.message_id(),
         p::HostRequests::IGVM_ATTEST
     );
+    assert_eq!(request.number_gpa, 16);
+    assert_eq!(
+        request.shared_gpa,
+        [0, 4096, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+    assert_eq!(request.agent_data_length, 5);
+    assert_eq!(request.report_length, 6);
     assert_eq!(
         &request.agent_data[..request.agent_data_length as usize],
         b"agent"
@@ -54,7 +61,78 @@ async fn attestation_uses_shared_memory_without_blocking_primary_requests(driver
     )
     .await;
     assert_eq!(call.await.unwrap().response, payload);
-    let _reused = dma.allocate_dma_buffer(8192).unwrap();
+    let reused = dma.allocate_dma_buffer(8192).unwrap();
+    assert_eq!(reused.pfns(), [0, 1]);
+}
+
+// Test: Cancel an accepted attestation while its shared pages are owned by the host.
+// Expected: Pages remain reserved until the reply, primary requests still progress,
+//       and the next attestation reuses the pool and returns only its own payload.
+#[async_test]
+async fn canceled_attestation_retains_dma_until_reply_and_preserves_next_call(
+    driver: DefaultDriver,
+) {
+    let (mut client, mut host, _task) = setup(&driver).await;
+    let memory = DeviceTestMemory::new(4, true, "get-canceled-attestation");
+    let dma = memory.dma_client();
+    client.set_gpa_allocator(dma.clone());
+    {
+        let mut canceled = pin!(client.igvm_attest(b"old".to_vec(), b"old-report".to_vec(), 8192));
+        assert!(canceled.as_mut().now_or_never().is_none());
+        let request = p::IgvmAttestRequest::read_from_bytes(&host.receive().await).unwrap();
+        assert_eq!(&request.agent_data[..3], b"old");
+        assert_eq!(request.agent_data_length, 3);
+        assert_eq!(request.report_length, 10);
+        assert_eq!(&request.report[..10], b"old-report");
+        assert_eq!(
+            request.shared_gpa,
+            [0, 4096, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+    }
+    assert!(dma.allocate_dma_buffer(8192).is_err());
+    barrier(&client, &mut host).await;
+    assert!(dma.allocate_dma_buffer(8192).is_err());
+    host.send(
+        p::IgvmAttestResponse {
+            message_header: p::HeaderGeneric::new(p::HostRequests::IGVM_ATTEST),
+            length: 0,
+        }
+        .as_bytes(),
+    )
+    .await;
+
+    let payload: Vec<u8> = (0..5001).map(|i| (i % 239) as u8).collect();
+    let peer = async {
+        let request = p::IgvmAttestRequest::read_from_bytes(&host.receive().await).unwrap();
+        let mut expected = p::IgvmAttestRequest::new_zeroed();
+        expected.message_header = p::HeaderGeneric::new(p::HostRequests::IGVM_ATTEST);
+        expected.number_gpa = 16;
+        expected.shared_gpa[1] = 4096;
+        expected.agent_data_length = 3;
+        expected.report_length = 3;
+        expected.agent_data[..3].copy_from_slice(b"new");
+        expected.report[..3].copy_from_slice(b"req");
+        assert_eq!(request.as_bytes(), expected.as_bytes());
+        assert!(dma.allocate_dma_buffer(8192).is_err());
+        for (gpa, bytes) in [0, 4096].into_iter().zip(payload.chunks(4096)) {
+            memory.guest_memory().write_at(gpa, bytes).unwrap();
+        }
+        host.send(
+            p::IgvmAttestResponse {
+                message_header: p::HeaderGeneric::new(p::HostRequests::IGVM_ATTEST),
+                length: 5001,
+            }
+            .as_bytes(),
+        )
+        .await;
+    };
+    let (result, ()) = futures::join!(
+        client.igvm_attest(b"new".to_vec(), b"req".to_vec(), 8192),
+        peer
+    );
+    assert_eq!(result.unwrap().response, payload);
+    let reused = dma.allocate_dma_buffer(8192).unwrap();
+    assert_eq!(reused.pfns(), [0, 1]);
 }
 
 // Test: Reject agent data and reports exceeding their protocol limits.

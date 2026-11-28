@@ -137,6 +137,9 @@ mod tests {
     use zerocopy::FromZeros;
     use zerocopy::IntoBytes;
 
+    // Test: Reject the supported protocol version during transport initialization.
+    // Expected: The host sees the version request and initialization fails with
+    //       VersionNegotiationFailed rather than creating a usable client.
     #[async_test]
     async fn test_version_negotiation_failed(driver: DefaultDriver) {
         let (mut host_vmbus, guest_vmbus) =
@@ -177,6 +180,9 @@ mod tests {
         host_task.await;
     }
 
+    // Test: Query time, VMGS geometry, flush, and both protection-data APIs.
+    // Expected: Host values, full protection payloads and flags reach their callers,
+    //       and a successful VMGS flush completes.
     #[async_test]
     async fn test_all_basic(driver: DefaultDriver) {
         let time_zone = 5;
@@ -200,14 +206,22 @@ mod tests {
                 .to_vec(),
         ));
 
+        let mut encrypted = get_protocol::GspCiphertextContent::new_zeroed();
+        encrypted.length = 3;
+        encrypted.buffer[..3].copy_from_slice(b"enc");
+        let mut decrypted =
+            [get_protocol::GspCleartextContent::new_zeroed(); get_protocol::NUMBER_GSP as usize];
+        for (index, content) in decrypted.iter_mut().enumerate() {
+            content.length = 5;
+            content.buffer.fill(index as u8 + 1);
+        }
         let guest_state_protection = TestGetResponses::new(Event::Response(
             get_protocol::GuestStateProtectionResponse {
                 message_header: get_protocol::HeaderGeneric::new(
                     get_protocol::HostRequests::GUEST_STATE_PROTECTION,
                 ),
-                encrypted_gsp: get_protocol::GspCiphertextContent::new_zeroed(),
-                decrypted_gsp: [get_protocol::GspCleartextContent::new_zeroed();
-                    get_protocol::NUMBER_GSP as usize],
+                encrypted_gsp: encrypted,
+                decrypted_gsp: decrypted,
                 extended_status_flags: get_protocol::GspExtendedStatusFlags::new()
                     .with_state_refresh_request(true),
             }
@@ -215,12 +229,15 @@ mod tests {
             .to_vec(),
         ));
 
+        let mut seed = get_protocol::GspCleartextContent::new_zeroed();
+        seed.length = 4;
+        seed.buffer[..4].copy_from_slice(b"seed");
         let gsp_id = TestGetResponses::new(Event::Response(
             get_protocol::GuestStateProtectionByIdResponse {
                 message_header: get_protocol::HeaderGeneric::new(
                     get_protocol::HostRequests::GUEST_STATE_PROTECTION_BY_ID,
                 ),
-                seed: get_protocol::GspCleartextContent::new_zeroed(),
+                seed,
                 extended_status_flags: get_protocol::GspExtendedStatusFlags::new()
                     .with_no_registry_file(true)
                     .with_state_refresh_request(true),
@@ -284,6 +301,17 @@ mod tests {
             gsp_response.extended_status_flags,
             get_protocol::GspExtendedStatusFlags::new().with_state_refresh_request(true)
         );
+        assert_eq!(gsp_response.encrypted_gsp.length, 3);
+        assert_eq!(&gsp_response.encrypted_gsp.buffer[..3], b"enc");
+        assert!(
+            gsp_response.encrypted_gsp.buffer[3..]
+                .iter()
+                .all(|&byte| byte == 0)
+        );
+        for (index, content) in gsp_response.decrypted_gsp.iter().enumerate() {
+            assert_eq!(content.length, 5);
+            assert_eq!(content.buffer, [index as u8 + 1; 64]);
+        }
 
         let gsp_id_response = get
             .client
@@ -297,8 +325,17 @@ mod tests {
                 .with_no_registry_file(true)
                 .with_state_refresh_request(true)
         );
+        assert_eq!(gsp_id_response.seed.length, 4);
+        assert_eq!(&gsp_id_response.seed.buffer[..4], b"seed");
+        assert!(
+            gsp_id_response.seed.buffer[4..]
+                .iter()
+                .all(|&byte| byte == 0)
+        );
     }
 
+    // Test: Write one VMGS sector and read it through the same transport.
+    // Expected: The entire patterned sector is returned unchanged.
     #[async_test]
     async fn test_vmgs_basic_write(driver: DefaultDriver) {
         let vmgs_write_response = TestGetResponses::new(Event::Response(
@@ -336,6 +373,8 @@ mod tests {
         assert_eq!(read_buf, buf);
     }
 
+    // Test: Request revision-two platform settings using a revision-one response.
+    // Expected: UART, IPMI, boot flags, defaults and generation ID are decoded.
     #[async_test]
     async fn different_get_versions_nickel(driver: DefaultDriver) {
         // NICKEL, json dps no aps
@@ -401,6 +440,8 @@ mod tests {
         assert_eq!(dps.general.generation_id, Some([0; 16]));
     }
 
+    // Test: Send a boot event through the transport to a host recording fixture.
+    // Expected: A subsequent VMGS read observes the recorded NO_BOOT_DEVICE ID.
     #[async_test]
     async fn test_send_notification(driver: DefaultDriver) {
         // HACK: host notifications are programmed to set the first byte in the
@@ -433,6 +474,8 @@ mod tests {
         assert_eq!(read_buf[0], 5);
     }
 
+    // Test: Forward a nonzero IPMI SEL record to the host recording fixture.
+    // Expected: The host records the complete notification, record ID and bytes.
     #[async_test]
     async fn test_send_ipmi_sel_notification(driver: DefaultDriver) {
         let record_id = 0x1234;
@@ -471,6 +514,8 @@ mod tests {
         assert_eq!(&read_buf[..expected.len()], expected.as_slice());
     }
 
+    // Test: Receive a generation-ID notification before a pending time response.
+    // Expected: The notification and time response reach independent consumers.
     #[async_test]
     async fn notification_in_between_requests(driver: DefaultDriver) {
         let time_response = TestGetResponses::new(Event::Response(
@@ -528,6 +573,9 @@ mod tests {
         ))
     }
 
+    // Test: Receive one or many migration notifications before callback registration.
+    // Expected: Registration delivers one coalesced callback, replacement does
+    //       not replay it, and a later notification invokes the replacement.
     #[async_test]
     async fn post_live_migration_before_registration_is_coalesced(driver: DefaultDriver) {
         for early_notifications in [1, 32] {
@@ -572,6 +620,8 @@ mod tests {
         }
     }
 
+    // Test: Install a migration callback before receiving two notifications.
+    // Expected: No callback runs prematurely and both later notifications run it.
     #[async_test]
     async fn post_live_migration_after_registration_is_delivered(driver: DefaultDriver) {
         let mut get = new_transport_pair(
@@ -597,6 +647,9 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
+    // Test: Receive an extra time response, then issue another time request.
+    // Expected: The first response completes its caller and the extra response
+    //       does not prevent a later request from receiving its own values.
     #[async_test]
     async fn host_send_multiple_response(driver: DefaultDriver) {
         let time_response = TestGetResponses::new(Event::Response(
@@ -610,7 +663,12 @@ mod tests {
                 .to_vec(),
         ));
 
-        let ged_responses = vec![time_response];
+        let next_response = TestGetResponses::new(Event::Response(
+            get_protocol::TimeResponse::new(0, 303, -60, false)
+                .as_bytes()
+                .to_vec(),
+        ));
+        let ged_responses = vec![time_response, next_response];
 
         let get = new_transport_pair(
             driver,
@@ -626,10 +684,13 @@ mod tests {
         assert_eq!(result.utc, 1);
         assert_eq!(result.time_zone, 2);
 
-        // The GET can tolerate extraneous responses, ensure it doesn't crash
-        assert!(futures::poll!(get.guest_task).is_pending());
+        let next = get.client.host_time().await;
+        assert_eq!(next.utc, 303);
+        assert_eq!(next.time_zone, -60);
     }
 
+    // Test: Receive unsolicited secondary responses around a primary time response.
+    // Expected: The time request receives its own UTC and timezone values.
     #[async_test]
     async fn host_send_mismatched_multiple_response(driver: DefaultDriver) {
         let responses = TestGetResponses::new(Event::Response(
@@ -670,6 +731,8 @@ mod tests {
         assert_eq!(result.time_zone, 2);
     }
 
+    // Test: Interleave primary time and secondary VPCI requests and responses.
+    // Expected: Both callers complete with their corresponding response types.
     #[async_test]
     async fn host_send_mismatched_multiple_request_response(driver: DefaultDriver) {
         let responses = TestGetResponses::new(Event::Response(
@@ -723,6 +786,8 @@ mod tests {
         vpci_req.await.unwrap();
     }
 
+    // Test: Respond to a VMGS metadata request with a valid time response instead.
+    // Expected: The worker reports a response-ID mismatch rather than accepting it.
     #[async_test]
     async fn host_send_incorrect_response(driver: DefaultDriver) {
         let time_response = TestGetResponses::new(Event::Response(
@@ -754,6 +819,8 @@ mod tests {
         ));
     }
 
+    // Test: Send power-off and reset notifications before querying VMGS metadata.
+    // Expected: The host validates both power actions and then returns geometry.
     #[async_test]
     async fn test_send_halt_reason(driver: DefaultDriver) {
         let power_off_check =
@@ -791,6 +858,8 @@ mod tests {
         assert_eq!(response.maximum_transfer_size_bytes, 4);
     }
 
+    // Test: Issue six time requests from cloned clients concurrently.
+    // Expected: All callers receive the host time and timezone without starvation.
     #[async_test]
     async fn test_send_multiple_host_request(driver: DefaultDriver) {
         let time_response = TestGetResponses::new(Event::Response(
@@ -827,15 +896,14 @@ mod tests {
             ));
         }
 
-        // Sleep 1 second to let the host process tasks
-        // std::thread::sleep(std::time::Duration::new(1, 0));
-
         for task in tasks {
             let time = task.await;
             assert_eq!(time.utc, 1);
             assert_eq!(time.time_zone, 2);
         }
     }
+    // Test: Offer, revoke, bind and unbind a VPCI bus, then manage its listener.
+    // Expected: All host-accepted operations complete on the same connection.
     #[async_test]
     async fn test_vpci_control(driver: DefaultDriver) {
         let bus_id = guid::Guid::new_random();
@@ -903,8 +971,13 @@ mod tests {
         get.client.disconnect_from_vpci_event_source(bus_id);
     }
 
-    // Temporarily ignored until error handling is done better/OpenVMM as host flow is plumbed in.
-    #[ignore]
+    // IGNORED: This legacy fixture requests a host save but never installs a
+    //       guest save-request consumer to supply state. Enabled reproduction
+    //       still times out; this is not evidence of a transport product defect.
+    //
+    // Test: Ask the real GED fixture to initiate guest state saving.
+    // Expected: The host save request completes after guest state is supplied.
+    #[ignore = "legacy fixture has no guest save-request consumer; enabled run times out"]
     #[async_test]
     async fn test_save_guest_vtl2_state(driver: DefaultDriver) {
         let mut get =
@@ -913,6 +986,8 @@ mod tests {
         get.test_ged_client.test_save_guest_vtl2_state().await;
     }
 
+    // Test: Load firmware using the real GED fixture's supported implementation.
+    // Expected: The public API returns its zero firmware entry offset.
     #[async_test]
     async fn test_load_firmware(driver: DefaultDriver) {
         // LoadFirmware is a REV2 host request whose availability the host

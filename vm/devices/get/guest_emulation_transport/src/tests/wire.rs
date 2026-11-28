@@ -8,7 +8,6 @@ use futures_concurrency::future::Join;
 use pal_async::task::Task;
 use vmbus_async::pipe::MessagePipe;
 use vmbus_ring::FlatRingMem;
-use zerocopy::FromBytes;
 
 pub struct Host(pub MessagePipe<FlatRingMem>);
 
@@ -54,8 +53,7 @@ pub async fn setup(
     );
     let mut host = Host(host);
     let peer = async {
-        let request = get_protocol::VersionRequest::read_from_bytes(&host.receive().await).unwrap();
-        assert_eq!(request.version, ProtocolVersion::NICKEL_REV2);
+        host.expect(&[1, 2, 1, 0, 2, 0, 4, 0]).await;
         host.send(get_protocol::VersionResponse::new(true).as_bytes())
             .await;
     };
