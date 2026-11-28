@@ -4,6 +4,7 @@
 use super::*;
 use smoltcp::wire::{TcpControl, TcpPacket, TcpRepr, TcpSeqNumber};
 use std::task::Waker;
+use test_with_tracing::test;
 
 struct GuestTcp {
     stack: Consomme,

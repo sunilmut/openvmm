@@ -375,6 +375,7 @@ mod tests {
     use crate::dns_resolver::build_query;
     use smoltcp::wire::DnsQueryType;
     use std::sync::Arc;
+    use test_with_tracing::test;
 
     /// A test DNS backend that echoes the query back as the response.
     struct EchoBackend;
@@ -412,14 +413,13 @@ mod tests {
         msg
     }
 
-    /// A 16-byte fake DNS query payload (>= 12-byte header minimum).
+    /// A complete DNS A query accepted by both framing and DNS decoders.
     fn sample_query() -> Vec<u8> {
-        vec![
-            0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x66,
-            0x6F, 0x6F,
-        ]
+        build_query(0xabcd, "foo.test", DnsQueryType::A)
     }
 
+    // Test: Feed a fragmented frame followed by a coalesced second frame.
+    // Expected: Each complete frame is returned once without consuming its peer.
     #[test]
     fn frame_assembler_handles_fragmented_and_coalesced_frames() {
         let first = make_tcp_dns_message(&sample_query());
@@ -442,6 +442,8 @@ mod tests {
         assert!(assembler.is_empty());
     }
 
+    // Test: Assemble a frame containing the maximum 16-bit DNS payload length.
+    // Expected: The complete payload and its length prefix are preserved.
     #[test]
     fn frame_assembler_accepts_maximum_length_frame() {
         let payload = vec![0xAA; u16::MAX as usize];
@@ -452,6 +454,8 @@ mod tests {
         assert_eq!(assembler.take_frame().as_deref(), Some(frame.as_slice()));
     }
 
+    // Test: Submit a complete DNS TCP query to an echo backend.
+    // Expected: Reading returns exactly one length-prefixed copy of the query.
     #[test]
     fn single_query_response() {
         let mut dns = DnsResolver::new_for_test(Arc::new(EchoBackend));
@@ -468,7 +472,7 @@ mod tests {
         let mut buf = vec![0u8; 256];
         match handler.poll_read(&mut cx, &mut [IoSliceMut::new(&mut buf)], &mut dns) {
             Poll::Ready(Ok(n)) => {
-                assert!(n > 0);
+                assert_eq!(n, msg.len());
                 // First 2 bytes are the TCP length prefix.
                 let resp_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
                 assert_eq!(resp_len, query.len());
@@ -480,6 +484,8 @@ mod tests {
         }
     }
 
+    // Test: Feed the length prefix before the rest of a DNS query.
+    // Expected: Reading waits for completion, then returns the exact framed reply.
     #[test]
     fn partial_message_buffering() {
         let mut dns = DnsResolver::new_for_test(Arc::new(EchoBackend));
@@ -504,22 +510,24 @@ mod tests {
         assert_eq!(consumed, msg.len() - 2);
 
         match handler.poll_read(&mut cx, &mut [IoSliceMut::new(&mut buf)], &mut dns) {
-            Poll::Ready(Ok(n)) => assert!(n > 0),
+            Poll::Ready(Ok(n)) => {
+                assert_eq!(n, msg.len());
+                assert_eq!(&buf[..n], msg.as_slice());
+            }
             Poll::Ready(Err(e)) => panic!("unexpected error: {e}"),
             Poll::Pending => panic!("expected Ready after completing message"),
         }
     }
 
+    // Test: Submit two DNS frames together and drain their replies in order.
+    // Expected: Only one query is consumed at a time; replies retain their IDs.
     #[test]
     fn backpressure_one_at_a_time() {
         let mut dns = DnsResolver::new_for_test(Arc::new(EchoBackend));
         let mut handler = DnsTcpHandler::new(test_flow());
 
         let q1 = sample_query();
-        let q2 = vec![
-            0x00, 0x02, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x62,
-            0x62, 0x62,
-        ];
+        let q2 = build_query(2, "bbb.test", DnsQueryType::A);
         let mut combined = make_tcp_dns_message(&q1);
         combined.extend(make_tcp_dns_message(&q2));
 
@@ -532,7 +540,10 @@ mod tests {
         // Drain the first response.
         let mut buf = vec![0u8; 256];
         match handler.poll_read(&mut cx, &mut [IoSliceMut::new(&mut buf)], &mut dns) {
-            Poll::Ready(Ok(n)) => assert!(n > 0),
+            Poll::Ready(Ok(n)) => {
+                assert_eq!(n, consumed);
+                assert_eq!(&buf[..n], &combined[..consumed]);
+            }
             Poll::Ready(Err(e)) => panic!("unexpected error: {e}"),
             Poll::Pending => panic!("expected Ready for first response"),
         }
@@ -543,12 +554,17 @@ mod tests {
         assert_eq!(consumed2, make_tcp_dns_message(&q2).len());
 
         match handler.poll_read(&mut cx, &mut [IoSliceMut::new(&mut buf)], &mut dns) {
-            Poll::Ready(Ok(n)) => assert!(n > 0),
+            Poll::Ready(Ok(n)) => {
+                assert_eq!(n, consumed2);
+                assert_eq!(&buf[..n], remaining);
+            }
             Poll::Ready(Err(e)) => panic!("unexpected error: {e}"),
             Poll::Pending => panic!("expected Ready for second response"),
         }
     }
 
+    // Test: Drain a query reply and then close the guest write half.
+    // Expected: The exact reply precedes EOF; no response bytes are lost.
     #[test]
     fn eof_after_fin_and_drain() {
         let mut dns = DnsResolver::new_for_test(Arc::new(EchoBackend));
@@ -563,7 +579,12 @@ mod tests {
 
         // Drain the response.
         let mut buf = vec![0u8; 256];
-        let _ = handler.poll_read(&mut cx, &mut [IoSliceMut::new(&mut buf)], &mut dns);
+        let Poll::Ready(Ok(n)) =
+            handler.poll_read(&mut cx, &mut [IoSliceMut::new(&mut buf)], &mut dns)
+        else {
+            panic!("expected the pending reply before EOF");
+        };
+        assert_eq!(&buf[..n], make_tcp_dns_message(&query));
 
         handler.set_guest_fin();
 
@@ -574,6 +595,8 @@ mod tests {
         ));
     }
 
+    // Test: Submit a frame too short to contain a DNS header.
+    // Expected: Ingestion rejects it with InvalidMessageLength.
     #[test]
     fn protocol_error_on_invalid_length() {
         let mut dns = DnsResolver::new_for_test(Arc::new(EchoBackend));
@@ -588,6 +611,8 @@ mod tests {
         ));
     }
 
+    // Test: Query a static A record over TCP with no resolver backend.
+    // Expected: The framed reply retains the ID and contains the configured A data.
     #[test]
     fn static_record_answered_over_tcp() {
         let mut dns = DnsResolver::without_backend(DEFAULT_MAX_PENDING_DNS_REQUESTS);
@@ -608,8 +633,8 @@ mod tests {
         let mut buf = vec![0u8; 256];
         match handler.poll_read(&mut cx, &mut [IoSliceMut::new(&mut buf)], &mut dns) {
             Poll::Ready(Ok(n)) => {
-                assert!(n > 0);
                 let resp_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+                assert_eq!(n, resp_len + 2);
                 // Transaction ID preserved (first 2 bytes of the DNS message).
                 assert_eq!(&buf[2..4], &[0x42, 0x42]);
                 // QR bit set: this is a response.
@@ -617,11 +642,7 @@ mod tests {
                 // Exactly one answer.
                 assert_eq!(u16::from_be_bytes([buf[2 + 6], buf[2 + 7]]), 1);
                 // The A record RDATA appears in the response.
-                assert!(
-                    buf[2..2 + resp_len]
-                        .array_windows::<4>()
-                        .any(|w| w == &[10, 0, 0, 9])
-                );
+                assert_eq!(&buf[n - 4..n], &[10, 0, 0, 9]);
             }
             other => panic!("expected static response, got {other:?}"),
         }
@@ -630,6 +651,8 @@ mod tests {
         assert!(!handler.is_in_flight());
     }
 
+    // Test: Query AAAA for a static name whose only record is IPv4.
+    // Expected: A framed NOERROR response preserves the question with no answers.
     #[test]
     fn static_aaaa_query_answered_over_tcp_without_data() {
         let mut dns = DnsResolver::new_for_test(Arc::new(EchoBackend));
@@ -659,6 +682,8 @@ mod tests {
         }
     }
 
+    // Test: Query a name absent from the static table with an echo backend.
+    // Expected: The backend reply is framed intact rather than locally replaced.
     #[test]
     fn static_miss_falls_through_to_resolver() {
         let mut dns = DnsResolver::new_for_test(Arc::new(EchoBackend));
@@ -678,7 +703,7 @@ mod tests {
         let mut buf = vec![0u8; 256];
         match handler.poll_read(&mut cx, &mut [IoSliceMut::new(&mut buf)], &mut dns) {
             Poll::Ready(Ok(n)) => {
-                assert!(n > 0);
+                assert_eq!(n, msg.len());
                 let resp_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
                 // Echo backend returns the query bytes as the response.
                 assert_eq!(&buf[2..2 + resp_len], &query[..]);
@@ -687,6 +712,8 @@ mod tests {
         }
     }
 
+    // Test: Query a static-table miss without any resolver backend.
+    // Expected: A framed SERVFAIL preserves the transaction ID and question.
     #[test]
     fn static_miss_without_backend_returns_servfail() {
         let mut dns = DnsResolver::without_backend(DEFAULT_MAX_PENDING_DNS_REQUESTS);
@@ -705,7 +732,8 @@ mod tests {
         let mut buf = vec![0u8; 256];
         match handler.poll_read(&mut cx, &mut [IoSliceMut::new(&mut buf)], &mut dns) {
             Poll::Ready(Ok(n)) => {
-                let response = build_servfail_response(&query);
+                let mut response = query.clone();
+                response[2..4].copy_from_slice(&[0x81, 0x82]);
                 assert_eq!(n, response.len() + 2);
                 assert_eq!(
                     u16::from_be_bytes([buf[0], buf[1]]) as usize,

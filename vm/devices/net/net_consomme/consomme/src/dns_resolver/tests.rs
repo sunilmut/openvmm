@@ -19,7 +19,10 @@ impl DnsBackend for HoldingBackend {
 }
 
 fn request() -> DnsRequest<'static> {
-    static QUERY: [u8; DNS_HEADER_SIZE + 1] = [0; DNS_HEADER_SIZE + 1];
+    static QUERY: [u8; 28] = [
+        0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 5, b'l', b'i', b'm', b'i', b't', 4, b't', b'e',
+        b's', b't', 0, 0, 1, 0, 1,
+    ];
     DnsRequest {
         flow: DnsFlow {
             src: "10.0.0.2:10000".parse().unwrap(),
@@ -32,6 +35,8 @@ fn request() -> DnsRequest<'static> {
     }
 }
 
+// Test: Keep 256 DNS queries pending and submit another complete UDP query.
+// Expected: The next query receives a correlated SERVFAIL without evicting work.
 #[test]
 fn default_pending_request_limit_returns_servfail() {
     let mut resolver = DnsResolver::new_for_test(Arc::new(HoldingBackend));
@@ -44,6 +49,20 @@ fn default_pending_request_limit_returns_servfail() {
         .submit_udp_query(&request)
         .unwrap()
         .expect("the pending-request limit must return SERVFAIL");
-    assert_eq!(resolver.pending_requests, DEFAULT_MAX_PENDING_DNS_REQUESTS);
-    assert_eq!(response.response_data[3] & 0x0f, 2);
+    let mut expected = request.dns_query.to_vec();
+    expected[2..4].copy_from_slice(&[0x81, 0x82]);
+    assert_eq!(response.response_data, expected);
+    assert_eq!(response.flow.src, request.flow.src);
+    assert_eq!(response.flow.dst, request.flow.dst);
+    assert_eq!(response.flow.client_mac, request.flow.client_mac);
+    assert_eq!(response.flow.gateway_mac, request.flow.gateway_mac);
+    assert_eq!(
+        resolver
+            .submit_udp_query(&request)
+            .unwrap()
+            .unwrap()
+            .response_data,
+        expected,
+        "rejecting a request must not release another pending request's slot"
+    );
 }

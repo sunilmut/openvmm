@@ -375,6 +375,8 @@ mod tests {
     use std::net::UdpSocket;
     use test_with_tracing::test;
 
+    // Test: Replace the driver with ICMP-shaped packets queued on a UDP fixture.
+    // Expected: Queued and later packets retain guest addressing and payload.
     #[test]
     fn icmp_connection_survives_driver_refresh() {
         let (old_thread, old_driver) = DriverThread::new();

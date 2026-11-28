@@ -10,7 +10,6 @@ use crate::Client;
 use crate::Consomme;
 use crate::ConsommeParams;
 use crate::IpVersion;
-use crate::PortForwardKey;
 use crate::StaticDnsRecord;
 use crate::dns_resolver;
 use futures::AsyncRead;
@@ -43,8 +42,11 @@ struct TestClient {
     rx_checksum: bool,
     rx_gso: [bool; 2],
     received_checksums: Vec<ChecksumState>,
+    rx_requests: usize,
 }
 
+// Test: Feed fragmented, empty, and adjacent length-prefixed DNS frames.
+// Expected: Frame boundaries are recognized only after all declared bytes arrive.
 #[test]
 fn dns_tcp_frame_boundary_tracker_handles_fragmented_frames() {
     let mut tracker = DnsTcpFrameBoundaryTracker::default();
@@ -61,6 +63,8 @@ fn dns_tcp_frame_boundary_tracker_handles_fragmented_frames() {
     assert!(tracker.at_frame_boundary());
 }
 
+// Test: Inspect a static DNS hit, a forwarded miss, and another hit.
+// Expected: Hits produce framed replies; a miss does not disable later inspection.
 #[test]
 fn static_dns_tcp_fallback_continues_inspecting_after_miss() {
     let params = ConnectionParams {
@@ -94,9 +98,10 @@ fn static_dns_tcp_fallback_continues_inspecting_after_miss() {
     assert!(static_dns.is_empty());
     assert!(connection.rx_buffer.is_empty());
 
-    let response = dns
-        .build_static_response(&query, u16::MAX as usize)
-        .unwrap();
+    let mut response = query.clone();
+    response[2..4].copy_from_slice(&[0x85, 0x80]);
+    response[6..8].copy_from_slice(&[0, 1]);
+    response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 0, 0, 5]);
     let (a, b) = connection.tx_buffer.written_slices();
     let mut framed_response = Vec::with_capacity(a.len() + b.len());
     framed_response.extend_from_slice(a);
@@ -136,6 +141,8 @@ fn static_dns_tcp_fallback_continues_inspecting_after_miss() {
     assert!(connection.rx_buffer.is_empty());
 }
 
+// Test: Inspect a static query while a host response frame is incomplete.
+// Expected: The static reply waits until the host frame boundary is reached.
 #[test]
 fn static_dns_tcp_fallback_waits_for_host_frame_boundary() {
     let params = ConnectionParams {
@@ -179,6 +186,8 @@ fn static_dns_tcp_fallback_waits_for_host_frame_boundary() {
     assert!(static_dns.frame_assembler.is_empty());
 }
 
+// Test: Assemble a DNS miss larger than the receive ring, then inspect a hit.
+// Expected: The complete miss forwards once and subsequent hits still resolve.
 #[test]
 fn static_dns_tcp_fallback_streams_frames_larger_than_rx_buffer() {
     let params = ConnectionParams {
@@ -230,6 +239,8 @@ fn static_dns_tcp_fallback_streams_frames_larger_than_rx_buffer() {
     assert!(connection.rx_buffer.is_empty());
 }
 
+// Test: Close the receive stream with an incomplete DNS frame buffered.
+// Expected: The remaining bytes forward intact instead of waiting indefinitely.
 #[test]
 fn static_dns_tcp_fallback_forwards_partial_frame_at_eof() {
     let params = ConnectionParams {
@@ -270,6 +281,7 @@ impl TestClient {
             rx_checksum: false,
             rx_gso: [false; 2],
             received_checksums: Vec::new(),
+            rx_requests: 0,
         }
     }
 
@@ -282,6 +294,7 @@ impl TestClient {
             rx_checksum: false,
             rx_gso: [false; 2],
             received_checksums: Vec::new(),
+            rx_requests: 0,
         }
     }
 
@@ -305,6 +318,7 @@ impl Client for TestClient {
     }
 
     fn rx_mtu(&mut self) -> usize {
+        self.rx_requests += 1;
         if self.rx_buffers == Some(0) {
             0
         } else {
@@ -321,6 +335,35 @@ impl Client for TestClient {
     }
 }
 
+async fn wait_for_tcp_packet(
+    consomme: &mut Consomme,
+    client: &mut TestClient,
+    driver: &DefaultDriver,
+    filter: impl Fn(&TcpRepr<'_>) -> bool,
+) -> Vec<u8> {
+    let received = client.received_packets.clone();
+    let ready = std::future::poll_fn(|cx| {
+        consomme.access(client).poll(cx);
+        received
+            .lock()
+            .iter()
+            .find(|packet| TcpTestHarness::is_tcp_packet(packet).is_some_and(|tcp| filter(&tcp)))
+            .map_or(Poll::Pending, |packet| Poll::Ready(packet.clone()))
+    });
+    let mut timer = pal_async::timer::PolledTimer::new(driver);
+    match futures::future::select(
+        std::pin::pin!(ready),
+        std::pin::pin!(timer.sleep(Duration::from_secs(5))),
+    )
+    .await
+    {
+        futures::future::Either::Left((packet, _)) => packet,
+        futures::future::Either::Right(_) => panic!("timed out waiting for a guest TCP packet"),
+    }
+}
+
+// Test: Receive host TCP data with each guest segmentation/offload capability.
+// Expected: Segments fit negotiated limits and carry the correct offload metadata.
 #[pal_async::async_test]
 async fn test_tcp_receive_gso(driver: DefaultDriver) {
     for ipv6 in [false, true] {
@@ -443,6 +486,8 @@ async fn test_tcp_receive_gso(driver: DefaultDriver) {
     }
 }
 
+// Test: Emit TCP control packets with guest checksum offload enabled.
+// Expected: Empty payloads retain valid partial-checksum metadata and wire fields.
 #[pal_async::async_test]
 async fn test_tcp_receive_partial_checksum_without_payload(driver: DefaultDriver) {
     for ipv6 in [false, true] {
@@ -996,16 +1041,9 @@ impl TcpTestHarness {
             .inner
     }
 
-    /// Whether the established connection still holds its host socket.
     fn holds_host_socket(&self) -> bool {
-        let connection = self
-            .consomme
-            .tcp
-            .connections
-            .get(&self.four_tuple())
-            .expect("connection should exist");
         matches!(
-            connection.backend,
+            self.consomme.tcp.connections[&self.four_tuple()].backend,
             TcpBackend::Socket {
                 socket: Some(_),
                 ..
@@ -1041,6 +1079,8 @@ impl TcpTestHarness {
 // ── Tests ──────────────────────────────────────────────────────────
 
 /// Test that in-order data sent from the guest arrives at the host socket.
+// Test: Send consecutive guest TCP segments to an established host connection.
+// Expected: The host receives their exact concatenated payload in order.
 #[pal_async::async_test]
 async fn test_tcp_in_order_data(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -1058,6 +1098,8 @@ async fn test_tcp_in_order_data(driver: DefaultDriver) {
 ///
 /// Sends three data segments out of order (seg2, seg3, seg1) and
 /// verifies the host socket receives them reassembled in order.
+// Test: Deliver guest data out of order, then fill the missing prefix.
+// Expected: The host receives the fully reassembled stream in sequence order.
 #[pal_async::async_test]
 async fn test_tcp_ooo_reassembly(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -1077,6 +1119,8 @@ async fn test_tcp_ooo_reassembly(driver: DefaultDriver) {
 }
 
 /// Test that a FIN arriving after all data causes EOF on the host socket.
+// Test: Send an in-order guest FIN after stream data.
+// Expected: The host reads all preceding bytes before observing EOF.
 #[pal_async::async_test]
 async fn test_tcp_fin_in_order(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -1092,6 +1136,8 @@ async fn test_tcp_fin_in_order(driver: DefaultDriver) {
 
 /// Test that a FIN arriving before its preceding data is held until
 /// the data gap is filled, then both data and EOF are delivered.
+// Test: Receive a guest FIN beyond a missing data segment.
+// Expected: EOF waits for the missing bytes and follows the complete stream.
 #[pal_async::async_test]
 async fn test_tcp_fin_out_of_order(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -1113,6 +1159,8 @@ async fn test_tcp_fin_out_of_order(driver: DefaultDriver) {
 }
 
 /// Test that data sent from the host arrives at the guest as TCP segments.
+// Test: Write host data on an established TCP connection.
+// Expected: The guest receives the exact payload in a TCP segment.
 #[pal_async::async_test]
 async fn test_tcp_host_to_guest_data(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -1128,6 +1176,8 @@ async fn test_tcp_host_to_guest_data(driver: DefaultDriver) {
 
 /// Guest-bound data segments must carry a correct TCP checksum computed over
 /// the populated payload (not skipped, not stale over a zeroed payload).
+// Test: Receive a host payload with software TCP checksumming.
+// Expected: Emitted Ethernet, IPv4, and TCP fields have a valid wire checksum.
 #[pal_async::async_test]
 async fn test_tcp_guest_packet_checksum_valid(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -1150,6 +1200,8 @@ async fn test_tcp_guest_packet_checksum_valid(driver: DefaultDriver) {
 
 /// Test that a host-side EOF (shutdown write) causes consomme to send
 /// a FIN to the guest.
+// Test: Shut down the host write half after establishing TCP.
+// Expected: The guest receives a FIN at the next host sequence number.
 #[pal_async::async_test]
 async fn test_tcp_host_fin(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -1170,6 +1222,8 @@ async fn test_tcp_host_fin(driver: DefaultDriver) {
 
 /// Test that a duplicate (retransmitted) segment is handled gracefully
 /// and doesn't corrupt the data stream.
+// Test: Retransmit an already delivered guest data segment.
+// Expected: The host stream contains each payload byte only once.
 #[pal_async::async_test]
 async fn test_tcp_duplicate_segment(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -1194,6 +1248,8 @@ async fn test_tcp_duplicate_segment(driver: DefaultDriver) {
 /// The overlapping region may contain data from either segment; the key
 /// invariant is that the total length is correct and non-overlapping
 /// regions are preserved.
+// Test: Retransmit guest data overlapping bytes already delivered.
+// Expected: Only the unseen suffix extends the host stream.
 #[pal_async::async_test]
 async fn test_tcp_overlapping_retransmit(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -1223,6 +1279,8 @@ async fn test_tcp_overlapping_retransmit(driver: DefaultDriver) {
 
 /// Test that `bind_tcp_port` registers a listener and that an external
 /// TCP connection is forwarded to the guest as a SYN packet.
+// Test: Connect a host peer to a bound TCP forwarding port.
+// Expected: The guest receives a SYN addressed to the configured guest port.
 #[pal_async::async_test]
 async fn test_tcp_bind_port_forward(driver: DefaultDriver) {
     let mut consomme = Consomme::new(ConsommeParams::new().unwrap());
@@ -1243,15 +1301,6 @@ async fn test_tcp_bind_port_forward(driver: DefaultDriver) {
         access
             .bind_tcp_port(socket, guest_port)
             .expect("bind should succeed");
-
-        assert!(
-            access
-                .inner
-                .tcp
-                .listeners
-                .contains_key(&PortForwardKey::new(IpVersion::Ipv4, guest_port)),
-            "listener should be registered"
-        );
     }
 
     // Connect from a host-side client to trigger the listener.
@@ -1259,29 +1308,10 @@ async fn test_tcp_bind_port_forward(driver: DefaultDriver) {
     connector.set_nonblocking(true).unwrap();
 
     // Poll until consomme delivers a SYN to the guest.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        std::future::poll_fn(|cx| {
-            consomme.access(&mut client).poll(cx);
-            Poll::Ready(())
-        })
-        .await;
-
-        let has_syn = received.lock().iter().any(|p| {
-            TcpTestHarness::is_tcp_packet(p)
-                .is_some_and(|t| t.control == TcpControl::Syn && t.dst_port == guest_port)
-        });
-        if has_syn {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for forwarded TCP SYN"
-        );
-        pal_async::timer::PolledTimer::new(&driver)
-            .sleep(Duration::from_millis(10))
-            .await;
-    }
+    wait_for_tcp_packet(&mut consomme, &mut client, &driver, |tcp| {
+        tcp.control == TcpControl::Syn && tcp.dst_port == guest_port
+    })
+    .await;
 
     // Verify the SYN targets the correct guest port.
     let packets = received.lock();
@@ -1299,6 +1329,8 @@ async fn test_tcp_bind_port_forward(driver: DefaultDriver) {
 
 /// Test that an accepted connection sends its initial SYN after RX capacity
 /// becomes available.
+// Test: Accept a forwarded connection while the guest has no receive buffer.
+// Expected: Its initial SYN is deferred and emitted when a buffer becomes available.
 #[pal_async::async_test]
 async fn test_tcp_port_forward_defers_initial_syn_without_rx_buffer(driver: DefaultDriver) {
     let mut consomme = Consomme::new(ConsommeParams::new().unwrap());
@@ -1320,25 +1352,16 @@ async fn test_tcp_port_forward_defers_initial_syn_without_rx_buffer(driver: Defa
     let connector = std::net::TcpStream::connect(host_addr).unwrap();
     connector.set_nonblocking(true).unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        std::future::poll_fn(|cx| {
-            consomme.access(&mut client).poll(cx);
+    let initial_requests = client.rx_requests;
+    std::future::poll_fn(|cx| {
+        consomme.access(&mut client).poll(cx);
+        if client.rx_requests > initial_requests {
             Poll::Ready(())
-        })
-        .await;
-
-        if !consomme.tcp.connections.is_empty() {
-            break;
+        } else {
+            Poll::Pending
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for forwarded TCP connection"
-        );
-        pal_async::timer::PolledTimer::new(&driver)
-            .sleep(Duration::from_millis(10))
-            .await;
-    }
+    })
+    .await;
 
     assert!(
         received.lock().is_empty(),
@@ -1402,6 +1425,8 @@ async fn test_tcp_port_forward_defers_initial_syn_without_rx_buffer(driver: Defa
 
 /// Test that a stale ACK from a recently closed guest connection resets the
 /// stale tuple without allowing guest packets to accelerate SYN retransmits.
+// Test: Reply to a forwarded SYN with a stale acknowledgement, then a valid one.
+// Expected: The stale reply is corrected and the valid handshake transfers data.
 #[pal_async::async_test]
 async fn test_tcp_port_forward_recovers_from_stale_ack(driver: DefaultDriver) {
     let mut consomme = Consomme::new(ConsommeParams::new().unwrap());
@@ -1427,30 +1452,10 @@ async fn test_tcp_port_forward_recovers_from_stale_ack(driver: DefaultDriver) {
     let connector = std::net::TcpStream::connect(host_addr).unwrap();
     connector.set_nonblocking(true).unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let syn_packet = loop {
-        std::future::poll_fn(|cx| {
-            consomme.access(&mut client).poll(cx);
-            Poll::Ready(())
-        })
-        .await;
-
-        if let Some(packet) = received.lock().iter().find_map(|packet| {
-            TcpTestHarness::is_tcp_packet(packet)
-                .is_some_and(|tcp| tcp.control == TcpControl::Syn && tcp.dst_port == guest_port)
-                .then(|| packet.clone())
-        }) {
-            break packet;
-        }
-
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for forwarded TCP SYN"
-        );
-        pal_async::timer::PolledTimer::new(&driver)
-            .sleep(Duration::from_millis(10))
-            .await;
-    };
+    let syn_packet = wait_for_tcp_packet(&mut consomme, &mut client, &driver, |tcp| {
+        tcp.control == TcpControl::Syn && tcp.dst_port == guest_port
+    })
+    .await;
 
     let (syn_src_ip, _, syn) = parse_tcp_packet(&syn_packet);
     let ft = FourTuple {
@@ -1647,6 +1652,8 @@ async fn test_tcp_port_forward_recovers_from_stale_ack(driver: DefaultDriver) {
 /// IP is rewritten from loopback to a virtual address within the subnet (not
 /// the raw 127.0.0.1), ensuring the guest routes its reply through the virtual
 /// adapter.
+// Test: Forward a loopback host connection to a non-loopback guest adapter.
+// Expected: The guest sees the gateway source address instead of host loopback.
 #[pal_async::async_test]
 async fn test_tcp_port_forward_loopback_src_rewritten(driver: DefaultDriver) {
     let mut consomme = Consomme::new(ConsommeParams::new().unwrap());
@@ -1675,29 +1682,10 @@ async fn test_tcp_port_forward_loopback_src_rewritten(driver: DefaultDriver) {
     connector.set_nonblocking(true).unwrap();
 
     // Poll until consomme delivers a SYN to the guest.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        std::future::poll_fn(|cx| {
-            consomme.access(&mut client).poll(cx);
-            Poll::Ready(())
-        })
-        .await;
-
-        let has_syn = received.lock().iter().any(|p| {
-            TcpTestHarness::is_tcp_packet(p)
-                .is_some_and(|t| t.control == TcpControl::Syn && t.dst_port == guest_port)
-        });
-        if has_syn {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for forwarded TCP SYN"
-        );
-        pal_async::timer::PolledTimer::new(&driver)
-            .sleep(Duration::from_millis(10))
-            .await;
-    }
+    wait_for_tcp_packet(&mut consomme, &mut client, &driver, |tcp| {
+        tcp.control == TcpControl::Syn && tcp.dst_port == guest_port
+    })
+    .await;
 
     // Verify the source IP of the forwarded SYN is NOT loopback and NOT the
     // guest's own IP (it should be a virtual address in the subnet).
@@ -1732,6 +1720,8 @@ async fn test_tcp_port_forward_loopback_src_rewritten(driver: DefaultDriver) {
 /// loopback and is **not** rewritten to a virtual subnet address. Such adapters
 /// rely on the loopback source staying in range so the guest routes the reply
 /// back through the adapter.
+// Test: Forward a loopback connection with a loopback guest adapter configured.
+// Expected: The original loopback source address is preserved.
 #[pal_async::async_test]
 async fn test_tcp_port_forward_loopback_adapter_src_not_rewritten(driver: DefaultDriver) {
     let mut params = ConsommeParams::new().unwrap();
@@ -1763,29 +1753,10 @@ async fn test_tcp_port_forward_loopback_adapter_src_not_rewritten(driver: Defaul
     connector.set_nonblocking(true).unwrap();
 
     // Poll until consomme delivers a SYN to the guest.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        std::future::poll_fn(|cx| {
-            consomme.access(&mut client).poll(cx);
-            Poll::Ready(())
-        })
-        .await;
-
-        let has_syn = received.lock().iter().any(|p| {
-            TcpTestHarness::is_tcp_packet(p)
-                .is_some_and(|t| t.control == TcpControl::Syn && t.dst_port == guest_port)
-        });
-        if has_syn {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for forwarded TCP SYN"
-        );
-        pal_async::timer::PolledTimer::new(&driver)
-            .sleep(Duration::from_millis(10))
-            .await;
-    }
+    wait_for_tcp_packet(&mut consomme, &mut client, &driver, |tcp| {
+        tcp.control == TcpControl::Syn && tcp.dst_port == guest_port
+    })
+    .await;
 
     // Verify the source IP of the forwarded SYN is left as loopback (not
     // rewritten to a virtual subnet address).
@@ -1810,6 +1781,8 @@ async fn test_tcp_port_forward_loopback_adapter_src_not_rewritten(driver: Defaul
 }
 
 /// Test that binding the same guest port twice returns `PortAlreadyBound`.
+// Test: Bind the same TCP forwarding key twice, then unbind it.
+// Expected: The duplicate is rejected and unbinding releases the forwarding key.
 #[pal_async::async_test]
 async fn test_tcp_bind_duplicate_port(driver: DefaultDriver) {
     let mut consomme = Consomme::new(ConsommeParams::new().unwrap());
@@ -1839,9 +1812,17 @@ async fn test_tcp_bind_duplicate_port(driver: DefaultDriver) {
         matches!(err, BindError::PortAlreadyBound(_)),
         "error should be PortAlreadyBound"
     );
+    access.unbind_tcp_port(IpVersion::Ipv4, guest_port).unwrap();
+    let replacement = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    replacement
+        .bind(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into())
+        .unwrap();
+    access.bind_tcp_port(replacement, guest_port).unwrap();
 }
 
 /// Test that the same guest TCP port can be bound separately for IPv4 and IPv6.
+// Test: Bind IPv4 and IPv6 TCP forwarding keys with the same guest port.
+// Expected: Both families bind independently and unbinding one preserves the other.
 #[pal_async::async_test]
 async fn test_tcp_bind_same_port_different_families(driver: DefaultDriver) {
     let mut consomme = Consomme::new(ConsommeParams::new().unwrap());
@@ -1880,14 +1861,17 @@ async fn test_tcp_bind_same_port_different_families(driver: DefaultDriver) {
     access
         .unbind_tcp_port(IpVersion::Ipv4, guest_port)
         .expect("IPv4 unbind should succeed");
-    assert!(
-        access
-            .inner
-            .tcp
-            .listeners
-            .contains_key(&PortForwardKey::new(IpVersion::Ipv6, guest_port)),
-        "IPv6 listener should remain registered"
-    );
+    let duplicate = Socket::new(Domain::IPV6, Type::STREAM, None).unwrap();
+    duplicate.set_only_v6(true).unwrap();
+    duplicate
+        .bind(&SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0).into())
+        .unwrap();
+    assert!(matches!(
+        access.bind_tcp_port(duplicate, guest_port),
+        Err(BindError::PortAlreadyBound(key))
+            if key == guest_port
+    ));
+    access.unbind_tcp_port(IpVersion::Ipv6, guest_port).unwrap();
 }
 
 /// Test that deferred ACKs are flushed during poll cycles.
@@ -1895,6 +1879,8 @@ async fn test_tcp_bind_same_port_different_families(driver: DefaultDriver) {
 /// When the guest sends data, the ACK is deferred (not emitted
 /// immediately in the packet-processing path). On the next poll cycle,
 /// the ACK must be flushed so the peer doesn't retransmit.
+// Test: Deliver guest data that requires a deferred TCP acknowledgement.
+// Expected: Driver progress emits an ACK covering all accepted data.
 #[pal_async::async_test]
 async fn test_tcp_deferred_ack_flush(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -1933,6 +1919,8 @@ async fn test_tcp_deferred_ack_flush(driver: DefaultDriver) {
 /// poll cycle (AckPolicy::Flush in poll_socket_backend). This test
 /// verifies that sending N data segments back-to-back results in at most
 /// one pure ACK rather than N pure ACKs.
+// Test: Queue multiple guest data segments before polling deferred ACK work.
+// Expected: Acknowledgements are batched and cover the full received sequence range.
 #[pal_async::async_test]
 async fn test_tcp_deferred_ack_batching(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -2020,6 +2008,8 @@ async fn test_tcp_deferred_ack_batching(driver: DefaultDriver) {
 /// RFC 1323 §2.2: the window scale option takes effect only after
 /// the three-way handshake is complete. The SYN and SYN-ACK window
 /// fields represent unscaled values.
+// Test: Negotiate TCP window scaling and advertise windows before and after SYN.
+// Expected: SYN windows remain unscaled; established windows use negotiated scaling.
 #[pal_async::async_test]
 async fn test_tcp_window_scale_activation(driver: DefaultDriver) {
     let mut consomme = Consomme::new({
@@ -2185,6 +2175,8 @@ async fn test_tcp_window_scale_activation(driver: DefaultDriver) {
 /// false until the guest sends a non-SYN segment that triggers the
 /// "Update send window" block in `handle_packet`. This prevents
 /// consomme from sending beyond the guest's actual receive window.
+// Test: Complete forwarded handshakes with and without peer window scaling.
+// Expected: Window scaling activates only when both handshake sides advertise it.
 #[pal_async::async_test]
 async fn test_tcp_port_forward_window_scale_guard(driver: DefaultDriver) {
     use std::io::Write;
@@ -2216,29 +2208,10 @@ async fn test_tcp_port_forward_window_scale_guard(driver: DefaultDriver) {
     connector.set_nonblocking(true).unwrap();
 
     // Poll until consomme sends a SYN to the guest.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        std::future::poll_fn(|cx| {
-            consomme.access(&mut client).poll(cx);
-            Poll::Ready(())
-        })
-        .await;
-
-        let has_syn = received.lock().iter().any(|p| {
-            TcpTestHarness::is_tcp_packet(p)
-                .is_some_and(|t| t.control == TcpControl::Syn && t.dst_port == guest_port)
-        });
-        if has_syn {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for SYN"
-        );
-        pal_async::timer::PolledTimer::new(&driver)
-            .sleep(Duration::from_millis(10))
-            .await;
-    }
+    wait_for_tcp_packet(&mut consomme, &mut client, &driver, |tcp| {
+        tcp.control == TcpControl::Syn && tcp.dst_port == guest_port
+    })
+    .await;
 
     // Extract the SYN from consomme (which includes window_scale option).
     let syn_pkt = received
@@ -2380,29 +2353,10 @@ async fn test_tcp_port_forward_window_scale_guard(driver: DefaultDriver) {
     // Poll multiple cycles to let consomme read from the host socket
     // and send data to the guest. The host socket needs to become
     // readable first.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        std::future::poll_fn(|cx| {
-            consomme.access(&mut client).poll(cx);
-            Poll::Ready(())
-        })
-        .await;
-
-        let has_data = received.lock().iter().any(|p| {
-            TcpTestHarness::is_tcp_packet(p)
-                .is_some_and(|t| t.dst_port == guest_port && !t.payload.is_empty())
-        });
-        if has_data {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for host→guest data"
-        );
-        pal_async::timer::PolledTimer::new(&driver)
-            .sleep(Duration::from_millis(10))
-            .await;
-    }
+    wait_for_tcp_packet(&mut consomme, &mut client, &driver, |tcp| {
+        tcp.dst_port == guest_port && !tcp.payload.is_empty()
+    })
+    .await;
 
     // Count total payload bytes sent to the guest. With the unscaled
     // window of 200, consomme should send at most 200 bytes.
@@ -2430,6 +2384,8 @@ async fn test_tcp_port_forward_window_scale_guard(driver: DefaultDriver) {
 /// proxies the connection through the host listener, and the returned SYN
 /// back to the guest has the correct source port (the guest's original
 /// source port, not the proxy ephemeral port).
+// Test: Map a guest destination port to a different host loopback TCP port.
+// Expected: Replies retain the guest-visible port and preserve bidirectional data.
 #[pal_async::async_test]
 async fn test_tcp_loopback_port_remap(driver: DefaultDriver) {
     let mut consomme = Consomme::new({
@@ -2488,30 +2444,10 @@ async fn test_tcp_loopback_port_remap(driver: DefaultDriver) {
     // Poll until consomme delivers the loopback SYN back to the guest on the
     // listener port. The source port in that SYN should be the guest's
     // original source port (55555), not the proxy's ephemeral port.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        std::future::poll_fn(|cx| {
-            consomme.access(&mut client).poll(cx);
-            Poll::Ready(())
-        })
-        .await;
-
-        // Look for a SYN targeting the listener_guest_port as destination.
-        let has_loopback_syn = received.lock().iter().any(|p| {
-            TcpTestHarness::is_tcp_packet(p)
-                .is_some_and(|t| t.control == TcpControl::Syn && t.dst_port == listener_guest_port)
-        });
-        if has_loopback_syn {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for loopback TCP SYN to be forwarded back to guest"
-        );
-        pal_async::timer::PolledTimer::new(&driver)
-            .sleep(Duration::from_millis(10))
-            .await;
-    }
+    wait_for_tcp_packet(&mut consomme, &mut client, &driver, |tcp| {
+        tcp.control == TcpControl::Syn && tcp.dst_port == listener_guest_port
+    })
+    .await;
 
     // Find the SYN that was forwarded to the guest on the listener port.
     let packets = received.lock();
@@ -2543,6 +2479,8 @@ async fn test_tcp_loopback_port_remap(driver: DefaultDriver) {
 
 /// `NormalizedBufferBounds::from_bounds` clamps to `[16 KiB, 4 MiB]`, rounds up
 /// to a power of two, and keeps `initial <= max`.
+// Test: Normalize absent, reversed, and undersized TCP buffer bounds.
+// Expected: Minimum sizes and initial-to-maximum ordering remain valid.
 #[test]
 fn test_normalized_buffer_bounds() {
     use crate::TcpBufferBounds;
@@ -2563,6 +2501,8 @@ fn test_normalized_buffer_bounds() {
 
 /// The rx window scale derived from `max` must let the advertised receive
 /// window reach `max` without renegotiating window scaling mid-connection.
+// Test: Configure a large maximum receive ring.
+// Expected: Its window scale can represent the full configured receive capacity.
 #[pal_async::async_test]
 async fn test_tcp_rx_window_scale_reaches_max(driver: DefaultDriver) {
     let h = TcpTestHarness::connect(driver).await;
@@ -2582,6 +2522,8 @@ async fn test_tcp_rx_window_scale_reaches_max(driver: DefaultDriver) {
 
 /// Autotune: the tx ring grows past its initial size when the host floods data
 /// faster than the guest ACKs, and stays a power of two within `max`.
+// Test: Queue host data with a small initial TCP transmit ring.
+// Expected: The ring grows under pressure without exceeding its configured maximum.
 #[pal_async::async_test]
 async fn test_tcp_tx_buffer_autotune_grows(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -2609,6 +2551,8 @@ async fn test_tcp_tx_buffer_autotune_grows(driver: DefaultDriver) {
 }
 
 /// Autotune: tx ring growth stops at the configured `max` and never exceeds it.
+// Test: Supply host data beyond the TCP transmit ring's maximum capacity.
+// Expected: Autotuning reaches the cap and does not allocate beyond it.
 #[pal_async::async_test]
 async fn test_tcp_tx_buffer_autotune_caps_at_max(driver: DefaultDriver) {
     let mut params = ConsommeParams::new().unwrap();
@@ -2637,6 +2581,8 @@ async fn test_tcp_tx_buffer_autotune_caps_at_max(driver: DefaultDriver) {
 /// Regression test: after the guest egress fills the receive window and it
 /// later reopens (host drains), consomme must send an unsolicited window-update
 /// ACK rather than waiting for the guest's zero-window probe.
+// Test: Drain a full receive ring after the guest observes a zero window.
+// Expected: A window-update ACK announces newly available receive space.
 #[pal_async::async_test]
 async fn test_tcp_zero_window_reopen_sends_update(driver: DefaultDriver) {
     struct HostWriter {
@@ -2744,6 +2690,8 @@ async fn test_tcp_zero_window_reopen_sends_update(driver: DefaultDriver) {
 /// two payload slices — combined with the pseudo-header — matches smoltcp's
 /// contiguous checksum, for every payload split point (which exercises the
 /// odd-length `a` boundary that byte-swaps `b`).
+// Test: Compare TCP checksums across addresses, headers, and payload lengths.
+// Expected: The incremental checksum matches smoltcp's independent wire checksum.
 #[test]
 fn tcp_checksum_matches_smoltcp() {
     use smoltcp::wire::IpAddress;
@@ -2816,6 +2764,8 @@ fn tcp_checksum_matches_smoltcp() {
 /// the configured `tcp_close_timeout` elapses, preventing leaks. Covers
 /// both `TimeWait` (server-initiated close) and `LastAck` (guest-initiated
 /// close that the guest never finalizes).
+// Test: Close TCP into TIME-WAIT and drive retransmissions and expiry.
+// Expected: Duplicate closing traffic is acknowledged until the flow expires.
 #[pal_async::async_test]
 async fn test_tcp_time_wait_cleanup(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -2943,6 +2893,8 @@ async fn test_tcp_time_wait_cleanup(driver: DefaultDriver) {
 
 /// Test that half-closed connections waiting on guest shutdown progress are
 /// counted as timeout closes when their cleanup deadline expires.
+// Test: Leave connections waiting for guest handshake or close progress.
+// Expected: Expired guest-action deadlines remove stalled connections.
 #[pal_async::async_test]
 async fn test_tcp_guest_action_timeout_cleanup(driver: DefaultDriver) {
     for (state, state_name) in [
@@ -2998,6 +2950,8 @@ async fn test_tcp_guest_action_timeout_cleanup(driver: DefaultDriver) {
 
 /// Test that a guest-initiated half-close remains active while the host still
 /// owns the open direction of the connection.
+// Test: Receive guest EOF while the host write half remains open.
+// Expected: CLOSE-WAIT does not expire while the host can still send data.
 #[pal_async::async_test]
 async fn test_tcp_close_wait_has_no_peer_progress_timeout(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -3035,6 +2989,8 @@ async fn test_tcp_close_wait_has_no_peer_progress_timeout(driver: DefaultDriver)
     );
 }
 
+// Test: Close the host write half after a prolonged CLOSE-WAIT.
+// Expected: LAST-ACK starts a fresh guest-action deadline rather than reusing expiry.
 #[pal_async::async_test]
 async fn test_tcp_last_ack_restarts_timeout_after_close_wait(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -3068,6 +3024,8 @@ async fn test_tcp_last_ack_restarts_timeout_after_close_wait(driver: DefaultDriv
     );
 }
 
+// Test: Send zero-window probes while waiting for the guest FIN.
+// Expected: Valid sequence progress refreshes the peer-progress deadline.
 #[pal_async::async_test]
 async fn test_tcp_fin_wait_zero_window_probes_refresh_timeout(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -3142,6 +3100,8 @@ async fn test_tcp_fin_wait_zero_window_probes_refresh_timeout(driver: DefaultDri
 
 /// Test that a simultaneous close reaches `Closing`, arms the cleanup
 /// deadline, and is counted as a timeout close if the guest never ACKs our FIN.
+// Test: Close TCP simultaneously and leave the host FIN unacknowledged.
+// Expected: CLOSING retries the FIN and eventually releases the stalled flow.
 #[pal_async::async_test]
 async fn test_tcp_closing_cleanup(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -3208,6 +3168,8 @@ async fn test_tcp_closing_cleanup(driver: DefaultDriver) {
 /// Test that a connection stuck in `LastAck` (guest never acks our FIN
 /// after a guest-initiated close) is reaped after the `tcp_close_timeout`
 /// elapses.
+// Test: Enter LAST-ACK without a guest acknowledgement of the host FIN.
+// Expected: The FIN is retried and the connection expires at its close deadline.
 #[pal_async::async_test]
 async fn test_tcp_last_ack_cleanup(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -3284,6 +3246,8 @@ async fn test_tcp_last_ack_cleanup(driver: DefaultDriver) {
 /// Windows does not report for a graceful close. The connection lingers in
 /// `TimeWait` toward the guest and acknowledges a retransmitted guest FIN from
 /// its own state.
+// Test: Complete host-initiated TCP closure into TIME-WAIT.
+// Expected: The host observes EOF while the retained guest flow still acknowledges FIN.
 #[pal_async::async_test]
 async fn test_tcp_time_wait_releases_host_socket(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -3309,14 +3273,13 @@ async fn test_tcp_time_wait_releases_host_socket(driver: DefaultDriver) {
 
     // The poll that shuts down the host socket also releases it, and the host
     // still receives the data and the FIN.
-    h.poll_until(|inner| inner.is_shutdown).await;
-    assert!(
-        !h.holds_host_socket(),
-        "TimeWait must not hold the host socket"
-    );
     let mut received = Vec::new();
     h.poll_until_host_eof(&mut received).await;
     assert_eq!(received, b"last words");
+    assert!(
+        !h.holds_host_socket(),
+        "TIME-WAIT must release the host socket"
+    );
 
     // The connection still lingers in TimeWait. A retransmitted guest FIN is
     // acknowledged and restarts the 2*MSL wait.
@@ -3356,6 +3319,8 @@ async fn test_tcp_time_wait_releases_host_socket(driver: DefaultDriver) {
 /// `LastAck`: it keeps its host socket in `CloseWait` to read the host's
 /// response, releases it once the host closes too, and is removed by the
 /// guest's final ACK.
+// Test: Finish the host write half after guest-initiated TCP closure.
+// Expected: Host resources release while the guest FIN handshake finishes separately.
 #[pal_async::async_test]
 async fn test_tcp_last_ack_releases_host_socket(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -3382,7 +3347,7 @@ async fn test_tcp_last_ack_releases_host_socket(driver: DefaultDriver) {
     assert_eq!(h.connection_inner().state, TcpState::LastAck);
     assert!(
         !h.holds_host_socket(),
-        "LastAck must not hold the host socket"
+        "LAST-ACK must release the host socket"
     );
     assert!(h.client.received_packets.lock().iter().any(|packet| {
         TcpTestHarness::is_tcp_packet(packet).is_some_and(|tcp| tcp.payload == b"response")
@@ -3406,6 +3371,8 @@ async fn test_tcp_last_ack_releases_host_socket(driver: DefaultDriver) {
     }));
 }
 
+// Test: Withhold the guest ACK for a host data segment and expire its RTO.
+// Expected: The exact segment is retransmitted with RFC 6298 backoff.
 #[pal_async::async_test]
 async fn test_tcp_retransmits_unacknowledged_data(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -3460,6 +3427,8 @@ async fn test_tcp_retransmits_unacknowledged_data(driver: DefaultDriver) {
     assert!(h.connection_inner().tx_buffer.is_empty());
 }
 
+// Test: Withhold the acknowledgement of a host FIN.
+// Expected: Retransmissions preserve its sequence number until the guest acknowledges it.
 #[pal_async::async_test]
 async fn test_tcp_retransmits_fin_until_acknowledged(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -3497,6 +3466,8 @@ async fn test_tcp_retransmits_fin_until_acknowledged(driver: DefaultDriver) {
     assert!(retransmitted_fin.payload.is_empty());
 }
 
+// Test: Close the host write half while the guest advertises a zero window.
+// Expected: FIN is still emitted and tracked for retransmission.
 #[pal_async::async_test]
 async fn test_tcp_sends_fin_through_zero_window(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -3517,6 +3488,8 @@ async fn test_tcp_sends_fin_through_zero_window(driver: DefaultDriver) {
     ));
 }
 
+// Test: Close the host before the forwarded SYN handshake completes.
+// Expected: SYN retransmission continues and FIN follows a valid handshake.
 #[pal_async::async_test]
 async fn test_tcp_close_before_syn_ack_retransmits_syn_then_fin(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -3561,6 +3534,8 @@ async fn test_tcp_close_before_syn_ack_retransmits_syn_then_fin(driver: DefaultD
     }));
 }
 
+// Test: Queue host data while the guest window is zero, then reopen it.
+// Expected: One-byte persist probes back off and normal transmission resumes.
 #[pal_async::async_test]
 async fn test_tcp_zero_window_persist_probe(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -3686,6 +3661,8 @@ async fn test_tcp_zero_window_persist_probe(driver: DefaultDriver) {
     ));
 }
 
+// Test: Reopen the guest window repeatedly without advancing its ACK.
+// Expected: Each acknowledgement boundary triggers at most one recovery retransmit.
 #[pal_async::async_test]
 async fn test_tcp_window_reopen_retransmits_once_per_ack_boundary(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -3723,6 +3700,8 @@ async fn test_tcp_window_reopen_retransmits_once_per_ack_boundary(driver: Defaul
     }));
 }
 
+// Test: Close and reopen the receive window during TCP loss recovery.
+// Expected: Persist probing retains the recovery boundary and outstanding data.
 #[pal_async::async_test]
 async fn test_tcp_zero_window_persist_preserves_recovery(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -3834,6 +3813,8 @@ async fn test_tcp_zero_window_persist_preserves_recovery(driver: DefaultDriver) 
     assert_eq!(retransmission.seq_number, first_sequence + 2 * 536);
 }
 
+// Test: Advance the guest acknowledgement while closing TCP.
+// Expected: Genuine progress refreshes the close deadline.
 #[pal_async::async_test]
 async fn test_tcp_close_timeout_refreshes_on_progress(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -3861,6 +3842,8 @@ async fn test_tcp_close_timeout_refreshes_on_progress(driver: DefaultDriver) {
     );
 }
 
+// Test: Repeat out-of-order guest data during TCP closure.
+// Expected: Duplicate bytes do not extend the peer-progress deadline.
 #[pal_async::async_test]
 async fn test_tcp_close_timeout_ignores_duplicate_out_of_order_data(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -3894,6 +3877,8 @@ async fn test_tcp_close_timeout_ignores_duplicate_out_of_order_data(driver: Defa
     );
 }
 
+// Test: Send a newer SYN on a four-tuple retained in TIME-WAIT.
+// Expected: A new handshake replaces the old flow without accepting stale sequence space.
 #[pal_async::async_test]
 async fn test_tcp_time_wait_accepts_newer_syn(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -3939,6 +3924,8 @@ async fn test_tcp_time_wait_accepts_newer_syn(driver: DefaultDriver) {
     );
 }
 
+// Test: Leave a closing flow idle until its lifetime timer fires.
+// Expected: The driver is woken and expires the stalled connection.
 #[pal_async::async_test]
 async fn test_tcp_close_timeout_wakes_driver(driver: DefaultDriver) {
     let mut params = ConsommeParams::new().unwrap();
@@ -3964,6 +3951,8 @@ async fn test_tcp_close_timeout_wakes_driver(driver: DefaultDriver) {
     }));
 }
 
+// Test: Configure an extremely large TCP close timeout.
+// Expected: Deadline arithmetic saturates safely instead of overflowing.
 #[pal_async::async_test]
 async fn test_tcp_close_timeout_saturates(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -3981,6 +3970,8 @@ async fn test_tcp_close_timeout_saturates(driver: DefaultDriver) {
     );
 }
 
+// Test: Acknowledge successive retransmitted segments during RTO recovery.
+// Expected: Each advancing ACK moves recovery to the next outstanding segment.
 #[pal_async::async_test]
 async fn test_tcp_rto_recovery_advances_on_each_ack(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -4054,6 +4045,8 @@ async fn test_tcp_rto_recovery_advances_on_each_ack(driver: DefaultDriver) {
     );
 }
 
+// Test: Repeat a guest acknowledgement three times with host data outstanding.
+// Expected: Fast retransmit occurs at the third duplicate without changing the RTO.
 #[pal_async::async_test]
 async fn test_tcp_fast_retransmit_after_three_duplicate_acks(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -4111,6 +4104,8 @@ async fn test_tcp_fast_retransmit_after_three_duplicate_acks(driver: DefaultDriv
     );
 }
 
+// Test: Trigger fast retransmit while the guest has no receive buffer.
+// Expected: Restoring a receive buffer emits the pending retransmission.
 #[pal_async::async_test]
 async fn test_tcp_fast_retransmit_retries_after_rx_buffer_starvation(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect(driver).await;
@@ -4136,6 +4131,8 @@ async fn test_tcp_fast_retransmit_retries_after_rx_buffer_starvation(driver: Def
     }));
 }
 
+// Test: Apply initial and subsequent RTT samples, ACKs, and retransmission timeouts.
+// Expected: RTO estimation, backoff, and Karn's rule follow RFC 6298.
 #[test]
 fn test_retransmission_state_follows_rfc_6298() {
     let mut state = RetransmissionState::new();

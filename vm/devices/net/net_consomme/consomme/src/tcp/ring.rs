@@ -170,7 +170,10 @@ impl<'a> View<'a> {
 #[cfg(test)]
 mod tests {
     use super::Ring;
+    use test_with_tracing::test;
 
+    // Test: Write, consume and refill a ring across its physical boundary.
+    // Expected: Live and free slices follow logical byte order through wraparound.
     #[test]
     fn test_ring() {
         let mut ring = Ring::new(1024);
@@ -214,6 +217,8 @@ mod tests {
         assert!(b.is_empty());
     }
 
+    // Test: View a zero-capacity ring used for released TCP buffers.
+    // Expected: It is empty/full simultaneously and its empty view has no bytes.
     #[test]
     fn test_zero_capacity_ring() {
         let ring = Ring::new(0);
@@ -228,6 +233,8 @@ mod tests {
         assert!(b.is_empty());
     }
 
+    // Test: Request writable slices from a released zero-capacity ring.
+    // Expected: Both slices are empty rather than indexing outside the buffer.
     #[test]
     fn test_zero_capacity_unwritten_slices() {
         let mut ring = Ring::new(0);
@@ -236,6 +243,8 @@ mod tests {
         assert!(b.is_empty());
     }
 
+    // Test: Write and commit bytes without crossing the ring boundary.
+    // Expected: The written view contains exactly the committed bytes.
     #[test]
     fn test_write_at_no_wrap() {
         let mut ring = Ring::new(16);
@@ -246,6 +255,8 @@ mod tests {
         assert!(b.is_empty());
     }
 
+    // Test: Write four bytes after advancing the head near the buffer end.
+    // Expected: The two physical slices preserve the complete logical sequence.
     #[test]
     fn test_write_at_with_wrap() {
         let mut ring = Ring::new(8);
@@ -261,6 +272,8 @@ mod tests {
         assert_eq!(b, &[30, 40]);
     }
 
+    // Test: Write exactly one ring capacity of data.
+    // Expected: The ring is full and its view retains every byte.
     #[test]
     fn test_write_at_capacity_boundary() {
         let mut ring = Ring::new(8);
@@ -275,6 +288,8 @@ mod tests {
         assert_eq!(data, vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
+    // Test: Stage out-of-order bytes, fill their gap, commit and consume them.
+    // Expected: The complete ordered sequence is visible before the ring empties.
     #[test]
     fn test_write_at_extend_consume_round_trip() {
         let mut ring = Ring::new(16);
@@ -290,6 +305,8 @@ mod tests {
         assert!(ring.is_empty());
     }
 
+    // Test: Overwrite a middle portion of staged data.
+    // Expected: Only the overlapping bytes change; both surrounding regions survive.
     #[test]
     fn test_write_at_overlapping() {
         let mut ring = Ring::new(16);
@@ -302,6 +319,8 @@ mod tests {
         assert!(b.is_empty());
     }
 
+    // Test: Stage an empty write in a nonempty-capacity ring.
+    // Expected: No bytes are committed.
     #[test]
     fn test_write_at_empty_data() {
         let mut ring = Ring::new(8);
@@ -310,6 +329,8 @@ mod tests {
         assert_eq!(ring.len(), 0);
     }
 
+    // Test: Grow an empty ring.
+    // Expected: Its capacity grows to 64 while its logical contents remain empty.
     #[test]
     fn test_resize_empty() {
         let mut ring = Ring::new(8);
@@ -318,6 +339,8 @@ mod tests {
         assert_eq!(ring.len(), 0);
     }
 
+    // Test: Grow a ring whose live bytes do not physically wrap.
+    // Expected: Capacity changes without changing the eight live bytes or length.
     #[test]
     fn test_resize_no_wrap_before_no_wrap_after() {
         let mut ring = Ring::new(16);
@@ -332,6 +355,8 @@ mod tests {
         assert_eq!(data, vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
+    // Test: Grow a full ring whose live bytes straddle the old buffer boundary.
+    // Expected: All bytes remain in logical order in the larger buffer.
     #[test]
     fn test_resize_wrap_before_no_wrap_after() {
         // head=6, tail=14 (logically). 8-cap ring: physical layout wraps.
@@ -353,6 +378,8 @@ mod tests {
         assert_eq!(data, vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
+    // Test: Resize wrapped live data to the same capacity and then grow it.
+    // Expected: Both operations preserve the live length and complete byte sequence.
     #[test]
     fn test_resize_same_capacity_noop_then_grow() {
         // A same-capacity resize must be a no-op that preserves data, even when
@@ -387,6 +414,8 @@ mod tests {
         assert_eq!(data, vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
+    // Test: Grow a partially filled ring and append into the new free space.
+    // Expected: The original and appended bytes form one ordered sequence.
     #[test]
     fn test_resize_then_extend_uses_new_space() {
         let mut ring = Ring::new(8);
@@ -405,6 +434,8 @@ mod tests {
         assert_eq!(data, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     }
 
+    // Test: Advance the logical counters through many wraps before growing.
+    // Expected: Growth uses the logical positions and preserves fresh live bytes.
     #[test]
     fn test_resize_after_many_wraps() {
         // Drive head/tail counters well past any single capacity to make sure

@@ -8,6 +8,7 @@ use smoltcp::wire::{
     ArpOperation, ArpPacket, ArpRepr, Ipv6Repr, NdiscNeighborFlags, NdiscRepr, RawHardwareAddress,
     UdpPacket,
 };
+use test_with_tracing::test;
 
 fn params() -> ConsommeParams {
     let mut params = ConsommeParams::new().unwrap();
@@ -498,6 +499,17 @@ async fn dhcpv6_rejects_malformed_input_and_recovers(driver: DefaultDriver) {
         .send(&dhcp6(&params, &[11, 1, 2, 3]), &ChecksumState::NONE)
         .unwrap();
     assert_eq!(client.received_packets.len(), 1);
+    let ethernet = EthernetFrame::new_checked(&client.received_packets[0]).unwrap();
+    assert_eq!(ethernet.src_addr(), params.gateway_mac_ipv6);
+    assert_eq!(ethernet.dst_addr(), params.client_mac);
+    let ip = Ipv6Packet::new_checked(ethernet.payload()).unwrap();
+    assert_eq!(ip.src_addr(), params.gateway_link_local_ipv6);
+    assert_eq!(ip.dst_addr(), "fe80::2".parse::<Ipv6Address>().unwrap());
+    let udp = UdpPacket::new_checked(ip.payload()).unwrap();
+    assert_eq!(udp.src_port(), 547);
+    assert_eq!(udp.dst_port(), 546);
+    assert_eq!(&udp.payload()[..4], &[7, 1, 2, 3]);
+    assert!(udp.verify_checksum(&ip.src_addr().into(), &ip.dst_addr().into()));
 }
 
 #[path = "transport_behavior.rs"]

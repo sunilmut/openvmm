@@ -5,6 +5,7 @@ use super::*;
 use crate::tests::{DriverThread, WakeChannel};
 use smoltcp::wire::{Icmpv4Message, Icmpv4Packet, Ipv4Repr};
 use std::net::{Ipv6Addr, UdpSocket};
+use test_with_tracing::test;
 
 fn ipv4(
     params: &ConsommeParams,

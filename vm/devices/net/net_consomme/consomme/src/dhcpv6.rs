@@ -293,6 +293,7 @@ impl<T: Client> Access<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     /// Helper function to convert a hex string to bytes
     fn hex_to_bytes(hex: &str) -> Vec<u8> {
@@ -316,6 +317,8 @@ mod tests {
         std::net::Ipv6Addr::from(<[u8; 16]>::try_from(hex_to_bytes(hex).as_slice()).unwrap())
     }
 
+    // Test: Decode a captured DHCPv6 information request with several options.
+    // Expected: Its message type, transaction ID and client identity survive.
     #[test]
     fn test_message_decode() {
         // This is a sample DHCPv6 InformationRequest message that was captured from a VM.
@@ -330,6 +333,8 @@ mod tests {
         assert_eq!(bytes_to_hex(data), client_id);
     }
 
+    // Test: Encode and decode a DHCPv6 reply with client, server and DNS options.
+    // Expected: Both identities, transaction ID and ordered DNS addresses survive.
     #[test]
     fn test_message_encode() {
         const CLIENT_ID_HEX: &str = "0001000130adec9800155d300e15";

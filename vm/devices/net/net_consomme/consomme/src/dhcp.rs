@@ -207,6 +207,7 @@ mod tests {
     use crate::ConsommeParams;
     use pal_async::DefaultDriver;
     use pal_async::driver::Driver;
+    use test_with_tracing::test;
 
     const CLIENT_MAC: EthernetAddress = EthernetAddress([0x00, 0x15, 0x5d, 0x12, 0x34, 0x56]);
     const CLIENT_IP: Ipv4Address = Ipv4Address::new(10, 0, 0, 2);
@@ -296,17 +297,50 @@ mod tests {
         params.gateway_ip = GATEWAY_IP;
         params.client_ip = CLIENT_IP;
         params.client_mac = CLIENT_MAC;
+        let mut packet = vec![0; 14 + 20 + 8 + request.len()];
+        let mut ethernet = EthernetFrame::new_unchecked(&mut packet);
+        EthernetRepr {
+            src_addr: CLIENT_MAC,
+            dst_addr: EthernetAddress::BROADCAST,
+            ethertype: EthernetProtocol::Ipv4,
+        }
+        .emit(&mut ethernet);
+        let mut ip = Ipv4Packet::new_unchecked(ethernet.payload_mut());
+        Ipv4Repr {
+            src_addr: Ipv4Address::UNSPECIFIED,
+            dst_addr: Ipv4Address::BROADCAST,
+            next_header: IpProtocol::Udp,
+            payload_len: 8 + request.len(),
+            hop_limit: 64,
+        }
+        .emit(&mut ip, &ChecksumCapabilities::default());
+        UdpRepr {
+            src_port: 68,
+            dst_port: 67,
+        }
+        .emit(
+            &mut UdpPacket::new_unchecked(ip.payload_mut()),
+            &Ipv4Address::UNSPECIFIED.into(),
+            &Ipv4Address::BROADCAST.into(),
+            request.len(),
+            |payload| payload.copy_from_slice(request),
+            &ChecksumCapabilities::default(),
+        );
         let mut consomme = Consomme::new(params);
         let mut client = CaptureClient {
             driver,
             frames: Vec::new(),
         };
-        consomme.access(&mut client).handle_dhcp(request).unwrap();
+        consomme
+            .access(&mut client)
+            .send(&packet, &ChecksumState::NONE)
+            .unwrap();
         client.frames
     }
 
     fn reply_from_request(driver: DefaultDriver, request: &[u8]) -> Reply {
         let frames = capture(driver, request);
+        assert_eq!(frames.len(), 1);
 
         let (frame, checksum_state) = frames.last().expect("DHCP reply");
         let ethernet = EthernetFrame::new_checked(frame.as_slice()).unwrap();
@@ -314,8 +348,12 @@ mod tests {
         let ipv4 = Ipv4Packet::new_checked(ethernet.payload()).unwrap();
         let ipv4_repr = Ipv4Repr::parse(&ipv4, &ChecksumCapabilities::default()).unwrap();
         let udp = UdpPacket::new_checked(ipv4.payload()).unwrap();
+        assert_eq!((udp.src_port(), udp.dst_port()), (67, 68));
+        assert!(udp.verify_checksum(&ipv4.src_addr().into(), &ipv4.dst_addr().into()));
         let dhcp = DhcpPacket::new_checked(udp.payload()).unwrap();
         let dhcp_repr = DhcpRepr::parse(&dhcp).unwrap();
+        assert_eq!(dhcp_repr.transaction_id, 0x1234_5678);
+        assert_eq!(dhcp_repr.client_hardware_address, CLIENT_MAC);
 
         Reply {
             message_type: dhcp_repr.message_type,
@@ -348,6 +386,8 @@ mod tests {
         assert_eq!(checksum_state.gso, None);
     }
 
+    // Test: Discover a lease with the broadcast flag set.
+    // Expected: The offer uses broadcast Ethernet/IP destinations and UDP offload.
     #[pal_async::async_test]
     async fn broadcasts_offer_when_requested(driver: DefaultDriver) {
         let reply = reply(driver, DhcpMessageType::Discover, true, None);
@@ -360,13 +400,17 @@ mod tests {
         assert_udp4(reply.checksum_state);
     }
 
+    // Test: Discover a lease whose options fit below the BOOTP minimum size.
+    // Expected: The DHCP reply occupies 300 octets as required by RFC 1542.
     #[pal_async::async_test]
     async fn pads_bootp_reply_to_minimum_length(driver: DefaultDriver) {
         let reply = reply(driver, DhcpMessageType::Discover, false, None);
 
-        assert_eq!(reply.dhcp_len, BOOTP_MIN_MESSAGE_LEN);
+        assert_eq!(reply.dhcp_len, 300);
     }
 
+    // Test: Discover a lease without requesting a broadcast reply.
+    // Expected: The offer is unicast to the client MAC and offered IP address.
     #[pal_async::async_test]
     async fn unicasts_offer_when_supported(driver: DefaultDriver) {
         let reply = reply(driver, DhcpMessageType::Discover, false, None);
@@ -379,6 +423,8 @@ mod tests {
         assert_udp4(reply.checksum_state);
     }
 
+    // Test: Request an address other than the configured client address.
+    // Expected: A broadcast NAK identifies the server without offering an address.
     #[pal_async::async_test]
     async fn broadcasts_nak_with_required_fields(driver: DefaultDriver) {
         let reply = reply(
@@ -398,6 +444,8 @@ mod tests {
         assert_udp4(reply.checksum_state);
     }
 
+    // Test: Select the gateway's offer for the configured client address.
+    // Expected: A unicast ACK identifies the lease and selected server.
     #[pal_async::async_test]
     async fn acknowledges_selected_address(driver: DefaultDriver) {
         let request = request_with(
@@ -418,6 +466,8 @@ mod tests {
         assert_udp4(reply.checksum_state);
     }
 
+    // Test: Select a DHCP server other than this gateway.
+    // Expected: This server remains silent instead of acknowledging its offer.
     #[pal_async::async_test]
     async fn ignores_request_for_another_server(driver: DefaultDriver) {
         let request = request_with(DhcpMessageType::Request, true, Some(CLIENT_IP), |request| {
@@ -427,6 +477,8 @@ mod tests {
         assert!(capture(driver, &request).is_empty());
     }
 
+    // Test: Renew a lease using ciaddr while the broadcast flag remains set.
+    // Expected: The ACK retains ciaddr and is unicast to the existing lease.
     #[pal_async::async_test]
     async fn acknowledges_renewal_at_ciaddr(driver: DefaultDriver) {
         let request = request_with(DhcpMessageType::Request, true, None, |request| {
@@ -443,6 +495,8 @@ mod tests {
         assert_udp4(reply.checksum_state);
     }
 
+    // Test: Renew a stale address using ciaddr without the broadcast flag.
+    // Expected: A broadcast NAK clears both client and offered addresses.
     #[pal_async::async_test]
     async fn broadcasts_nak_for_stale_ciaddr(driver: DefaultDriver) {
         let stale_ip = Ipv4Address::new(10, 0, 0, 99);
@@ -460,6 +514,8 @@ mod tests {
         assert_udp4(reply.checksum_state);
     }
 
+    // Test: Submit a discovery packet through an unsupported DHCP relay.
+    // Expected: No direct-client reply is emitted for the relayed request.
     #[pal_async::async_test]
     async fn ignores_request_from_unsupported_relay(driver: DefaultDriver) {
         let request = request_with(DhcpMessageType::Discover, true, None, |request| {

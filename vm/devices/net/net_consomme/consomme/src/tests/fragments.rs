@@ -4,8 +4,10 @@
 //! Tests of IPv4 fragment rejection.
 
 use super::*;
+use test_with_tracing::test;
 
-/// IPv4 fragments are dropped before checksum validation or host socket work.
+// Test: Send a complete TCP SYN marked as an IPv4 fragment.
+// Expected: FragmentedPacket is returned before checksum or host socket work.
 #[pal_async::async_test]
 async fn ipv4_fragments_are_rejected(driver: DefaultDriver) {
     let mut consomme = Consomme::new(ConsommeParams::new().unwrap());

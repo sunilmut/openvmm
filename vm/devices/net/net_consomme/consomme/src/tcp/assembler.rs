@@ -238,13 +238,18 @@ impl Assembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
+    // Test: Inspect a fresh assembler before receiving any segments.
+    // Expected: It contains no pending out-of-order data.
     #[test]
     fn test_empty() {
         let a = Assembler::new();
         assert!(a.is_empty());
     }
 
+    // Test: Add ten in-order bytes to an empty assembler.
+    // Expected: All ten bytes are consumed immediately without FIN.
     #[test]
     fn test_add_in_order() {
         let mut a = Assembler::new();
@@ -260,6 +265,8 @@ mod tests {
         assert!(a.is_empty());
     }
 
+    // Test: Add a segment separated from the receive frontier by a gap.
+    // Expected: It is retained as [10,15) without advancing the frontier.
     #[test]
     fn test_add_single_ooo() {
         let mut a = Assembler::new();
@@ -274,6 +281,8 @@ mod tests {
         assert_eq!(a.ranges(), &[(10, 15)]);
     }
 
+    // Test: Fill the gap before a retained five-byte segment.
+    // Expected: The entire fifteen-byte contiguous prefix is consumed.
     #[test]
     fn test_fill_gap() {
         let mut a = Assembler::new();
@@ -289,6 +298,8 @@ mod tests {
         assert_eq!(a.ranges(), &[]);
     }
 
+    // Test: Consume a prefix, then join adjacent ranges beyond the new frontier.
+    // Expected: The ranges merge using caller-relative offsets without consumption.
     #[test]
     fn test_fill_middle_gap() {
         let mut a = Assembler::new();
@@ -328,6 +339,8 @@ mod tests {
         assert_eq!(a.ranges(), &[(5, 20)]);
     }
 
+    // Test: Fill two out-of-order islands with one contiguous prefix.
+    // Expected: All twenty-five bytes are consumed and no ranges remain.
     #[test]
     fn test_fill_middle_gap_no_intervening_consume() {
         let mut a = Assembler::new();
@@ -360,6 +373,8 @@ mod tests {
         assert_eq!(a.ranges(), &[]);
     }
 
+    // Test: Join a pending segment to an adjacent prefix.
+    // Expected: Both segments become one consumed ten-byte prefix.
     #[test]
     fn test_adjacent_merge() {
         let mut a = Assembler::new();
@@ -383,6 +398,8 @@ mod tests {
         assert_eq!(a.ranges(), &[]);
     }
 
+    // Test: Extend overlapping segments both at and beyond the frontier.
+    // Expected: In-order bytes are consumed; pending overlap forms one union.
     #[test]
     fn test_overlap_extend() {
         let mut a = Assembler::new();
@@ -430,6 +447,8 @@ mod tests {
         assert_eq!(a.ranges(), &[(3, 15)]);
     }
 
+    // Test: Add a segment entirely contained in a retained range.
+    // Expected: The range remains [5,20) without duplicate consumption.
     #[test]
     fn test_overlap_subset() {
         let mut a = Assembler::new();
@@ -445,6 +464,8 @@ mod tests {
         assert_eq!(a.ranges(), &[(5, 20)]);
     }
 
+    // Test: Add a segment covering an existing pending segment.
+    // Expected: Their union is retained as [3,13).
     #[test]
     fn test_overlap_superset() {
         let mut a = Assembler::new();
@@ -460,6 +481,8 @@ mod tests {
         assert_eq!(a.ranges(), &[(3, 13)]);
     }
 
+    // Test: Receive three disjoint segments beyond the frontier.
+    // Expected: All three ordered ranges remain pending.
     #[test]
     fn test_multiple_ooo_ranges() {
         let mut a = Assembler::new();
@@ -490,6 +513,8 @@ mod tests {
         assert_eq!(a.ranges(), &[(10, 15), (20, 25), (30, 35)]);
     }
 
+    // Test: Add a fifth disjoint segment to a full range table.
+    // Expected: TooManyGaps leaves all four accepted ranges unchanged.
     #[test]
     fn test_table_full_reject() {
         let mut a = Assembler::new();
@@ -505,6 +530,8 @@ mod tests {
         assert_eq!(a.ranges(), &[(10, 11), (20, 21), (30, 31), (40, 41)]);
     }
 
+    // Test: Attach FIN to a segment rejected by a full range table.
+    // Expected: Rejection does not latch a FIN from unaccepted data.
     #[test]
     fn test_table_full_reject_does_not_latch_fin() {
         let mut a = Assembler::new();
@@ -517,6 +544,8 @@ mod tests {
         assert_eq!(a.fin_offset, None);
     }
 
+    // Test: Merge ranges in a full table before adding another segment.
+    // Expected: Merging releases a slot and the later segment is accepted.
     #[test]
     fn test_table_full_merge_ok() {
         let mut a = Assembler::new();
@@ -548,6 +577,8 @@ mod tests {
         assert_eq!(a.ranges(), &[(10, 21), (30, 31), (40, 41), (50, 51)]);
     }
 
+    // Test: Cover four disjoint ranges with one in-order segment.
+    // Expected: Eighteen bytes are consumed and all islands disappear.
     #[test]
     fn test_merge_all() {
         let mut a = Assembler::new();
@@ -568,6 +599,8 @@ mod tests {
         assert_eq!(a.ranges(), &[]);
     }
 
+    // Test: Receive the same out-of-order segment twice.
+    // Expected: Only the first adds progress; duplicate data does not add a range.
     #[test]
     fn test_duplicate_segment() {
         let mut a = Assembler::new();
@@ -592,6 +625,8 @@ mod tests {
         assert_eq!(a.ranges(), &[(5, 10)]);
     }
 
+    // Test: Consume an eight-byte prefix before a pending range.
+    // Expected: The remaining range shifts from [10,15) to [2,7).
     #[test]
     fn test_consume_with_remaining() {
         let mut a = Assembler::new();
@@ -617,6 +652,8 @@ mod tests {
         assert_eq!(a.ranges(), &[(2, 7)]);
     }
 
+    // Test: Add an empty segment without FIN beyond the frontier.
+    // Expected: Neither data nor a range is created.
     #[test]
     fn test_add_zero_len() {
         let mut a = Assembler::new();
@@ -631,6 +668,8 @@ mod tests {
         assert!(a.is_empty());
     }
 
+    // Test: Clear an assembler holding two disjoint ranges.
+    // Expected: All pending data ranges are removed.
     #[test]
     fn test_clear() {
         let mut a = Assembler::new();
@@ -640,6 +679,8 @@ mod tests {
         assert!(a.is_empty());
     }
 
+    // Test: Receive in-order data followed immediately by FIN.
+    // Expected: Ten bytes and FIN are delivered together without pending state.
     #[test]
     fn test_fin_in_order() {
         let mut a = Assembler::new();
@@ -655,6 +696,8 @@ mod tests {
         assert_eq!(a.fin_offset, None);
     }
 
+    // Test: Receive FIN-bearing data before the preceding bytes.
+    // Expected: FIN waits for the gap and is delivered with the completed prefix.
     #[test]
     fn test_fin_ooo_then_fill() {
         let mut a = Assembler::new();
@@ -678,6 +721,8 @@ mod tests {
         assert_eq!(a.ranges(), &[]);
     }
 
+    // Test: Receive different FIN positions before either becomes in-order.
+    // Expected: The first FIN remains authoritative and the second adds no progress.
     #[test]
     fn test_conflicting_fin_does_not_replace_latched_fin() {
         let mut a = Assembler::new();
@@ -690,6 +735,8 @@ mod tests {
         assert_eq!(a.fin_offset, Some(10));
     }
 
+    // Test: Send data past a previously accepted FIN, then fill its valid prefix.
+    // Expected: DataPastFin preserves FIN; valid preceding data still delivers it.
     #[test]
     fn test_data_past_fin_is_rejected() {
         let mut a = Assembler::new();
@@ -709,6 +756,8 @@ mod tests {
         );
     }
 
+    // Test: Insert FIN before already buffered data.
+    // Expected: FinBeforeData preserves the range and does not latch FIN.
     #[test]
     fn test_fin_before_buffered_data_is_rejected() {
         let mut a = Assembler::new();
@@ -728,6 +777,8 @@ mod tests {
         );
     }
 
+    // Test: Append FIN after all buffered data while filling the preceding gap.
+    // Expected: The full prefix and FIN are accepted together.
     #[test]
     fn test_fin_after_buffered_data_is_accepted() {
         let mut a = Assembler::new();
@@ -745,6 +796,8 @@ mod tests {
         assert!(a.ranges().is_empty());
     }
 
+    // Test: Advance toward a pending FIN in two steps.
+    // Expected: FIN offsets shift with progress and delivery waits for all data.
     #[test]
     fn test_fin_not_yet() {
         let mut a = Assembler::new();
@@ -782,6 +835,8 @@ mod tests {
         assert_eq!(a.fin_offset, None);
     }
 
+    // Test: Receive an in-order FIN with no payload.
+    // Expected: FIN is delivered without consuming any data bytes.
     #[test]
     fn test_fin_pure_no_data() {
         let mut a = Assembler::new();
@@ -796,6 +851,8 @@ mod tests {
         assert_eq!(a.fin_offset, None);
     }
 
+    // Test: Partially fill a gap before FIN-bearing data, then fill the rest.
+    // Expected: The range and FIN shift together until both can be delivered.
     #[test]
     fn test_fin_with_gaps_remaining() {
         let mut a = Assembler::new();
@@ -834,6 +891,8 @@ mod tests {
         assert_eq!(a.ranges(), &[]);
     }
 
+    // Test: Assemble out-of-order data and subsequently receive a separate FIN.
+    // Expected: Data consumption does not invent FIN; the later FIN is delivered.
     #[test]
     fn test_fin_on_data_segment_not_carried() {
         // This tests the correct pattern: the FIN arrives as a pure
@@ -861,6 +920,8 @@ mod tests {
         assert_eq!(a.fin_offset, None);
     }
 
+    // Test: Clear pending data and FIN before receiving fresh in-order data.
+    // Expected: The fresh prefix is consumed without replaying the old FIN.
     #[test]
     fn test_clear_clears_fin() {
         let mut a = Assembler::new();

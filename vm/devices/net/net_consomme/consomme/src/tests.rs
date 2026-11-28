@@ -28,7 +28,7 @@ use std::net::UdpSocket;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::task::Waker;
-use test_with_tracing::test as tracing_test;
+use test_with_tracing::test;
 
 const ETHERNET_HEADER_LEN: usize = 14;
 
@@ -245,22 +245,30 @@ fn port_forward_survives_driver_refresh(socket_type: Type, local_ip: IpAddr) {
     new_thread.join();
 }
 
-#[tracing_test]
+// Test: Replace the IPv4 TCP forwarding driver with traffic already queued.
+// Expected: Queued and subsequent SYN packets still reach the guest port.
+#[test]
 fn tcp_ipv4_port_forward_survives_driver_refresh() {
     port_forward_survives_driver_refresh(Type::STREAM, IpAddr::V4(Ipv4Addr::LOCALHOST));
 }
 
-#[tracing_test]
+// Test: Replace the IPv6 TCP forwarding driver with traffic already queued.
+// Expected: Both queued and later SYN packets survive repeated driver refresh.
+#[test]
 fn tcp_ipv6_port_forward_survives_driver_refresh() {
     port_forward_survives_driver_refresh(Type::STREAM, IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
 }
 
-#[tracing_test]
+// Test: Replace the IPv4 UDP forwarding driver with a datagram already queued.
+// Expected: Queued and subsequent datagrams retain their ports and payload.
+#[test]
 fn udp_ipv4_port_forward_survives_driver_refresh() {
     port_forward_survives_driver_refresh(Type::DGRAM, IpAddr::V4(Ipv4Addr::LOCALHOST));
 }
 
-#[tracing_test]
+// Test: Replace the IPv6 UDP forwarding driver with a datagram already queued.
+// Expected: Both queued and later datagrams survive repeated driver refresh.
+#[test]
 fn udp_ipv6_port_forward_survives_driver_refresh() {
     port_forward_survives_driver_refresh(Type::DGRAM, IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
 }
@@ -365,7 +373,8 @@ fn build_ipv6_syn(
     ETHERNET_HEADER_LEN + smoltcp::wire::IPV6_HEADER_LEN + tcp.header_len()
 }
 
-/// Verify that traffic to IPv4 loopback (127.0.0.1) is blocked by default.
+// Test: Send a complete IPv4 SYN to loopback without opting into host-local access.
+// Expected: Public send returns DestinationNotAllowed.
 #[pal_async::async_test]
 async fn ipv4_loopback_blocked_by_default(driver: DefaultDriver) {
     let mut consomme = Consomme::new(ConsommeParams::new().unwrap());
@@ -392,7 +401,8 @@ async fn ipv4_loopback_blocked_by_default(driver: DefaultDriver) {
     );
 }
 
-/// Verify that traffic to IPv4 unspecified (0.0.0.0) is blocked.
+// Test: Send a complete IPv4 SYN to the unspecified address.
+// Expected: Public send returns DestinationNotAllowed.
 #[pal_async::async_test]
 async fn ipv4_unspecified_blocked(driver: DefaultDriver) {
     let mut consomme = Consomme::new(ConsommeParams::new().unwrap());
@@ -419,7 +429,8 @@ async fn ipv4_unspecified_blocked(driver: DefaultDriver) {
     );
 }
 
-/// Verify that traffic to IPv4 link-local (169.254.x.x) is blocked.
+// Test: Send a complete IPv4 SYN to a host link-local address.
+// Expected: Public send returns DestinationNotAllowed.
 #[pal_async::async_test]
 async fn ipv4_link_local_blocked(driver: DefaultDriver) {
     let mut consomme = Consomme::new(ConsommeParams::new().unwrap());
@@ -446,7 +457,8 @@ async fn ipv4_link_local_blocked(driver: DefaultDriver) {
     );
 }
 
-/// Verify that loopback traffic is allowed when opted in.
+// Test: Dispatch an IPv4 loopback packet after enabling host-local access.
+// Expected: Policy accepts it and protocol dispatch reports the unknown protocol.
 #[pal_async::async_test]
 async fn ipv4_loopback_allowed_when_opted_in(driver: DefaultDriver) {
     let mut consomme = Consomme::new({
@@ -468,18 +480,23 @@ async fn ipv4_loopback_allowed_when_opted_in(driver: DefaultDriver) {
         guest_ip,
         Ipv4Address::new(127, 0, 0, 1),
     );
+    let mut ip = Ipv4Packet::new_unchecked(&mut buf[ETHERNET_HEADER_LEN..len]);
+    ip.set_next_header(IpProtocol::Unknown(253));
+    ip.fill_checksum();
     let result = consomme
         .access(&mut client)
         .send(&buf[..len], &ChecksumState::NONE);
-    // Should not be DestinationNotAllowed (may fail for other reasons
-    // like no listener, but that's fine).
     assert!(
-        !matches!(result, Err(DropReason::DestinationNotAllowed)),
-        "loopback traffic should be allowed when opted in, got {result:?}"
+        matches!(
+            result,
+            Err(DropReason::UnsupportedIpProtocol(IpProtocol::Unknown(253)))
+        ),
+        "the packet must reach protocol dispatch, got {result:?}"
     );
 }
 
-/// Verify that traffic to IPv6 loopback (::1) is blocked by default.
+// Test: Send a complete IPv6 SYN to loopback without enabling host-local access.
+// Expected: Public send returns DestinationNotAllowed.
 #[pal_async::async_test]
 async fn ipv6_loopback_blocked_by_default(driver: DefaultDriver) {
     let mut consomme = Consomme::new({
@@ -510,7 +527,8 @@ async fn ipv6_loopback_blocked_by_default(driver: DefaultDriver) {
     );
 }
 
-/// Verify that traffic to IPv6 link-local (fe80::/10) is blocked by default.
+// Test: Send a complete IPv6 SYN to a host link-local address.
+// Expected: Public send returns DestinationNotAllowed.
 #[pal_async::async_test]
 async fn ipv6_link_local_blocked_by_default(driver: DefaultDriver) {
     let mut consomme = Consomme::new({
@@ -541,7 +559,8 @@ async fn ipv6_link_local_blocked_by_default(driver: DefaultDriver) {
     );
 }
 
-/// Verify that traffic to a normal external IP is not blocked.
+// Test: Dispatch an IPv4 packet to a non-host-local destination.
+// Expected: It reaches protocol dispatch rather than the host-local policy drop.
 #[pal_async::async_test]
 async fn ipv4_normal_destination_not_blocked(driver: DefaultDriver) {
     let mut consomme = Consomme::new(ConsommeParams::new().unwrap());
@@ -559,16 +578,23 @@ async fn ipv4_normal_destination_not_blocked(driver: DefaultDriver) {
         guest_ip,
         Ipv4Address::new(8, 8, 8, 8),
     );
+    let mut ip = Ipv4Packet::new_unchecked(&mut buf[ETHERNET_HEADER_LEN..len]);
+    ip.set_next_header(IpProtocol::Unknown(253));
+    ip.fill_checksum();
     let result = consomme
         .access(&mut client)
         .send(&buf[..len], &ChecksumState::NONE);
-    // Should not be DestinationNotAllowed (may fail for other reasons).
     assert!(
-        !matches!(result, Err(DropReason::DestinationNotAllowed)),
-        "normal destination should not be blocked, got {result:?}"
+        matches!(
+            result,
+            Err(DropReason::UnsupportedIpProtocol(IpProtocol::Unknown(253)))
+        ),
+        "the packet must reach protocol dispatch, got {result:?}"
     );
 }
 
+// Test: Compare addresses sharing a /48 but differing in their final bits.
+// Expected: They share the /48 subnet but not an exact /128 address.
 #[test]
 fn test_is_same_ipv6_subnet_basic() {
     let a = Ipv6Address::new(0x2001, 0x0db8, 0x0001, 0, 0, 0, 0, 1);
@@ -577,6 +603,8 @@ fn test_is_same_ipv6_subnet_basic() {
     assert!(!is_same_ipv6_subnet(a, b, 128));
 }
 
+// Test: Compare unrelated IPv6 addresses with a zero-length prefix.
+// Expected: Both addresses belong to the /0 subnet.
 #[test]
 fn test_is_same_ipv6_subnet_prefix_zero() {
     let a = Ipv6Address::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1);
@@ -584,12 +612,16 @@ fn test_is_same_ipv6_subnet_prefix_zero() {
     assert!(is_same_ipv6_subnet(a, b, 0));
 }
 
+// Test: Compare an IPv6 address with itself at /128.
+// Expected: The exact address matches.
 #[test]
 fn test_is_same_ipv6_subnet_prefix_128_exact_match() {
     let a = Ipv6Address::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1);
     assert!(is_same_ipv6_subnet(a, a, 128));
 }
 
+// Test: Compare IPv6 addresses differing in the final bit at /128.
+// Expected: The exact-address subnet comparison fails.
 #[test]
 fn test_is_same_ipv6_subnet_prefix_128_no_match() {
     let a = Ipv6Address::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1);
@@ -597,6 +629,8 @@ fn test_is_same_ipv6_subnet_prefix_128_no_match() {
     assert!(!is_same_ipv6_subnet(a, b, 128));
 }
 
+// Test: Compare equal and distinct IPv6 addresses with oversized prefix lengths.
+// Expected: Prefixes above 128 behave as exact matches without shifting overflow.
 #[test]
 fn test_is_same_ipv6_subnet_prefix_above_128_does_not_panic() {
     let a = Ipv6Address::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1);
@@ -612,6 +646,8 @@ fn eui64_routable_address(params: &ConsommeParams) -> Ipv6Address {
     Ipv6Address::from_octets(octets)
 }
 
+// Test: Infer a guest link-local address from a matching EUI-64 routable address.
+// Expected: The inferred link-local address uses the guest MAC's interface ID.
 #[test]
 fn infer_client_link_local_from_routable_with_matching_eui64_iid() {
     let mut params = ConsommeParams::new().unwrap();
@@ -623,6 +659,8 @@ fn infer_client_link_local_from_routable_with_matching_eui64_iid() {
     assert_eq!(params.client_ip_ipv6, Some(expected_link_local));
 }
 
+// Test: Attempt inference from a privacy-generated routable interface ID.
+// Expected: No link-local address is invented for a non-EUI-64 interface ID.
 #[test]
 fn infer_client_link_local_from_routable_ignores_privacy_iid() {
     let mut params = ConsommeParams::new().unwrap();
@@ -634,6 +672,8 @@ fn infer_client_link_local_from_routable_ignores_privacy_iid() {
     assert_eq!(params.client_ip_ipv6, None);
 }
 
+// Test: Infer from a matching EUI-64 address while a link-local address is known.
+// Expected: The existing address is not overwritten.
 #[test]
 fn infer_client_link_local_from_routable_does_not_overwrite_existing_address() {
     let mut params = ConsommeParams::new().unwrap();
@@ -668,26 +708,33 @@ fn learn_from_ipv6_traffic(params: &mut ConsommeParams, src_addr: Ipv6Address) {
     let mut consomme = Consomme::new(std::mem::replace(params, ConsommeParams::new().unwrap()));
     let mut client = NoDriverClient;
     let frame = EthernetRepr {
-        src_addr: consomme.state.params.client_mac,
-        dst_addr: consomme.state.params.gateway_mac_ipv6,
+        src_addr: consomme.params_mut().client_mac,
+        dst_addr: consomme.params_mut().gateway_mac_ipv6,
         ethertype: EthernetProtocol::Ipv6,
     };
-    let mut payload = [0; smoltcp::wire::IPV6_HEADER_LEN];
+    let mut packet = [0; ETHERNET_HEADER_LEN + smoltcp::wire::IPV6_HEADER_LEN];
+    let mut ethernet = EthernetFrame::new_unchecked(&mut packet);
+    frame.emit(&mut ethernet);
     Ipv6Repr {
         src_addr,
         dst_addr: gateway_ip,
-        next_header: IpProtocol::Tcp,
+        next_header: IpProtocol::Unknown(253),
         payload_len: 0,
         hop_limit: 64,
     }
-    .emit(&mut Ipv6Packet::new_unchecked(&mut payload));
+    .emit(&mut Ipv6Packet::new_unchecked(ethernet.payload_mut()));
 
-    let _ = consomme
-        .access(&mut client)
-        .handle_ipv6(&frame, &payload, &ChecksumState::TCP6);
-    *params = consomme.state.params;
+    assert!(matches!(
+        consomme
+            .access(&mut client)
+            .send(&packet, &ChecksumState::NONE),
+        Err(DropReason::UnsupportedIpProtocol(IpProtocol::Unknown(253)))
+    ));
+    *params = consomme.params_mut().clone();
 }
 
+// Test: Send complete IPv6 frames from two guest link-local addresses.
+// Expected: Public packet handling learns the most recently observed address.
 #[test]
 fn handle_ipv6_updates_link_local_from_traffic() {
     let mut params = ConsommeParams::new().unwrap();
@@ -701,6 +748,8 @@ fn handle_ipv6_updates_link_local_from_traffic() {
     assert_eq!(params.client_ip_ipv6, Some(second_address));
 }
 
+// Test: Allocate repeated and distinct host IPv4 virtual addresses.
+// Expected: Repeated hosts reuse .254 and the next distinct host receives .253.
 #[test]
 fn create_virtual_address_allocates_subnet_address() {
     let mut consomme = Consomme::new(ConsommeParams::new().unwrap());
@@ -725,6 +774,8 @@ fn create_virtual_address_allocates_subnet_address() {
     assert_eq!(other, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 253)));
 }
 
+// Test: Allocate an IPv6 virtual address for host loopback.
+// Expected: The first virtual address is fe80::ff:fe00:1:1.
 #[test]
 fn create_virtual_address_allocates_ipv6_link_local() {
     let mut consomme = Consomme::new(ConsommeParams::new().unwrap());
@@ -811,7 +862,8 @@ impl Client for CapturingClient {
     }
 }
 
-/// End to end validation for a static DNS A record.
+// Test: Send a full guest UDP query for a registered static A record.
+// Expected: One correctly addressed authoritative reply echoes its ID and A data.
 #[pal_async::async_test]
 async fn static_dns_a_record_answered(driver: DefaultDriver) {
     let mut consomme = Consomme::new(ConsommeParams::new().unwrap());
@@ -883,11 +935,13 @@ async fn static_dns_a_record_answered(driver: DefaultDriver) {
     );
 }
 
+// Test: Query AAAA for a static name with only an IPv4 address.
+// Expected: A local NOERROR response retains the question and has no answers.
 #[pal_async::async_test]
 async fn static_dns_aaaa_query_answered_without_data(driver: DefaultDriver) {
-    let mut consomme = Consomme::new(ConsommeParams::new().unwrap());
-    consomme.dns =
-        dns_resolver::DnsResolver::without_backend(dns_resolver::DEFAULT_MAX_PENDING_DNS_REQUESTS);
+    let mut params = ConsommeParams::new().unwrap();
+    params.internal_dns = false;
+    let mut consomme = Consomme::new(params);
     consomme
         .add_dns_record(StaticDnsRecord::A([10, 0, 0, 5]), "example.com")
         .unwrap();
@@ -921,13 +975,13 @@ async fn static_dns_aaaa_query_answered_without_data(driver: DefaultDriver) {
     assert_eq!(&response[12..], &query[12..]);
 }
 
-/// Static records are still inspected when the platform resolver backend is
-/// unavailable and the guest is using the advertised external DNS server.
+// Test: Query an external resolver address with internal DNS disabled.
+// Expected: A matching static record is answered from that resolver's address.
 #[pal_async::async_test]
 async fn static_dns_fallback_intercepts_matches_only(driver: DefaultDriver) {
-    let mut consomme = Consomme::new(ConsommeParams::new().unwrap());
-    consomme.dns =
-        dns_resolver::DnsResolver::without_backend(dns_resolver::DEFAULT_MAX_PENDING_DNS_REQUESTS);
+    let mut params = ConsommeParams::new().unwrap();
+    params.internal_dns = false;
+    let mut consomme = Consomme::new(params);
     consomme
         .add_dns_record(StaticDnsRecord::A([10, 0, 0, 5]), "example.com")
         .unwrap();
@@ -967,13 +1021,13 @@ async fn static_dns_fallback_intercepts_matches_only(driver: DefaultDriver) {
     assert_eq!(u16::from_be_bytes([udp.payload()[6], udp.payload()[7]]), 1);
 }
 
-/// A gateway-destined DNS query is answered with SERVFAIL when there is no
-/// resolver backend and no matching static record.
+// Test: Query the gateway for a static-table miss with internal DNS disabled.
+// Expected: A correctly addressed SERVFAIL preserves the query's transaction ID.
 #[pal_async::async_test]
 async fn dns_static_miss_without_backend_returns_servfail(driver: DefaultDriver) {
-    let mut consomme = Consomme::new(ConsommeParams::new().unwrap());
-    consomme.dns =
-        dns_resolver::DnsResolver::without_backend(dns_resolver::DEFAULT_MAX_PENDING_DNS_REQUESTS);
+    let mut params = ConsommeParams::new().unwrap();
+    params.internal_dns = false;
+    let mut consomme = Consomme::new(params);
 
     let guest_mac = consomme.params_mut().client_mac;
     let gateway_mac = consomme.params_mut().gateway_mac;

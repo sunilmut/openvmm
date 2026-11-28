@@ -305,7 +305,10 @@ pub(crate) fn build_query(id: u16, name: &str, qtype: DnsQueryType) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
+    // Test: Register an A record and query the same name with different casing.
+    // Expected: The authoritative answer retains its ID, flags and IPv4 RDATA.
     #[test]
     fn add_and_match_a_record() {
         let mut records = StaticDnsRecords::default();
@@ -338,6 +341,8 @@ mod tests {
         );
     }
 
+    // Test: Query a registered name using upper-case labels.
+    // Expected: Matching is case-insensitive.
     #[test]
     fn case_insensitive_match() {
         let mut records = StaticDnsRecords::default();
@@ -352,6 +357,8 @@ mod tests {
         );
     }
 
+    // Test: Register two A records for the same name.
+    // Expected: The response advertises both answers.
     #[test]
     fn multiple_records_same_name() {
         let mut records = StaticDnsRecords::default();
@@ -368,6 +375,8 @@ mod tests {
         assert_eq!(u16::from_be_bytes([response[6], response[7]]), 2);
     }
 
+    // Test: Include an unknown question followed by a matching question.
+    // Expected: Both questions survive and the matching record supplies an answer.
     #[test]
     fn any_matching_question_is_answered() {
         let mut records = StaticDnsRecords::default();
@@ -389,6 +398,8 @@ mod tests {
         assert_eq!(&response[response.len() - 4..], &[1, 2, 3, 4]);
     }
 
+    // Test: Query an unknown name using A and AAAA types.
+    // Expected: Neither query receives an unrelated static answer.
     #[test]
     fn non_matching_name_returns_none() {
         let mut records = StaticDnsRecords::default();
@@ -405,6 +416,8 @@ mod tests {
         }
     }
 
+    // Test: Query AAAA for a known IPv4-only name at the response-size boundary.
+    // Expected: NOERROR has no answers; an undersized budget cannot emit a reply.
     #[test]
     fn aaaa_query_returns_noerror_without_answers() {
         let mut records = StaticDnsRecords::default();
@@ -425,6 +438,8 @@ mod tests {
         assert!(records.build_response(&query, query.len() - 1).is_none());
     }
 
+    // Test: Query an unsupported record type for a known name.
+    // Expected: Static resolution leaves that query to the resolver backend.
     #[test]
     fn other_query_types_return_none() {
         let mut records = StaticDnsRecords::default();
@@ -439,6 +454,8 @@ mod tests {
         );
     }
 
+    // Test: Query an empty static-record store.
+    // Expected: No static response is synthesized.
     #[test]
     fn empty_store_returns_none() {
         let records = StaticDnsRecords::default();
@@ -450,6 +467,8 @@ mod tests {
         );
     }
 
+    // Test: Submit short headers, truncated labels and compression pointers.
+    // Expected: Invalid query names are rejected without a response or panic.
     #[test]
     fn malformed_queries_do_not_panic() {
         let mut records = StaticDnsRecords::default();
@@ -495,6 +514,8 @@ mod tests {
         );
     }
 
+    // Test: Decode wire labels containing a dot or non-ASCII bytes.
+    // Expected: They cannot alias an accepted presentation-form record name.
     #[test]
     fn unrepresentable_wire_names_do_not_match() {
         let mut records = StaticDnsRecords::default();
@@ -521,6 +542,8 @@ mod tests {
         assert_eq!(decode_name(&packet, question.name), None);
     }
 
+    // Test: Set the response bit on an otherwise matching DNS query.
+    // Expected: Queries are answered, but incoming responses are ignored.
     #[test]
     fn response_packets_are_ignored() {
         let mut records = StaticDnsRecords::default();
@@ -546,6 +569,8 @@ mod tests {
         );
     }
 
+    // Test: Limit a twenty-answer response to space for two records.
+    // Expected: Exactly two answers fit and TC signals the omitted records.
     #[test]
     fn oversized_answer_set_is_truncated() {
         let mut records = StaticDnsRecords::default();
@@ -567,8 +592,10 @@ mod tests {
         assert_eq!(full[2] & 0x02, 0, "TC must be clear when nothing dropped");
 
         // Size the budget to hold exactly two answers.
-        let answer_len = ANSWER_FIXED_LEN + 4;
-        let base = full.len() - full_count as usize * answer_len;
+        // A compressed A answer has a two-byte name, ten-byte RR header and
+        // four-byte address. The original header/question precedes all answers.
+        let answer_len = 16;
+        let base = query.len();
         let budget = base + answer_len * 2;
         let response = records.build_response(&query, budget).unwrap();
 
@@ -577,6 +604,8 @@ mod tests {
         assert!(response.len() <= budget);
     }
 
+    // Test: Register more answers than the 16-bit DNS answer count can represent.
+    // Expected: The count saturates at 65535 and TC reports the omitted answer.
     #[test]
     fn answer_count_is_truncated_to_header_limit() {
         let mut records = StaticDnsRecords::default();
@@ -593,6 +622,8 @@ mod tests {
         assert_ne!(response[2] & 0x02, 0, "TC must be set when answers dropped");
     }
 
+    // Test: Supply a response budget smaller than the DNS header.
+    // Expected: No partial response is emitted.
     #[test]
     fn budget_too_small_for_header_returns_none() {
         let mut records = StaticDnsRecords::default();
@@ -604,6 +635,8 @@ mod tests {
         assert!(records.build_response(&query, 4).is_none());
     }
 
+    // Test: Register a record with an empty name.
+    // Expected: Registration returns InvalidName.
     #[test]
     fn add_validation() {
         let mut records = StaticDnsRecords::default();
@@ -615,6 +648,8 @@ mod tests {
         );
     }
 
+    // Test: Register empty, overlong and non-ASCII labels plus valid boundaries.
+    // Expected: Malformed names fail; 63-byte labels and trailing dots are accepted.
     #[test]
     fn add_rejects_malformed_names() {
         let mut records = StaticDnsRecords::default();

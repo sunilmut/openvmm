@@ -5,6 +5,7 @@ use super::{ConsommeParams, DefaultDriver, TcpControl, TcpTestHarness, parse_tcp
 use crate::TcpBufferBounds;
 use std::task::Poll;
 use std::time::Duration;
+use test_with_tracing::test;
 
 // Test: Fill and drain a guest-to-host receive window near its capacity twice.
 // Expected: Host bytes are unchanged and advertised windows grow from 16 KiB

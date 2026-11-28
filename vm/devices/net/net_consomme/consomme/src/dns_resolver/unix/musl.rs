@@ -49,27 +49,18 @@ pub fn handle_dns_query(request: DnsRequestInternal) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
+    // Test: Call the musl resolver with a reply buffer shorter than a DNS header.
+    // Expected: The resolver rejects the buffer with -1 instead of writing past it.
     #[test]
     fn test_res_init_and_res_send_callable() {
-        // Example DNS query buffer for google.com A record
-        let dns_query: Vec<u8> = vec![
-            0x12, 0x34, // Transaction ID
-            0x01, 0x00, // Flags: standard query
-            0x00, 0x01, // Questions: 1
-            0x00, 0x00, // Answer RRs: 0
-            0x00, 0x00, // Authority RRs: 0
-            0x00, 0x00, // Additional RRs: 0
-            0x06, 0x67, 0x6f, 0x6f, 0x67, 0x6c, 0x65, 0x03, 0x63, 0x6f, 0x6d,
-            0x00, // null terminator
-            0x00, 0x01, // Type: A
-            0x00, 0x01, // Class: IN
-        ];
-
-        let mut answer = vec![0u8; 4096];
+        let dns_query =
+            crate::dns_resolver::build_query(0x1234, "local.test", smoltcp::wire::DnsQueryType::A);
+        let mut answer = [0x5a; 11];
 
         // SAFETY: res_send is called with valid query buffer and answer buffer.
-        let _answer_len = unsafe {
+        let answer_len = unsafe {
             res_send(
                 dns_query.as_ptr(),
                 dns_query.len() as c_int,
@@ -77,5 +68,7 @@ mod tests {
                 answer.len() as c_int,
             )
         };
+        assert_eq!(answer_len, -1);
+        assert_eq!(answer, [0x5a; 11]);
     }
 }

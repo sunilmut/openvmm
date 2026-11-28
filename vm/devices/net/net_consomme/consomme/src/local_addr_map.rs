@@ -205,7 +205,10 @@ impl LocalAddrMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
+    // Test: Allocate virtual IPv4 addresses for repeated and distinct hosts.
+    // Expected: Hosts have stable, distinct addresses descending from .254.
     #[test]
     fn test_allocate_v4() {
         let mut map = LocalAddrMap::new();
@@ -239,6 +242,8 @@ mod tests {
         assert_eq!(addr3, Ipv4Addr::new(10, 0, 0, 253));
     }
 
+    // Test: Resolve an allocated virtual address back to its host address.
+    // Expected: Reverse routing returns the original host, not the virtual IP.
     #[test]
     fn test_reverse_lookup() {
         let mut map = LocalAddrMap::new();
@@ -254,6 +259,8 @@ mod tests {
         assert_eq!(resolved, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
     }
 
+    // Test: Reserve the first two allocation candidates for gateway and client.
+    // Expected: The next allocation skips both reserved addresses and uses .252.
     #[test]
     fn test_skips_gateway_and_client() {
         let mut map = LocalAddrMap::new();
@@ -270,6 +277,8 @@ mod tests {
         assert_eq!(addr, Ipv4Addr::new(10, 0, 0, 252));
     }
 
+    // Test: Allocate in a /32 host-route subnet.
+    // Expected: The pool reports exhaustion without assigning a reserved address.
     #[test]
     fn test_v4_host_route_mask_reports_exhaustion() {
         let mut map = LocalAddrMap::new();
@@ -285,6 +294,8 @@ mod tests {
         );
     }
 
+    // Test: Allocate in a /31 point-to-point subnet.
+    // Expected: No virtual host address is available.
     #[test]
     fn test_v4_point_to_point_mask_reports_exhaustion() {
         let mut map = LocalAddrMap::new();
@@ -300,6 +311,8 @@ mod tests {
         );
     }
 
+    // Test: Allocate an IPv6 virtual address for loopback.
+    // Expected: The first address is fe80::ff:fe00:1:1, outside the EUI-64 range.
     #[test]
     fn test_allocate_v6() {
         let mut map = LocalAddrMap::new();

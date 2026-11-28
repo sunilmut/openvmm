@@ -11,7 +11,10 @@ use crate::limits::FlowLimits;
 use crate::limits::FlowProtocol;
 use crate::limits::check_flow_limit;
 use std::collections::HashMap;
+use test_with_tracing::test;
 
+// Test: Construct default parameters and compare their resource budgets.
+// Expected: Protocol flow limits, TCP buffers and UDP lifetime remain bounded.
 #[test]
 fn default_resource_limits_are_pinned() {
     let params = ConsommeParams::new().unwrap();
@@ -44,6 +47,8 @@ fn default_resource_limits_are_pinned() {
     );
 }
 
+// Test: Admit existing/new flows at, below and without a protocol flow limit.
+// Expected: Existing flows survive; new over-limit flows get protocol errors.
 #[test]
 fn flow_limit_check_admits_active_flows_and_rejects_new_ones() {
     let connections = HashMap::from([(1u16, ()), (2, ())]);

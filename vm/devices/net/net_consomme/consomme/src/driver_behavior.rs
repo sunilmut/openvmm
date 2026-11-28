@@ -10,6 +10,7 @@ use std::io::{self, Read};
 use std::net::TcpListener;
 use std::os::fd::RawFd;
 use std::task::{Poll, Waker};
+use test_with_tracing::test;
 
 struct SwitchableDriver {
     inner: DefaultDriver,
@@ -52,6 +53,7 @@ struct CaptureClient {
     driver: SwitchableDriver,
     ready: bool,
     packets: Vec<(Vec<u8>, ChecksumState)>,
+    rx_requests: usize,
 }
 
 impl CaptureClient {
@@ -63,6 +65,7 @@ impl CaptureClient {
             },
             ready: true,
             packets: Vec::new(),
+            rx_requests: 0,
         }
     }
 
@@ -96,6 +99,7 @@ impl Client for CaptureClient {
         self.packets.push((bytes.to_vec(), *checksum));
     }
     fn rx_mtu(&mut self) -> usize {
+        self.rx_requests += 1;
         if self.ready { 1514 } else { 0 }
     }
     fn rx_checksum_supported(&self) -> bool {
@@ -397,25 +401,28 @@ async fn udp_forwarding_recovers_after_learning_the_guest_ipv6_address(driver: D
         .bind_udp_port(socket.into(), 7777)
         .unwrap();
     sender.send_to(b"before", destination).unwrap();
+    let drained = std::future::poll_fn(|cx| {
+        let requests = client.rx_requests;
+        stack.access(&mut client).poll(cx);
+        // The sole listener asks for space again after consuming a datagram.
+        // Pending readiness makes only one request in a poll, so this observes
+        // completed receive-loop progress rather than elapsed wall-clock time.
+        if client.rx_requests - requests >= 2 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    });
     let mut timer = PolledTimer::new(&driver);
-    {
-        let unexpected = std::future::poll_fn(|cx| {
-            stack.access(&mut client).poll(cx);
-            if client.packets.is_empty() {
-                Poll::Pending
-            } else {
-                Poll::Ready(())
-            }
-        });
-        assert!(matches!(
-            futures::future::select(
-                std::pin::pin!(unexpected),
-                std::pin::pin!(timer.sleep(Duration::from_millis(50)))
-            )
-            .await,
-            futures::future::Either::Right(_)
-        ));
-    }
+    assert!(matches!(
+        futures::future::select(
+            std::pin::pin!(drained),
+            std::pin::pin!(timer.sleep(Duration::from_secs(3)))
+        )
+        .await,
+        futures::future::Either::Left(_)
+    ));
+    assert!(client.packets.is_empty());
     let mut address = ConsommeParams::compute_link_local_address(params.client_mac).octets();
     address[..8].copy_from_slice(&[0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0]);
     let guest = Ipv6Address::from(address);

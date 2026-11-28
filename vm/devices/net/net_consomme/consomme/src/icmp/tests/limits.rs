@@ -28,6 +28,8 @@ impl Client for TestClient {
     }
 }
 
+// Test: Fill the ICMP flow budget, expire its existing UDP-backed fixture and poll.
+// Expected: New-flow admission fails while full and succeeds after expiry.
 #[pal_async::async_test]
 async fn test_icmp_connection_limit_rejects_and_recovers(driver: DefaultDriver) {
     let timeout = Duration::from_millis(1);
@@ -80,6 +82,8 @@ fn insert_flows(consomme: &mut Consomme, driver: &DefaultDriver, count: usize) {
     }
 }
 
+// Test: Fill bounded and unbounded ICMP maps to the default sixteen-flow budget.
+// Expected: Only the unbounded map admits a new source beyond the default limit.
 #[pal_async::async_test]
 async fn test_icmp_unbounded_flow_limit_admits_beyond_default(driver: DefaultDriver) {
     let new_addr = SocketAddrV4::new(Ipv4Addr::new(10, 0, 2, 1), 0);

@@ -73,11 +73,12 @@ fn guest_syn(src_port: u16, dst_port: u16) -> TcpRepr<'static> {
 }
 
 #[cfg(unix)]
+// Test: Connect to a forwarded TCP port while its active-flow budget is full.
+// Expected: The new peer is rejected without emitting a guest SYN.
 #[pal_async::async_test]
 async fn test_tcp_port_forward_connection_limit(driver: DefaultDriver) {
     let mut harness =
         TcpTestHarness::connect_with_params(driver.clone(), params_with_tcp_limit(Some(1))).await;
-    assert_eq!(harness.consomme.tcp.connections.len(), 1);
 
     let guest_port = 7777;
     let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
@@ -91,69 +92,80 @@ async fn test_tcp_port_forward_connection_limit(driver: DefaultDriver) {
         .bind_tcp_port(socket, guest_port)
         .expect("bind should succeed");
 
-    let mut connector = std::net::TcpStream::connect(host_addr).unwrap();
-    connector.set_nonblocking(true).unwrap();
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        std::future::poll_fn(|cx| {
-            harness.consomme.access(&mut harness.client).poll(cx);
-            Poll::Ready(())
-        })
-        .await;
-
+    let mut connector = PolledSocket::new(
+        &driver,
+        Socket::from(std::net::TcpStream::connect(host_addr).unwrap()),
+    )
+    .unwrap();
+    let rejected = std::future::poll_fn(|cx| {
+        harness.consomme.access(&mut harness.client).poll(cx);
         let mut byte = [0];
-        match io::Read::read(&mut connector, &mut byte) {
-            Ok(0) => break,
-            Err(err)
+        match Pin::new(&mut connector).poll_read(cx, &mut byte) {
+            Poll::Ready(Ok(0)) => Poll::Ready(()),
+            Poll::Ready(Err(err))
                 if matches!(
                     err.kind(),
                     ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
                 ) =>
             {
-                break;
+                Poll::Ready(())
             }
-            Err(err) if err.kind() == ErrorKind::WouldBlock => {}
-            Ok(n) => panic!("unexpectedly read {n} bytes from rejected connection"),
-            Err(err) => panic!("unexpected connector read error: {err}"),
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(n)) => panic!("unexpectedly read {n} bytes from rejected connection"),
+            Poll::Ready(Err(err)) => panic!("unexpected connector read error: {err}"),
         }
-
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for the over-limit accepted socket to close"
-        );
-        pal_async::timer::PolledTimer::new(&driver)
-            .sleep(Duration::from_millis(10))
-            .await;
-    }
-
-    assert_eq!(
-        harness.consomme.tcp.connections.len(),
-        1,
-        "an over-limit accepted socket must not grow the TCP flow map"
+    });
+    let mut timer = pal_async::timer::PolledTimer::new(&driver);
+    assert!(matches!(
+        futures::future::select(
+            std::pin::pin!(rejected),
+            std::pin::pin!(timer.sleep(Duration::from_secs(5)))
+        )
+        .await,
+        futures::future::Either::Left(_)
+    ));
+    assert!(
+        !harness.client.received_packets.lock().iter().any(|packet| {
+            TcpTestHarness::is_tcp_packet(packet)
+                .is_some_and(|tcp| tcp.control == TcpControl::Syn && tcp.dst_port == guest_port)
+        })
     );
+    harness.send_data_next(b"existing peer survives");
+    let mut received = Vec::new();
+    harness.poll_until_host_read(&mut received, 22).await;
+    assert_eq!(received, b"existing peer survives");
 }
 
+// Test: Reject a forwarded peer, then admit another after increasing the budget.
+// Expected: Rejection rearms listener progress and the later peer receives a SYN.
 #[pal_async::async_test]
 async fn test_tcp_port_forward_repolls_after_limit_rejection(driver: DefaultDriver) {
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let host_addr = listener.local_addr().unwrap();
     let (connect_tx, connect_rx) = std::sync::mpsc::channel();
-    // Connect only when signaled so the second connection arrives after the
-    // first one has been rejected.
+    // Start after listener readiness is registered. The second connection
+    // follows the first peer's observed EOF, not an internal flow-map count.
     let connector_thread = std::thread::spawn(move || {
-        let mut connectors = Vec::new();
-        for _ in 0..2 {
-            connect_rx.recv().unwrap();
-            connectors.push(std::net::TcpStream::connect(host_addr).unwrap());
+        connect_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut first = std::net::TcpStream::connect(host_addr).unwrap();
+        first
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        match io::Read::read(&mut first, &mut [0]) {
+            Ok(0) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                ) => {}
+            result => panic!("the over-limit peer was not closed: {result:?}"),
         }
-        connectors
+        vec![first, std::net::TcpStream::connect(host_addr).unwrap()]
     });
 
     let mut consomme = Consomme::new(params_with_tcp_limit(Some(0)));
     let mut client = TestClient::new(driver.clone());
     let guest_port = 7777;
-    let key = PortForwardKey::new(IpVersion::Ipv4, guest_port);
     consomme
         .access(&mut client)
         .bind_tcp_port(Socket::from(listener), guest_port)
@@ -164,20 +176,7 @@ async fn test_tcp_port_forward_repolls_after_limit_rejection(driver: DefaultDriv
         let mut rejected_first = false;
         std::future::poll_fn(move |cx| {
             if !listener_armed {
-                // Avoid carrying an extra wake from immediately-ready IO into
-                // the poll that rejects the first connection.
-                assert!(
-                    consomme
-                        .tcp
-                        .listeners
-                        .get_mut(&key)
-                        .unwrap()
-                        .socket
-                        .as_mut()
-                        .unwrap()
-                        .poll_ready(cx, PollEvents::IN)
-                        .is_pending()
-                );
+                consomme.access(&mut client).poll(cx);
                 connect_tx.send(()).unwrap();
                 listener_armed = true;
                 return Poll::Pending;
@@ -185,17 +184,14 @@ async fn test_tcp_port_forward_repolls_after_limit_rejection(driver: DefaultDriv
 
             consomme.access(&mut client).poll(cx);
             if !rejected_first {
-                assert!(
-                    consomme.tcp.connections.is_empty(),
-                    "the zero flow limit should reject the first connection"
-                );
                 consomme.tcp.max_connections = Some(1);
-                connect_tx.send(()).unwrap();
                 rejected_first = true;
                 return Poll::Pending;
             }
-
-            if consomme.tcp.connections.len() == 1 {
+            if client.received_packets.lock().iter().any(|packet| {
+                TcpTestHarness::is_tcp_packet(packet)
+                    .is_some_and(|tcp| tcp.control == TcpControl::Syn && tcp.dst_port == guest_port)
+            }) {
                 Poll::Ready(())
             } else {
                 Poll::Pending
@@ -220,6 +216,8 @@ async fn test_tcp_port_forward_repolls_after_limit_rejection(driver: DefaultDriv
 }
 
 #[cfg(unix)]
+// Test: Reach the TCP flow limit, reject another SYN, then release a flow.
+// Expected: Rejection preserves existing flows and freed capacity admits a new SYN.
 #[pal_async::async_test]
 async fn test_tcp_connection_limit_rejects_and_recovers(driver: DefaultDriver) {
     let mut harness =
@@ -241,6 +239,8 @@ async fn test_tcp_connection_limit_rejects_and_recovers(driver: DefaultDriver) {
     assert_eq!(harness.consomme.tcp.connections.len(), 1);
 }
 
+// Test: Configure a TCP flow budget above the default active-flow limit.
+// Expected: Admission uses the configured budget rather than the default constant.
 #[test]
 fn test_tcp_flow_limit_admission_beyond_default() {
     let new_flow = guest_flow(20000);
@@ -264,6 +264,8 @@ fn test_tcp_flow_limit_admission_beyond_default() {
     );
 }
 
+// Test: Send existing-flow data and non-opening TCP traffic at a full budget.
+// Expected: Only a new opening SYN is subject to active-flow admission rejection.
 #[pal_async::async_test]
 async fn test_tcp_flow_limit_applies_only_to_opening_syn(driver: DefaultDriver) {
     let mut consomme = Consomme::new(params_with_tcp_limit(Some(1)));
@@ -344,6 +346,8 @@ async fn test_tcp_flow_limit_applies_only_to_opening_syn(driver: DefaultDriver) 
 }
 
 #[cfg(unix)]
+// Test: Disable the TCP flow limit and exceed the default budget.
+// Expected: Another opening SYN is admitted without a limit error.
 #[pal_async::async_test]
 async fn test_tcp_unbounded_flow_limit_admits_syn_beyond_default(driver: DefaultDriver) {
     let mut harness =
@@ -364,6 +368,8 @@ async fn test_tcp_unbounded_flow_limit_admits_syn_beyond_default(driver: Default
     );
 }
 
+// Test: Fill the TCP budget with active and differently aged TIME-WAIT flows.
+// Expected: Admission reclaims the TIME-WAIT flow closest to expiry, preserving peers.
 #[test]
 fn test_tcp_flow_limit_reclaims_time_wait_closest_to_expiry() {
     let mut consomme = Consomme::new(params_with_tcp_limit(Some(3)));
@@ -421,6 +427,8 @@ fn test_tcp_flow_limit_reclaims_time_wait_closest_to_expiry() {
     );
 }
 
+// Test: Close a real host connection into TIME-WAIT at the TCP flow limit.
+// Expected: A new opening SYN reclaims that closed flow and is admitted.
 #[pal_async::async_test]
 async fn test_tcp_flow_limit_reclaims_server_closed_time_wait(driver: DefaultDriver) {
     let mut h = TcpTestHarness::connect_with_params(driver, params_with_tcp_limit(Some(2))).await;
@@ -452,7 +460,9 @@ async fn test_tcp_flow_limit_reclaims_server_closed_time_wait(driver: DefaultDri
         Err(DropReason::TcpConnectionLimit)
     ));
 
-    h.poll_until(|inner| inner.is_shutdown).await;
+    let mut received = Vec::new();
+    h.poll_until_host_eof(&mut received).await;
+    assert!(received.is_empty());
     h.try_send_repr(&syn).unwrap();
     assert!(!h.consomme.tcp.connections.contains_key(&h.four_tuple()));
     assert_eq!(h.consomme.tcp.connections.len(), 2);
@@ -472,6 +482,8 @@ async fn test_tcp_flow_limit_reclaims_server_closed_time_wait(driver: DefaultDri
     ));
 }
 
+// Test: Accept a forwarded TCP peer with the budget occupied by TIME-WAIT.
+// Expected: The closed flow is reclaimed and the new peer receives a guest SYN.
 #[pal_async::async_test]
 async fn test_tcp_port_forward_reclaims_time_wait(driver: DefaultDriver) {
     let mut h =
@@ -496,21 +508,11 @@ async fn test_tcp_port_forward_reclaims_time_wait(driver: DefaultDriver) {
 
     // The accepted connection takes the slot of the TIME-WAIT connection.
     let time_wait_flow = guest_flow(10000);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while h.consomme.tcp.connections.contains_key(&time_wait_flow) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for the accepted connection to reclaim the TIME-WAIT slot"
-        );
-        std::future::poll_fn(|cx| {
-            h.consomme.access(&mut h.client).poll(cx);
-            Poll::Ready(())
-        })
-        .await;
-        pal_async::timer::PolledTimer::new(&driver)
-            .sleep(Duration::from_millis(10))
-            .await;
-    }
+    wait_for_tcp_packet(&mut h.consomme, &mut h.client, &driver, |tcp| {
+        tcp.control == TcpControl::Syn && tcp.dst_port == 7777
+    })
+    .await;
+    assert!(!h.consomme.tcp.connections.contains_key(&time_wait_flow));
     assert_eq!(h.consomme.tcp.connections.len(), 2);
     assert_eq!(
         h.consomme
