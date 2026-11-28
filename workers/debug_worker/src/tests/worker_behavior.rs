@@ -209,10 +209,16 @@ fn assert_closed(stream: &mut TcpStream) {
 fn vm_stop_reasons_translate_to_rsp_signals_watchpoints_and_exits() {
     use vmm_core_defs::debug_rpc::{BreakpointSize, HardwareBreakpoint};
     let cases = [
-        (DebugStopReason::Break, 2),
-        (DebugStopReason::Watchdog, 6),
-        (DebugStopReason::TripleFault { vp: 1 }, 11),
-        (DebugStopReason::SingleStep { vp: 1 }, 5),
+        (DebugStopReason::Break, b"S02".as_slice()),
+        (DebugStopReason::Watchdog, b"S06".as_slice()),
+        (
+            DebugStopReason::TripleFault { vp: 1 },
+            b"T0bthread:02;".as_slice(),
+        ),
+        (
+            DebugStopReason::SingleStep { vp: 1 },
+            b"T05thread:02;".as_slice(),
+        ),
         (
             DebugStopReason::HwBreakpoint {
                 vp: 1,
@@ -222,7 +228,7 @@ fn vm_stop_reasons_translate_to_rsp_signals_watchpoints_and_exits() {
                     size: BreakpointSize::Byte,
                 },
             },
-            5,
+            b"T05thread:02;hwbreak:;".as_slice(),
         ),
         (
             DebugStopReason::HwBreakpoint {
@@ -233,7 +239,7 @@ fn vm_stop_reasons_translate_to_rsp_signals_watchpoints_and_exits() {
                     size: BreakpointSize::Byte,
                 },
             },
-            5,
+            b"T05thread:02;watch:1234;".as_slice(),
         ),
         (
             DebugStopReason::HwBreakpoint {
@@ -244,7 +250,7 @@ fn vm_stop_reasons_translate_to_rsp_signals_watchpoints_and_exits() {
                     size: BreakpointSize::Byte,
                 },
             },
-            5,
+            b"T05thread:02;awatch:1234;".as_slice(),
         ),
         (
             DebugStopReason::HwBreakpoint {
@@ -255,32 +261,16 @@ fn vm_stop_reasons_translate_to_rsp_signals_watchpoints_and_exits() {
                     size: BreakpointSize::Byte,
                 },
             },
-            2,
+            b"S02".as_slice(),
         ),
     ];
     let worker = RunningWorker::new(Architecture::X86_64);
     let mut client = worker.connect();
-    for (reason, expected_signal) in cases {
-        let watch = match &reason {
-            DebugStopReason::HwBreakpoint { breakpoint, .. } => match breakpoint.ty {
-                BreakpointType::Write => Some("watch:"),
-                BreakpointType::ReadOrWrite => Some("awatch:"),
-                _ => None,
-            },
-            _ => None,
-        };
+    for (reason, expected) in cases {
         client.send(b"vCont;c");
         worker.resume().send(reason);
         let reply = client.receive();
-        assert_eq!(signal(&reply), expected_signal);
-        if let Some(prefix) = watch {
-            let text = std::str::from_utf8(&reply).unwrap();
-            let address = text
-                .split(';')
-                .find_map(|field| field.strip_prefix(prefix))
-                .unwrap();
-            assert_eq!(u64::from_str_radix(address, 16).unwrap(), 0x1234);
-        }
+        assert_eq!(reply, expected);
     }
     assert_eq!(client.command(b"D"), b"OK");
     for (reason, expected) in [
@@ -401,16 +391,25 @@ fn rsp_breakpoint_removal_and_thread_actions_survive_session_turnover() {
         };
         assert_eq!(index, vp);
         assert_eq!(state.single_step, vp == 1);
-        let active: Vec<_> = state.breakpoints.into_iter().flatten().collect();
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].address, 0x200);
-        assert_eq!(active[0].ty, BreakpointType::Execute);
+        assert_eq!(
+            state.breakpoints,
+            [
+                None,
+                Some(vmm_core_defs::debug_rpc::HardwareBreakpoint {
+                    address: 0x200,
+                    ty: BreakpointType::Execute,
+                    size: vmm_core_defs::debug_rpc::BreakpointSize::Byte,
+                }),
+                None,
+                None,
+            ]
+        );
     }
     let Observed::Resume(response) = event(&worker.vm.observed) else {
         panic!("missing resume response")
     };
     response.send(DebugStopReason::SingleStep { vp: 1 });
-    assert_eq!(signal(&client.receive()), 5);
+    assert_eq!(client.receive(), b"T05thread:02;");
     assert_eq!(client.command(b"z1,200,1"), b"OK");
     assert_eq!(client.command(b"D"), b"OK");
 
@@ -429,5 +428,40 @@ fn rsp_breakpoint_removal_and_thread_actions_survive_session_turnover() {
     };
     response.send(DebugStopReason::Break);
     assert_eq!(signal(&client.receive()), 2);
+    assert_eq!(client.command(b"D"), b"OK");
+}
+
+// Test: Send a corrupt RSP write, reconnect, then inject a backend read failure
+//       and retry memory operations for different threads on that connection.
+// Expected: Only the corrupt session closes, without a VM write; an IO failure
+//       yields E79, and later requests retain their VP, address and full payload.
+#[test_with_tracing::test]
+fn rsp_rejected_packets_and_backend_errors_preserve_request_correlation() {
+    let worker = RunningWorker::new(Architecture::X86_64);
+    let mut client = worker.connect();
+    client.0.write_all(b"$M1234,4:deadbeef#00").unwrap();
+    assert_closed(&mut client.0);
+    let mut client = worker.connect();
+    assert_eq!(client.command(b"Hg2"), b"OK");
+    worker.vm.faults.store(4, Ordering::SeqCst);
+    assert_eq!(client.command(b"m1234,4"), b"E79");
+    assert!(matches!(
+        event(&worker.vm.observed),
+        Observed::Read(GuestAddress::Gva { vp: 1, gva: 0x1234 }, 4)
+    ));
+    worker.vm.faults.store(0, Ordering::SeqCst);
+    assert_eq!(client.command(b"m5678,4"), b"00010203");
+    assert!(matches!(
+        event(&worker.vm.observed),
+        Observed::Read(GuestAddress::Gva { vp: 1, gva: 0x5678 }, 4)
+    ));
+    assert_eq!(client.command(b"Hg1"), b"OK");
+    assert_eq!(client.command(b"M9abc,4:deadbeef"), b"OK");
+    let Observed::Write(GuestAddress::Gva { vp: 0, gva: 0x9abc }, bytes) =
+        event(&worker.vm.observed)
+    else {
+        panic!("wrong memory write request")
+    };
+    assert_eq!(bytes, [0xde, 0xad, 0xbe, 0xef]);
     assert_eq!(client.command(b"D"), b"OK");
 }

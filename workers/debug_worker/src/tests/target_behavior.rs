@@ -14,11 +14,12 @@ use gdbstub::target::ext::base::multithread::{
 use gdbstub::target::ext::base::single_register_access::SingleRegisterAccess;
 use gdbstub::target::ext::breakpoints::{HwBreakpoint, HwWatchpoint};
 use gdbstub::target::ext::target_description_xml_override::TargetDescriptionXmlOverride;
+use test_with_tracing::test;
 use vmm_core_defs::debug_rpc::{BreakpointSize, HardwareBreakpoint};
 
 // Test: Read and write guest virtual memory for a selected thread.
 // Expected: VM RPCs carry the correct VP/address/length and payload; returned
-//       bytes match, while short backend buffers leave the output unchanged.
+//       bytes match, short backend buffers leave output unchanged, and retry works.
 #[test]
 fn memory_access_routes_addresses_payloads_and_short_buffer_errors() {
     let mut fixture = VmFixture::new(Architecture::X86_64, false);
@@ -47,11 +48,24 @@ fn memory_access_routes_addresses_payloads_and_short_buffer_errors() {
         Err(TargetError::Io(_))
     ));
     assert_eq!(bytes, [0xcc; 4]);
+    assert!(matches!(
+        event(&fixture.observed),
+        Observed::Read(GuestAddress::Gva { vp: 0, gva: 1 }, 4)
+    ));
+    fixture.faults.store(0, Ordering::SeqCst);
+    target
+        .read_addrs(0x4321, &mut bytes, Tid::new(2).unwrap())
+        .success();
+    assert_eq!(bytes, [0, 1, 2, 3]);
+    assert!(matches!(
+        event(&fixture.observed),
+        Observed::Read(GuestAddress::Gva { vp: 1, gva: 0x4321 }, 4)
+    ));
 }
 
 // Test: Inject VM RPC failures and invalid thread IDs into register/memory APIs.
 // Expected: Backend failures become nonfatal IO errors, invalid threads are
-//       fatal target errors, and no fabricated data is returned.
+//       fatal target errors with no backend requests, and a valid retry succeeds.
 #[test]
 fn backend_failures_and_invalid_threads_are_reported_explicitly() {
     let mut fixture = VmFixture::new(Architecture::X86_64, false);
@@ -120,6 +134,35 @@ fn backend_failures_and_invalid_threads_are_reported_explicitly() {
     ));
     assert!(target.set_resume_action_continue(invalid, None).is_err());
     assert!(target.set_resume_action_step(invalid, None).is_err());
+    for _ in 0..4 {
+        assert!(matches!(event(&fixture.observed), Observed::Get(0)));
+    }
+    for _ in 0..2 {
+        assert!(matches!(event(&fixture.observed), Observed::Get(0)));
+        assert!(matches!(event(&fixture.observed), Observed::Set(0, _)));
+    }
+    assert!(matches!(
+        event(&fixture.observed),
+        Observed::Read(GuestAddress::Gva { vp: 0, gva: 0 }, 1)
+    ));
+    assert!(matches!(
+        event(&fixture.observed),
+        Observed::Write(GuestAddress::Gva { vp: 0, gva: 0 }, bytes) if bytes == [1]
+    ));
+    fixture.faults.store(0, Ordering::SeqCst);
+    let mut bytes = [0xcc; 8];
+    assert_eq!(
+        target
+            .read_register(Tid::new(2).unwrap(), X86_64CoreRegId::Efer, &mut bytes)
+            .success(),
+        8
+    );
+    assert_eq!(bytes, 0xd01u64.to_le_bytes());
+    assert!(matches!(event(&fixture.observed), Observed::Get(1)));
+    assert!(matches!(
+        fixture.observed.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
 }
 
 fn resume_events(
@@ -202,13 +245,18 @@ fn watchpoint_kinds_lengths_and_removal_reach_the_vm_boundary() {
         (WatchKind::Write, BreakpointType::Write),
         (WatchKind::ReadWrite, BreakpointType::ReadOrWrite),
     ] {
-        for length in [1, 2, 4, 8] {
+        for (length, size) in [
+            (1, BreakpointSize::Byte),
+            (2, BreakpointSize::Word),
+            (4, BreakpointSize::DWord),
+            (8, BreakpointSize::QWord),
+        ] {
             assert!(target.add_hw_watchpoint(0x200, length, kind).success());
             target.resume().unwrap();
             let expected = HardwareBreakpoint {
                 address: 0x200,
                 ty,
-                size: (length as usize).try_into().unwrap(),
+                size,
             };
             resume_events(&fixture.observed, [false, false], &[expected])
                 .send(DebugStopReason::Break);
@@ -251,6 +299,21 @@ fn target_xml_supports_chunked_reads_and_unknown_annex_errors() {
         }
         let text = std::str::from_utf8(&bytes).unwrap();
         assert!(text.contains("<?xml"));
+        if annex == b"target.xml" {
+            assert_eq!(
+                text,
+                concat!(
+                    "<?xml version=\"1.0\"?><!DOCTYPE target SYSTEM \"gdb-target.dtd\">",
+                    "<target><architecture>i386:x86-64</architecture>",
+                    "<xi:include href=\"i386-64bit.xml\"/></target>"
+                )
+            );
+        } else {
+            assert!(text.contains("<feature name=\"org.gnu.gdb.i386.core\">"));
+            assert!(text.contains("<reg name=\"rax\" bitsize=\"64\""));
+            assert!(text.contains("<reg name=\"mxcsr\" bitsize=\"32\""));
+            assert!(text.trim_end().ends_with("</feature>"));
+        }
         assert_eq!(
             target
                 .target_description_xml(annex, bytes.len() as u64 + 10, 100, &mut [0; 10])

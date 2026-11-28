@@ -11,6 +11,7 @@ use gdbstub::common::Tid;
 use gdbstub::target::ext::base::multithread::MultiThreadBase;
 use gdbstub::target::ext::base::single_register_access::SingleRegisterAccess;
 use gdbstub_arch::aarch64::{AArch64, reg::AArch64CoreRegs, reg::id::AArch64RegId};
+use test_with_tracing::test;
 
 fn serialize(regs: &impl Registers) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -28,6 +29,18 @@ fn x64_register_wire_image_round_trips_and_rejects_truncation() {
     let mut registers = X86_64CoreRegs::default();
     registers.gdb_deserialize(&bytes).unwrap();
     assert_eq!(serialize(&registers), bytes);
+    assert_eq!(
+        registers.regs,
+        std::array::from_fn(|i| {
+            u64::from_le_bytes(bytes[i * 8..(i + 1) * 8].try_into().unwrap())
+        })
+    );
+    assert_eq!(
+        registers.xmm,
+        std::array::from_fn(|i| {
+            u128::from_le_bytes(bytes[348 + i * 16..364 + i * 16].try_into().unwrap())
+        })
+    );
     assert_eq!(
         registers.pc(),
         u64::from_le_bytes(bytes[128..136].try_into().unwrap())
@@ -74,6 +87,10 @@ fn x86_register_serialization_preserves_field_order_and_rejects_short_input() {
     assert_eq!(&bytes[32..36], &registers.eip.to_le_bytes());
     assert_eq!(&bytes[40..44], &8u32.to_le_bytes());
     assert_eq!(&bytes[64..144], &[0x5a; 80]);
+    assert_eq!(&bytes[144..176], &[0; 32]);
+    for xmm in bytes[176..304].chunks_exact(16) {
+        assert_eq!(xmm, 0x1122u128.to_le_bytes());
+    }
     assert_eq!(&bytes[304..], &0x1f80u32.to_le_bytes());
     for length in [0, 100, 307] {
         assert!(
@@ -85,7 +102,8 @@ fn x86_register_serialization_preserves_field_order_and_rejects_short_input() {
 }
 
 // Test: Round-trip x87 and segment sub-images, including invalid lengths.
-// Expected: All wire bytes survive and incorrect lengths return an error.
+// Expected: Each selector decodes in CS/SS/DS/ES/FS/GS order, all wire bytes
+//       survive, and incorrect lengths return an error.
 #[test]
 fn x87_and_segment_wire_images_validate_their_exact_lengths() {
     let mut fpu = X87FpuInternalRegs::default();
@@ -96,6 +114,17 @@ fn x87_and_segment_wire_images_validate_their_exact_lengths() {
     let segment_bytes: Vec<_> = (0..24).rev().collect();
     segments.gdb_deserialize(&segment_bytes).unwrap();
     assert_eq!(serialize(&segments), segment_bytes);
+    assert_eq!(
+        segments,
+        X86SegmentRegs {
+            cs: 0x1415_1617,
+            ss: 0x1011_1213,
+            ds: 0x0c0d_0e0f,
+            es: 0x0809_0a0b,
+            fs: 0x0405_0607,
+            gs: 0x0001_0203,
+        }
+    );
     for size in 0..40 {
         if size != 32 {
             assert!(fpu.gdb_deserialize(&vec![0; size]).is_err());
@@ -195,6 +224,13 @@ fn bulk_register_writes_emit_vm_order_state_updates() {
         (state.rip, state.rflags, state.gs.base),
         (0x6789, 0x246, 0x2222)
     );
+    let DebuggerVpState::X86_64(mut expected) = *snapshot(Architecture::X86_64, 1) else {
+        unreachable!()
+    };
+    expected.gp = order.map(|i| 0x500 + i);
+    expected.rip = 0x6789;
+    expected.rflags = 0x246;
+    assert_eq!(state, expected);
 }
 
 // Test: Read the supported single x64 registers and write RAX, RIP and flags.
@@ -246,6 +282,16 @@ fn x64_single_register_access_preserves_widths_and_emits_updates() {
             _ => state.rflags,
         };
         assert_eq!(value, 0x1234);
+        let DebuggerVpState::X86_64(mut expected) = *snapshot(Architecture::X86_64, 0) else {
+            unreachable!()
+        };
+        match id {
+            X86_64CoreRegId::Gpr(_) => expected.gp[0] = 0x1234,
+            X86_64CoreRegId::Rip => expected.rip = 0x1234,
+            X86_64CoreRegId::Eflags => expected.rflags = 0x1234,
+            _ => unreachable!(),
+        }
+        assert_eq!(state, expected);
     }
 }
 
@@ -371,6 +417,24 @@ fn wrong_architecture_and_early_boot_writes_are_rejected() {
                     .is_err()
             );
         }
+        let rejected_requests = if matches!(architecture, Architecture::Aarch64) {
+            4
+        } else {
+            2
+        };
+        for _ in 0..rejected_requests {
+            assert!(matches!(event(&fixture.observed), Observed::Get(0)));
+        }
+        let mut target = VmTarget::<X86_64_QEMU>::new(fixture.proxy.as_mut().unwrap());
+        let mut bytes = [0xcc; 1];
+        target
+            .read_addrs(0x1234, &mut bytes, Tid::new(2).unwrap())
+            .success();
+        assert_eq!(bytes, [0]);
+        assert!(matches!(
+            event(&fixture.observed),
+            Observed::Read(GuestAddress::Gva { vp: 1, gva: 0x1234 }, 1)
+        ));
     }
     let mut fixture = VmFixture::new(Architecture::X86_64, false);
     let mut target = VmTarget::<I8086>::new(fixture.proxy.as_mut().unwrap());
@@ -389,6 +453,18 @@ fn wrong_architecture_and_early_boot_writes_are_rejected() {
             .write_registers(&X86CoreRegs::default(), Tid::new(1).unwrap())
             .is_err()
     );
+    for _ in 0..3 {
+        assert!(matches!(event(&fixture.observed), Observed::Get(0)));
+    }
+    let mut bytes = [0xcc; 1];
+    target
+        .read_addrs(0x5678, &mut bytes, Tid::new(2).unwrap())
+        .success();
+    assert_eq!(bytes, [0]);
+    assert!(matches!(
+        event(&fixture.observed),
+        Observed::Read(GuestAddress::Gva { vp: 1, gva: 0x5678 }, 1)
+    ));
 }
 
 // IGNORED: The register reader copies FS.base into both FS and GS outputs.
