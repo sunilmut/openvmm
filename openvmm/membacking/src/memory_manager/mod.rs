@@ -949,6 +949,8 @@ mod tests {
         (mgr, gm)
     }
 
+    // Test: Combine hugepages with an existing shared memory backing.
+    // Expected: Construction rejects incompatible options before allocation.
     #[async_test]
     async fn test_hugepages_with_existing_backing_rejected() {
         const SIZE: u64 = 2 * 1024 * 1024;
@@ -967,6 +969,8 @@ mod tests {
         ));
     }
 
+    // Test: Validate host-page, sub-page, and non-power-of-two hugepage sizes.
+    // Expected: Only the host-page size is accepted.
     #[test]
     fn test_validate_hugepage_size() {
         let page_size = SparseMapping::page_size() as u64;
@@ -981,6 +985,8 @@ mod tests {
         ));
     }
 
+    // Test: Validate aligned ranges and unaligned total or individual RAM sizes.
+    // Expected: Valid layouts succeed; each invalid layout has a distinct error.
     #[test]
     fn test_validate_hugepage_ram_alignment() {
         const HUGEPAGE_SIZE: u64 = 2 * 1024 * 1024;
@@ -1009,6 +1015,8 @@ mod tests {
         ));
     }
 
+    // Test: Format a total RAM size alignment failure.
+    // Expected: The message identifies the requested size and required alignment.
     #[test]
     fn test_hugepage_ram_size_alignment_error_message() {
         let error =
@@ -1020,6 +1028,8 @@ mod tests {
         );
     }
 
+    // Test: Format an individual RAM range alignment failure.
+    // Expected: The message identifies the range and required start/size alignment.
     #[test]
     fn test_hugepage_ram_range_alignment_error_message() {
         let error = validate_hugepage_ram_alignment(
@@ -1035,6 +1045,8 @@ mod tests {
         );
     }
 
+    // Test: Format a hugepage allocation failure with an underlying OS error.
+    // Expected: The message gives pool-sizing guidance and retains the cause.
     #[test]
     fn test_hugepage_allocation_error_message() {
         let error = MemoryBuildError::HugepageAllocationFailed {
@@ -1054,6 +1066,8 @@ mod tests {
         );
     }
 
+    // Test: Write one page of a single RAM backing.
+    // Expected: The payload round-trips and the untouched neighboring page is zero.
     #[test]
     fn test_single_backing() {
         DefaultPool::run_with(|_| async {
@@ -1073,6 +1087,8 @@ mod tests {
         });
     }
 
+    // Test: Write distinct payloads to two adjacent RAM backings.
+    // Expected: Backings retain their own payloads and untouched pages remain zero.
     #[test]
     fn test_two_backings() {
         DefaultPool::run_with(|_| async {
@@ -1102,6 +1118,8 @@ mod tests {
         });
     }
 
+    // Test: Write the first and last pages of differently sized adjacent backings.
+    // Expected: All payloads remain distinct and the intervening page stays zero.
     #[test]
     fn test_two_backings_different_sizes() {
         DefaultPool::run_with(|_| async {
@@ -1133,6 +1151,8 @@ mod tests {
         });
     }
 
+    // Test: Write separate RAM backings on opposite sides of a guest address hole.
+    // Expected: Each backing retains its independent payload.
     #[test]
     fn test_two_backings_with_gap() {
         DefaultPool::run_with(|_| async {
@@ -1187,6 +1207,8 @@ mod tests {
     /// had only faulted the page in for read the store would access-violate.
     /// This is the regression guard for read-only-locking a page that is then
     /// written via zero-copy DMA.
+    // Test: Store directly through a write-locked primary RAM page.
+    // Expected: The lock permits stores and normal reads observe both bytes.
     #[async_test]
     async fn test_lock_for_write_makes_page_writable() {
         use std::sync::atomic::Ordering;
@@ -1210,6 +1232,8 @@ mod tests {
 
     /// A read-only lock succeeds and reads back the freshly zeroed page without
     /// forcing the page writable.
+    // Test: Acquire a read-only lock on newly allocated primary RAM.
+    // Expected: The locked page is readable and initially zero.
     #[async_test]
     async fn test_lock_for_read_succeeds() {
         use std::sync::atomic::Ordering;
@@ -1223,9 +1247,9 @@ mod tests {
     }
 
     // Test: Resolve read and write faults in two Windows soft-large-page windows
-    // with shared and private backing, then write through the primary mapper.
+    //       with shared and private backing, then write through the primary mapper.
     // Expected: Reads stay page-sized, writes resolve only their own window,
-    // and promoting the second window preserves the first window's data.
+    //       and promoting the second window preserves the first window's data.
     #[cfg(windows)]
     #[async_test]
     async fn test_soft_large_page_faults_preserve_neighboring_window() {
@@ -1269,9 +1293,9 @@ mod tests {
     }
 
     // Test: Resolve a Windows soft-large-page write fault at a RAM region's tail,
-    // and request faults that extend beyond the backing or span two regions.
+    //       and request faults that extend beyond the backing or span two regions.
     // Expected: Tail promotion stays page-sized; invalid faults are rejected
-    // without discarding previously written RAM.
+    //       without discarding previously written RAM.
     #[cfg(windows)]
     #[async_test]
     async fn test_soft_large_page_faults_do_not_cross_ram_regions() {

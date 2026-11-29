@@ -857,7 +857,10 @@ mod tests {
     use guestmem::GuestMemoryAccess;
     use guestmem::ProvideShareableRegions;
     use memory_range::MemoryRange;
+    use test_with_tracing::test;
 
+    // Test: Query shareable mappings containing RAM and device memory.
+    // Expected: Only RAM is exported with its guest range and backing offset.
     #[pal_async::async_test]
     async fn test_dma_target_regions_returned(spawn: impl Spawn) {
         let mm = MappingManager::new_without_primary(&spawn, 0x200000, None);
@@ -910,6 +913,8 @@ mod tests {
         assert_eq!(regions[0].file_offset, 0);
     }
 
+    // Test: Query shareable mappings when only device memory is present.
+    // Expected: No device mapping is exposed as shareable RAM.
     #[pal_async::async_test]
     async fn test_no_dma_targets_returns_empty(spawn: impl Spawn) {
         let mm = MappingManager::new_without_primary(&spawn, 0x100000, None);
@@ -976,6 +981,8 @@ mod tests {
         (id, msgs)
     }
 
+    // Test: Register an eager mapper with an existing RAM mapping.
+    // Expected: Registration replays the existing range before completing.
     #[pal_async::async_test]
     async fn test_eager_mapper_gets_replay(_spawn: impl Spawn) {
         let (mut task, _params) = task_with_mapping().await;
@@ -994,9 +1001,11 @@ mod tests {
                 other => panic!("expected MapEager, got {other:?}"),
             }
         });
-        let _ = id;
+        id.unwrap();
     }
 
+    // Test: Register a lazy mapper with an existing mapping.
+    // Expected: Registration does not send unsolicited mapping requests.
     #[pal_async::async_test]
     async fn test_lazy_mapper_no_replay(_spawn: impl Spawn) {
         let (mut task, _params) = task_with_mapping().await;
@@ -1007,6 +1016,8 @@ mod tests {
         assert!(msgs.is_empty(), "lazy mapper should not get replay");
     }
 
+    // Test: Add a device mapping with eager and lazy consumers.
+    // Expected: Only the eager consumer receives the new mapping.
     #[pal_async::async_test]
     async fn test_add_mapping_pushes_only_to_eager(_spawn: impl Spawn) {
         let mut task = MappingManagerTask::new();
@@ -1052,6 +1063,8 @@ mod tests {
         );
     }
 
+    // Test: Upgrade a lazy mapper with an existing mapping.
+    // Expected: Mapping replay precedes the acknowledged eager-mode transition.
     #[pal_async::async_test]
     async fn test_upgrade_to_eager_replays(_spawn: impl Spawn) {
         let (mut task, _params) = task_with_mapping().await;
@@ -1085,10 +1098,11 @@ mod tests {
         });
         result.unwrap();
 
-        // Verify the mapper is now marked eager.
-        assert!(task.mappers.mappers[id.0].eager);
+        assert!(recv.try_recv().is_err());
     }
 
+    // Test: Upgrade an already eager mapper.
+    // Expected: The second upgrade completes without redundant messages.
     #[pal_async::async_test]
     async fn test_upgrade_already_eager_is_noop(_spawn: impl Spawn) {
         let (mut task, _params) = task_with_mapping().await;
@@ -1113,6 +1127,8 @@ mod tests {
         );
     }
 
+    // Test: Upgrade an empty lazy mapper and then add a mapping.
+    // Expected: The new mapping is pushed after the eager transition.
     #[pal_async::async_test]
     async fn test_after_upgrade_new_mappings_are_pushed(_spawn: impl Spawn) {
         let mut task = MappingManagerTask::new();
@@ -1159,6 +1175,8 @@ mod tests {
         result.unwrap();
     }
 
+    // Test: Request an existing mapping from a lazy consumer.
+    // Expected: A lazy mapping response contains the complete mapped range.
     #[pal_async::async_test]
     async fn test_send_mappings_for_lazy(_spawn: impl Spawn) {
         let (mut task, _params) = task_with_mapping().await;
@@ -1180,6 +1198,8 @@ mod tests {
         }
     }
 
+    // Test: Request an unmapped range from a lazy consumer.
+    // Expected: The response identifies the requested hole without a mapping.
     #[pal_async::async_test]
     async fn test_send_mappings_gap_sends_no_mapping(_spawn: impl Spawn) {
         let (mut task, _params) = task_with_mapping().await;
@@ -1199,6 +1219,8 @@ mod tests {
         }
     }
 
+    // Test: Remove a mapping previously delivered to eager and lazy consumers.
+    // Expected: Both consumers acknowledge invalidation of the same guest range.
     #[pal_async::async_test]
     async fn test_remove_mapping_invalidates_both_eager_and_lazy(_spawn: impl Spawn) {
         let (mut task, _params) = task_with_mapping().await;
@@ -1273,6 +1295,8 @@ mod tests {
         task
     }
 
+    // Test: Fail the second replay while registering an eager consumer.
+    // Expected: Registration fails and a replacement receives both mappings.
     #[pal_async::async_test]
     async fn test_add_eager_mapper_rollback_on_replay_failure(_spawn: impl Spawn) {
         let mut task = task_with_two_mappings().await;
@@ -1302,29 +1326,24 @@ mod tests {
 
         // add_mapper should return an error.
         assert!(result.is_err());
-
-        // The mapper should have been removed from the slab.
-        assert_eq!(task.mappers.mappers.len(), 0);
-
-        // The first mapping's active_mappers should have been cleaned up.
-        for mapping in &task.mappings {
-            assert!(
-                mapping.active_mappers.is_empty(),
-                "active_mappers should be empty after rollback, got {:?} for {}",
-                mapping.active_mappers,
-                mapping.params.range
-            );
-        }
+        assert!(recv.recv().await.is_err(), "failed mapper must be detached");
 
         // Behavioral check: adding another eager mapper should succeed and
         // replay both mappings cleanly (no stale state from failed mapper).
         let (send2, mut recv2) = mesh::channel();
         let add_future2 = task.add_mapper(send2, true);
         let (result2, _) = futures::join!(add_future2, async {
-            for _ in 0..2 {
+            for range in [
+                MemoryRange::new(0..0x10000),
+                MemoryRange::new(0x10000..0x20000),
+            ] {
                 let msg = recv2.recv().await.unwrap();
                 match msg {
-                    MapperRequest::MapEager(rpc) => rpc.complete(Ok(())),
+                    MapperRequest::MapEager(rpc) => {
+                        let (params, rpc) = rpc.split();
+                        assert_eq!(params.range, range);
+                        rpc.complete(Ok(()));
+                    }
                     other => panic!("expected MapEager during second add, got {other:?}"),
                 }
             }
@@ -1332,6 +1351,8 @@ mod tests {
         assert!(result2.is_ok());
     }
 
+    // Test: Fail one eager consumer after another accepts a new mapping.
+    // Expected: The accepted mapping is invalidated and lazy queries see a hole.
     #[pal_async::async_test]
     async fn test_add_mapping_rollback_on_eager_failure(_spawn: impl Spawn) {
         let mut task = MappingManagerTask::new();
@@ -1396,10 +1417,20 @@ mod tests {
         // add_mapping should return an error.
         assert!(result.is_err());
 
-        // The mapping should not have been added.
-        assert!(task.mappings.is_empty());
+        let (send, mut recv) = mesh::channel();
+        let lazy = task.add_mapper(send, false).await.unwrap();
+        task.send_mappings(lazy, MemoryRange::new(0..0x1000));
+        match recv.recv().await.unwrap() {
+            MapperRequest::NoMapping(range) => {
+                assert_eq!(range, MemoryRange::new(0..0x1000));
+            }
+            other => panic!("expected absent failed mapping, got {other:?}"),
+        }
     }
 
+    // Test: Fail the second replay during a lazy-to-eager upgrade.
+    // Expected: The consumer stays lazy; only its successfully replayed range
+    //       receives an invalidation when both original mappings are removed.
     #[pal_async::async_test]
     async fn test_upgrade_to_eager_rollback_on_failure(_spawn: impl Spawn) {
         let mut task = task_with_two_mappings().await;
@@ -1407,7 +1438,7 @@ mod tests {
         // Add a lazy mapper.
         let (send, mut recv) = mesh::channel();
         let id = task.add_mapper(send, false).await.unwrap();
-        assert!(!task.mappers.mappers[id.0].eager);
+        assert!(recv.try_recv().is_err());
 
         // Upgrade: succeed on first mapping, fail on second.
         let upgrade_future = task.upgrade_to_eager(id);
@@ -1433,24 +1464,6 @@ mod tests {
         // upgrade_to_eager should return an error.
         assert!(result.is_err());
 
-        // The mapper should still be lazy (rolled back).
-        assert!(!task.mappers.mappers[id.0].eager);
-
-        // The first mapping should still have this mapper in active_mappers
-        // (it was successfully replayed), so it will get Unmap when that
-        // mapping is removed.
-        assert!(
-            task.mappings[0].active_mappers.contains(&id),
-            "first mapping should retain mapper in active_mappers"
-        );
-        assert!(
-            !task.mappings[1].active_mappers.contains(&id),
-            "second mapping should not have mapper (replay failed)"
-        );
-
-        // The mapper should still be in the slab (not removed, just stayed lazy).
-        assert!(task.mappers.mappers.contains(id.0));
-
         // Behavioral check: a subsequent add_mapping should NOT push to
         // this mapper (it's still lazy).
         let mappable: Mappable = sparse_mmap::alloc_shared_memory(0x1000, "test")
@@ -1474,8 +1487,23 @@ mod tests {
             recv.try_recv().is_err(),
             "lazy mapper should not receive add_mapping push after failed upgrade"
         );
+        let ((), ()) = futures::join!(task.remove_mappings(MemoryRange::new(0..0x10000)), async {
+            match recv.recv().await.unwrap() {
+                MapperRequest::Unmap(rpc) => {
+                    let (range, rpc) = rpc.split();
+                    assert_eq!(range, MemoryRange::new(0..0x10000));
+                    rpc.complete(());
+                }
+                other => panic!("expected replayed range invalidation, got {other:?}"),
+            }
+        });
+        task.remove_mappings(MemoryRange::new(0x10000..0x20000))
+            .await;
+        assert!(recv.try_recv().is_err());
     }
 
+    // Test: Fault an absent file-backed range through an eager mapper.
+    // Expected: The fault fails immediately instead of requesting a lazy mapping.
     #[pal_async::async_test]
     async fn test_eager_page_fault_fails_immediately(_spawn: impl Spawn) {
         use super::super::va_mapper::VaMapper;
@@ -1505,7 +1533,6 @@ mod tests {
             }
         });
         let mapper = mapper.unwrap();
-        assert!(mapper.is_eager());
 
         // No mappings have been established, so a page fault on a
         // file-backed address should fail immediately rather than
@@ -1517,6 +1544,8 @@ mod tests {
         );
     }
 
+    // Test: Drop a registered VA mapper.
+    // Expected: The manager receives removal of the exact registered mapper ID.
     #[pal_async::async_test]
     async fn test_va_mapper_drop_removes_mapper(_spawn: impl Spawn) {
         use super::super::va_mapper::VaMapper;
@@ -1556,6 +1585,8 @@ mod tests {
         drop(mapper_req_send);
     }
 
+    // Test: Fault an existing mapping through a lazy mapper.
+    // Expected: Mapping resolution requests a retry and RAM becomes accessible.
     #[pal_async::async_test]
     async fn test_lazy_page_fault_requests_mapping(spawn: impl Spawn) {
         let _ = spawn;
@@ -1584,7 +1615,6 @@ mod tests {
 
         // Create a lazy mapper.
         let mapper = client.new_mapper(false).await.unwrap();
-        assert!(!mapper.is_eager());
 
         // page_fault calls block_on(request_mapping(...)), which blocks the
         // calling thread. The MappingManager task is running on its own pool
@@ -1595,6 +1625,12 @@ mod tests {
             matches!(action, guestmem::PageFaultAction::Retry),
             "lazy mapper should request mapping on page fault and succeed"
         );
+        let gm = guestmem::GuestMemory::new("lazy-test", mapper.clone());
+        gm.write_at(0x1000, &[0x37, 0xa2, 0x59]).unwrap();
+        let mut bytes = [0; 3];
+        gm.read_at(0x1000, &mut bytes).unwrap();
+        assert_eq!(bytes, [0x37, 0xa2, 0x59]);
+        drop(gm);
 
         drop(mapper);
         drop(client);
@@ -1606,6 +1642,8 @@ mod tests {
     /// Tests that creating an eager mapper succeeds even when mappings
     /// already exist (the mapper thread must be running to service the
     /// replay RPCs during AddMapper).
+    // Test: Create an eager mapper after adding RAM.
+    // Expected: Existing RAM is immediately writable and its payload round-trips.
     #[pal_async::async_test]
     async fn test_eager_mapper_with_existing_mappings(spawn: impl Spawn) {
         let _ = spawn;
@@ -1635,7 +1673,12 @@ mod tests {
         // Create an eager mapper. The mapper thread must be spawned before
         // the AddMapper RPC so it can respond to replay MapEager RPCs.
         let mapper = client.new_mapper(true).await.unwrap();
-        assert!(mapper.is_eager());
+        let gm = guestmem::GuestMemory::new("eager-test", mapper.clone());
+        gm.write_at(0, &[0x81, 0x26, 0xf3]).unwrap();
+        let mut bytes = [0; 3];
+        gm.read_at(0, &mut bytes).unwrap();
+        assert_eq!(bytes, [0x81, 0x26, 0xf3]);
+        drop(gm);
 
         drop(mapper);
         drop(client);
@@ -1644,6 +1687,9 @@ mod tests {
         manager_thread.join().unwrap();
     }
 
+    // Test: Request an eager mapper after caching a lazy mapper, then add memory.
+    // Expected: Both handles see newly pushed shared and private RAM; private
+    //       storage is owned by one mapper rather than separate cached copies.
     #[pal_async::async_test]
     async fn test_new_mapper_upgrades_cached_lazy_to_eager(spawn: impl Spawn) {
         let _ = spawn;
@@ -1672,13 +1718,9 @@ mod tests {
 
         // Create a lazy mapper first — this gets cached.
         let lazy = client.new_mapper(false).await.unwrap();
-        assert!(!lazy.is_eager());
 
         // Now request an eager mapper — should upgrade the cached lazy one.
         let eager = client.new_mapper(true).await.unwrap();
-
-        // They should be the same Arc (same underlying mapper).
-        assert!(Arc::ptr_eq(&lazy, &eager));
 
         // Queue one more eager mapping. The manager sends SetEager before
         // returning from the upgrade RPC, and this MapEager is queued after
@@ -1701,8 +1743,26 @@ mod tests {
             .await
             .unwrap();
 
-        // The mapper is now observably eager.
-        assert!(eager.is_eager());
+        let first = guestmem::GuestMemory::new("cached-lazy", lazy.clone());
+        let second = guestmem::GuestMemory::new("upgraded-eager", eager.clone());
+        first.write_at(0x10000, &[0x45, 0x93, 0xb7]).unwrap();
+        let mut bytes = [0; 3];
+        second.read_at(0x10000, &mut bytes).unwrap();
+        assert_eq!(bytes, [0x45, 0x93, 0xb7]);
+        client
+            .add_mapping(MappingParams {
+                range: MemoryRange::new(0x11000..0x12000),
+                backing: MappingBacking::Private,
+                writable: true,
+                mapping_type: MappingType::Ram,
+                policy: MemoryPolicy::none(),
+            })
+            .await
+            .unwrap();
+        first.write_at(0x11000, &[0x6e, 0x14, 0xd8]).unwrap();
+        second.read_at(0x11000, &mut bytes).unwrap();
+        assert_eq!(bytes, [0x6e, 0x14, 0xd8]);
+        drop((first, second));
 
         drop(eager);
         drop(lazy);

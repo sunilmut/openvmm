@@ -15,7 +15,8 @@ use test_with_tracing::test;
 
 // Test: Export shared RAM backing, transfer its owned file handle, and build
 //       a replacement manager from it after dropping the original manager.
-// Expected: Sparse guest ranges preserve their contents and holes through restart.
+// Expected: Complete sparse RAM payloads and holes survive owned-handle transfer;
+//       a fresh client sees subsequent writes without modifying neighboring RAM.
 #[async_test]
 async fn shared_backing_restart_preserves_sparse_ram() {
     let ranges = vec![
@@ -24,8 +25,10 @@ async fn shared_backing_restart_preserves_sparse_ram() {
     ];
     let original = manager(ranges.clone(), 5 * PAGE).await;
     let gm = original.client().guest_memory().await.unwrap();
-    gm.write_at(0, &[0x17]).unwrap();
-    gm.write_at(3 * PAGE, &[0xe2]).unwrap();
+    let first: Vec<u8> = (0..PAGE).map(|i| (i % 251) as u8).collect();
+    let second: Vec<u8> = (0..PAGE).map(|i| 255 - (i % 239) as u8).collect();
+    gm.write_at(0, &first).unwrap();
+    gm.write_at(3 * PAGE, &second).unwrap();
     let backing = original.shared_memory_backing().unwrap().into_mappable();
     let fd: std::os::fd::OwnedFd = backing.into();
     let transferred = SharedMemoryBacking::from_mappable(fd.into());
@@ -37,12 +40,24 @@ async fn shared_backing_restart_preserves_sparse_ram() {
         .await
         .unwrap();
     let gm = restored.client().guest_memory().await.unwrap();
-    assert_eq!(read_byte(&gm, 0), 0x17);
-    assert_eq!(read_byte(&gm, 3 * PAGE), 0xe2);
-    assert!(gm.read_at(PAGE, &mut [0]).is_err());
-    gm.write_at(3 * PAGE, &[0x5c]).unwrap();
-    let second = restored.client().guest_memory().await.unwrap();
-    assert_eq!(read_byte(&second, 3 * PAGE), 0x5c);
+    let mut actual = vec![0; PAGE as usize];
+    gm.read_at(0, &mut actual).unwrap();
+    assert_eq!(actual, first);
+    gm.read_at(3 * PAGE, &mut actual).unwrap();
+    assert_eq!(actual, second);
+    for address in [PAGE, 3 * PAGE - 1, 4 * PAGE, 5 * PAGE] {
+        assert!(gm.read_at(address, &mut [0]).is_err());
+        assert!(gm.write_at(address, &[0x5c]).is_err());
+    }
+    gm.write_at(4 * PAGE - 4, &[0x5c, 0x28, 0xa1, 0x73])
+        .unwrap();
+    let fresh = restored.client().guest_memory().await.unwrap();
+    let mut expected = second;
+    expected[PAGE as usize - 4..].copy_from_slice(&[0x5c, 0x28, 0xa1, 0x73]);
+    fresh.read_at(3 * PAGE, &mut actual).unwrap();
+    assert_eq!(actual, expected);
+    fresh.read_at(0, &mut actual).unwrap();
+    assert_eq!(actual, first);
 }
 
 // Test: Build private, prefetched shared, and empty memory managers.

@@ -342,8 +342,11 @@ mod tests {
     use super::LARGE_PAGE_SIZE;
     use super::large_region_count;
     use memory_range::MemoryRange;
+    use test_with_tracing::test;
 
     /// A window starts unraised and, once `set_raised`, reads back raised.
+    // Test: Raise each initially unraised window.
+    // Expected: Each raised window stays raised.
     #[test]
     fn raise_is_sticky() {
         let ff = FirstFault::new(4);
@@ -360,6 +363,8 @@ mod tests {
 
     /// Raises are independent across regions, including across the 64-bit word
     /// boundary of the underlying bitmap.
+    // Test: Raise windows on opposite sides of the bitmap word boundary.
+    // Expected: Neither operation raises neighboring windows.
     #[test]
     fn raises_are_independent() {
         // Enough regions to span more than one 64-bit word.
@@ -377,6 +382,8 @@ mod tests {
 
     /// Region indices past the end of the allocated bitmap report unraised
     /// rather than panicking, so a stray query can never index out of bounds.
+    // Test: Query and raise indices outside the allocated bitmap.
+    // Expected: Queries remain false and the out-of-range raise is harmless.
     #[test]
     fn out_of_range_returns_false() {
         // One region rounds up to a single 64-bit word, so word 1 and beyond are
@@ -391,6 +398,8 @@ mod tests {
 
     /// `new_all_raised` starts fully raised, so no in-range window is ever
     /// raised again (used for eagerly prefetched ranges).
+    // Test: Initialize eagerly populated windows as already raised.
+    // Expected: Every requested window is raised without another transition.
     #[test]
     fn new_all_raised_is_fully_raised() {
         let regions = 100;
@@ -403,6 +412,8 @@ mod tests {
     /// `large_region_count` counts the aligned 2 MB regions a range spans by
     /// absolute region index, so a range that straddles a 2 MB boundary spans
     /// two regions even when it is smaller than 2 MB.
+    // Test: Count windows for page-sized, aligned, and boundary-straddling ranges.
+    // Expected: Counts reflect all absolute large-page windows touched by a range.
     #[test]
     fn large_region_count_spans() {
         const LP: u64 = LARGE_PAGE_SIZE;

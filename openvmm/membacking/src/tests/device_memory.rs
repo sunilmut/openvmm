@@ -173,10 +173,15 @@ async fn partial_device_overlap_preserves_existing_mapping() {
         .unwrap();
     first.map_to_guest(2 * PAGE, true).unwrap();
     assert!(second.map_to_guest(3 * PAGE, true).is_err());
-    assert_eq!(read_byte(&gm, 2 * PAGE), 0x31);
+    let mut actual = vec![0; 2 * PAGE as usize];
+    gm.read_at(2 * PAGE, &mut actual).unwrap();
+    assert_eq!(actual, vec![0x31; 2 * PAGE as usize]);
+    assert!(gm.read_at(4 * PAGE, &mut [0]).is_err());
     second.map_to_guest(4 * PAGE, true).unwrap();
-    assert_eq!(read_byte(&gm, 4 * PAGE), 0xa7);
-    assert_eq!(read_byte(&gm, 2 * PAGE), 0x31);
+    gm.read_at(4 * PAGE, &mut actual).unwrap();
+    assert_eq!(actual, vec![0xa7; 2 * PAGE as usize]);
+    gm.read_at(2 * PAGE, &mut actual).unwrap();
+    assert_eq!(actual, vec![0x31; 2 * PAGE as usize]);
     first.unmap_from_guest();
     second.unmap_from_guest();
 }

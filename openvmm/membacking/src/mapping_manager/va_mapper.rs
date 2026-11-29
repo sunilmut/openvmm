@@ -1039,8 +1039,11 @@ impl ResolveMemoryFault for VaMapper {
 #[cfg(test)]
 mod tests {
     use sparse_mmap::SparseMapping;
+    use test_with_tracing::test;
 
     /// Tests that private RAM pages can be allocated, written to, and read from.
+    // Test: Allocate private pages and write a payload into the first page.
+    // Expected: The payload round-trips and the untouched committed page is zero.
     #[test]
     fn test_private_ram_alloc_write_read() {
         let page_size = SparseMapping::page_size();
@@ -1068,6 +1071,8 @@ mod tests {
 
     /// Tests that commit is idempotent (committing already-committed pages is
     /// a no-op).
+    // Test: Commit the same private pages repeatedly before writing a payload.
+    // Expected: Repeated commits succeed and the payload round-trips unchanged.
     #[test]
     fn test_private_ram_commit_idempotent() {
         let page_size = SparseMapping::page_size();

@@ -1200,6 +1200,8 @@ mod tests {
             .into()
     }
 
+    // Test: Register nested and partially overlapping regions at two priorities.
+    // Expected: Nesting is accepted; unsupported partial overlaps remain rejected.
     #[async_test]
     async fn test_region_overlap(spawn: impl Spawn) {
         struct TestTask(RegionManagerTask);
@@ -1331,6 +1333,8 @@ mod tests {
         }
     }
 
+    // Test: Register a DMA consumer after two disjoint mappings are active.
+    // Expected: Both active ranges are replayed in guest-address order.
     #[async_test]
     async fn test_dma_replay_on_registration(spawn: impl Spawn) {
         let mut t = DmaTestTask::new(&spawn);
@@ -1354,6 +1358,8 @@ mod tests {
         t.task.remove_dma_mapper(id);
     }
 
+    // Test: Add and remove a live mapping with a registered DMA consumer.
+    // Expected: The consumer receives exactly the corresponding map and unmap.
     #[async_test]
     async fn test_dma_live_map_unmap(spawn: impl Spawn) {
         let mut t = DmaTestTask::new(&spawn);
@@ -1385,6 +1391,8 @@ mod tests {
     /// VA) — otherwise an assigned device DMAing to private RAM would take
     /// IOMMU faults. This covers both the replay path (mapper registered after
     /// the mapping) and the live path (mapping added to an active region).
+    // Test: Replay and add private RAM mappings for a VA-capable DMA consumer.
+    // Expected: Both ranges are mapped despite lacking a backing file.
     #[async_test]
     async fn test_dma_private_mapping_maps_by_va(spawn: impl Spawn) {
         let mut t = DmaTestTask::new(&spawn);
@@ -1418,6 +1426,8 @@ mod tests {
     /// A DMA target registered with `needs_fd = true` cannot coexist with
     /// backing-less (private/anonymous RAM) mappings: registration must fail
     /// when such a mapping already exists.
+    // Test: Register a file-dependent DMA consumer against existing private RAM.
+    // Expected: Registration fails rather than silently omitting private RAM.
     #[async_test]
     async fn test_needs_fd_rejects_existing_private_mapping(spawn: impl Spawn) {
         let mut t = DmaTestTask::new(&spawn);
@@ -1434,6 +1444,8 @@ mod tests {
 
     /// Once a `needs_fd` target is registered, creating a new backing-less
     /// mapping must fail (while a backed mapping continues to work).
+    // Test: Add backed and private mappings with a file-dependent DMA consumer.
+    // Expected: Backed mappings succeed; the private mapping is rejected.
     #[async_test]
     async fn test_needs_fd_rejects_new_private_mapping(spawn: impl Spawn) {
         let mut t = DmaTestTask::new(&spawn);
@@ -1465,6 +1477,8 @@ mod tests {
         );
     }
 
+    // Test: Disable a region containing disjoint active DMA mappings.
+    // Expected: The consumer receives one unmap for the entire guest region.
     #[async_test]
     async fn test_dma_disable_region_unmaps(spawn: impl Spawn) {
         let mut t = DmaTestTask::new(&spawn);
@@ -1484,6 +1498,8 @@ mod tests {
         );
     }
 
+    // Test: Unregister a DMA consumer with two active sub-mappings.
+    // Expected: Each active sub-mapping is unmapped exactly once.
     #[async_test]
     async fn test_dma_remove_mapper_unmaps_all(spawn: impl Spawn) {
         let mut t = DmaTestTask::new(&spawn);
@@ -1506,6 +1522,8 @@ mod tests {
         );
     }
 
+    // Test: Register a DMA consumer and add a mapping while a region is disabled.
+    // Expected: Neither replay nor the new mapping notifies the consumer.
     #[async_test]
     async fn test_dma_inactive_region_no_notifications(spawn: impl Spawn) {
         let mut t = DmaTestTask::new(&spawn);
@@ -1566,6 +1584,8 @@ mod tests {
         }
     }
 
+    // Test: Inject a DMA failure while adding a live device mapping.
+    // Expected: The mapping error reaches the caller.
     #[async_test]
     async fn test_add_mapping_dma_failure_propagates(spawn: impl Spawn) {
         let mut t = DmaTestTask::new(&spawn);
@@ -1597,6 +1617,8 @@ mod tests {
         assert!(result.is_err(), "add_mapping should propagate DMA failure");
     }
 
+    // Test: Fail the second DMA consumer while enabling a single sub-mapping.
+    // Expected: The first consumer's successful map is rolled back exactly once.
     #[async_test]
     async fn test_enable_region_rollback_unmaps_current_sub_mapping_from_earlier_dma_mappers(
         spawn: impl Spawn,
@@ -1661,6 +1683,9 @@ mod tests {
         );
     }
 
+    // Test: Fail the third sub-mapping while enabling a DMA-backed region.
+    // Expected: Prior successful maps are rolled back and later registration
+    //       receives no replay from the failed region.
     #[async_test]
     async fn test_enable_region_rollback_unmaps_dma_sub_mappings(spawn: impl Spawn) {
         let mut t = DmaTestTask::new(&spawn);
@@ -1698,12 +1723,6 @@ mod tests {
             "enable should fail on third DMA sub-mapping"
         );
 
-        let region = t.task.regions.iter().find(|reg| reg.id == r).unwrap();
-        assert!(
-            !region.is_active,
-            "region should not be active after failed enable"
-        );
-
         assert_eq!(
             target.take_events(),
             vec![
@@ -1714,5 +1733,12 @@ mod tests {
             ],
             "successful DMA sub-mappings should be rolled back exactly once"
         );
+        let observer = Arc::new(RecordingDmaTarget::default());
+        let _observer_id = t
+            .task
+            .add_dma_mapper(observer.clone(), false)
+            .await
+            .unwrap();
+        assert!(observer.take_events().is_empty());
     }
 }
