@@ -328,3 +328,56 @@ fn extended_interrupt_resources_preserve_independent_attributes() {
     );
     assert_eq!(&bytes[36..], &[0x79, 0]);
 }
+
+// Test: Build a CXL PCIe bridge with full-width segment, NUMA domain and ECAM.
+// Expected: Identity and resources retain all bits, and the complete _OSC
+//       method negotiates PCIe/CXL UUIDs and rejects unknown UUIDs/revisions.
+#[test]
+fn cxl_bridge_preserves_identity_and_negotiation_wire_method() {
+    use crate::ssdt::PcieHostBridgeEntry;
+    use crate::ssdt::Ssdt;
+
+    let mut ssdt = Ssdt::new();
+    ssdt.add_pcie(PcieHostBridgeEntry {
+        index: 999,
+        segment: 0x1234,
+        start_bus: 128,
+        end_bus: 255,
+        ecam_range: MemoryRange::new(0x2_0000_0000..0x2_0800_0000),
+        low_mmio: MemoryRange::EMPTY,
+        high_mmio: MemoryRange::EMPTY,
+        cxl: true,
+        vnode: Some(0x1234_5678),
+        preserve_boot_config: false,
+    });
+    let bytes = ssdt.to_bytes();
+    verify_table(&bytes, b"SSDT");
+    let identity = [
+        b'P', b'9', b'9', b'9', 8, b'_', b'H', b'I', b'D', 0x0d, b'A', b'C', b'P', b'I', b'0',
+        b'0', b'1', b'6', 0, 8, b'_', b'C', b'I', b'D', 0x12, 12, 2, 0x0c, 0x41, 0xd0, 0x0a, 3,
+        0x0c, 0x41, 0xd0, 0x0a, 8, 8, b'_', b'U', b'I', b'D', 0x0b, 0xe7, 3, 8, b'_', b'S', b'E',
+        b'G', 0x0b, 0x34, 0x12, 8, b'_', b'B', b'B', b'N', 0x0a, 128, 8, b'_', b'C', b'C', b'A', 1,
+        8, b'_', b'P', b'X', b'M', 0x0c, 0x78, 0x56, 0x34, 0x12,
+    ];
+    assert!(contains(&bytes, &identity));
+    let osc = [
+        0x14, 0x4d, 6, b'_', b'O', b'S', b'C', 4, 0x8a, 0x6b, 0, b'S', b'T', b'S', b'0', 0xa0,
+        0x1d, 0x93, 0x68, 0x11, 0x13, 0x0a, 16, 0x5b, 0x4d, 0xdb, 0x33, 0xf7, 0x1f, 0x1c, 0x40,
+        0x96, 0x57, 0x74, 0x41, 0xc0, 0x3d, 0xd7, 0x66, 0x70, 0, b'S', b'T', b'S', b'0', 0xa1,
+        0x3e, 0xa0, 0x2f, 0x93, 0x68, 0x11, 0x13, 0x0a, 16, 0x0b, 0xd5, 0xf2, 0x68, 0x69, 0xc4,
+        0x8a, 0x4d, 0xbd, 0x3d, 0x94, 0x1a, 0x10, 0x3f, 0xd3, 0xfc, 0xa0, 10, 0x93, 0x69, 1, 0x70,
+        0, b'S', b'T', b'S', b'0', 0xa1, 12, 0x7d, b'S', b'T', b'S', b'0', 0x0a, 2, b'S', b'T',
+        b'S', b'0', 0xa1, 12, 0x7d, b'S', b'T', b'S', b'0', 0x0a, 4, b'S', b'T', b'S', b'0', 0xa4,
+        0x6b,
+    ];
+    assert_eq!(bytes.windows(osc.len()).filter(|w| *w == osc).count(), 1);
+    assert!(contains(
+        &bytes,
+        &[0x88, 13, 0, 2, 12, 0, 0, 0, 128, 0, 255, 0, 0, 0, 128, 0,]
+    ));
+    assert_eq!(
+        memory_resources(&bytes),
+        [(0x2_0000_0000, 0x2_07ff_ffff, 0x0800_0000)]
+    );
+    assert_eq!(ssdt.to_bytes(), bytes);
+}

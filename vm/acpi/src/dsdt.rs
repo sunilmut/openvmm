@@ -483,6 +483,7 @@ mod tests {
     use super::*;
     use crate::aml::test_helpers::verify_expected_bytes;
     use alloc::format;
+    use test_with_tracing::test;
 
     pub fn verify_header(bytes: &[u8]) {
         assert!(bytes.len() >= 36);
@@ -540,6 +541,8 @@ mod tests {
         assert_eq!(creator_rev, 0x5000000);
     }
 
+    // Test: Serialize a DSDT containing a sleep-state package.
+    // Expected: The complete header is valid and the AML payload is exact.
     #[test]
     fn verify_simple_table() {
         let mut dsdt = Dsdt::new();
@@ -550,6 +553,8 @@ mod tests {
         verify_expected_bytes(&bytes[36..], &[8, b'_', b'S', b'0', b'_', 0x12, 4, 2, 0, 0]);
     }
 
+    // Test: Serialize sleep states, APIC, UART, MMIO, VMBus and CPU devices.
+    // Expected: The header and complete AML match the independent chipset fixture.
     #[test]
     fn verify_table() {
         let mut dsdt = Dsdt::new();

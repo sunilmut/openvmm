@@ -475,6 +475,8 @@ mod tests {
         assert_eq!(creator_rev, 0x01000000);
     }
 
+    // Test: Encode single-, double- and triple-digit PCIe bridge indices.
+    // Expected: Each index maps to its distinct four-byte AML name.
     #[test]
     fn verify_pcie_name_encoding() {
         assert_eq!(encode_pcie_name(0), b"PCI0".to_vec());
@@ -484,6 +486,8 @@ mod tests {
         assert_eq!(encode_pcie_name(294), b"P294".to_vec());
     }
 
+    // Test: Serialize an SSDT containing a sleep-state package.
+    // Expected: The complete header is valid and the AML payload is exact.
     #[test]
     fn verify_simple_table() {
         let mut ssdt = Ssdt::new();
@@ -517,18 +521,14 @@ mod tests {
         bytes.windows(needle.len()).any(|w| w == needle)
     }
 
+    // Test: Vary empty low/high MMIO windows on a PCIe bridge.
+    // Expected: Only present windows appear, while ECAM is always reserved.
     #[test]
     fn pcie_omits_empty_mmio_windows() {
         for (include_low, include_high) in
             [(true, true), (true, false), (false, true), (false, false)]
         {
             let mut entry = test_pcie_entry(None);
-            let low_resource =
-                QwordMemory::new(entry.low_mmio.start(), entry.low_mmio.len()).to_bytes();
-            let high_resource =
-                QwordMemory::new(entry.high_mmio.start(), entry.high_mmio.len()).to_bytes();
-            let ecam_resource =
-                QwordMemory::new(entry.ecam_range.start(), entry.ecam_range.len()).to_bytes();
             if !include_low {
                 entry.low_mmio = MemoryRange::EMPTY;
             }
@@ -540,9 +540,28 @@ mod tests {
             ssdt.add_pcie(entry);
             let bytes = ssdt.to_bytes();
             verify_header(&bytes);
-            assert_eq!(contains_bytes(&bytes, &low_resource), include_low);
-            assert_eq!(contains_bytes(&bytes, &high_resource), include_high);
-            assert!(contains_bytes(&bytes, &ecam_resource));
+            let resources: Vec<_> = bytes
+                .windows(46)
+                .filter(|r| r[..6] == [0x8a, 0x2b, 0, 0, 0x0c, 3])
+                .map(|r| {
+                    assert_eq!(&r[6..14], &[0; 8]);
+                    assert_eq!(&r[30..38], &[0; 8]);
+                    (
+                        u64::from_le_bytes(r[14..22].try_into().unwrap()),
+                        u64::from_le_bytes(r[22..30].try_into().unwrap()),
+                        u64::from_le_bytes(r[38..46].try_into().unwrap()),
+                    )
+                })
+                .collect();
+            let mut expected = Vec::new();
+            if include_low {
+                expected.push((0xdc00_0000, 0xdfff_ffff, 0x0400_0000));
+            }
+            if include_high {
+                expected.push((0x10_0000_0000, 0x10_3fff_ffff, 0x4000_0000));
+            }
+            expected.push((0x1000_0000, 0x1fff_ffff, 0x1000_0000));
+            assert_eq!(resources, expected);
             assert_eq!(
                 bytes
                     .array_windows::<5>()
@@ -553,6 +572,8 @@ mod tests {
         }
     }
 
+    // Test: Describe PCIe cache coherency.
+    // Expected: The public AML _CCA object declares coherent DMA.
     #[test]
     fn pcie_includes_cca() {
         let mut ssdt = Ssdt::new();
@@ -567,6 +588,8 @@ mod tests {
         );
     }
 
+    // Test: Add a bridge without a proximity domain.
+    // Expected: No _PXM object is emitted.
     #[test]
     fn pcie_no_pxm_when_vnode_none() {
         let mut ssdt = Ssdt::new();
@@ -581,6 +604,8 @@ mod tests {
         );
     }
 
+    // Test: Add a bridge in NUMA node zero.
+    // Expected: A _PXM object explicitly encodes zero.
     #[test]
     fn pcie_includes_pxm() {
         let mut ssdt = Ssdt::new();
@@ -596,6 +621,8 @@ mod tests {
         );
     }
 
+    // Test: Add a bridge in a nonzero NUMA node.
+    // Expected: _PXM preserves the node number with BytePrefix encoding.
     #[test]
     fn pcie_pxm_nonzero_node() {
         let mut ssdt = Ssdt::new();
@@ -611,6 +638,9 @@ mod tests {
         );
     }
 
+    // Test: Request preservation of firmware PCI boot configuration.
+    // Expected: The complete _DSM wire method checks the UUID, advertises
+    //       functions zero/five, preserves configuration and rejects other calls.
     #[test]
     fn pcie_dsm_present_when_preserve_boot_config() {
         let mut ssdt = Ssdt::new();
@@ -630,11 +660,23 @@ mod tests {
         let uuid = guid::guid!("E5C937D0-3553-4D7A-9117-EA4D19C3434D");
         assert!(contains_bytes(&bytes, uuid.as_bytes()));
 
-        // The supported-functions bitmask byte (0x21 = bits 0+5) must
-        // appear somewhere in the buffer encoding.
-        assert!(contains_bytes(&bytes, &[0x21]));
+        let expected = [
+            0x14, 0x34, b'_', b'D', b'S', b'M', 4, 0xa0, 0x29, 0x93, 0x68, 0x11, 0x13, 0x0a, 16,
+            0xd0, 0x37, 0xc9, 0xe5, 0x53, 0x35, 0x7a, 0x4d, 0x91, 0x17, 0xea, 0x4d, 0x19, 0xc3,
+            0x43, 0x4d, 0xa0, 9, 0x93, 0x6a, 0, 0xa4, 0x11, 3, 1, 0x21, 0xa0, 7, 0x93, 0x6a, 0x0a,
+            5, 0xa4, 0, 0xa4, 0x11, 2, 0,
+        ];
+        assert_eq!(
+            bytes
+                .windows(expected.len())
+                .filter(|w| *w == expected)
+                .count(),
+            1
+        );
     }
 
+    // Test: Leave firmware PCI boot-configuration preservation disabled.
+    // Expected: Neither _DSM nor its UUID appears in the table.
     #[test]
     fn pcie_dsm_absent_without_preserve_boot_config() {
         let mut ssdt = Ssdt::new();

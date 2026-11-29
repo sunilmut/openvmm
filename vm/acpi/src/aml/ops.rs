@@ -169,6 +169,8 @@ mod tests {
     use alloc::vec;
     use test_with_tracing::test;
 
+    // Test: Encode a power-button notification.
+    // Expected: NotifyOp targets PBTN with the button event value 0x80.
     #[test]
     fn verify_notify_operation() {
         let op = NotifyOp {
@@ -178,6 +180,8 @@ mod tests {
         verify_expected_bytes(&op.to_bytes(), &[0x86, b'P', b'B', b'T', b'N', 0x0a, 0x80]);
     }
 
+    // Test: Encode a bitwise AND of status and a mask.
+    // Expected: AndOp preserves both operands and the destination in order.
     #[test]
     fn verify_and_operation() {
         let op = AndOp {
@@ -194,6 +198,8 @@ mod tests {
         );
     }
 
+    // Test: Encode a bitwise OR of status and a mask.
+    // Expected: OrOp preserves both operands and the destination in order.
     #[test]
     fn verify_or_operation() {
         let op = OrOp {
@@ -210,6 +216,8 @@ mod tests {
         );
     }
 
+    // Test: Return a named status object.
+    // Expected: ReturnOp precedes the exact object reference.
     #[test]
     fn verify_return_operation() {
         let op = ReturnOp {
@@ -219,6 +227,8 @@ mod tests {
         verify_expected_bytes(&bytes, &[0xa4, b'S', b'T', b'A', b'_']);
     }
 
+    // Test: Encode an If with a true predicate and no body.
+    // Expected: The package length includes its predicate and length byte.
     #[test]
     fn verify_if_operation() {
         // If with a simple predicate (byte 0x01 = One) and empty body
@@ -231,6 +241,8 @@ mod tests {
         verify_expected_bytes(&bytes, &[0xa0, 0x02, 0x01]);
     }
 
+    // Test: Encode an Else that returns one.
+    // Expected: ElseOp contains the complete ReturnOp with the correct length.
     #[test]
     fn verify_else_operation() {
         // Else with a Return(One) body
@@ -241,6 +253,8 @@ mod tests {
         verify_expected_bytes(&bytes, &[0xa1, 0x03, 0xa4, 0x01]);
     }
 
+    // Test: Store zero in a named status field.
+    // Expected: StoreOp precedes the source and destination in wire order.
     #[test]
     fn verify_store_operation() {
         let op = StoreOp {
@@ -252,6 +266,8 @@ mod tests {
         verify_expected_bytes(&bytes, &[0x70, 0x00, b'S', b'T', b'S', b'0']);
     }
 
+    // Test: Compare Arg0 to one.
+    // Expected: LEqualOp retains the correct argument and integer opcodes.
     #[test]
     fn verify_lequal_operation() {
         let op = LEqualOp {
@@ -263,6 +279,8 @@ mod tests {
         verify_expected_bytes(&bytes, &[0x93, 0x68, 0x01]);
     }
 
+    // Test: Create a dword field at byte zero of Arg3.
+    // Expected: The opcode, buffer, index and field name match the full fixture.
     #[test]
     fn verify_create_dword_field_operation() {
         let op = CreateDWordFieldOp {

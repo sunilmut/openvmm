@@ -157,7 +157,10 @@ mod tests {
     use super::*;
     use crate::aml::test_helpers::verify_expected_bytes;
     use alloc::vec;
+    use test_with_tracing::test;
 
+    // Test: Serialize a four-element AML package.
+    // Expected: PackageOp, length, count and every element match the wire fixture.
     #[test]
     fn verify_package() {
         let package = Package(vec![1, 2, 3, 4]);
@@ -165,6 +168,8 @@ mod tests {
         verify_expected_bytes(&bytes, &[0x12, 6, 4, 1, 2, 3, 4]);
     }
 
+    // Test: Serialize a package requiring a multibyte package length.
+    // Expected: The encoded length and count describe all 255 payload bytes.
     #[test]
     fn verify_large_package() {
         let package = Package(vec![0; 0xff]);
@@ -172,16 +177,29 @@ mod tests {
         assert_eq!(bytes.len(), 0xff + 4);
         verify_expected_bytes(&bytes[..5], &[0x12, (1 << 6) | 2, 0x10, 0xff, 0]);
         assert_eq!(bytes[0xff + 3], 0);
+        assert_eq!(&bytes[4..], &[0; 255]);
     }
 
+    // Test: Wrap a package, then change its source and append the named object.
+    // Expected: The object owns the original wire bytes and preserves the
+    //       destination prefix when appended.
     #[test]
     fn verify_named_object() {
-        let package = Package(vec![0]);
+        let mut package = Package(vec![0]);
         let nobj = NamedObject::new(b"FOO", &package);
+        package.0[0] = 1;
         let bytes = nobj.to_bytes();
         verify_expected_bytes(&bytes, &[8, b'F', b'O', b'O', b'_', 0x12, 3, 1, 0]);
+        let mut appended = vec![0xaa, 0x55];
+        nobj.append_to_vec(&mut appended);
+        assert_eq!(
+            appended,
+            [0xaa, 0x55, 8, b'F', b'O', b'O', b'_', 0x12, 3, 1, 0]
+        );
     }
 
+    // Test: Serialize named zero, one, byte, word, dword and qword integers.
+    // Expected: Each integer uses its minimal AML width with the exact payload.
     #[test]
     fn verify_named_integers() {
         let nobj = NamedInteger::new(b"FOO", 0);
@@ -215,8 +233,24 @@ mod tests {
                 8, b'F', b'O', b'O', b'_', 0xe, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
             ],
         );
+        for (value, expected) in [
+            (0xff, vec![0x0a, 0xff]),
+            (0xffff, vec![0x0b, 0xff, 0xff]),
+            (0xffff_ffff, vec![0x0c, 0xff, 0xff, 0xff, 0xff]),
+            (0x1_0000_0000, vec![0x0e, 0, 0, 0, 0, 1, 0, 0, 0]),
+            (
+                u64::MAX,
+                vec![0x0e, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            ),
+        ] {
+            let bytes = NamedInteger::new(b"FOO", value).to_bytes();
+            assert_eq!(&bytes[..5], &[8, b'F', b'O', b'O', b'_']);
+            assert_eq!(&bytes[5..], expected);
+        }
     }
 
+    // Test: Serialize a named string.
+    // Expected: The wire bytes contain NameOp, StringPrefix and a terminator.
     #[test]
     fn verify_named_string() {
         let nobj = NamedString::new(b"FOO", b"hello");
@@ -227,5 +261,31 @@ mod tests {
                 8, b'F', b'O', b'O', b'_', 0xd, b'h', b'e', b'l', b'l', b'o', 0,
             ],
         );
+    }
+
+    // Test: Serialize buffers across package-length and integer-width boundaries.
+    // Expected: Independent length-prefix fixtures describe every payload byte;
+    //       appending preserves the caller's prefix and the original buffer.
+    #[test]
+    fn buffers_preserve_payload_at_encoding_boundaries() {
+        for (length, header) in [
+            (0, vec![0x11, 2, 0]),
+            (1, vec![0x11, 3, 1]),
+            (60, vec![0x11, 63, 0x0a, 60]),
+            (61, vec![0x11, 0x41, 4, 0x0a, 61]),
+            (62, vec![0x11, 0x42, 4, 0x0a, 62]),
+            (255, vec![0x11, 0x43, 0x10, 0x0a, 255]),
+            (256, vec![0x11, 0x45, 0x10, 0x0b, 0, 1]),
+        ] {
+            let payload: Vec<_> = (0..length).map(|i| (i % 251) as u8).collect();
+            let buffer = Buffer(&payload);
+            let mut expected = vec![0xaa, 0x55];
+            expected.extend_from_slice(&header);
+            expected.extend_from_slice(&payload);
+            let mut bytes = vec![0xaa, 0x55];
+            buffer.append_to_vec(&mut bytes);
+            assert_eq!(bytes, expected);
+            assert_eq!(buffer.to_bytes(), expected[2..]);
+        }
     }
 }

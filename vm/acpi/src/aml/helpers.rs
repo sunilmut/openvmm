@@ -170,37 +170,50 @@ pub fn encode_local(n: u8) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::aml::test_helpers::verify_expected_bytes;
+    use test_with_tracing::test;
 
+    // Test: Encode a short relative name.
+    // Expected: The name segment is padded to four bytes with underscores.
     #[test]
     fn verify_simple_name() {
         let bytes = encode_name(b"FOO");
         verify_expected_bytes(&bytes, b"FOO_");
     }
 
+    // Test: Encode a short absolute name.
+    // Expected: RootChar precedes the padded name segment.
     #[test]
     fn verify_simple_name_with_root() {
         let bytes = encode_name(b"\\FOO");
         verify_expected_bytes(&bytes, b"\\FOO_");
     }
 
+    // Test: Encode a parent-relative name.
+    // Expected: ParentPrefixChar precedes the padded segment.
     #[test]
     fn verify_simple_name_with_prefix() {
         let bytes = encode_name(b"^FOO");
         verify_expected_bytes(&bytes, b"^FOO_");
     }
 
+    // Test: Encode two relative name segments.
+    // Expected: DualNamePrefix precedes both padded segments in order.
     #[test]
     fn verify_dual_name() {
         let bytes = encode_name(b"FOO.BAR");
         verify_expected_bytes(&bytes, b"\x2eFOO_BAR_");
     }
 
+    // Test: Encode two segments rooted in the system-bus namespace.
+    // Expected: RootChar and DualNamePrefix preserve the complete path.
     #[test]
     fn verify_dual_name_with_root() {
         let bytes = encode_name(b"\\_SB.FOO");
         verify_expected_bytes(&bytes, b"\\\x2e_SB_FOO_");
     }
 
+    // Test: Encode four relative name segments.
+    // Expected: MultiNamePrefix and the segment count precede the ordered path.
     #[test]
     fn verify_multi_name() {
         let bytes = encode_name(b"FOO.BAR.BAZ.BLAM");

@@ -315,6 +315,9 @@ mod tests {
         bytes.windows(needle.len()).any(|window| window == needle)
     }
 
+    // Test: Build x86 base tables with a CPU whose APIC ID exceeds one byte.
+    // Expected: Each table has valid length/checksum and the large ID uses
+    //       x2APIC records with the correct UID and NUMA affinity.
     #[test]
     fn tables_are_valid_and_use_x2apic_for_large_ids() {
         let cpus = [Cpu { id: 0, vnode: 0 }, Cpu { id: 300, vnode: 1 }];
@@ -343,6 +346,8 @@ mod tests {
         ));
     }
 
+    // Test: Build a platform with only COM1 and COM4 present.
+    // Expected: Absent ports are omitted and present ports use shared IRQs.
     #[test]
     fn only_present_com_ports_use_shared_irqs() {
         let tables = x86(&[Cpu { id: 0, vnode: 0 }], [true, false, false, true]);
@@ -356,5 +361,44 @@ mod tests {
         for irq in [4, 3] {
             assert!(contains(&tables.dsdt, &[0x89, 6, 0, 0xb, 1, irq, 0, 0, 0]));
         }
+    }
+
+    // Test: Cross the MADT legacy APIC-ID and processor-UID boundaries.
+    // Expected: ID 254/UID 255 uses a legacy entry, while ID 255 or UID 256
+    //       uses x2APIC without truncation; FADT keeps a 64-bit DSDT pointer.
+    #[test]
+    fn apic_and_uid_boundaries_preserve_wire_identity() {
+        let mut cpus = vec![Cpu { id: 0, vnode: 0 }; 256];
+        cpus[254].id = 254;
+        cpus[255].id = 1;
+        let tables = x86(&cpus, [false; 4]);
+        assert_eq!(
+            &tables.madt[tables.madt.len() - 24..],
+            &[
+                0, 8, 255, 254, 1, 0, 0, 0, 9, 16, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0
+            ]
+        );
+        let tables = x86(
+            &[Cpu {
+                id: 255,
+                vnode: 0x1234_5678,
+            }],
+            [false; 4],
+        );
+        assert_eq!(
+            &tables.madt[tables.madt.len() - 16..],
+            &[9, 16, 0, 0, 255, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]
+        );
+        assert_eq!(
+            &tables.srat[48..72],
+            &[
+                2, 24, 0, 0, 0x78, 0x56, 0x34, 0x12, 255, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0
+            ]
+        );
+        let fadt = tables.fadt(0x1234_5678_abcd_0000, &OEM);
+        assert_eq!(&fadt[40..44], &[0; 4]);
+        assert_eq!(&fadt[140..148], &[0, 0, 0xcd, 0xab, 0x78, 0x56, 0x34, 0x12]);
+        assert_eq!(fadt.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)), 0);
     }
 }

@@ -300,7 +300,10 @@ impl AmlObject for CurrentResourceSettings {
 mod tests {
     use super::*;
     use crate::aml::test_helpers::verify_expected_bytes;
+    use test_with_tracing::test;
 
+    // Test: Describe a fixed writable APIC memory aperture.
+    // Expected: _CRS contains the complete fixed-memory descriptor and end tag.
     #[test]
     fn verify_memory_resource_object() {
         let memory = Memory32Fixed::new(0xfee00000, 0x1000, true);
@@ -316,6 +319,8 @@ mod tests {
         );
     }
 
+    // Test: Describe a 32-bit memory window.
+    // Expected: Address bounds, length, flags and the resource end tag are exact.
     #[test]
     fn verify_dword_memory_resource_object() {
         let memory = DwordMemory::new(0x10000000, 0x10000000);
@@ -332,6 +337,8 @@ mod tests {
         );
     }
 
+    // Test: Describe a memory window above 4 GiB.
+    // Expected: The full 64-bit bounds and length survive in the QWord descriptor.
     #[test]
     fn verify_qword_memory_resource_object() {
         let memory = QwordMemory::new(0x100000000, 0x100000000);
@@ -350,6 +357,8 @@ mod tests {
         );
     }
 
+    // Test: Describe a legacy UART I/O-port range.
+    // Expected: The descriptor preserves decode width, bounds and alignment.
     #[test]
     fn verify_ioport_resource_object() {
         let mut crs = CurrentResourceSettings::new();
@@ -364,6 +373,8 @@ mod tests {
         );
     }
 
+    // Test: Describe an exclusive edge-triggered interrupt.
+    // Expected: The extended IRQ flags, count and identifier match the fixture.
     #[test]
     fn verify_interrupt_resource_object() {
         let mut crs = CurrentResourceSettings::new();
@@ -380,6 +391,8 @@ mod tests {
         );
     }
 
+    // Test: Combine local and I/O APIC fixed-memory resources.
+    // Expected: Both complete descriptors remain ordered in one terminated buffer.
     #[test]
     fn verify_resource_object_multi() {
         let mut crs = CurrentResourceSettings::new();
@@ -396,6 +409,8 @@ mod tests {
         );
     }
 
+    // Test: Combine a UART I/O resource and its interrupt.
+    // Expected: Both descriptor types and all fields survive in one _CRS buffer.
     #[test]
     fn verify_resource_object_multi2() {
         let mut crs = CurrentResourceSettings::new();

@@ -70,6 +70,9 @@ mod tests {
     use alloc::vec;
     use test_with_tracing::test;
 
+    // Test: Add power-button descriptions to both DSDT and SSDT.
+    // Expected: Both tables emit the exact GED, reserved MMIO and event method
+    //       bytes for each GSI/address, with correct lengths and checksums.
     #[test]
     fn verify_power_button_tables() {
         for (gsi, mmio_base) in [(10u32, 0xfed8_0000u32), (39, 0xeffe_9000)] {

@@ -108,6 +108,8 @@ mod tests {
     use crate::aml::test_helpers::verify_expected_bytes;
     use test_with_tracing::test;
 
+    // Test: Encode the APIC's EISA hardware identifier.
+    // Expected: The compressed PNP identifier matches its independent wire bytes.
     #[test]
     fn verify_eisaid() {
         let eisa_id = EisaId(*b"PNP0003");
@@ -115,6 +117,8 @@ mod tests {
         verify_expected_bytes(&bytes, &[0xc, 0x41, 0xd0, 0, 0x3]);
     }
 
+    // Test: Serialize a method containing an AND operation.
+    // Expected: MethodOp, length, flags, name and operands match the full fixture.
     #[test]
     fn verify_method() {
         let op = AndOp {
@@ -134,6 +138,8 @@ mod tests {
         );
     }
 
+    // Test: Serialize a device containing a named package.
+    // Expected: DeviceOp encloses the padded name and complete object bytes.
     #[test]
     fn verify_device_object() {
         let package = Package(vec![0]);

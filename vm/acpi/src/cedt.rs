@@ -233,15 +233,30 @@ impl Cedt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
+    // Test: Serialize an empty CEDT.
+    // Expected: The complete header identifies revision two with no records,
+    //       the correct byte length, OEM fields, and a valid checksum.
     #[test]
     fn cedt_header_signature_and_revision() {
         let cedt = Cedt::new();
         let bytes = cedt.to_bytes().expect("serialize CEDT");
         assert_eq!(&bytes[0..4], b"CEDT");
         assert_eq!(bytes[8], 2);
+        assert_eq!(bytes.len(), 36);
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 36);
+        assert_eq!(&bytes[10..24], b"MSFTVMCEDT01\0\0");
+        assert_eq!(
+            &bytes[24..],
+            &[1, 0, 0, 0, b'M', b'S', b'F', b'T', 0, 0, 0, 1]
+        );
+        assert_eq!(bytes.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)), 0);
     }
 
+    // Test: Add a CXL bridge with one interleave target.
+    // Expected: CHBS and CFMWS have their specified record lengths and the
+    //       target list identifies the same bridge.
     #[test]
     fn add_cxl_host_bridge_adds_chbs_and_cfmws() {
         let mut cedt = Cedt::new();
@@ -279,6 +294,8 @@ mod tests {
         );
     }
 
+    // Test: Supply a 4 KiB-aligned but not 64 KiB-aligned CHBCR aperture.
+    // Expected: The error reports the rejected base and required alignment.
     #[test]
     fn add_cxl_host_bridge_rejects_unaligned_chbcr_base() {
         let mut cedt = Cedt::new();
@@ -301,6 +318,8 @@ mod tests {
         );
     }
 
+    // Test: Supply an HDM base not aligned to 256 MiB.
+    // Expected: The error reports the rejected base and required alignment.
     #[test]
     fn add_cxl_host_bridge_rejects_unaligned_hdm_base() {
         let mut cedt = Cedt::new();
@@ -323,6 +342,8 @@ mod tests {
         );
     }
 
+    // Test: Supply an HDM length not aligned to 256 MiB.
+    // Expected: The error reports the rejected length and required alignment.
     #[test]
     fn add_cxl_host_bridge_rejects_unaligned_hdm_size() {
         let mut cedt = Cedt::new();
@@ -343,5 +364,115 @@ mod tests {
                 alignment: CXL_HPA_ALIGNMENT,
             }
         );
+    }
+
+    // Test: Serialize two bridges with distinct UIDs, apertures and restrictions.
+    // Expected: Every CHBS/CFMWS byte matches its independent wire fixture;
+    //       records remain ordered, and serialization is stable and checksummed.
+    #[test]
+    fn multiple_bridges_preserve_complete_wire_records() {
+        let mut cedt = Cedt::new();
+        let mut expected = Vec::new();
+        for (uid, hdm, chbcr, restrictions) in [
+            (
+                0x1234_5678u32,
+                0x1_4000_0000u64,
+                0x2_1000_0000u64,
+                0x0015u16,
+            ),
+            (0x8765_4321, 0x3_8000_0000, 0x4_2000_0000, 0x000a),
+        ] {
+            cedt.add_cxl_host_bridge(
+                uid,
+                MemoryRange::new(hdm..hdm + 0x2000_0000),
+                MemoryRange::new(chbcr..chbcr + 0x10000),
+                restrictions,
+            )
+            .unwrap();
+            expected.extend_from_slice(&[0, 0, 32, 0]);
+            expected.extend_from_slice(&uid.to_le_bytes());
+            expected.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+            expected.extend_from_slice(&chbcr.to_le_bytes());
+            expected.extend_from_slice(&[0, 0, 1, 0, 0, 0, 0, 0]);
+            expected.extend_from_slice(&[1, 0, 40, 0, 0, 0, 0, 0]);
+            expected.extend_from_slice(&hdm.to_le_bytes());
+            expected.extend_from_slice(&[0, 0, 0, 32, 0, 0, 0, 0]);
+            expected.extend_from_slice(&[0; 8]);
+            expected.extend_from_slice(&restrictions.to_le_bytes());
+            expected.extend_from_slice(&[0, 0]);
+            expected.extend_from_slice(&uid.to_le_bytes());
+        }
+        let bytes = cedt.to_bytes().unwrap();
+        assert_eq!(&bytes[36..], expected);
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 180);
+        assert_eq!(bytes.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)), 0);
+        assert_eq!(cedt.to_bytes().unwrap(), bytes);
+    }
+
+    // Test: Reject empty, wrongly sized and unaligned ranges after a valid bridge.
+    // Expected: Each typed error is exact; rejected additions preserve the
+    //       complete previously serialized table and cannot append partial records.
+    #[test]
+    fn rejected_bridges_preserve_existing_table() {
+        let hdm = MemoryRange::new(0x4000_0000..0x5000_0000);
+        let chbcr = MemoryRange::new(0x1000_0000..0x1001_0000);
+        let mut cedt = Cedt::new();
+        cedt.add_cxl_host_bridge(7, hdm, chbcr, 0x15).unwrap();
+        let before = cedt.to_bytes().unwrap();
+        for (hdm, chbcr, error) in [
+            (
+                MemoryRange::EMPTY,
+                chbcr,
+                CedtHostBridgeError::EmptyHdmRange,
+            ),
+            (
+                hdm,
+                MemoryRange::EMPTY,
+                CedtHostBridgeError::EmptyChbcrRange,
+            ),
+            (
+                hdm,
+                MemoryRange::new(0x1000_0000..0x1000_f000),
+                CedtHostBridgeError::InvalidChbcrRangeLength {
+                    actual: 0xf000,
+                    expected: 0x10000,
+                },
+            ),
+            (
+                hdm,
+                MemoryRange::new(0x1000_0000..0x1001_1000),
+                CedtHostBridgeError::InvalidChbcrRangeLength {
+                    actual: 0x11000,
+                    expected: 0x10000,
+                },
+            ),
+            (
+                hdm,
+                MemoryRange::new(0x1000_1000..0x1001_1000),
+                CedtHostBridgeError::InvalidChbcrBaseAlignment {
+                    base: 0x1000_1000,
+                    alignment: 0x10000,
+                },
+            ),
+            (
+                MemoryRange::new(0x4000_1000..0x5000_1000),
+                chbcr,
+                CedtHostBridgeError::InvalidHdmBaseAlignment {
+                    base: 0x4000_1000,
+                    alignment: 0x1000_0000,
+                },
+            ),
+            (
+                MemoryRange::new(0x4000_0000..0x5000_1000),
+                chbcr,
+                CedtHostBridgeError::InvalidHdmSizeAlignment {
+                    size: 0x1000_1000,
+                    alignment: 0x1000_0000,
+                },
+            ),
+        ] {
+            assert_eq!(cedt.add_cxl_host_bridge(9, hdm, chbcr, 0x0a), Err(error));
+            assert_eq!(cedt.to_bytes().unwrap(), before);
+        }
     }
 }
