@@ -8,6 +8,8 @@ use net_backend::tests::Bufs;
 use pal_async::DefaultDriver;
 use test_with_tracing::test;
 
+// Test: Receive split TCP frames with options and negotiated IPv4/IPv6 GSO.
+// Expected: Full packet bytes and TCP header/checksum/GSO metadata are preserved.
 #[pal_async::async_test]
 async fn receive_gso_metadata(driver: DefaultDriver) {
     for ipv6 in [false, true] {
@@ -82,6 +84,8 @@ async fn receive_gso_metadata(driver: DefaultDriver) {
     }
 }
 
+// Test: Receive TCP/UDP frames with complete or partial checksums in both IP families.
+// Expected: Full bytes survive; checksum offsets and protocol match the frame contract.
 #[pal_async::async_test]
 async fn receive_partial_checksum_metadata_without_gso(driver: DefaultDriver) {
     for ipv6 in [false, true] {
@@ -156,6 +160,8 @@ async fn receive_partial_checksum_metadata_without_gso(driver: DefaultDriver) {
     }
 }
 
+// Test: Negotiate checksum and IPv4/IPv6 GSO independently.
+// Expected: GSO requires checksum support and the matching IP-version capability.
 #[pal_async::async_test]
 async fn receive_gso_requires_negotiated_checksum_and_ip_version(driver: DefaultDriver) {
     let mut pool = Bufs::new(GuestMemory::empty());

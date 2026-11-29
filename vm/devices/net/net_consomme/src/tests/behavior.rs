@@ -188,14 +188,19 @@ fn forward(protocol: IpProtocol, family: IpVersion, guest_port: u16) -> PortForw
     }
 }
 
-// Test: Run split-descriptor ARP requests without buffers, with a tiny buffer, and after resizing.
-// Expected: TX completes once per request; only a fitting reply consumes the posted RX buffer.
+// Test: Run split-descriptor ARP requests without buffers, with a tiny buffer,
+//       at exact reply capacity, and after resetting/reposting the destination.
+// Expected: Drops leave destination/peer bytes intact; fitting replies consume
+//       the posted ID once, preserve bounds and can reuse the returned buffer.
 #[pal_async::async_test]
 async fn arp_queue_backpressure_preserves_receive_buffers(driver: DefaultDriver) {
     let params = params();
     let mut endpoint = ConsommeEndpoint::new(params.clone());
     let mut queue = queue(&mut endpoint, &driver).await;
     let mut pool = pool();
+    let expected = arp(&params, true);
+    let sentinel = vec![0xcc; 4096];
+    pool.guest_memory().write_at(0, &sentinel).unwrap();
     send(&mut *queue, &mut pool, &arp(&params, false), 1);
     let mut ids = [RxId(0)];
     assert_eq!(queue.rx_poll(&mut pool, &mut ids).unwrap(), 0);
@@ -203,13 +208,29 @@ async fn arp_queue_backpressure_preserves_receive_buffers(driver: DefaultDriver)
     queue.rx_avail(&mut pool, &[RxId(0)]);
     send(&mut *queue, &mut pool, &arp(&params, false), 2);
     assert_eq!(queue.rx_poll(&mut pool, &mut ids).unwrap(), 0);
-    pool.set_capacity(RxId(0), 2048);
+    let mut memory = vec![0; sentinel.len()];
+    pool.guest_memory().read_at(0, &mut memory).unwrap();
+    assert_eq!(memory, sentinel);
+    assert!(pool.rx_metadata(RxId(0)).is_none());
+    assert!(pool.rx_metadata(RxId(1)).is_none());
+    pool.set_capacity(RxId(0), expected.len().try_into().unwrap());
     send(&mut *queue, &mut pool, &arp(&params, false), 3);
-    assert_eq!(receive(&mut *queue, &mut pool, RxId(0)), arp(&params, true));
+    assert_eq!(receive(&mut *queue, &mut pool, RxId(0)), expected);
+    pool.guest_memory().read_at(0, &mut memory).unwrap();
+    assert_eq!(&memory[expected.len()..], &sentinel[expected.len()..]);
+    assert!(pool.rx_metadata(RxId(1)).is_none());
     let metadata = pool.rx_metadata(RxId(0)).unwrap();
     assert_eq!(metadata.l4_protocol, L4Protocol::Unknown);
     assert_eq!(metadata.ip_checksum, RxChecksumState::Unknown);
     assert_eq!(metadata.l4_checksum, RxChecksumState::Unknown);
+    // Reset the destination so stale bytes cannot satisfy the second receive.
+    pool.guest_memory().write_at(0, &sentinel).unwrap();
+    queue.rx_avail(&mut pool, &[RxId(0)]);
+    send(&mut *queue, &mut pool, &arp(&params, false), 4);
+    assert_eq!(receive(&mut *queue, &mut pool, RxId(0)), expected);
+    pool.guest_memory().read_at(0, &mut memory).unwrap();
+    assert_eq!(&memory[expected.len()..], &sentinel[expected.len()..]);
+    assert!(pool.rx_metadata(RxId(1)).is_none());
     drop(queue);
     endpoint.stop().await;
 }
