@@ -18,6 +18,7 @@ anyhow.workspace = true
 futures.workspace = true
 
 [dev-dependencies]
+inspect = { workspace = true, features = ["initiate"] }
 parking_lot.workspace = true
 tempfile.workspace = true
 test_with_tracing.workspace = true

@@ -355,26 +355,30 @@ mod behavior_tests;
 mod tests {
     use super::bounded;
     use futures::StreamExt;
-    use pal_async::async_test;
+    use test_with_tracing::test;
 
-    #[async_test]
-    async fn test_bounded_send_recv() {
-        let (send, mut recv) = bounded::<()>(16);
-        // Ensure we can send 16 times without blocking (via try_send).
-        for _ in 0..16 {
-            send.try_send(()).unwrap();
-        }
+    // Test: Fill the original sixteen-message channel and reclaim eight slots.
+    // Expected: Sends stop at each quota boundary and resume after consumption.
+    #[test]
+    fn test_bounded_send_recv() {
+        futures::executor::block_on(async {
+            let (send, mut recv) = bounded::<()>(16);
+            // Ensure we can send 16 times without blocking (via try_send).
+            for _ in 0..16 {
+                send.try_send(()).unwrap();
+            }
 
-        // Ensure we can no longer send.
-        assert!(send.try_send(()).is_err());
+            // Ensure we can no longer send.
+            assert!(send.try_send(()).is_err());
 
-        // Receive some messages, and then make sure we can send again, up to the expected quota.
-        for _ in 0..8 {
-            recv.next().await.unwrap();
-        }
-        for _ in 0..8 {
-            send.try_send(()).unwrap();
-        }
-        assert!(send.try_send(()).is_err());
+            // Receive some messages, and then make sure we can send again, up to the expected quota.
+            for _ in 0..8 {
+                recv.next().await.unwrap();
+            }
+            for _ in 0..8 {
+                send.try_send(()).unwrap();
+            }
+            assert!(send.try_send(()).is_err());
+        });
     }
 }

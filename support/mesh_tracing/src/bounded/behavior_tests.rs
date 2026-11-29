@@ -7,8 +7,10 @@ use mesh::payload::SerializedMessage;
 use mesh::resource::Resource;
 use test_with_tracing::test;
 
-// Test: Fill a four-message channel and block an async send while consuming messages across the quota-return boundary.
-// Expected: One read does not release quota, the second unblocks the pending send, and all accepted payloads arrive once in FIFO order before closure.
+// Test: Fill a four-message channel and block an async send while consuming
+//       messages across the quota-return boundary.
+// Expected: One read does not release quota, the second unblocks the pending
+//       send, and accepted payloads arrive once in FIFO order before closure.
 #[test]
 fn quota_boundary_unblocks_async_send_without_reordering_or_early_credit() {
     let (mut send, mut receive) = bounded::<u32>(4);
@@ -31,8 +33,10 @@ fn quota_boundary_unblocks_async_send_without_reordering_or_early_credit() {
     );
 }
 
-// Test: Close the receiver while a sender is blocked by exhausted quota, and create a channel with zero quota.
-// Expected: Receiver closure releases the pending send and future sends report Closed; zero quota never accepts a payload.
+// Test: Close the receiver while a sender is blocked by exhausted quota, and
+//       create a channel with zero quota.
+// Expected: Closure releases the pending send and future sends report Closed;
+//       zero quota never accepts a payload.
 #[test]
 fn receiver_closure_releases_blocked_send_and_zero_quota_never_accepts() {
     let (mut send, receive) = bounded::<u32>(1);
@@ -50,8 +54,10 @@ fn receiver_closure_releases_blocked_send_and_zero_quota_never_accepts() {
     assert!(matches!(send.try_send(1), Err(TrySendError::Closed)));
 }
 
-// Test: Serialize a receiver with its entire quota queued, then serialize its sender after the queue is drained.
-// Expected: Endpoint transfer preserves exact queued payloads, FIFO order, reclaimed capacity, and clean end-of-stream after sender closure.
+// Test: Serialize a receiver with its entire quota queued, then serialize its
+//       sender after the queue is drained.
+// Expected: Transfer preserves queued payloads, FIFO order, reclaimed capacity,
+//       and clean end-of-stream after sender closure.
 #[test]
 fn serialized_endpoints_preserve_queued_messages_and_reclaimed_capacity() {
     let (send, receive) = bounded::<u32>(4);
@@ -76,8 +82,13 @@ fn serialized_endpoints_preserve_queued_messages_and_reclaimed_capacity() {
     );
 }
 
-// Test: Transfer a receiver after consuming one message of a two-message quota-return batch, then drain the rest.
-// Expected: Consumption before and after transfer contributes to the same quota accounting, so draining four messages restores all four send slots.
+// Test: Transfer a receiver after consuming one message of a two-message
+//       quota-return batch, then drain the rest.
+// Expected: Consumption before and after transfer contributes to the same quota
+//       accounting, so draining four messages restores all four send slots.
+// IGNORED: Receiver transfer still loses the first consumption credit. Enabled
+//       on the synced baseline, the fourth refill returns Full. Keep this
+//       regression until a separately authorized production fix restores credit.
 #[test]
 #[ignore = "known product bug: receiver serialization drops partially consumed quota"]
 fn known_bug_receiver_transfer_preserves_partially_consumed_quota() {
@@ -102,8 +113,10 @@ fn known_bug_receiver_transfer_preserves_partially_consumed_quota() {
     );
 }
 
-// Test: Decode a serialized numeric receiver as a string receiver, then send a numeric payload from its original peer.
-// Expected: The incompatible wire payload is rejected without producing a fabricated string or panicking.
+// Test: Decode a numeric receiver as a string receiver, then send a numeric
+//       payload from its original peer.
+// Expected: The incompatible payload is rejected without a fabricated string
+//       or a panic.
 #[test]
 fn incompatible_serialized_payload_is_rejected_without_a_value() {
     let (send, receive) = bounded::<u32>(2);
@@ -113,8 +126,10 @@ fn incompatible_serialized_payload_is_rejected_without_a_value() {
     assert_eq!(receive.next().now_or_never(), Some(None));
 }
 
-// Test: Inject a malformed quota response through the actual mesh transport, with and without an already accepted payload.
-// Expected: Protocol failure closes the sender and terminates the receiver, but accepted data is delivered before the terminal error.
+// Test: Inject a malformed quota response through the mesh transport, with and
+//       without an already accepted payload.
+// Expected: Failure closes the sender and terminates the receiver, but accepted
+//       data is delivered before the terminal error.
 #[test]
 fn malformed_quota_closes_the_channel_without_discarding_accepted_data() {
     for accepted in [None, Some(42)] {
