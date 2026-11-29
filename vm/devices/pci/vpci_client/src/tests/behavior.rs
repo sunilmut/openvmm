@@ -511,3 +511,240 @@ async fn bar_relocation_cycles_preserve_status_and_command_byte_lanes(driver: De
     drop((device, eject, added));
     client.shutdown().await;
 }
+
+// Test: Map interrupts with boundary vector/processor IDs and sparse/full affinity.
+// Expected: All request bytes, including unused processors and reserved fields, are
+//       correct; the returned MSI address/data are sent unchanged in the delete request.
+#[async_test]
+async fn interrupt_wire_bytes_preserve_bounds_and_remapped_resources(driver: DefaultDriver) {
+    let (mut host, client, mut devices, added, _log) = connect(&driver, &[description(3, 1)]).await;
+    let (device, eject) = host.init(devices.pop().unwrap(), [0; 6]).await;
+    let mut full_affinity: Vec<u32> = (0..32).collect();
+    full_affinity[31] = 65535;
+    for (multicast, count, processors) in [(false, 1, vec![1, 65535]), (true, 32, full_affinity)] {
+        let params = VpciInterruptParameters {
+            vector: 255,
+            multicast,
+            target_processors: &processors,
+        };
+        let map = device.register_interrupt(count, &params);
+        let respond = async {
+            let (tx, bytes) = host.expect(protocol::MessageType::CREATE_INTERRUPT2).await;
+            // VPCI v2: message/slot, vector/mode/count, affinity count,
+            // 32 little-endian processor IDs, and a zero reserved word.
+            let mut expected = vec![0x17, 0, 0x49, 0x42, 3, 0, 0, 0, 255, u8::from(multicast)];
+            expected.extend_from_slice(&(count as u16).to_le_bytes());
+            expected.extend_from_slice(&(processors.len() as u16).to_le_bytes());
+            for index in 0..32 {
+                expected.extend_from_slice(
+                    &(processors.get(index).copied().unwrap_or(0) as u16).to_le_bytes(),
+                );
+            }
+            expected.extend_from_slice(&[0, 0]);
+            assert_eq!(bytes, expected);
+            host.complete(
+                tx,
+                &[
+                    0, 0, 0, 0, 0, 0, 0, 0, // Success and reserved.
+                    0, 0, 1, 0, 0x78, 0x56, 0x34, 0x12, // Remapped count/data.
+                    0x00, 0x10, 0xe0, 0xfe, 0x02, 0, 0, 0, // 64-bit MSI address.
+                ],
+            )
+            .await;
+        };
+        let (result, ()) = vmbus_channel::test_helpers::with_timeout(&driver, async {
+            futures::join!(map, respond)
+        })
+        .await;
+        let result = result.unwrap();
+        assert_eq!((result.address, result.data), (0x2_fee0_1000, 0x1234_5678));
+        let unmap = device.unregister_interrupt(result.address, result.data);
+        let respond = async {
+            let (tx, bytes) = host.expect(protocol::MessageType::DELETE_INTERRUPT).await;
+            assert_eq!(
+                bytes,
+                [
+                    0x15, 0, 0x49, 0x42, 3, 0, 0, 0, // Message and slot.
+                    0, 0, 0, 0, 0x78, 0x56, 0x34, 0x12, // Reserved/count/data.
+                    0x00, 0x10, 0xe0, 0xfe, 0x02, 0, 0, 0, // Address.
+                ]
+            );
+            host.complete(tx, &[0; 8]).await;
+        };
+        vmbus_channel::test_helpers::with_timeout(&driver, async {
+            futures::join!(unmap, respond)
+        })
+        .await;
+    }
+    drop((device, eject, added));
+    client.shutdown().await;
+}
+
+// Test: Cancel an accepted interrupt RPC, then complete two live RPCs in reverse order.
+// Expected: The cancelled reply cannot steal or poison either live caller's result.
+#[async_test]
+async fn cancelled_interrupt_reply_preserves_concurrent_transaction_ownership(
+    driver: DefaultDriver,
+) {
+    let (mut host, client, mut devices, added, _log) = connect(&driver, &[description(0, 1)]).await;
+    let (device, eject) = host.init(devices.pop().unwrap(), [0; 6]).await;
+    let params = |vector| VpciInterruptParameters {
+        vector,
+        multicast: false,
+        target_processors: &[1],
+    };
+    let cancelled_params = params(22);
+    let mut cancelled = Box::pin(device.register_interrupt(1, &cancelled_params));
+    assert!(cancelled.as_mut().now_or_never().is_none());
+    let (cancelled_tx, _) = host.expect(protocol::MessageType::CREATE_INTERRUPT2).await;
+    drop(cancelled);
+    let first_params = params(33);
+    let second_params = params(44);
+    let respond = async {
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            let (tx, bytes) = host.expect(protocol::MessageType::CREATE_INTERRUPT2).await;
+            assert_ne!(tx, cancelled_tx);
+            requests.push((tx, bytes[8]));
+        }
+        assert_ne!(requests[0].0, requests[1].0);
+        let mut vectors: Vec<_> = requests.iter().map(|(_, vector)| *vector).collect();
+        vectors.sort();
+        assert_eq!(vectors, [33, 44]);
+        for (tx, vector) in std::iter::once((cancelled_tx, 22)).chain(requests.into_iter().rev()) {
+            let mut reply = vec![0; 24];
+            reply[10..12].copy_from_slice(&1u16.to_le_bytes());
+            reply[12..16].copy_from_slice(&u32::from(vector).to_le_bytes());
+            reply[16..24].copy_from_slice(&(0x1_fee0_0000u64 + u64::from(vector)).to_le_bytes());
+            host.complete(tx, &reply).await;
+        }
+    };
+    let (first, second, ()) = vmbus_channel::test_helpers::with_timeout(&driver, async {
+        futures::join!(
+            device.register_interrupt(1, &first_params),
+            device.register_interrupt(1, &second_params),
+            respond,
+        )
+    })
+    .await;
+    for (result, vector) in [(first, 33), (second, 44)] {
+        let result = result.unwrap();
+        assert_eq!(result.data, vector);
+        assert_eq!(result.address, 0x1_fee0_0000 + u64::from(vector));
+    }
+    drop((device, eject, added));
+    client.shutdown().await;
+}
+
+// Test: Replace an initialized slot while retaining its old handle and a live peer.
+// Expected: Dropping the old generation preserves the replacement's ownership;
+//       the unchanged peer remains accessible and receives no removal notification.
+#[async_test]
+async fn initialized_slot_replacement_preserves_new_owner_and_peer(driver: DefaultDriver) {
+    let peer_wire = description(3, 9);
+    let (mut host, client, mut devices, mut added, log) =
+        connect(&driver, &[description(0, 1), peer_wire]).await;
+    let (peer, mut peer_eject) = host.init(devices.pop().unwrap(), [0; 6]).await;
+    let (old, mut old_eject) = host.init(devices.pop().unwrap(), [0; 6]).await;
+    host.relations(&[description(0, 2), peer_wire]).await;
+    let replacement = vmbus_channel::test_helpers::with_timeout(&driver, added.next())
+        .await
+        .unwrap();
+    assert_eq!(replacement.serial_num(), 2);
+    assert!(
+        vmbus_channel::test_helpers::with_timeout(&driver, old_eject.next())
+            .await
+            .is_none()
+    );
+    let (replacement, mut replacement_eject) = host.init(replacement, [0; 6]).await;
+    drop(old);
+    host.eject(0).await;
+    assert!(
+        vmbus_channel::test_helpers::with_timeout(&driver, replacement_eject.next())
+            .await
+            .is_some()
+    );
+    assert!(host.queue.split().0.read().now_or_never().is_none());
+    assert!(peer_eject.next().now_or_never().is_none());
+    log.lock().writes.clear();
+    peer.write_cfg(
+        0x100,
+        ByteEnabledDwordWrite::with_all_bytes_enabled(0x1234_5678),
+    );
+    assert_eq!(read_cfg(&peer, 0x100), 0x1234_5678);
+    assert_eq!(
+        log.lock().writes,
+        [
+            (BASE, 3u32.to_le_bytes().to_vec()),
+            (BASE + 0x1100, 0x1234_5678u32.to_le_bytes().to_vec()),
+        ]
+    );
+    drop(replacement);
+    let (tx, bytes) = host.receive().await;
+    assert!(tx.is_none());
+    assert_eq!(bytes, [0x0f, 0, 0x49, 0x42, 0, 0, 0, 0]);
+    host.relations(&[peer_wire]).await;
+    assert!(
+        vmbus_channel::test_helpers::with_timeout(&driver, replacement_eject.next())
+            .await
+            .is_none()
+    );
+    drop((peer, peer_eject, old_eject, replacement_eject, added));
+    client.shutdown().await;
+}
+
+// Test: Reject assigned resources on the host, or offer an unsupported PIO BAR.
+// Expected: Public initialization returns the specific error instead of a usable device.
+#[async_test]
+async fn initialization_rejects_assignment_failure_and_pio_bars(driver: DefaultDriver) {
+    for pio in [false, true] {
+        let (mut host, client, mut devices, added, _log) =
+            connect(&driver, &[description(3, 1)]).await;
+        let init = devices.pop().unwrap().init(
+            Arc::new(TdispNoopResourceValidator::new()),
+            IsolationType::None,
+            Vtl::Vtl0,
+        );
+        let respond = async {
+            let (tx, bytes) = host
+                .expect(protocol::MessageType::CURRENT_RESOURCE_REQUIREMENTS)
+                .await;
+            assert_eq!(bytes, [5, 0, 0x49, 0x42, 3, 0, 0, 0]);
+            let mut reply = vec![0; 32];
+            if pio {
+                reply[4..8].copy_from_slice(&0xffff_ff01u32.to_le_bytes());
+            }
+            host.complete(tx, &reply).await;
+            let (tx, bytes) = host.expect(protocol::MessageType::ASSIGNED_RESOURCES).await;
+            // Six 20-byte MMIO descriptors, zero counts/reserved fields and
+            // the required trailing 80-byte resource placeholder.
+            let mut expected = vec![0; 216];
+            expected[..8].copy_from_slice(&[0x10, 0, 0x49, 0x42, 3, 0, 0, 0]);
+            assert_eq!(bytes, expected);
+            host.complete(
+                tx,
+                if pio {
+                    &[0; 8]
+                } else {
+                    &[0xbb, 0, 0, 0xc0, 0, 0, 0, 0]
+                },
+            )
+            .await;
+        };
+        let (result, ()) = vmbus_channel::test_helpers::with_timeout(&driver, async {
+            futures::join!(init, respond)
+        })
+        .await;
+        let error = result.err().expect("invalid initialization succeeded");
+        assert!(
+            error.to_string().contains(if pio {
+                "BAR 0 is PIO, which is not supported by VPCI"
+            } else {
+                "failed to initialize device"
+            }),
+            "{error:#}"
+        );
+        drop(added);
+        client.shutdown().await;
+    }
+}

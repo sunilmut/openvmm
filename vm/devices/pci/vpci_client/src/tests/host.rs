@@ -203,6 +203,7 @@ pub(super) async fn connect(
             .unwrap()
             .0;
         assert_eq!(query.protocol_version, protocol::ProtocolVersion::RB);
+        assert_eq!(bytes, [0x13, 0, 0x49, 0x42, 7, 0, 1, 0]);
         host.complete(tx, protocol::Status::SUCCESS.as_bytes())
             .await;
         let (tx, bytes) = host.expect(protocol::MessageType::FDO_D0_ENTRY).await;
@@ -212,6 +213,12 @@ pub(super) async fn connect(
                 .0
                 .mmio_start,
             BASE
+        );
+        assert_eq!(
+            bytes,
+            [
+                7, 0, 0x49, 0x42, 0, 0, 0, 0, 0, 0, 0x78, 0x56, 0x34, 0x12, 0, 0,
+            ]
         );
         host.relations(devices).await;
         host.complete(tx, protocol::Status::SUCCESS.as_bytes())

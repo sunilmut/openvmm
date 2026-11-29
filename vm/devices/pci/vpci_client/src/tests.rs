@@ -92,6 +92,8 @@ fn make_noop_device() -> Arc<CloseableMutex<NoopDevice>> {
     }))
 }
 
+// Test: Connect to an emulated VPCI bus and initialize its device and interrupt.
+// Expected: The newest protocol is selected and configuration access succeeds.
 #[async_test]
 async fn test_negotiate_version(driver: DefaultDriver) {
     let device = make_noop_device();
@@ -169,6 +171,8 @@ async fn test_negotiate_version(driver: DefaultDriver) {
 /// - VPCI VMBUS server interface receiving and responding to TDISP commands
 /// - VPCI VMBUS client interface sending and receiving TDISP commands
 /// - Basic TDISP state machine processing
+// Test: Query interface information through the VPCI client and emulated host.
+// Expected: The guest protocol, supported features and device identity round-trip.
 #[async_test]
 async fn test_tdisp_interface_get_device_interface_info(driver: DefaultDriver) {
     let device = make_noop_device();
@@ -232,6 +236,7 @@ async fn test_tdisp_interface_get_device_interface_info(driver: DefaultDriver) {
 mod active_mmio_bars {
     use crate::ActiveMmioBar;
     use crate::active_mmio_bars;
+    use test_with_tracing::test;
 
     /// Build the size mask a device reports for a 32-bit memory BAR of `size`
     /// bytes. `size` must be a power of two.
@@ -256,11 +261,15 @@ mod active_mmio_bars {
         ((low) & !0b0010, (full >> 32) as u32)
     }
 
+    // Test: Decode a device with no BAR masks.
+    // Expected: No active MMIO ranges are reported.
     #[test]
     fn no_bars_implemented() {
         assert_eq!(active_mmio_bars(&[0; 6], &[0; 6]), vec![]);
     }
 
+    // Test: Decode a programmed 32-bit memory BAR.
+    // Expected: Its index, address and 4KiB size are preserved.
     #[test]
     fn single_32_bit_bar() {
         let mut bars = [0u32; 6];
@@ -278,6 +287,8 @@ mod active_mmio_bars {
         );
     }
 
+    // Test: Decode a prefetchable 32-bit BAR with encoding bits in its base.
+    // Expected: Encoding bits do not contribute to the reported address.
     #[test]
     fn thirty_two_bit_bar_ignores_encoding_bits_in_the_base() {
         let mut bars = [0u32; 6];
@@ -297,6 +308,8 @@ mod active_mmio_bars {
         );
     }
 
+    // Test: Decode a 64-bit BAR with a nonzero upper address.
+    // Expected: Both slots form one range under the lower slot's index.
     #[test]
     fn single_64_bit_bar_consumes_two_slots() {
         let mut bars = [0u32; 6];
@@ -319,6 +332,8 @@ mod active_mmio_bars {
         );
     }
 
+    // Test: Decode a 64-bit BAR whose upper address is zero.
+    // Expected: The lower address and size remain valid.
     #[test]
     fn sixty_four_bit_bar_with_zero_high_half() {
         let mut bars = [0u32; 6];
@@ -339,6 +354,8 @@ mod active_mmio_bars {
         );
     }
 
+    // Test: Decode mixed 32-bit, 64-bit and unimplemented BAR slots.
+    // Expected: Only implemented ranges appear, in lower-slot order.
     #[test]
     fn mixed_32_and_64_bit_bars() {
         let mut bars = [0u32; 6];
@@ -382,6 +399,8 @@ mod active_mmio_bars {
         );
     }
 
+    // Test: Decode a 64-bit BAR with an upper half resembling another base.
+    // Expected: The upper half contributes to one address, not a second BAR.
     #[test]
     fn sixty_four_bit_upper_half_is_not_reported_separately() {
         let mut bars = [0u32; 6];
@@ -405,6 +424,8 @@ mod active_mmio_bars {
         );
     }
 
+    // Test: Decode an unprogrammed BAR beside a programmed BAR.
+    // Expected: Only the programmed BAR is active.
     #[test]
     fn unmapped_bar_is_skipped() {
         let mut bars = [0u32; 6];
@@ -426,6 +447,8 @@ mod active_mmio_bars {
         );
     }
 
+    // Test: Decode an 8GiB BAR with an address above 4GiB.
+    // Expected: Neither the size nor the address is truncated to 32 bits.
     #[test]
     fn sixty_four_bit_bar_larger_than_4gib() {
         let mut bars = [0u32; 6];
@@ -447,6 +470,8 @@ mod active_mmio_bars {
         );
     }
 
+    // Test: Decode the 4GiB size boundary with no low address bits.
+    // Expected: The range retains its full 64-bit address and size.
     #[test]
     fn exactly_4gib_64_bit_bar() {
         let mut bars = [0u32; 6];
@@ -469,6 +494,8 @@ mod active_mmio_bars {
         );
     }
 
+    // Test: Decode the largest power-of-two size below 4GiB.
+    // Expected: A 2GiB BAR still has the correct address and size.
     #[test]
     fn two_gib_64_bit_bar_still_decodes() {
         let mut bars = [0u32; 6];
@@ -491,6 +518,8 @@ mod active_mmio_bars {
         );
     }
 
+    // Test: Decode a malformed 64-bit BAR in the final slot.
+    // Expected: The available half is decoded without reading past the array.
     #[test]
     fn sixty_four_bit_bar_in_the_last_slot_falls_back_to_32_bit() {
         let mut bars = [0u32; 6];
@@ -511,6 +540,8 @@ mod active_mmio_bars {
         );
     }
 
+    // Test: Decode three 64-bit BARs occupying all six slots.
+    // Expected: Each pair produces exactly one correctly indexed range.
     #[test]
     fn all_six_slots_used_by_three_64_bit_bars() {
         let mut bars = [0u32; 6];
@@ -554,12 +585,17 @@ mod implemented_bars {
     use super::active_mmio_bars::mask_32;
     use super::active_mmio_bars::mask_64;
     use crate::implemented_bars;
+    use test_with_tracing::test;
 
+    // Test: Determine BAR presence when every mask is zero.
+    // Expected: No slot is implemented.
     #[test]
     fn no_bars_implemented() {
         assert_eq!(implemented_bars(&[0; 6]), [false; 6]);
     }
 
+    // Test: Determine presence for separated 32-bit BARs.
+    // Expected: Only their own slots are marked implemented.
     #[test]
     fn thirty_two_bit_bars_in_some_slots() {
         let mut masks = [0u32; 6];
@@ -572,6 +608,8 @@ mod implemented_bars {
         );
     }
 
+    // Test: Determine presence for a two-slot 64-bit BAR.
+    // Expected: The upper half is not independently addressable.
     #[test]
     fn sixty_four_bit_bar_marks_only_its_lower_half() {
         let mut masks = [0u32; 6];
@@ -587,6 +625,8 @@ mod implemented_bars {
         );
     }
 
+    // Test: Determine presence for a 4GiB BAR with no low-mask address bits.
+    // Expected: The combined mask identifies the lower slot as implemented.
     #[test]
     fn exactly_4gib_64_bit_bar_is_implemented() {
         let mut masks = [0u32; 6];
@@ -604,6 +644,8 @@ mod implemented_bars {
         );
     }
 
+    // Test: Determine presence for an 8GiB BAR.
+    // Expected: Its high size mask is recognized without truncation.
     #[test]
     fn sixty_four_bit_bar_larger_than_4gib_is_implemented() {
         let mut masks = [0u32; 6];
@@ -617,6 +659,8 @@ mod implemented_bars {
         );
     }
 
+    // Test: Determine presence for three 64-bit BAR pairs.
+    // Expected: Exactly the three lower slots are implemented.
     #[test]
     fn all_six_slots_used_by_three_64_bit_bars() {
         let mut masks = [0u32; 6];
@@ -632,6 +676,8 @@ mod implemented_bars {
         );
     }
 
+    // Test: Determine presence for a malformed 64-bit BAR in the last slot.
+    // Expected: The last slot is recognized without accessing an upper half.
     #[test]
     fn sixty_four_bit_bar_in_the_last_slot_has_no_upper_half() {
         let mut masks = [0u32; 6];
