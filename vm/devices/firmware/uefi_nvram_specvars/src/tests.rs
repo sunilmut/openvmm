@@ -53,6 +53,7 @@ fn variable_dispatch_preserves_boot_and_unknown_values() {
             panic!("expected opaque variable {name}");
         };
         assert_eq!(data, bytes);
+        assert_eq!(data.as_ptr(), bytes.as_ptr());
     }
 }
 

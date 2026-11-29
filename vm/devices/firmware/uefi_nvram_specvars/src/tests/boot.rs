@@ -29,8 +29,8 @@ fn boot_order_preserves_ids_and_rejects_partial_entries() {
 #[test]
 fn numeric_device_nodes_preserve_fields() {
     let mut memory = 7u32.to_le_bytes().to_vec();
-    memory.extend(0x12345678u64.to_le_bytes());
-    memory.extend(0x98765432u64.to_le_bytes());
+    memory.extend(0x1122334455667788u64.to_le_bytes());
+    memory.extend(0x99aabbccddeeff00u64.to_le_bytes());
     let bytes = node(1, 3, &memory);
     let (path, rest) = EfiDevicePathProtocol::parse(&bytes).unwrap();
     assert!(rest.is_empty());
@@ -41,8 +41,8 @@ fn numeric_device_nodes_preserve_fields() {
         device,
         boot::EfiMemoryMappedDevice {
             memory_type: boot::EfiMemoryType(7),
-            start_address: 0x12345678,
-            end_address: 0x98765432,
+            start_address: 0x1122334455667788,
+            end_address: 0x99aabbccddeeff00,
         }
     );
     let bytes = node(3, 2, &[0x34, 0x12, 0x78, 0x56]);

@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use super::OWNER;
+use super::{OWNER, OWNER_BYTES};
 use crate::signature_list::*;
 use crate::{ParsedNvramEntry, parse_nvram_entry};
 use std::borrow::Cow;
@@ -241,4 +241,99 @@ fn malformed_tail_cannot_be_hidden_by_valid_signatures_or_filters() {
             Err(crate::ParseError::SignatureList(_))
         ));
     }
+}
+
+// Test: Append owned and borrowed signature lists to a preexisting byte buffer.
+// Expected: The prefix survives and every emitted byte matches independent UEFI
+//       framing, including mixed owners, nonuniform payloads and an empty digest list.
+#[test]
+fn serialization_matches_independent_wire_bytes_without_overwriting_prefix() {
+    let other = guid::Guid::ZERO;
+    let digest = std::array::from_fn::<_, 32, _>(|i| i as u8);
+    let reversed = std::array::from_fn::<_, 32, _>(|i| 255 - i as u8);
+    let certificate = b"\x30\x07\x00\xff\x12\x34\x80";
+    let lists = [
+        SignatureList::Sha256(vec![
+            SignatureData::new_sha256(OWNER, Cow::Borrowed(&digest)),
+            SignatureData::new_sha256(other, Cow::Owned(reversed)),
+        ]),
+        SignatureList::X509(SignatureData::new_x509(
+            OWNER,
+            Cow::Owned(certificate.to_vec()),
+        )),
+        SignatureList::Sha256(vec![]),
+    ];
+    let prefix = [0xde, 0xad, 0, 0xff];
+    let mut actual = prefix.to_vec();
+    for list in lists {
+        list.extend_as_spec_signature_list(&mut actual);
+    }
+
+    let mut payload = OWNER_BYTES.to_vec();
+    payload.extend(digest);
+    payload.extend([0; 16]);
+    payload.extend(reversed);
+    let mut expected = prefix.to_vec();
+    expected.extend(wire(EFI_CERT_SHA256_GUID, 48, &payload));
+    let mut payload = OWNER_BYTES.to_vec();
+    payload.extend(certificate);
+    expected.extend(wire(EFI_CERT_X509_GUID, 23, &payload));
+    expected.extend(wire(EFI_CERT_SHA256_GUID, 48, &[]));
+    assert_eq!(actual, expected);
+}
+
+// Test: Apply the firmware append consumer's set/filter/serialize sequence to
+//       independent existing and incoming signature bytes.
+// Expected: Only exact owner/payload duplicates disappear; same-owner new data
+//       and same-payload peer owners survive in order, without mutating either input.
+#[test]
+fn append_filter_preserves_peer_owners_and_new_payloads() {
+    let digest = std::array::from_fn::<_, 32, _>(|i| i as u8);
+    let new_digest = std::array::from_fn::<_, 32, _>(|i| 255 - i as u8);
+    let certificate = b"\x30\x03\x00\xff\x80";
+    let mut existing_digest = OWNER_BYTES.to_vec();
+    existing_digest.extend(digest);
+    let mut existing_cert = OWNER_BYTES.to_vec();
+    existing_cert.extend(certificate);
+    let mut existing = wire(EFI_CERT_SHA256_GUID, 48, &existing_digest);
+    existing.extend(wire(EFI_CERT_X509_GUID, 21, &existing_cert));
+
+    let mut new_payload = OWNER_BYTES.to_vec();
+    new_payload.extend(new_digest);
+    let mut peer_digest = vec![0; 16];
+    peer_digest.extend(digest);
+    let mut incoming_payload = existing_digest;
+    incoming_payload.extend(&new_payload);
+    incoming_payload.extend(&peer_digest);
+    let mut peer_cert = vec![0; 16];
+    peer_cert.extend(certificate);
+    let mut incoming = wire(EFI_CERT_SHA256_GUID, 48, &incoming_payload);
+    incoming.extend(wire(EFI_CERT_X509_GUID, 21, &existing_cert));
+    incoming.extend(wire(EFI_CERT_X509_GUID, 21, &peer_cert));
+    let existing_before = existing.clone();
+    let incoming_before = incoming.clone();
+
+    let signatures = ParseSignatureLists::new(&existing)
+        .collect_signature_set()
+        .unwrap();
+    let lists = ParseSignatureLists::new(&incoming)
+        .collect_signature_lists(|header, payload| {
+            let data: &[u8] = match payload {
+                SignatureDataPayload::Sha256(data) => data,
+                SignatureDataPayload::X509(data) => data,
+            };
+            !signatures.contains(&(header, Cow::Borrowed(data)))
+        })
+        .unwrap();
+    let mut actual = existing.clone();
+    for list in lists {
+        list.extend_as_spec_signature_list(&mut actual);
+    }
+    let mut expected = existing_before.clone();
+    new_payload.extend(peer_digest);
+    expected.extend(wire(EFI_CERT_SHA256_GUID, 48, &new_payload));
+    expected.extend(wire(EFI_CERT_X509_GUID, 21, &peer_cert));
+    assert_eq!(actual, expected);
+    assert_eq!(existing, existing_before);
+    assert_eq!(incoming, incoming_before);
 }

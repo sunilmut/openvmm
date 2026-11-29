@@ -385,6 +385,7 @@ impl<'a> Iterator for ParseSignatureSha256<'a> {
 #[cfg(test)]
 mod test {
     use super::*;
+    use test_with_tracing::test;
 
     const OWNER_1: Guid = Guid {
         data1: 1,
@@ -447,6 +448,8 @@ mod test {
         buf
     }
 
+    // Test: Serialize and parse mixed lists with multiple digests and owners.
+    // Expected: List order, signature multiplicity, owners and payloads round-trip.
     #[test]
     fn roundtrip() {
         let lists = test_data();
@@ -465,6 +468,8 @@ mod test {
         assert_eq!(lists, new_lists);
     }
 
+    // Test: Filter mixed digest and certificate lists by their signature owner.
+    // Expected: Other owners retain their payloads and ordering; empty lists disappear.
     #[test]
     fn filter() {
         let lists = test_data();
