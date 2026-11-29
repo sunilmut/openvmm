@@ -226,6 +226,12 @@ impl CustomCompleterFactory for PortCompleter {
 
     async fn build(&self, ctx: &RootCtx<'_>) -> Self {
         assert_eq!(ctx.matches.get_one::<String>("port").unwrap(), "6bad");
+        assert!(
+            ctx.command
+                .clone()
+                .try_get_matches_from(["vmctl", "--port", "6bad"])
+                .is_err()
+        );
         Self
     }
 }
@@ -239,7 +245,8 @@ impl CustomCompleter for PortCompleter {
 }
 
 // Test: Complete an unfinished value that the original numeric parser would reject.
-// Expected: Raw input reaches the custom provider and only its matching candidate is returned.
+// Expected: Raw input reaches the provider without loosening the original command's
+//       parser, and only its matching candidate is returned.
 #[test]
 fn typed_value_parsers_are_loosened_for_custom_completion() {
     assert_eq!(
@@ -274,19 +281,40 @@ fn completion_request_parser_requires_paired_cursor_arguments() {
 }
 
 // Test: Generate each shell adapter for a hyphenated binary and nested completion command.
-// Expected: All placeholders are replaced and shell-specific names retain the right spelling.
+// Expected: All placeholders are replaced, and the adapter invokes the nested command
+//       while forwarding the shell's raw line, cursor and tokens.
 #[test]
 fn shell_adapters_substitute_binary_and_nested_subcommand() {
-    for (shell, declaration) in [
-        (Shell::Fish, "function _vm_ctl_complete"),
-        (Shell::Powershell, "-CommandName 'vm-ctl'"),
-        (Shell::Zsh, "#compdef vm-ctl"),
+    for (shell, declaration, invocation) in [
+        (
+            Shell::Fish,
+            "function _vm_ctl_complete",
+            "$tokens[1] dev complete --raw \"$buffer\" --position \"$cursor_pos\" $tokens",
+        ),
+        (
+            Shell::Powershell,
+            "-CommandName 'vm-ctl'",
+            "$completion_subcommand = \"dev complete\" -Split \" \"",
+        ),
+        (
+            Shell::Zsh,
+            "#compdef vm-ctl",
+            "\"${toks[1]}\" dev complete \\\n            --position $CURSOR \\\n            --raw \"$LBUFFER$RBUFFER\" \\\n            \"${(z)LBUFFER}\"",
+        ),
     ] {
         let mut bytes = Vec::new();
         emit_completion_stub(shell, "vm-ctl", "dev complete", &mut bytes).unwrap();
         let script = String::from_utf8(bytes).unwrap();
         assert!(script.contains(declaration));
-        assert!(script.contains("dev complete"));
+        assert!(script.contains(invocation));
+        if script.contains("Register-ArgumentCompleter") {
+            assert!(
+                script.contains("FilePath               = $commandAst.CommandElements[0].Value")
+            );
+            assert!(script.contains(
+                "ArgumentList           = $completion_subcommand + (\"--position\", $cursorPosition, \"--raw\", \"`\"$($commandAst.ToString())`\"\", $commandAst.ToString())"
+            ));
+        }
         assert!(!script.contains("__COMMAND_NAME"));
         assert!(!script.contains("__COMPLETION_SUBCOMMAND__"));
     }
@@ -315,6 +343,50 @@ fn adapter_write_errors_are_propagated() {
         emit_completion_stub(Shell::Fish, "vmctl", "complete", &mut ClosedWriter).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
     assert_eq!(error.to_string(), "adapter sink closed");
+}
+
+struct PartialWriter {
+    bytes: Vec<u8>,
+    remaining: usize,
+}
+
+impl std::io::Write for PartialWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let count = bytes.len().min(3).min(self.remaining);
+        self.bytes.extend_from_slice(&bytes[..count]);
+        self.remaining -= count;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+// Test: Emit an adapter through short writes, including a sink that stops midway.
+// Expected: Short writes preserve the entire output; a stalled sink returns WriteZero
+//       after writing only its accepted prefix.
+#[test]
+fn adapter_short_writes_preserve_output_and_report_stalled_sinks() {
+    for shell in [Shell::Fish, Shell::Powershell, Shell::Zsh] {
+        let mut expected = Vec::new();
+        emit_completion_stub(shell.clone(), "vm-ctl", "dev complete", &mut expected).unwrap();
+        let mut writer = PartialWriter {
+            bytes: Vec::new(),
+            remaining: usize::MAX,
+        };
+        emit_completion_stub(shell.clone(), "vm-ctl", "dev complete", &mut writer).unwrap();
+        assert_eq!(writer.bytes, expected);
+
+        let mut stalled = PartialWriter {
+            bytes: Vec::new(),
+            remaining: 17,
+        };
+        let error =
+            emit_completion_stub(shell, "vm-ctl", "dev complete", &mut stalled).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+        assert_eq!(stalled.bytes, expected[..17]);
+    }
 }
 
 // IGNORED: The raw cursor is passed directly to str::split_at without checking
@@ -422,13 +494,15 @@ impl CustomCompleter for MixedModeCompleter {
             "r\u{e9}sum\u{e9}".into(),
             "resume".into(),
             "r\u{e9}sidence".into(),
+            "r\u{e9}sum\u{e9} with spaces 'quoted'\\path:$value".into(),
         ]
     }
 }
 
 // Test: Merge static/dynamic mode choices and complete before a multibyte word's end.
 // Expected: An empty prefix retains both sources in order; a valid UTF-8 byte cursor
-//       uses only the exact prefix to its left and preserves matching Unicode choices.
+//       uses only the exact prefix to its left and preserves full Unicode candidates,
+//       including whitespace and shell metacharacters without engine-side escaping.
 #[test]
 fn mixed_value_sources_preserve_unicode_prefixes_at_valid_byte_cursors() {
     assert_eq!(
@@ -440,6 +514,7 @@ fn mixed_value_sources_preserve_unicode_prefixes_at_valid_byte_cursors() {
             "resume",
             "r\u{e9}sidence",
             "r\u{e9}sum\u{e9}",
+            "r\u{e9}sum\u{e9} with spaces 'quoted'\\path:$value",
             "safe",
         ]
     );
@@ -448,6 +523,10 @@ fn mixed_value_sources_preserve_unicode_prefixes_at_valid_byte_cursors() {
     args.position = Some("vmctl --mode r\u{e9}".len());
     assert_eq!(
         block_on(args.generate_completions::<Cli>(None, MixedModeCompleter)),
-        ["r\u{e9}sidence", "r\u{e9}sum\u{e9}"]
+        [
+            "r\u{e9}sidence",
+            "r\u{e9}sum\u{e9}",
+            "r\u{e9}sum\u{e9} with spaces 'quoted'\\path:$value",
+        ]
     );
 }
