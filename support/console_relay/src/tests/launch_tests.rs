@@ -13,8 +13,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 use test_with_tracing::test;
 
-// Test: Construct a console with a recording terminal and default or explicitly empty title options.
-// Expected: The public constructor creates a numeric temporary socket, launches the exact relay arguments, preserves an empty title as an argument, and exposes the connected child through AsyncRead.
+// Test: Construct a console with a recording terminal and default or explicitly
+//       empty title options.
+// Expected: The constructor creates a numeric temporary socket, launches exact
+//       relay arguments, preserves an empty title, and exposes the child I/O.
 #[async_test]
 async fn public_constructor_creates_random_socket_and_relays_recorded_child(driver: DefaultDriver) {
     let directory = tempfile::tempdir().unwrap();
@@ -75,8 +77,10 @@ async fn public_constructor_creates_random_socket_and_relays_recorded_child(driv
     }
 }
 
-// Test: Launch default terminals in isolated environments with tmux, X11, both, neither, empty values, missing candidates, and a nonexecutable preferred candidate.
-// Expected: tmux wins when present, missing X11 candidates fall back to xterm, empty/unset environments report no terminal, and permission errors stop rather than falling back.
+// Test: Launch recording terminals in isolated child environments with tmux,
+//       X11, both, neither, empty values, missing or nonexecutable candidates.
+// Expected: tmux wins when present, missing X11 candidates fall back to xterm,
+//       empty/unset environments fail, and permission errors stop fallback.
 #[async_test]
 async fn default_terminal_selection_and_fallback_are_environment_local(driver: DefaultDriver) {
     const CASE: &str = "OPENVMM_CONSOLE_RELAY_SELECTION_CASE";
@@ -185,8 +189,10 @@ async fn recorded_args(
     }
 }
 
-// Test: Launch recording executables under supported terminal names, including non-UTF8 names, with absent and space-containing titles/paths.
-// Expected: The child receives the terminal-specific separator, current executable, relay path, and optional title as exact distinct argv entries; no GUI is launched.
+// Test: Launch recording executables under supported and non-UTF8 names, with
+//       absent and space-containing titles/paths.
+// Expected: The child receives the separator, executable, relay path and title
+//       as exact distinct argv entries; no GUI or existing terminal is used.
 #[async_test]
 async fn launch_preserves_terminal_separator_and_argv(driver: DefaultDriver) {
     let args: Vec<OsString> = std::env::args_os().collect();

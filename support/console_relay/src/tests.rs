@@ -13,12 +13,15 @@ use test_with_tracing::test;
 use unix_socket::UnixListener;
 
 mod launch_tests;
+mod relay_tests;
 
 #[cfg(target_os = "linux")]
 mod stdio_tests;
 
-// Test: Bind a second console at an occupied socket path and request a missing relay endpoint or explicitly missing terminal.
-// Expected: Errors retain their underlying I/O kind and useful operation context; an explicit terminal never silently falls back to another executable.
+// Test: Bind a second console at an occupied socket path and request an
+//       explicitly missing terminal.
+// Expected: Errors retain their I/O kind and operation context; an explicit
+//       terminal never silently falls back to another executable.
 #[async_test]
 async fn console_setup_errors_preserve_io_causes_and_context(driver: DefaultDriver) {
     let directory = tempfile::tempdir().unwrap();
@@ -48,7 +51,8 @@ async fn console_setup_errors_preserve_io_causes_and_context(driver: DefaultDriv
 }
 
 // Test: Request synchronous stdio relay to an absent Unix socket.
-// Expected: Connection fails before entering terminal raw mode, with the original not-found cause and console-socket context intact.
+// Expected: Connection fails before entering terminal raw mode, with the
+//       original not-found cause and console-socket context intact.
 #[test]
 fn relay_connection_failure_does_not_require_a_terminal() {
     let directory = tempfile::tempdir().unwrap();
@@ -60,8 +64,10 @@ fn relay_connection_failure_does_not_require_a_terminal() {
     );
 }
 
-// Test: Poll an unconnected console, connect a real client, and transfer binary bytes in both directions while half-closing output.
-// Expected: The initial read remains pending, flush does not wait for a client, every byte arrives in order, and closing console output still permits the client's final input.
+// Test: Poll an unconnected console, connect a task-owned client, and transfer
+//       binary bytes in both directions while half-closing output.
+// Expected: The initial read remains pending, flush does not wait for a client,
+//       every byte arrives in order, and output EOF still permits final input.
 #[async_test]
 async fn console_accepts_connections_and_preserves_binary_half_closed_io(driver: DefaultDriver) {
     let directory = tempfile::tempdir().unwrap();
@@ -102,8 +108,10 @@ async fn console_accepts_connections_and_preserves_binary_half_closed_io(driver:
     try_join(server, peer).await.unwrap();
 }
 
-// Test: Relay between a console client and an application socket, with both peers sending binary data before closing their write halves.
-// Expected: Each peer receives only the other's complete payload and EOF; the relay finishes after both independent directions drain.
+// Test: Relay between task-owned console and application sockets, with both
+//       peers sending binary data before closing their write halves.
+// Expected: Each peer receives only the other's complete payload and EOF;
+//       the relay finishes after both independent directions drain.
 #[async_test]
 async fn relay_drains_both_directions_and_propagates_half_close(driver: DefaultDriver) {
     let directory = tempfile::tempdir().unwrap();
@@ -143,8 +151,10 @@ async fn relay_drains_both_directions_and_propagates_half_close(driver: DefaultD
         .unwrap();
 }
 
-// Test: Relay a multi-megabyte request, half-close it, and send a large response only after the application observes EOF.
-// Expected: Both directions drain every binary byte in order, and request EOF does not terminate the still-open response direction.
+// Test: Relay a multi-megabyte request, half-close it, and send a large response
+//       only after the application observes EOF.
+// Expected: Both directions drain every binary byte in order, and request EOF
+//       does not terminate the still-open response direction.
 #[async_test]
 async fn relay_preserves_large_response_started_after_request_eof(driver: DefaultDriver) {
     let directory = tempfile::tempdir().unwrap();
