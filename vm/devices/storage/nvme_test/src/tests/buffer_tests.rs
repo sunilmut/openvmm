@@ -9,7 +9,8 @@ use test_with_tracing::test;
 use zerocopy::{FromZeros, IntoBytes};
 
 // Test: Transfer data through a PRP list that chains to a second list page.
-// Expected: The unaligned first page and all later pages are transferred without touching list metadata.
+// Expected: The unaligned first page and all later pages are transferred
+//       without touching list metadata.
 #[test]
 fn chained_prp_lists_preserve_data_order_and_the_initial_offset() {
     let data_base = 0x10000u64;

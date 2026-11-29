@@ -144,7 +144,8 @@ fn error_status(result: Result<(), NvmeError>) -> spec::Status {
 }
 
 // Test: Translate register/unregister/replace actions and persistence options to the storage API.
-// Expected: Key checking and persistence changes match each request, including unsupported persistence.
+// Expected: Key checking and persistence changes match each request, including
+//       unsupported persistence.
 #[async_test]
 async fn reservation_registration_forwards_keys_actions_and_persistence() {
     let (mem, ns) = namespace();
@@ -183,7 +184,8 @@ async fn reservation_registration_forwards_keys_actions_and_persistence() {
 }
 
 // Test: Translate every reservation type with acquire, preempt, preempt-and-abort and release.
-// Expected: Storage calls receive the exact keys, reservation type and abort choice from the request.
+// Expected: Storage calls receive the exact keys, reservation type and abort
+//       choice from the request.
 #[async_test]
 async fn reservation_acquire_and_release_forward_service_actions() {
     let (mem, ns) = namespace();
@@ -323,8 +325,10 @@ async fn invalid_reservation_fields_do_not_reach_the_backend() {
     assert!(backend.calls.lock().is_empty());
 }
 
-// Test: Run reservation commands through the namespace dispatcher backed by a real reservation disk.
-// Expected: Registration, acquisition, reporting, release and unregister form a usable end-to-end sequence.
+// Test: Run reservation commands through the namespace dispatcher backed by
+//       a real reservation disk.
+// Expected: Registration, acquisition, reporting, release and unregister form
+//       a usable end-to-end sequence.
 #[async_test]
 async fn namespace_dispatches_a_complete_reservation_lifecycle() {
     let mem = GuestMemory::allocate(0x10000);
@@ -490,7 +494,8 @@ async fn short_reservation_reports_respect_the_requested_transfer_length() {
 }
 
 // Test: Write, read and discard a block, then issue oversized, out-of-range and unmapped transfers.
-// Expected: Successful data round-trips exactly, discard reads as zero, and each bad request is refused.
+// Expected: Successful data round-trips exactly, discard reads as zero, and
+//       each bad request is refused.
 #[async_test]
 async fn namespace_data_transfers_and_boundaries_remain_usable_after_errors() {
     let (mem, ns) = namespace();
@@ -536,6 +541,7 @@ async fn namespace_data_transfers_and_boundaries_remain_usable_after_errors() {
         spec::Status::DATA_TRANSFER_ERROR
     );
     ns.nvm_command(4096, &read).await.unwrap();
+    assert_eq!(mem.read_plain::<[u8; 512]>(0x1000).unwrap(), [0; 512]);
     let mut unsupported = spec::Command::new_zeroed();
     unsupported.cdw10 = spec::Feature::NVM_RESERVATION_PERSISTENCE.0.into();
     assert_eq!(

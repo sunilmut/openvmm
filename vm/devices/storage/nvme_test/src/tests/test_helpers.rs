@@ -14,6 +14,7 @@ use parking_lot::Mutex;
 use pci_core::msi::SignalMsi;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 
 /// A test-only interrupt controller that simply stashes incoming interrupt
 /// requests in a FIFO queue. Implements [`SignalMsi`].
@@ -25,29 +26,45 @@ pub struct TestPciInterruptController {
 #[derive(Debug)]
 struct TestPciInterruptControllerInner {
     msi_requests: Mutex<VecDeque<(u64, u32)>>, // (addr, data)
+    waker: Mutex<Option<Waker>>,
 }
 
 impl TestPciInterruptController {
     /// Return a new test PCI interrupt controller
-    #[expect(dead_code)]
     pub fn new() -> Self {
         Self {
             inner: Arc::new(TestPciInterruptControllerInner {
                 msi_requests: Mutex::new(VecDeque::new()),
+                waker: Mutex::new(None),
             }),
         }
     }
 
     /// Fetch the first (addr, data) MSI-X interrupt in the FIFO interrupt queue
-    #[expect(dead_code)]
     pub fn get_next_interrupt(&self) -> Option<(u64, u32)> {
         self.inner.msi_requests.lock().pop_front()
+    }
+
+    pub fn signal_msi(&self) -> Arc<dyn SignalMsi> {
+        Arc::new(self.clone())
+    }
+
+    pub fn poll_next_interrupt(&self, cx: &mut Context<'_>) -> Poll<(u64, u32)> {
+        *self.inner.waker.lock() = Some(cx.waker().clone());
+        match self.get_next_interrupt() {
+            Some(interrupt) => Poll::Ready(interrupt),
+            None => Poll::Pending,
+        }
     }
 }
 
 impl SignalMsi for TestPciInterruptController {
     fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
         self.inner.msi_requests.lock().push_back((address, data));
+        let waker = self.inner.waker.lock().take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 }
 

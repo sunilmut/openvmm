@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use super::test_helpers::TestNvmeMmioRegistration;
+use super::test_helpers::TestPciInterruptController;
 use crate::BAR0_LEN;
 use crate::MAX_NSID;
 use crate::NvmeFaultController;
@@ -21,6 +22,8 @@ use chipset_device::pci::PciConfigSpace;
 use disk_backend::Disk;
 use disk_prwrap::DiskWithReservations;
 use disklayer_ram::ram_disk;
+use futures::future::poll_fn;
+use futures_concurrency::future::Race;
 use guestmem::GuestMemory;
 use guid::Guid;
 use mesh::CellUpdater;
@@ -33,8 +36,8 @@ use pal_async::DefaultDriver;
 use pal_async::async_test;
 use pal_async::timer::PolledTimer;
 use pci_core::msi::MsiConnection;
-use pci_core::test_helpers::TestPciInterruptController;
 use std::time::Duration;
+use test_with_tracing::test;
 use user_driver::backoff::Backoff;
 use vmcore::vm_task::SingleDriverBackend;
 use vmcore::vm_task::VmTaskDriverSource;
@@ -70,7 +73,7 @@ fn instantiate_controller(
     controller
 }
 
-fn write_msix_table_entry(
+pub(super) fn write_msix_table_entry(
     controller: &mut NvmeFaultController,
     table_index: u16,
     address: u64,
@@ -99,24 +102,17 @@ pub async fn wait_for_msi(
     expected_address: u64,
     expected_data: u32,
 ) {
-    let deadline =
-        std::time::Instant::now() + Duration::from_millis(u64::from(timeout_in_milliseconds));
     let mut timer = PolledTimer::new(&driver);
-
-    loop {
-        let int = intc.get_next_interrupt();
-        if let Some(int_inner) = int {
-            assert_eq!(int_inner.0, expected_address);
-            assert_eq!(int_inner.1, expected_data);
-            return;
-        }
-
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for MSI address {expected_address:#x}, data {expected_data:#x}"
-        );
-        timer.sleep(Duration::from_millis(1)).await;
-    }
+    let interrupt = poll_fn(|cx| intc.poll_next_interrupt(cx));
+    let timeout = async {
+        timer
+            .sleep(Duration::from_millis(u64::from(timeout_in_milliseconds)))
+            .await;
+        panic!("timed out waiting for MSI address {expected_address:#x}, data {expected_data:#x}");
+    };
+    let (address, data) = (interrupt, timeout).race().await;
+    assert_eq!(address, expected_address);
+    assert_eq!(data, expected_data);
 }
 
 pub async fn instantiate_and_build_admin_queue(
@@ -213,33 +209,26 @@ pub async fn instantiate_and_build_admin_queue(
     // Set MSI-X table entry for the admin queue.
     write_msix_table_entry(&mut nvmec, 0, 0xfeed0000, 0x1111, !trigger_interrupt);
 
-    let mut backoff = Backoff::new(&driver);
-
     // Enable the controller.
     let mut dword = 0u32;
     nvmec.read_bar0(0x14, dword.as_mut_bytes()).unwrap();
     dword |= 1;
     nvmec.write_bar0(0x14, dword.as_bytes()).unwrap();
-    backoff.back_off().await;
+    // This public RPC follows EnableAdmin on the coordinator's FIFO channel.
+    assert!(!nvmec.client().remove_namespace(MAX_NSID).await);
     nvmec.read_bar0(0x14, dword.as_mut_bytes()).unwrap();
     assert!(dword & 1 != 0);
 
     // Read CSTS
-    let mut ready = false;
-    for _i in 0..5 {
-        nvmec.read_bar0(0x1c, dword.as_mut_bytes()).unwrap();
-        let csts = spec::Csts::from(dword);
-        assert_eq!(csts.cfs(), false);
-        if csts.rdy() {
-            ready = true;
-            break;
-        }
-        backoff.back_off().await;
-    }
-    assert!(ready);
+    nvmec.read_bar0(0x1c, dword.as_mut_bytes()).unwrap();
+    let csts = spec::Csts::from(dword);
+    assert!(!csts.cfs());
+    assert!(csts.rdy());
     nvmec
 }
 
+// Test: Read capabilities/version and program the disabled admin CQ base.
+// Expected: Advertised values are exact and the queue base round-trips.
 #[async_test]
 async fn test_basic_registers(driver: DefaultDriver) {
     let gm = test_memory();
@@ -265,6 +254,8 @@ async fn test_basic_registers(driver: DefaultDriver) {
     assert_eq!(qword, 0x1000);
 }
 
+// Test: Enable a controller with an unsupported memory page size.
+// Expected: The controller reports fatal status.
 #[async_test]
 async fn test_invalid_configuration(driver: DefaultDriver) {
     let gm = test_memory();
@@ -281,6 +272,8 @@ async fn test_invalid_configuration(driver: DefaultDriver) {
     assert!(dword & 2 != 0);
 }
 
+// Test: Enable a controller with four-entry RAM admin queues.
+// Expected: The enable bit is retained without a fatal controller error.
 #[async_test]
 async fn test_enable_controller(driver: DefaultDriver) {
     let gm = test_memory();
@@ -309,6 +302,8 @@ async fn test_enable_controller(driver: DefaultDriver) {
     assert!(dword & 2 == 0);
 }
 
+// Test: Enable RAM admin queues that span multiple pages.
+// Expected: Valid queue depths are accepted without fatal status.
 #[async_test]
 async fn test_multi_page_admin_queues(driver: DefaultDriver) {
     let gm = test_memory();
@@ -369,7 +364,9 @@ async fn send_identify(
     entry.cdw0.set_opcode(spec::AdminOpcode::IDENTIFY.0);
     let cdw10 = spec::Cdw10Identify::new().with_cns(spec::Cns::CONTROLLER.0);
     entry.cdw10 = u32::from(cdw10);
-    entry.dptr[0] = 1;
+    entry.dptr[0] = 0x8000;
+    gm.fill_at(0x8000, 0xa5, 4096).unwrap();
+    gm.fill_at(0x9000, 0xc7, 16).unwrap();
 
     write_command_to_queue(&gm, &dm2, 0, &entry);
 
@@ -378,9 +375,15 @@ async fn send_identify(
 
     wait_for_msi(driver.clone(), &int_controller, 1000, 0xfeed0000, 0x1111).await;
 
+    let identify = gm.read_plain::<spec::IdentifyController>(0x8000).unwrap();
+    assert_eq!(identify.vid, crate::VENDOR_ID);
+    assert_eq!(identify.nn, 1024);
+    assert_eq!(gm.read_plain::<[u8; 16]>(0x9000).unwrap(), [0xc7; 16]);
     read_completion_from_queue(&gm, &dm1, 0)
 }
 
+// Test: Submit Identify Controller without an active fault.
+// Expected: The guest receives success and its original command identifier.
 #[async_test]
 async fn test_send_identify_no_fault(driver: DefaultDriver) {
     let fault_configuration = FaultConfiguration::new(CellUpdater::new(false).cell());
@@ -390,10 +393,13 @@ async fn test_send_identify_no_fault(driver: DefaultDriver) {
     assert_eq!(cqe.cid, 0);
 }
 
+// Test: Replace an Identify submission through the configured SQ fault API.
+// Expected: The completion succeeds with the replacement command identifier.
 #[async_test]
 async fn test_send_identify_with_sq_fault(driver: DefaultDriver) {
     let mut faulty_identify = Command::new_zeroed();
     faulty_identify.cdw0.set_cid(10);
+    faulty_identify.dptr[0] = 0x8000;
     // Use a valid Identify CONTROLLER request (which ignores NSID) so the
     // command still completes successfully; this test only verifies that the
     // fault overwrote the command (observed via the changed CID).
@@ -523,6 +529,8 @@ async fn submit_admin_command(
 ///
 /// The rows to the attached namespace run last on the same SQ, so the rows
 /// above cannot pass by refusing every NSID or every Flush.
+// Test: Read/flush active, inactive, invalid and broadcast namespace IDs.
+// Expected: Each CID receives its specified status and retry policy.
 #[async_test]
 async fn test_io_command_status_per_nsid(driver: DefaultDriver) {
     let admin_cq_buf = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
@@ -704,6 +712,8 @@ fn get_feature_command(fid: spec::Feature, cdw11: u32) -> Command {
 /// with Invalid Namespace or Format and an inactive one with Invalid Field in
 /// Command (Figure 92, section 3.2.1.5), and an attached namespace with
 /// reservations with its PTPL state.
+// Test: Query reservation persistence through each class of namespace ID.
+// Expected: Errors distinguish invalid/inactive IDs; the active disk returns PTPL.
 #[async_test]
 async fn test_get_features_reservation_persistence_status_per_nsid(driver: DefaultDriver) {
     let acq = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
@@ -810,6 +820,8 @@ async fn test_get_features_reservation_persistence_status_per_nsid(driver: Defau
 /// CQ head, so the fourth command must stay unanswered until the head moves
 /// by one, and must then post at the tail, slot 3, which a full queue keeps
 /// empty.
+// Test: Fill an admin CQ, cancel/restart its worker, then release one slot.
+// Expected: Existing completions survive and the queued command completes once.
 #[async_test]
 async fn test_admin_completion_waits_for_free_cq_slot(driver: DefaultDriver) {
     const ACQ_ENTRIES: u32 = 4;
@@ -855,12 +867,14 @@ async fn test_admin_completion_waits_for_free_cq_slot(driver: DefaultDriver) {
     }
 
     // The CQ is full now. The next command must not be answered.
+    let retained = gm.read_plain::<[u8; 48]>(0).unwrap();
     let last = ACQ_ENTRIES - 1;
     write_command_to_queue(&gm, &asq, last as usize, &command_in(last));
     nvmec.write_bar0(0x1000, (last + 1).as_bytes()).unwrap();
-    PolledTimer::new(&driver)
-        .sleep(Duration::from_millis(100))
-        .await;
+    // Stop and restart the admin worker via its public namespace API while
+    // the CQ is full, rather than assuming a sleep proves queue progress.
+    assert!(!nvmec.client().remove_namespace(MAX_NSID).await);
+    assert_eq!(gm.read_plain::<[u8; 48]>(0).unwrap(), retained);
     assert!(
         int_controller.get_next_interrupt().is_none(),
         "the controller interrupted while the admin CQ was full"
@@ -878,12 +892,19 @@ async fn test_admin_completion_waits_for_free_cq_slot(driver: DefaultDriver) {
     assert!(cqe.status.phase(), "the held completion was never posted");
     assert_eq!(cqe.cid, 0xa00 + last as u16);
     assert_eq!(cqe.status.status(), spec::Status::SUCCESS.0);
+    assert_eq!(cqe.sqid, 0);
+    assert_eq!(cqe.sqhd, 4);
+    assert_eq!(cqe.dw0, 0);
+    assert_eq!(cqe.dw1, 0);
+    assert_eq!(u16::from(cqe.status), 1);
 }
 
 /// The SMART / Health Information log page is not supported per namespace
 /// (LPA.SMARTS is 0), so NSID 0h and FFFFFFFFh both return the controller log
 /// page and any other NSID is Invalid Field in Command (NVMe Base 2.1 section
 /// 5.1.12.1.3).
+// Test: Read the controller-wide SMART log with zero, broadcast and active NSIDs.
+// Expected: Only zero/broadcast succeed and return the complete zeroed log.
 #[async_test]
 async fn test_get_smart_log_page_nsid(driver: DefaultDriver) {
     let acq = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
@@ -946,6 +967,8 @@ async fn test_get_smart_log_page_nsid(driver: DefaultDriver) {
 
 /// An admin command that asks for SGLs (PSDT not 00b) fails with Invalid
 /// Field in Command and does not run.
+// Test: Submit Identify with each PSDT encoding on the same admin queue.
+// Expected: Unsupported SGLs preserve the buffer; a later PRP request succeeds.
 #[async_test]
 async fn test_admin_command_with_psdt_set_is_refused(driver: DefaultDriver) {
     let acq = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
@@ -1014,6 +1037,8 @@ async fn test_admin_command_with_psdt_set_is_refused(driver: DefaultDriver) {
 
 /// An I/O command that asks for SGLs (PSDT not 00b) fails with Invalid Field
 /// in Command and never reaches the disk.
+// Test: Submit RAM-disk reads with each PSDT encoding on the same I/O queue.
+// Expected: SGL refusals retain the buffer; a later PRP read returns disk data.
 #[async_test]
 async fn test_io_command_with_psdt_set_is_refused(driver: DefaultDriver) {
     let admin_cq_buf = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
@@ -1097,6 +1122,8 @@ async fn test_io_command_with_psdt_set_is_refused(driver: DefaultDriver) {
 }
 
 /// An admin command with a non-zero FUSE field fails without running.
+// Test: Submit Identify with nonzero FUSE fields before a valid command.
+// Expected: Unsupported fusion is refused without DMA; valid Identify succeeds.
 #[async_test]
 async fn test_admin_command_with_fuse_refused(driver: DefaultDriver) {
     let acq = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
@@ -1157,6 +1184,8 @@ async fn test_admin_command_with_fuse_refused(driver: DefaultDriver) {
 }
 
 /// An I/O command with a non-zero FUSE field fails without reaching the disk.
+// Test: Submit RAM-disk reads with nonzero FUSE fields before a valid read.
+// Expected: Unsupported fusion is refused without DMA; the valid read succeeds.
 #[async_test]
 async fn test_io_command_with_fuse_refused(driver: DefaultDriver) {
     let admin_cq_buf = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();

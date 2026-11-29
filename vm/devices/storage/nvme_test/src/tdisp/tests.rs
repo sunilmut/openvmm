@@ -5,7 +5,8 @@ use super::*;
 use test_with_tracing::test;
 
 // Test: Request TDISP device/interface reports for page-aligned and partial-page MSI-X BAR sizes.
-// Expected: IDs use the wire byte order and the reports describe correct sizes, IDs and TEE attributes.
+// Expected: IDs use the wire byte order and the reports describe correct
+//       sizes, IDs and TEE attributes.
 #[test]
 fn tdisp_reports_describe_controller_bars_and_round_up_msix_pages() {
     for (msix_bar_len, pages) in [(0x1000, 1), (0x1001, 2)] {

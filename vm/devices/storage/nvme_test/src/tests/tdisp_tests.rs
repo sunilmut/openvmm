@@ -28,6 +28,7 @@ use tdisp_proto::TdispCommandRequestModifyMmioRange;
 use tdisp_proto::TdispCommandRequestStartTdi;
 use tdisp_proto::TdispCommandRequestUnbind;
 use tdisp_proto::TdispGuestUnbindReason;
+use test_with_tracing::test;
 use vmcore::vm_task::SingleDriverBackend;
 use vmcore::vm_task::VmTaskDriverSource;
 
@@ -128,6 +129,8 @@ fn read_bar0_start(controller: &mut NvmeFaultController) -> u32 {
     u32::from_ne_bytes(data)
 }
 
+// Test: Read the register BAR before/after attestation and MMIO range changes.
+// Expected: Only an attested, unblocked range exposes registers; unbind closes it.
 #[async_test]
 async fn register_bar_is_dark_until_the_range_is_unblocked(driver: DefaultDriver) {
     let gm = GuestMemory::allocate(0x1000);
@@ -144,7 +147,7 @@ async fn register_bar_is_dark_until_the_range_is_unblocked(driver: DefaultDriver
     // never all ones.
     modify_bar0_range(&mut controller, TdispMmioRangeAction::UnblockMmioRange);
     let cap = read_bar0_start(&mut controller);
-    assert_ne!(cap, !0);
+    assert_eq!(cap, 0xff01_00ff);
 
     // Blocking the range again closes the window.
     modify_bar0_range(&mut controller, TdispMmioRangeAction::BlockMmioRange);
@@ -162,6 +165,8 @@ async fn register_bar_is_dark_until_the_range_is_unblocked(driver: DefaultDriver
     assert_eq!(read_bar0_start(&mut controller), !0);
 }
 
+// Test: Write the interrupt mask while the TDISP register range is blocked.
+// Expected: Unblocking exposes the unchanged initial mask.
 #[async_test]
 async fn writes_are_dropped_while_the_range_is_blocked(driver: DefaultDriver) {
     let gm = GuestMemory::allocate(0x1000);
@@ -194,6 +199,8 @@ async fn writes_are_dropped_while_the_range_is_blocked(driver: DefaultDriver) {
 }
 
 /// A controller that is not acting as a TDISP device has no gate at all.
+// Test: Read a plain controller without a TDISP interface.
+// Expected: The BAR responds without attestation or range acceptance.
 #[async_test]
 async fn a_plain_controller_answers_without_tdisp(driver: DefaultDriver) {
     let gm = GuestMemory::allocate(0x1000);
@@ -224,5 +231,5 @@ async fn a_plain_controller_answers_without_tdisp(driver: DefaultDriver) {
         .unwrap();
 
     assert!(controller.supports_tdisp_host().is_none());
-    assert_ne!(read_bar0_start(&mut controller), !0);
+    assert_eq!(read_bar0_start(&mut controller), 0xff01_00ff);
 }

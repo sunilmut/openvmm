@@ -109,7 +109,10 @@ mod tests {
     use super::CommandResult;
     use super::NvmeError;
     use crate::spec;
+    use test_with_tracing::test;
 
+    // Test: Convert retryable and non-retryable errors into completion status.
+    // Expected: Status/DNR and command result words retain their independent meaning.
     #[test]
     fn completion_status_carries_do_not_retry() {
         let refused = CommandResult::from(NvmeError::do_not_retry(
