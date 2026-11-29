@@ -1983,10 +1983,14 @@ mod tests {
     }
 
     impl WorkerFixture {
+        /// Helper: build a worker fixture with no disks attached.
+        /// Use the normal guest memory and rings for protocol and hotplug tests.
         fn empty(driver: &DefaultDriver) -> Self {
             Self::with_controller(driver, ScsiController::new())
         }
 
+        /// Helper: build a worker fixture containing one RAM-backed disk.
+        /// Attach the requested disk size at the default SCSI address.
         fn with_disk(driver: &DefaultDriver, disk_bytes: u64) -> Self {
             let controller = ScsiController::new();
             controller
@@ -1995,6 +1999,8 @@ mod tests {
             Self::with_controller(driver, controller)
         }
 
+        /// Helper: connect a worker and guest around the supplied controller.
+        /// Give them shared test memory and fresh in-memory channel rings.
         fn with_controller(driver: &DefaultDriver, controller: ScsiController) -> Self {
             let (host, guest) = connected_async_channels(CHANNEL_RING_BYTES);
             let memory = GuestMemory::allocate(GUEST_MEMORY_BYTES);
@@ -2010,6 +2016,8 @@ mod tests {
             }
         }
 
+        /// Helper: send one control operation over the in-memory guest channel.
+        /// Attach its payload and use the guest's next transaction ID.
         async fn send_operation(&mut self, operation: Operation, payload: &[u8]) {
             let header = storvsp_protocol::Packet {
                 operation,
@@ -2021,6 +2029,8 @@ mod tests {
                 .await;
         }
 
+        /// Helper: send a protocol operation and consume its completion.
+        /// Check the expected NTSTATUS, completion flags and reply operation.
         async fn expect_status(&mut self, operation: Operation, payload: &[u8], status: NtStatus) {
             self.send_operation(operation, payload).await;
             self.guest
@@ -2030,6 +2040,8 @@ mod tests {
                 .await;
         }
 
+        /// Helper: negotiate through the channel-properties query.
+        /// Stop before END INITIALIZATION to test early subchannel requests.
         async fn negotiate_to_properties(&mut self) {
             use storvsp_protocol::{NtStatus, Operation, ProtocolVersion};
             self.expect_status(Operation::BEGIN_INITIALIZATION, &[], NtStatus::SUCCESS)
@@ -2048,6 +2060,8 @@ mod tests {
                 .await;
         }
 
+        /// Helper: send a patterned block write to the selected SCSI address.
+        /// Check successful NTSTATUS or the requested SRB error in its reply.
         async fn assert_write(&mut self, path: ScsiPath, status: SrbStatus) {
             self.memory
                 .write_at(WRITE_GPA, &[WRITE_BYTE; IO_BYTES])
@@ -2060,6 +2074,8 @@ mod tests {
                 .await;
         }
 
+        /// Helper: read a full test block from the selected SCSI address.
+        /// Require a successful reply and return all bytes for round-trip checks.
         async fn read_block(&mut self, path: ScsiPath) -> [u8; IO_BYTES] {
             self.guest
                 .send_read_packet(path, READ_GPA, TEST_BLOCK, IO_BYTES)
@@ -2074,6 +2090,8 @@ mod tests {
             data
         }
 
+        /// Helper: ask the guest-visible controller to report its attached LUNs.
+        /// Check the reply's transfer length and the list's declared byte count.
         async fn assert_luns(&mut self, count: usize, allocation_bytes: usize) {
             const LIST_GPA: u64 = 0;
             let transferred = LUN_HEADER_BYTES + count * LUN_ENTRY_BYTES;
@@ -2099,6 +2117,8 @@ mod tests {
             );
         }
 
+        /// Helper: attach a RAM-backed disk at the selected LUN.
+        /// Consume its enumeration notification before the next guest request.
         async fn add_disk(&mut self, lun: u8) {
             self.controller
                 .attach(lun_path(lun), ram_disk(LARGE_DISK_BYTES))
@@ -2108,6 +2128,8 @@ mod tests {
                 .await;
         }
 
+        /// Helper: remove the selected LUN from the running controller.
+        /// Require its enumeration notification before testing the removed disk.
         async fn remove_disk(&mut self, lun: u8) {
             self.controller.remove(lun_path(lun)).unwrap();
             self.guest
@@ -2115,11 +2137,15 @@ mod tests {
                 .await;
         }
 
+        /// Helper: close the guest rings and wait for worker shutdown.
+        /// Require the expected channel-close result, not an unrelated failure.
         async fn finish(self) {
             self.guest.verify_graceful_close(self.worker).await;
         }
     }
 
+    /// Helper: build a SCSI address on the default path and target.
+    /// Set only the LUN so hotplug requests consistently address the same bus.
     fn lun_path(lun: u8) -> ScsiPath {
         ScsiPath {
             lun,
@@ -2127,6 +2153,8 @@ mod tests {
         }
     }
 
+    /// Helper: create a RAM-backed SCSI disk of the requested size.
+    /// Return it unattached so the caller can select its controller address.
     fn ram_disk(bytes: u64) -> ScsiControllerDisk {
         let disk = scsidisk::SimpleScsiDisk::new(
             disklayer_ram::ram_disk(bytes, false).unwrap(),
@@ -2412,6 +2440,8 @@ mod tests {
 
     const VERSION_PAYLOAD_BUFFER_BYTES: usize = 128;
 
+    /// Helper: encode an unsupported protocol version in a padded request buffer.
+    /// Leave enough space for tests to vary packet size and ring alignment.
     fn unsupported_version_payload() -> [u8; VERSION_PAYLOAD_BUFFER_BYTES] {
         let mut payload = [0; VERSION_PAYLOAD_BUFFER_BYTES];
         ProtocolVersion {
@@ -2423,6 +2453,8 @@ mod tests {
         payload
     }
 
+    /// Helper: verify the completion framing for one named request-size case.
+    /// Check the aligned reply length and require a revision-mismatch response.
     fn assert_packet_size(
         packet: &IncomingPacket<'_, vmbus_ring::FlatRingMem>,
         case: &PacketSizeCase,
@@ -2439,6 +2471,8 @@ mod tests {
         parse_guest_completion_check_flags_status(packet, 0, NtStatus::REVISION_MISMATCH)
     }
 
+    /// Helper: attach the supplied DVD and build its storage-channel device.
+    /// Disable secondary channels to isolate the primary channel's nexus lifetime.
     fn dvd_device(
         driver: DefaultDriver,
         dvd: Arc<scsidisk::scsidvd::SimpleScsiDvd>,
@@ -2456,6 +2490,8 @@ mod tests {
         )
     }
 
+    /// Helper: build a command that locks the DVD tray for the current nexus.
+    /// Use a nonpersistent lock so closing the primary channel must clear it.
     fn make_medium_lock_request() -> Request {
         let cdb = scsi::CdbMediaRemoval {
             operation_code: ScsiOp::MEDIUM_REMOVAL,

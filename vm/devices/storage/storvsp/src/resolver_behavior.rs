@@ -86,6 +86,8 @@ fn config(
     }
 }
 
+/// Helper: resolve a storage-channel resource with the supplied driver source.
+/// Return resolution errors to the test instead of discarding failed resources.
 async fn resolve_device(
     resolver: &ResourceResolver,
     source: &VmTaskDriverSource,
@@ -101,6 +103,8 @@ async fn resolve_device(
         .await?)
 }
 
+/// Helper: request runtime disk attachment through the controller's RPC channel.
+/// Return its acknowledgment or media/path resolution error to the test.
 async fn add_media(
     send: &mesh::Sender<ScsiControllerRequest>,
     path: ScsiPath,
@@ -111,6 +115,8 @@ async fn add_media(
         .await?)
 }
 
+/// Helper: request runtime disk removal through the controller's RPC channel.
+/// Return its acknowledgment or missing-path error to the calling test.
 async fn remove_media(
     send: &mesh::Sender<ScsiControllerRequest>,
     path: ScsiPath,
@@ -221,6 +227,8 @@ enum InitialMediaError {
 impl InitialMediaError {
     const CASES: [Self; 2] = [Self::BackendFailure, Self::DuplicatePath];
 
+    /// Helper: build the initial device list for one named resolution failure.
+    /// Choose a failing backend or two devices competing for the same address.
     fn devices(self) -> Vec<ScsiDeviceAndPath> {
         match self {
             Self::BackendFailure => vec![device(ScsiPath::default(), Media::Failing)],
@@ -240,6 +248,8 @@ struct IdeCase {
 }
 
 impl IdeCase {
+    /// Helper: encode this case's IDE address and media choice as a resource.
+    /// Leave queue depth at its default to isolate address and media checks.
     fn resource(&self) -> Resource<VmbusDeviceHandleKind> {
         Resource::new(StorvspIdeDeviceHandle {
             channel_id: self.channel,
@@ -288,6 +298,8 @@ const INVALID_IDE_RESOURCES: [IdeCase; 3] = [
     },
 ];
 
+/// Helper: verify the guest-facing identity fields of a resolved IDE offer.
+/// Check its interface, address, IDE flag and absence of secondary channels.
 fn assert_ide_identity(resolved: &ResolvedVmbusDevice, case: &IdeCase) {
     let ResolvedVmbusDevice(device) = resolved;
     let offer = device.offer();

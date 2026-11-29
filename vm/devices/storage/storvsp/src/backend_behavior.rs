@@ -24,6 +24,8 @@ struct Gate {
 }
 
 impl Gate {
+    /// Helper: release every backend request waiting on this gate.
+    /// Wake all listeners so teardown or restored I/O can progress.
     fn release_all(&self) {
         self.release.notify(usize::MAX);
     }
@@ -80,6 +82,8 @@ struct Reply {
 }
 
 impl Reply {
+    /// Helper: prepare a successful scripted backend reply containing these bytes.
+    /// Match the transfer length to the data and leave sense and gating absent.
     fn success(data: Vec<u8>) -> Self {
         Self {
             result: ScsiResult {
@@ -93,6 +97,8 @@ impl Reply {
         }
     }
 
+    /// Helper: prepare a check-condition result carrying fixed-format sense.
+    /// Transfer no data so the following request can test clean retry behavior.
     fn check_condition(sense: scsi::SenseData) -> Self {
         Self {
             result: ScsiResult {
@@ -105,6 +111,8 @@ impl Reply {
         }
     }
 
+    /// Helper: prepare a DATA OVERRUN result carrying the supplied partial data.
+    /// Preserve its exact length for residual-byte and buffer-guard assertions.
     fn overrun(data: Vec<u8>) -> Self {
         let mut reply = Self::success(data);
         reply.result.srb_status = SrbStatus::DATA_OVERRUN;
@@ -128,6 +136,8 @@ impl ScriptedBackend {
         }
     }
 
+    /// Helper: compare captured commands and SRB flags with the guest request.
+    /// Check the request count and that no scripted replies remain unused.
     fn assert_requests(&self, expected: &ScsiRequest, count: usize) {
         let requests = self.requests.lock();
         assert_eq!(requests.len(), count);
@@ -191,10 +201,14 @@ fn backend_controller(backend: Arc<dyn AsyncScsiDisk>) -> ScsiController {
     controller
 }
 
+/// Helper: attach a backend at the default SCSI address in a real-ring fixture.
+/// Use standard guest memory for completion and snapshot tests.
 async fn backend_fixture(driver: &DefaultDriver, backend: Arc<dyn AsyncScsiDisk>) -> Fixture {
     Fixture::with_controller(driver, &backend_controller(backend)).await
 }
 
+/// Helper: build a fixture large enough for the external I/O test pages.
+/// Use the shared multi-channel memory size for guarded, offset buffer tests.
 async fn io_fixture(driver: &DefaultDriver, controller: &ScsiController) -> Fixture {
     Fixture::new(
         driver,
@@ -412,6 +426,8 @@ async fn unsupported_backend_snapshot_is_reported(driver: DefaultDriver) {
     fixture.finish().await;
 }
 
+/// Helper: build a no-data TEST UNIT READY request for the synthetic backend.
+/// Encode the selected SRB result in the reserved byte used by that backend.
 fn status_request(status: SrbStatus) -> ScsiRequest {
     let mut request = inquiry(0);
     request.payload = [0; SENSE_BYTES];
@@ -422,6 +438,8 @@ fn status_request(status: SrbStatus) -> ScsiRequest {
     request
 }
 
+/// Helper: build a standard TEST UNIT READY command for scripted replies.
+/// Clear the synthetic selector and add nonzero flags for the forwarding check.
 fn unit_ready_request() -> ScsiRequest {
     const GUEST_SRB_FLAGS: u32 = 0x100;
     let mut request = status_request(SrbStatus::SUCCESS);
@@ -430,6 +448,8 @@ fn unit_ready_request() -> ScsiRequest {
     request
 }
 
+/// Helper: build a READ16 request with distinct command and queue fields.
+/// Use a large LBA, command flags and nonzero SRB metadata to expose truncation.
 fn full_read16() -> ScsiRequest {
     const LOGICAL_BLOCK: u64 = 0x0102030405060708;
     const GROUP_NUMBER: u8 = 0x1d;
@@ -458,16 +478,22 @@ fn full_read16() -> ScsiRequest {
     request
 }
 
+/// Helper: choose a separate physical guest page for each burst request.
+/// Leave gaps between pages so stray writes cannot look like valid I/O data.
 fn io_page(index: usize) -> u64 {
     IO_PAGE + IO_PAGE_STRIDE * index as u64
 }
 
+/// Helper: initialize a whole physical I/O page with the guard byte.
+/// Cover both the future data range and its surrounding untouched memory.
 fn prime_page(memory: &GuestMemory, page: u64) {
     memory
         .write_at(page * PAGE_SIZE as u64, &[GUARD_BYTE; PAGE_SIZE])
         .unwrap();
 }
 
+/// Helper: verify transferred data inside a guarded physical I/O page.
+/// Compare the full page to detect prefix, residual and suffix corruption.
 fn assert_guarded_page(memory: &GuestMemory, page: u64, data: &[u8]) {
     let mut expected = [GUARD_BYTE; PAGE_SIZE];
     expected[IO_OFFSET..IO_OFFSET + data.len()].copy_from_slice(data);
@@ -484,6 +510,8 @@ struct ChannelPair {
 }
 
 impl ChannelPair {
+    /// Helper: open primary and secondary guest channels at the selected timing.
+    /// Finish initialization after early creation, or reuse ready state for late I/O.
     async fn open(fixture: &Fixture, driver: &DefaultDriver, timing: SubchannelTiming) -> Self {
         let mut primary = fixture.open(driver).await;
         primary.prepare_subchannels(timing).await;
@@ -493,6 +521,8 @@ impl ChannelPair {
         Self { primary, secondary }
     }
 
+    /// Helper: select the guest channel assigned to a burst request.
+    /// Route the first request to the primary channel and all others to the secondary.
     fn for_request(&mut self, index: usize) -> &mut Guest {
         if index == 0 {
             &mut self.primary
@@ -508,6 +538,8 @@ struct Burst {
 }
 
 impl Burst {
+    /// Helper: prepare independently gated replies for distinguishable reads.
+    /// Give every backend its own data pattern and gate to control completion order.
     fn new() -> Self {
         let gates: [Arc<Gate>; BURST_REQUESTS] = std::array::from_fn(|_| Arc::new(Gate::default()));
         let backends = std::array::from_fn(|index| {
@@ -519,6 +551,8 @@ impl Burst {
         Self { gates, backends }
     }
 
+    /// Helper: attach the burst's backends at separate LUN addresses.
+    /// Keep each captured command and reply tied to its intended disk.
     fn controller(&self) -> ScsiController {
         let controller = ScsiController::new();
         for (index, backend) in self.backends.iter().enumerate() {
@@ -533,6 +567,8 @@ impl Burst {
         controller
     }
 
+    /// Helper: queue the complete read burst before waiting for backend entry.
+    /// Return unique transaction IDs after every backend has received its request.
     async fn submit(
         &self,
         fixture: &Fixture,
@@ -568,6 +604,8 @@ impl Burst {
         transactions
     }
 
+    /// Helper: verify one unchanged read command reached each burst backend.
+    /// Check every CDB byte, SRB flag and consumed scripted reply.
     fn assert_requests(&self) {
         for (index, backend) in self.backends.iter().enumerate() {
             backend.assert_requests(&burst_request(index), 1);
@@ -575,6 +613,8 @@ impl Burst {
     }
 }
 
+/// Helper: build the uniquely addressed block read for one burst entry.
+/// Vary its LUN and block number to expose channel or backend mix-ups.
 fn burst_request(index: usize) -> ScsiRequest {
     let path = ScsiPath {
         lun: index as u8,
@@ -657,6 +697,8 @@ struct GatedFixture {
 }
 
 impl GatedFixture {
+    /// Helper: build a save-capable controller that pauses backend requests.
+    /// Keep the supplied guest memory but give this fixture a fresh release gate.
     async fn new(driver: &DefaultDriver, memory: GuestMemory) -> Self {
         let gate = Arc::new(Gate::default());
         let controller = backend_controller(Arc::new(Backend {
@@ -667,6 +709,8 @@ impl GatedFixture {
         Self { fixture, gate }
     }
 
+    /// Helper: submit a successful no-data command and wait for backend entry.
+    /// Subscribe before submission so the entry notification cannot be missed.
     async fn submit_and_wait(&self, driver: &DefaultDriver, guest: &mut Guest) -> u64 {
         let entered = self.gate.entered.listen();
         let transaction = guest
@@ -676,6 +720,8 @@ impl GatedFixture {
         transaction
     }
 
+    /// Helper: restore open rings and wait for saved I/O to reach the backend.
+    /// Arm the listener before starting the worker to avoid missing its wakeup.
     async fn restore_and_wait(&self, driver: &DefaultDriver, saved: SavedStateBlob) -> Guest {
         let guest = self.fixture.prepare_open_restore(driver);
         self.fixture.handle.restore(saved).await.unwrap();
@@ -702,6 +748,8 @@ impl InvalidPendingRequest {
         Self::BeforeNegotiation,
     ];
 
+    /// Helper: build a snapshot containing this malformed pending-request case.
+    /// Isolate oversized CDBs, bad ranges, length conflicts or early guest I/O.
     fn saved_state(self) -> SavedStateBlob {
         const SAVED_TRANSACTION_ID: u64 = 17;
         let mut request = status_request(SrbStatus::SUCCESS);

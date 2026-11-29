@@ -339,33 +339,45 @@ impl Guest {
             .await;
     }
 
+    /// Helper: exchange one control request and check its NTSTATUS reply.
+    /// Include the operation name in failures to identify the rejected request.
     async fn assert_status(&mut self, operation: Operation, payload: &[u8], expected: NtStatus) {
         let (header, _) = self.exchange(operation, payload).await;
         assert_eq!(header.status, expected, "operation {operation:?}");
     }
 
+    /// Helper: request the specified number of secondary channels.
+    /// Check the reply against the status expected for that channel count.
     async fn assert_subchannels(&mut self, count: u16, expected: NtStatus) {
         self.assert_status(Operation::CREATE_SUB_CHANNELS, count.as_bytes(), expected)
             .await;
     }
 
+    /// Helper: send a control request that is invalid at the current stage.
+    /// Require `INVALID_DEVICE_STATE` without advancing negotiation.
     async fn assert_invalid_state(&mut self, operation: Operation) {
         self.assert_status(operation, &[], NtStatus::INVALID_DEVICE_STATE)
             .await;
     }
 
+    /// Helper: perform each negotiation step before the requested boundary.
+    /// Leave that boundary untouched so tests can inject a request or snapshot.
     async fn negotiate_until(&mut self, stage: NegotiationStage) {
         for &phase in &NEGOTIATION_STAGES[..stage as usize] {
             self.negotiate_step(phase).await;
         }
     }
 
+    /// Helper: finish negotiation starting at a restored protocol boundary.
+    /// Send only the remaining steps and require a successful reply to each.
     async fn resume_negotiation(&mut self, stage: NegotiationStage) {
         for &phase in &NEGOTIATION_STAGES[stage as usize..NegotiationStage::Ready as usize] {
             self.negotiate_step(phase).await;
         }
     }
 
+    /// Helper: reach the selected point for creating secondary channels.
+    /// Support creation before END INITIALIZATION or after the device is ready.
     async fn prepare_subchannels(&mut self, timing: SubchannelTiming) {
         tracing::info!(?timing, "creating storage subchannels");
         let stage = match timing {
@@ -375,12 +387,16 @@ impl Guest {
         self.negotiate_until(stage).await;
     }
 
+    /// Helper: finish initialization after early subchannel creation.
+    /// Leave negotiation untouched when the selected timing is already ready.
     async fn finish_subchannels(&mut self, timing: SubchannelTiming) {
         if matches!(timing, SubchannelTiming::DuringInitialization) {
             self.negotiate_step(NegotiationStage::End).await;
         }
     }
 
+    /// Helper: consume the guest's disk-enumeration notification.
+    /// Verify its operation, flags, status and fully zeroed wire payload.
     async fn assert_enumeration(&mut self) {
         let (mut reader, _) = self.queue.split();
         let packet = bounded(&self.driver, reader.read()).await.unwrap();
@@ -397,6 +413,8 @@ impl Guest {
         assert_eq!(payload, [0; storvsp_protocol::SCSI_REQUEST_LEN_V2]);
     }
 
+    /// Helper: check that the guest completion ring has no queued packets.
+    /// Catch duplicate or unexpected replies after all expected I/O completes.
     fn assert_no_completions(&mut self) {
         let (mut reader, _) = self.queue.split();
         assert!(matches!(reader.try_read(), Err(queue::TryReadError::Empty)));
@@ -409,6 +427,8 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// Helper: build a real-ring fixture for the supplied SCSI controller.
+    /// Allocate the standard guest memory used by protocol and snapshot tests.
     async fn with_controller(driver: &DefaultDriver, controller: &ScsiController) -> Self {
         Self::new(
             driver,
@@ -418,25 +438,35 @@ impl Fixture {
         .await
     }
 
+    /// Helper: build a controller fixture with no attached disks.
+    /// Keep normal memory and channel settings for absent-LUN protocol tests.
     async fn empty(driver: &DefaultDriver) -> Self {
         Self::with_controller(driver, &ScsiController::new()).await
     }
 
+    /// Helper: build a controller fixture with one RAM-backed disk.
+    /// Attach it at the default SCSI address using the usual memory layout.
     async fn disk(driver: &DefaultDriver) -> Self {
         Self::with_controller(driver, &controller()).await
     }
 
+    /// Helper: open the primary guest channel and finish protocol negotiation.
+    /// Return a guest ready for SCSI commands and channel-control requests.
     async fn ready_guest(&self, driver: &DefaultDriver) -> Guest {
         let mut guest = self.open(driver).await;
         guest.negotiate_until(NegotiationStage::Ready).await;
         guest
     }
 
+    /// Helper: stop the storage worker and capture its complete saved state.
+    /// Return the snapshot while leaving the fixture available for teardown.
     async fn snapshot(&self) -> SavedStateBlob {
         self.handle.stop().await;
         self.handle.save().await.unwrap().unwrap()
     }
 
+    /// Helper: recreate guest rings and stage an open-channel restore plan.
+    /// Return the guest without restoring or starting the device.
     fn prepare_open_restore(&self, driver: &DefaultDriver) -> Guest {
         let (guest, open, request) = self.rings(driver);
         *self.bus.offers.lock()[0].plan.lock() = Some(RestoreResult {
@@ -449,6 +479,8 @@ impl Fixture {
         guest
     }
 
+    /// Helper: fill the standard guest I/O buffer with a known byte pattern.
+    /// Initialize the full requested span, including any trailing guard bytes.
     fn fill_data(&self, length: usize, byte: u8) {
         self.bus
             .memory
@@ -456,6 +488,8 @@ impl Fixture {
             .unwrap();
     }
 
+    /// Helper: copy bytes from the standard guest I/O buffer.
+    /// Return the complete requested span for data and guard assertions.
     fn read_data(&self, length: usize) -> Vec<u8> {
         read_memory(&self.bus.memory, DATA_GPA, length)
     }
@@ -584,6 +618,8 @@ fn controller() -> ScsiController {
     controller
 }
 
+/// Helper: create a RAM-backed SCSI disk of the standard test size.
+/// Return an unattached disk so each controller can choose its own address.
 fn ram_disk() -> ScsiControllerDisk {
     let disk = scsidisk::SimpleScsiDisk::new(
         disklayer_ram::ram_disk(DISK_BYTES, false).unwrap(),
@@ -592,6 +628,8 @@ fn ram_disk() -> ScsiControllerDisk {
     ScsiControllerDisk::new(Arc::new(disk))
 }
 
+/// Helper: copy a physical guest-memory span into a byte vector.
+/// Read every requested byte so assertions can inspect surrounding guards too.
 fn read_memory(memory: &GuestMemory, gpa: u64, length: usize) -> Vec<u8> {
     let mut data = vec![0; length];
     memory.read_at(gpa, &mut data).unwrap();
@@ -973,6 +1011,8 @@ async fn sparse_luns_and_disk_removal_preserve_addressed_peers(driver: DefaultDr
     fixture.finish().await;
 }
 
+/// Helper: verify a complete successful SCSI response.
+/// Check NTSTATUS, SCSI/SRB statuses and the entire version-two payload.
 fn assert_success(header: &storvsp_protocol::Packet, response: &ScsiRequest, transferred: usize) {
     assert_eq!(header.status, NtStatus::SUCCESS);
     assert_eq!(response.scsi_status, ScsiStatus::GOOD);
@@ -983,6 +1023,8 @@ fn assert_success(header: &storvsp_protocol::Packet, response: &ScsiRequest, tra
     );
 }
 
+/// Helper: verify an undecoded successful SCSI completion.
+/// Compare the entire payload with the expected reply for the transfer length.
 fn assert_payload_success(header: &storvsp_protocol::Packet, payload: &[u8], transferred: usize) {
     assert_eq!(header.status, NtStatus::SUCCESS);
     assert_eq!(
@@ -991,6 +1033,8 @@ fn assert_payload_success(header: &storvsp_protocol::Packet, payload: &[u8], tra
     );
 }
 
+/// Helper: verify a check-condition completion with the expected fixed sense.
+/// Check NTSTATUS, declared sense length and the full padded response.
 fn assert_sense_error(
     header: &storvsp_protocol::Packet,
     response: &ScsiRequest,
@@ -1008,6 +1052,8 @@ fn assert_sense_error(
     assert_eq!(response.as_bytes(), expected.as_bytes());
 }
 
+/// Helper: send INQUIRY to the disk at the default SCSI address.
+/// Verify successful completion, direct-access type and vendor identity.
 async fn assert_attached_identity(fixture: &Fixture, guest: &mut Guest) {
     const DEVICE_TYPE_MASK: u8 = 0x1f;
     let (header, response) = guest.scsi(&inquiry(0), INQUIRY_BYTES).await;
@@ -1021,6 +1067,8 @@ async fn assert_attached_identity(fixture: &Fixture, guest: &mut Guest) {
     assert_eq!(&identity.vendor_id, b"Msft    ");
 }
 
+/// Helper: build the expected INQUIRY bytes for an absent LUN.
+/// Return the guest's allocation, with vendor fields present only for LUN zero.
 fn absent_identity(lun: u8) -> Vec<u8> {
     const SPC3_VERSION: u8 = 5;
     const RESPONSE_DATA_FORMAT: u8 = 2;
@@ -1058,6 +1106,8 @@ impl InvalidInquiry {
         Self::ShortBuffer,
     ];
 
+    /// Helper: build an INQUIRY request containing this case's specific defect.
+    /// Change only the selected direction, CDB field or external-buffer length.
     fn request(self) -> (ScsiRequest, usize) {
         const SHORT_BUFFER_BYTES: usize = 8;
         let mut request = inquiry(ABSENT_LUN);
@@ -1084,6 +1134,8 @@ struct SnapshotCase {
 }
 
 impl SnapshotCase {
+    /// Helper: encode this named protocol/channel case as a saved-state blob.
+    /// Use closed channels and no drives to isolate protocol-state validation.
     fn into_saved_state(self) -> SavedStateBlob {
         SavedStateBlob::new(state::SavedState {
             protocol_state: self.protocol_state,
@@ -1093,6 +1145,8 @@ impl SnapshotCase {
     }
 }
 
+/// Helper: list malformed channel-count and protocol-version snapshots.
+/// Name each rejected condition so failures identify the offending restore case.
 fn invalid_snapshot_cases() -> [SnapshotCase; 5] {
     use state::{InitState, ProtocolState};
     [
@@ -1133,6 +1187,8 @@ fn invalid_snapshot_cases() -> [SnapshotCase; 5] {
     ]
 }
 
+/// Helper: list valid closed-channel snapshots across negotiation stages.
+/// Cover legacy versions and subchannels with their next required protocol step.
 fn valid_snapshot_cases() -> [SnapshotCase; 6] {
     use state::{InitState, ProtocolState};
     [
@@ -1193,6 +1249,8 @@ struct VersionCase {
 }
 
 impl VersionCase {
+    /// Helper: check a successful completion using this case's wire length.
+    /// Verify every returned byte and identify the negotiated version on failure.
     fn assert_scsi_reply(&self, header: &storvsp_protocol::Packet, payload: &[u8]) {
         assert_eq!(
             header.status,
@@ -1210,6 +1268,8 @@ impl VersionCase {
     }
 }
 
+/// Helper: send a padded request for the unsupported newer protocol version.
+/// Require a full version-two `REVISION_MISMATCH` reply before fallback.
 async fn assert_newer_version_rejected(guest: &mut Guest) {
     assert_version_reply(
         guest,
@@ -1247,6 +1307,8 @@ const VERSION_CASES: [VersionCase; 4] = [
     },
 ];
 
+/// Helper: query one protocol version using a padded, version-sized request.
+/// Check the expected status, version echo and zero-filled reply padding.
 async fn assert_version_reply(
     guest: &mut Guest,
     version: u16,
@@ -1272,6 +1334,8 @@ async fn assert_version_reply(
     assert_eq!(payload, expected, "version {:#06x}", version.major_minor);
 }
 
+/// Helper: query channel capabilities for the selected protocol version.
+/// Check channel limits, feature flags, transfer limits and reply padding.
 async fn assert_properties_reply(guest: &mut Guest, case: &VersionCase) {
     let (header, payload) = guest
         .exchange(
@@ -1296,6 +1360,8 @@ async fn assert_properties_reply(guest: &mut Guest, case: &VersionCase) {
     assert_eq!(payload, expected, "version {:#06x}", case.version);
 }
 
+/// Helper: create a block read with nonzero guest queue metadata.
+/// Exercise reply framing without confusing request fields with completion data.
 fn tagged_read() -> ScsiRequest {
     const QUEUE_TAG: u8 = 0xa5;
     const QUEUE_SORT_KEY: u32 = 0x12345678;
@@ -1317,6 +1383,8 @@ impl ScatterBuffer {
     const FIRST_PAGE: u64 = 16;
     const PAGE_STRIDE: u64 = 2;
 
+    /// Helper: lay out patterned data across noncontiguous physical pages.
+    /// Build an expected arena containing prefix, suffix and intervening guards.
     fn new(length: usize) -> Self {
         const PATTERN_MULTIPLIER: usize = 17;
         const PATTERN_MODULUS: usize = 251;
@@ -1348,10 +1416,14 @@ impl ScatterBuffer {
         }
     }
 
+    /// Helper: describe the scattered guest data span as a paged range.
+    /// Retain its nonzero start offset and deliberately separated physical pages.
     fn range(&self) -> PagedRange<'_> {
         PagedRange::new(Self::OFFSET, self.data.len(), &self.gpns).unwrap()
     }
 
+    /// Helper: reset the physical arena to its known guard pattern.
+    /// For writes, copy source data into the scattered range before submitting I/O.
     fn prime(&self, memory: &GuestMemory, direction: IoDirection) {
         memory
             .write_at(Self::FIRST_PAGE * PAGE_SIZE as u64, &self.guards)
@@ -1364,6 +1436,8 @@ impl ScatterBuffer {
         }
     }
 
+    /// Helper: build a block request for this buffer and I/O direction.
+    /// Match the transfer length and block count to the complete scattered span.
     fn request(&self, direction: IoDirection) -> ScsiRequest {
         let mut request = block_request(ScsiPath::default(), direction);
         let (mut cdb, _) = scsi::Cdb10::read_from_prefix(&request.payload).unwrap();
@@ -1373,6 +1447,8 @@ impl ScatterBuffer {
         request
     }
 
+    /// Helper: compare the entire physical arena with its expected contents.
+    /// Detect data or guard corruption and identify the direction and byte count.
     fn assert_preserved(&self, memory: &GuestMemory, direction: IoDirection) {
         let actual = read_memory(
             memory,
@@ -1435,6 +1511,8 @@ const SPARSE_LUN_LISTS: [LunListCase; 3] = [
     },
 ];
 
+/// Helper: attach disks at sparse LUNs on distinct paths and targets.
+/// Keep disks independent so enumeration and removal can test peer isolation.
 fn sparse_controller() -> ScsiController {
     let controller = ScsiController::new();
     for path in SPARSE_PATHS {
@@ -1443,11 +1521,15 @@ fn sparse_controller() -> ScsiController {
     controller
 }
 
+/// Helper: choose a distinct data byte for each peer disk.
+/// Expose cross-disk reads or accidental replacement in buffer comparisons.
 fn peer_marker(index: usize) -> u8 {
     const FIRST_PEER_MARKER: u8 = 0x31;
     FIRST_PEER_MARKER + u8::try_from(index).unwrap()
 }
 
+/// Helper: write each peer disk's identifying pattern to its test block.
+/// Require successful writes before checking later removal and peer isolation.
 async fn seed_peer_blocks(fixture: &Fixture, guest: &mut Guest) {
     for (index, path) in SPARSE_PATHS.into_iter().enumerate() {
         fixture.fill_data(BLOCK_BYTES, peer_marker(index));
@@ -1457,6 +1539,8 @@ async fn seed_peer_blocks(fixture: &Fixture, guest: &mut Guest) {
     }
 }
 
+/// Helper: read from an address whose disk has been removed.
+/// Require `INVALID_LUN` with no transfer, autosense or leftover sense bytes.
 async fn assert_removed_lun(guest: &mut Guest, path: ScsiPath) {
     let (header, response) = guest
         .scsi(&block_request(path, IoDirection::Read), BLOCK_BYTES)
@@ -1469,6 +1553,8 @@ async fn assert_removed_lun(guest: &mut Guest, path: ScsiPath) {
     assert_eq!(response.payload, [0; SENSE_BYTES]);
 }
 
+/// Helper: read every surviving peer after disk removal.
+/// Check its distinct stored data and ensure trailing memory guards stay intact.
 async fn assert_peer_blocks(fixture: &Fixture, guest: &mut Guest) {
     for (index, path) in SPARSE_PATHS.into_iter().enumerate() {
         if path == REMOVED_LUN_PATH {
