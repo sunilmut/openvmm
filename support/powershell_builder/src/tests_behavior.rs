@@ -8,8 +8,10 @@ fn arguments(command: &Command) -> Vec<OsString> {
     command.get_args().map(OsStr::to_owned).collect()
 }
 
-// Test: Assign a cmdlet result, filter it through a pipeline, then start a second statement.
-// Expected: Optional arguments retain order, absent values disappear and script syntax stays raw.
+// Test: Assign a cmdlet result, filter it through a pipeline, then start a
+//       second statement.
+// Expected: Optional arguments retain order, absent values disappear and
+//       script syntax stays raw.
 #[test]
 fn assignments_pipelines_and_optional_arguments_compose_without_extra_quoting() {
     let variable = Variable::new("items");
@@ -62,8 +64,9 @@ fn assignments_pipelines_and_optional_arguments_compose_without_extra_quoting() 
     );
 }
 
-// Test: Nest arrays, dictionaries, booleans and trusted expressions as values in one command.
-// Expected: Nesting preserves PowerShell types, empty collections and dictionary entry order.
+// Test: Nest arrays, dictionaries, booleans and trusted expressions in a command.
+// Expected: Nesting preserves PowerShell types, empty collections and
+//       dictionary entry order.
 #[test]
 fn nested_collections_and_owned_values_preserve_expression_boundaries() {
     let entries = HashTable::new([
@@ -90,8 +93,9 @@ fn nested_collections_and_owned_values_preserve_expression_boundaries() {
     );
 }
 
-// Test: Pass numeric boundary values and fractional values alongside each other in one array.
-// Expected: Numeric values stay unquoted and retain their sign, precision and integer width.
+// Test: Pass numeric boundary values and fractional values in one array.
+// Expected: Numeric values stay unquoted and retain their sign, precision
+//       and integer width.
 #[test]
 fn numeric_arrays_keep_values_as_powershell_numbers() {
     let values = [
@@ -120,8 +124,10 @@ fn numeric_arrays_keep_values_as_powershell_numbers() {
     );
 }
 
-// Test: Build a command from borrowed/owned paths, a GUID, a timestamp and an owned string value.
-// Expected: Display values and path arguments are literal strings and never become script syntax.
+// Test: Build a command from borrowed/owned paths, a GUID, a timestamp and
+//       an owned string value.
+// Expected: Display values and path arguments are literal strings and
+//       never become script syntax.
 #[test]
 fn paths_display_types_and_owned_strings_remain_literal_arguments() {
     let path = PathBuf::from(r"C:\some dir\$name's.txt");
@@ -153,6 +159,83 @@ fn paths_display_types_and_owned_strings_remain_literal_arguments() {
             "-Time",
             "'2026-01-02T03:04:05Z'",
             "'a''$(value)'",
+        ]
+        .map(OsString::from)
+    );
+}
+
+// Test: Build positional arguments from empty, multiline and Unicode data.
+// Expected: Full argument bytes retain whitespace and Unicode, double every
+//       ASCII apostrophe and never split data into additional arguments.
+#[test]
+fn literal_argument_boundaries_preserve_empty_multiline_and_unicode_data() {
+    for (input, expected) in [
+        ("", "''"),
+        ("''a'''", "'''''a'''''''"),
+        (" \t\r\n$env:PATH`n ", "' \t\r\n$env:PATH`n '"),
+        ("雪🙂'été\nline", "'雪🙂''été\nline'"),
+    ] {
+        let command = PowerShellBuilder::new()
+            .cmdlet("Write-Output")
+            .positional(input)
+            .finish()
+            .build();
+        assert_eq!(
+            arguments(&command),
+            [
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Write-Output",
+                expected,
+            ]
+            .map(OsString::from),
+            "input: {input:?}"
+        );
+    }
+}
+
+// Test: Snapshot borrowed data, reuse a collection and build independent commands.
+// Expected: Later source mutation and peer construction cannot change either
+//       command's complete literal arguments or add a second quoting layer.
+#[test]
+fn owned_snapshots_and_reused_collections_preserve_independent_commands() {
+    let mut label = String::from("before'$(value)");
+    let saved = Value::new(&label);
+    let entries = HashTable::new([("label", &saved)]);
+    let first = PowerShellBuilder::new()
+        .cmdlet("Write-Output")
+        .positional(&entries)
+        .finish()
+        .build();
+    label.clear();
+    label.push_str("after");
+    let second = PowerShellBuilder::new()
+        .cmdlet("Write-Output")
+        .positional(&entries)
+        .positional(label)
+        .finish()
+        .build();
+    assert_eq!(
+        arguments(&first),
+        [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Write-Output",
+            "@{'label'='before''$(value)'}",
+        ]
+        .map(OsString::from)
+    );
+    assert_eq!(
+        arguments(&second),
+        [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Write-Output",
+            "@{'label'='before''$(value)'}",
+            "'after'",
         ]
         .map(OsString::from)
     );

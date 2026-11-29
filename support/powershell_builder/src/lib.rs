@@ -365,11 +365,14 @@ impl AsVal for Script {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     fn val(v: impl AsVal) -> String {
         v.as_val().as_ref().to_string_lossy().into_owned()
     }
 
+    // Test: Convert plain strings, spaces, apostrophes and Windows paths.
+    // Expected: Each value is one literal with doubled ASCII apostrophes.
     #[test]
     fn quotes_are_literal() {
         assert_eq!(val("hello"), "'hello'");
@@ -378,15 +381,18 @@ mod tests {
         assert_eq!(val(r"C:\path\to\file"), r"'C:\path\to\file'");
     }
 
+    // Test: Quote expansion syntax, backticks and double quotes as data.
+    // Expected: PowerShell expansion and escape syntax remain literal bytes.
     #[test]
     fn no_expansion_or_escape() {
-        // `$`, `$(...)`, backticks and double quotes must all be inert.
         assert_eq!(val("$(Get-Process)"), "'$(Get-Process)'");
         assert_eq!(val("$env:PATH"), "'$env:PATH'");
         assert_eq!(val("a`nb"), "'a`nb'");
         assert_eq!(val(r#"a"b"#), r#"'a"b'"#);
     }
 
+    // Test: Quote data containing an apostrophe followed by script syntax.
+    // Expected: Doubled apostrophes keep the entire input inside the literal.
     #[test]
     fn cannot_break_out_of_the_literal() {
         assert_eq!(
@@ -395,12 +401,16 @@ mod tests {
         );
     }
 
+    // Test: Convert arrays and dictionaries containing apostrophes.
+    // Expected: Elements and keys are quoted within collection boundaries.
     #[test]
     fn collections_quote_their_elements() {
         assert_eq!(val(Array::new(["a'b", "c"])), "@('a''b'; 'c')");
         assert_eq!(val(HashTable::new([("k", "v'w")])), "@{'k'='v''w'}");
     }
 
+    // Test: Convert a dictionary with an integer key and a string value.
+    // Expected: The numeric key is unquoted while the string value is literal.
     #[test]
     fn integer_hashtable_keys_stay_numeric() {
         assert_eq!(val(HashTable::new([(0u32, "a")])), "@{0='a'}");
