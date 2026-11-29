@@ -250,7 +250,10 @@ const NTFS_LEGAL_ANSI_CHARACTERS: [bool; 128] = [
 mod tests {
     use super::*;
     use pal::windows::UnicodeString;
+    use test_with_tracing::test;
 
+    // Test: Unescape ordinary, private-use colon and native separator paths.
+    // Expected: Exact guest strings retain ordinary characters and restore colon/slash bytes.
     #[test]
     fn unescape() {
         let mut path1: UnicodeString = "test".try_into().unwrap();

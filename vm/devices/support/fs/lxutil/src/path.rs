@@ -89,7 +89,10 @@ impl PathExt for Path {
 mod tests {
     use super::*;
     use std::borrow::Cow;
+    use test_with_tracing::test;
 
+    // Test: Convert plain, colon-containing and multi-component guest paths.
+    // Expected: Native separators/escapes and borrowed-versus-owned results match the platform.
     #[test]
     fn from_lx() {
         let path = Path::from_lx("test").unwrap();
@@ -125,6 +128,8 @@ mod tests {
         }
     }
 
+    // Test: Append converted guest components to an owned native path.
+    // Expected: Existing components survive and separators/colon escaping remain correct.
     #[test]
     fn push() {
         let mut path = PathBuf::new();

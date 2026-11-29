@@ -943,6 +943,7 @@ impl DirEntrySource for WindowsDirEntrySource<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     /// Mock directory entry source for testing.
     struct MockDirSource {
@@ -997,6 +998,8 @@ mod tests {
         }
     }
 
+    // Test: Query cache membership before any population.
+    // Expected: No offset is considered available.
     #[test]
     fn contains_empty_cache_returns_false() {
         let cursor = DirEntryCursor::new();
@@ -1005,6 +1008,8 @@ mod tests {
         assert!(!cursor.contains(100));
     }
 
+    // Test: Query offset zero in a cache window starting at zero.
+    // Expected: The cached first entry is available.
     #[test]
     fn contains_offset_zero_with_window_start_zero() {
         let mut cursor = DirEntryCursor::new();
@@ -1020,6 +1025,8 @@ mod tests {
         assert!(cursor.contains(0));
     }
 
+    // Test: Query offset zero in a cache window starting later.
+    // Expected: Earlier offsets require repopulation rather than using this window.
     #[test]
     fn contains_offset_zero_with_nonzero_window_start() {
         let mut cursor = DirEntryCursor::new();
@@ -1036,6 +1043,8 @@ mod tests {
         assert!(!cursor.contains(0));
     }
 
+    // Test: Query both boundaries, interior and out-of-window directory cookies.
+    // Expected: Only offsets in the closed cache window are accepted.
     #[test]
     fn contains_offset_within_window() {
         let mut cursor = DirEntryCursor::new();
@@ -1079,6 +1088,8 @@ mod tests {
         assert!(!cursor.contains(100));
     }
 
+    // Test: Locate the next entry in an empty cache.
+    // Expected: Both zero and later offsets select the empty slice.
     #[test]
     fn find_start_index_empty() {
         let cursor = DirEntryCursor::new();
@@ -1086,6 +1097,8 @@ mod tests {
         assert_eq!(cursor.find_start_index(10), 0);
     }
 
+    // Test: Locate entries at each cookie and beyond the final cookie.
+    // Expected: The first strictly greater entry is selected, never the consumed entry.
     #[test]
     fn find_start_index_returns_first_entry_greater_than_offset() {
         let mut cursor = DirEntryCursor::new();
@@ -1125,6 +1138,8 @@ mod tests {
         assert_eq!(cursor.find_start_index(100), 3);
     }
 
+    // Test: Resume an initial cache at offset zero.
+    // Expected: All cached names are returned in source order.
     #[test]
     fn entries_from_returns_all_for_offset_zero() {
         let mut cursor = DirEntryCursor::new();
@@ -1151,6 +1166,8 @@ mod tests {
         assert_eq!(entries[1].name, lx::LxString::from("file"));
     }
 
+    // Test: Resume at the first and second consumed cookies.
+    // Expected: Only the remaining suffix of names is returned.
     #[test]
     fn entries_from_returns_subset() {
         let mut cursor = DirEntryCursor::new();
@@ -1187,6 +1204,8 @@ mod tests {
         assert_eq!(entries[0].name, lx::LxString::from("file"));
     }
 
+    // Test: Resume at the final cookie and far beyond it.
+    // Expected: Neither request repeats the final cached entry.
     #[test]
     fn entries_from_returns_empty_past_end() {
         let mut cursor = DirEntryCursor::new();
@@ -1202,6 +1221,8 @@ mod tests {
         assert!(cursor.entries_from(100).is_empty());
     }
 
+    // Test: Request refill of a complete cache at earlier/final/later cookies.
+    // Expected: Known EOF never triggers a refill.
     #[test]
     fn needs_more_returns_false_when_complete() {
         let mut cursor = DirEntryCursor::new();
@@ -1219,6 +1240,8 @@ mod tests {
         assert!(!cursor.needs_more(100));
     }
 
+    // Test: Consume the final entry of an incomplete cache.
+    // Expected: Another source window is requested.
     #[test]
     fn needs_more_returns_true_at_window_boundary() {
         let mut cursor = DirEntryCursor::new();
@@ -1235,6 +1258,8 @@ mod tests {
         assert!(cursor.needs_more(1));
     }
 
+    // Test: Check refill before and after consuming a two-entry incomplete window.
+    // Expected: Cached entries are served first; refill occurs only at its end.
     #[test]
     fn needs_more_returns_false_when_entries_available() {
         let mut cursor = DirEntryCursor::new();
@@ -1264,6 +1289,8 @@ mod tests {
         assert!(cursor.needs_more(2));
     }
 
+    // Test: Reset a populated cursor carrying continuation and EOF state.
+    // Expected: Old entries/cookies/host progress/EOF no longer affect a new enumeration.
     #[test]
     fn reset_clears_all_state() {
         let mut cursor = DirEntryCursor::new();
@@ -1286,6 +1313,8 @@ mod tests {
         assert!(!cursor.complete);
     }
 
+    // Test: Populate from a mock source containing dot entries and numbered files.
+    // Expected: Names, inode identities and continuation cookies preserve source order.
     #[test]
     fn populate_caches_entries_from_source() {
         let mut cursor = DirEntryCursor::new();
@@ -1305,6 +1334,8 @@ mod tests {
         assert_eq!(cursor.entries[2].inode_nr, 100);
     }
 
+    // Test: Populate from a source larger than the cache capacity.
+    // Expected: Population stops at the boundary without declaring EOF.
     #[test]
     fn populate_respects_max_entries() {
         let mut cursor = DirEntryCursor::new();
@@ -1317,6 +1348,8 @@ mod tests {
         assert!(!cursor.complete); // More entries available
     }
 
+    // Test: Populate a source smaller than the cache capacity.
+    // Expected: Source exhaustion is recorded as complete.
     #[test]
     fn populate_sets_complete_when_fewer_entries() {
         let mut cursor = DirEntryCursor::new();
@@ -1327,6 +1360,8 @@ mod tests {
         assert!(cursor.complete);
     }
 
+    // Test: Continue population after consuming a full cache window.
+    // Expected: Only remaining source entries are returned and EOF is recorded.
     #[test]
     fn populate_sequential_continues_from_host_consumed() {
         let mut cursor = DirEntryCursor::new();
@@ -1347,6 +1382,8 @@ mod tests {
         assert!(cursor.complete);
     }
 
+    // Test: Repopulate at a random earlier cookie after reaching source EOF.
+    // Expected: Host progress resets and the correct remaining suffix is cached.
     #[test]
     fn populate_random_seek_resets_host_consumed() {
         let mut cursor = DirEntryCursor::new();
@@ -1366,6 +1403,8 @@ mod tests {
         assert!(cursor.complete);
     }
 
+    // Test: Populate dot entries carrying nonzero source inode identities.
+    // Expected: Both dot and ordinary inode values survive for the caller to interpret.
     #[test]
     fn populate_handles_dot_entries_inode() {
         let mut cursor = DirEntryCursor::new();
@@ -1399,6 +1438,8 @@ mod tests {
         assert_eq!(cursor.entries[2].inode_nr, 100);
     }
 
+    // Test: Populate at zero, then repopulate at a later cookie.
+    // Expected: Membership uses the new window origin rather than the previous one.
     #[test]
     fn populate_updates_window_start() {
         let mut cursor = DirEntryCursor::new();

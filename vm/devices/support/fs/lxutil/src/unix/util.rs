@@ -426,6 +426,8 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use test_with_tracing::test;
 
+    // Test: Use the chmod fallback on an unreadable file and a final symlink to it.
+    // Expected: File chmod works without read access; symlink chmod is ENOTSUP and preserves mode.
     #[test]
     fn chmod_fallback_preserves_no_follow_and_needs_no_read_access() {
         let root = tempfile::tempdir().unwrap();

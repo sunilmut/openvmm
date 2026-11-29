@@ -492,6 +492,9 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use test_with_tracing::test;
 
+    // Test: Open a newly allocated PTY slave through the volume in an isolated child session.
+    // Expected: No controlling terminal is acquired; opening the same owned slave directly
+    //       without O_NOCTTY establishes the positive control. No existing terminal is used.
     #[test]
     fn opens_do_not_acquire_a_controlling_terminal() {
         const CHILD: &str = "LXUTIL_TEST_NOCTTY";
@@ -551,6 +554,8 @@ mod tests {
         }
     }
 
+    // Test: Open a task-created FIFO with and without a task-owned read/write peer.
+    // Expected: Data descriptors are nonblocking; peerless writer opens return ENXIO.
     #[test]
     fn fifo_data_opens_do_not_wait_for_peers() {
         let root = tempfile::tempdir().unwrap();
@@ -587,6 +592,8 @@ mod tests {
         }
     }
 
+    // Test: Open a regular file with append, nonblocking, no-atime and sync flag variants.
+    // Expected: The kernel descriptor retains all requested I/O flags and sync aliases.
     #[test]
     fn open_options_preserve_linux_io_flags() {
         let root = tempfile::tempdir().unwrap();
@@ -616,6 +623,8 @@ mod tests {
         }
     }
 
+    // Test: Deny openat2 with ENOSYS/EPERM using filters installed only in spawned children.
+    // Expected: Both public volume constructors fail at setup and preserve capability errno.
     #[test]
     fn volume_creation_checks_openat2() {
         const CHILD_ERRNO: &str = "LXUTIL_TEST_OPENAT2_ERRNO";
@@ -699,6 +708,8 @@ mod tests {
         }
     }
 
+    // Test: Replace a captured namespace parent with a symlink to another task directory.
+    // Expected: Rename/link/mkdir/xattr target the original parent and leave the peer empty.
     #[test]
     fn namespace_operations_keep_captured_parents() {
         let root = tempfile::tempdir().unwrap();
@@ -741,15 +752,23 @@ mod tests {
             b"link"
         );
         assert!(root.path().join("original/newdir").is_dir());
+        let mut value = [0; 6];
         assert_eq!(
             volume
-                .get_xattr(Path::new("original/file"), "user.test".as_ref(), None)
+                .get_xattr(
+                    Path::new("original/file"),
+                    "user.test".as_ref(),
+                    Some(&mut value)
+                )
                 .unwrap(),
             6
         );
+        assert_eq!(&value, b"inside");
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
+    // Test: Change permissions on a final symlink to a peer's regular file.
+    // Expected: Only link metadata is handled or ENOTSUP is returned; target mode survives.
     #[test]
     fn chmod_does_not_follow_final_symlinks() {
         let root = tempfile::tempdir().unwrap();
@@ -775,6 +794,8 @@ mod tests {
         );
     }
 
+    // Test: Replace a renamed volume-root path with a symlink to a peer directory.
+    // Expected: Root reopen, file reads and xattrs still address the captured original root.
     #[test]
     fn renamed_root_is_not_reopened_by_host_path() {
         let root = tempfile::tempdir().unwrap();
@@ -796,11 +817,23 @@ mod tests {
         volume
             .set_xattr(Path::new(""), "user.test".as_ref(), b"root", 0)
             .unwrap();
+        let mut value = [0; 4];
         assert_eq!(
             volume
-                .get_xattr(Path::new(""), "user.test".as_ref(), None)
+                .get_xattr(Path::new(""), "user.test".as_ref(), Some(&mut value))
                 .unwrap(),
             4
+        );
+        assert_eq!(&value, b"root");
+        assert_eq!(
+            std::fs::read(outside.path().join("file")).unwrap(),
+            b"outside"
+        );
+        let peer = LxVolume::new(outside.path(), &super::super::LxVolumeOptions::new()).unwrap();
+        assert_eq!(
+            peer.get_xattr(Path::new(""), "user.test".as_ref(), None)
+                .unwrap_err(),
+            lx::Error::ENODATA
         );
     }
 }

@@ -1567,6 +1567,8 @@ mod tests {
         }
     }
 
+    // Test: Enumerate visible names across hidden-only windows and seek using raw cookies.
+    // Expected: No premature EOF, skipped visible name or changed continuation cookie.
     #[test]
     fn sandbox_readdir_preserves_cookies_across_filtered_windows() {
         let root = tempfile::tempdir().unwrap();
@@ -1625,6 +1627,8 @@ mod tests {
         assert!(directory_entries(&mut dir, DOT_ENTRY_COUNT).is_empty());
     }
 
+    // Test: Hide an entry after enumeration caches its visibility.
+    // Expected: Cached enumeration retains it; fresh enumeration and path operations recheck.
     #[test]
     fn sandbox_readdir_caches_visibility_but_path_operations_recheck() {
         let root = tempfile::tempdir().unwrap();
@@ -1670,6 +1674,8 @@ mod tests {
         assert!(!refreshed.iter().any(|entry| entry.name == second.name));
     }
 
+    // Test: Open/truncate/create ordinary files and directories and provoke existence errors.
+    // Expected: Sizes and exact missing/exclusive-create errors preserve native open semantics.
     #[test]
     fn ordinary_data_opens_preserve_open_semantics() {
         let root = tempfile::tempdir().unwrap();
@@ -1730,6 +1736,8 @@ mod tests {
         util::set_reparse_point(&handle.into(), &reparse).unwrap();
     }
 
+    // Test: Read/truncate empty and nonempty application-execution aliases.
+    // Expected: Empty aliases synthesize MZ while nonempty reads retain their actual bytes.
     #[test]
     fn app_exec_aliases_preserve_read_and_truncate_semantics() {
         let root = tempfile::tempdir().unwrap();
@@ -1755,6 +1763,8 @@ mod tests {
         }
     }
 
+    // Test: Attempt native alternate-stream opens, including create/truncate flags.
+    // Expected: EINVAL leaves file bytes and the absent destination unchanged.
     #[test]
     fn native_stream_opens_are_rejected_without_effects() {
         let root = tempfile::tempdir().unwrap();
@@ -1785,6 +1795,8 @@ mod tests {
         assert!(!root.path().join("new").exists());
     }
 
+    // Test: Convert and write a guest colon-containing filename.
+    // Expected: Escaped ordinary-file bytes change without touching the stream base name.
     #[test]
     fn escaped_guest_colons_remain_regular_filenames() {
         let root = tempfile::tempdir().unwrap();
@@ -1830,6 +1842,8 @@ mod tests {
         }
     }
 
+    // Test: Link/rename beneath a parent denying attribute reads, including legacy rename.
+    // Expected: Namespace operations preserve full source bytes without requiring extra rights.
     #[test]
     fn namespace_destinations_without_parent_read_attributes() {
         for force_legacy_rename in [false, true] {
@@ -1884,6 +1898,8 @@ mod tests {
         }
     }
 
+    // Test: Stat a regular file whose DACL denies SYNCHRONIZE.
+    // Expected: Metadata succeeds even though a synchronous handle open fails with EACCES.
     #[test]
     fn metadata_query_does_not_open_a_synchronous_handle() {
         let root = tempfile::tempdir().unwrap();
@@ -1907,6 +1923,8 @@ mod tests {
         assert_eq!(stat.unwrap().file_size, 4);
     }
 
+    // Test: Stat a file with denied READ_EA, with and without Linux metadata.
+    // Expected: Size/type and enabled mode/uid/gid are still reported correctly.
     #[test]
     fn no_follow_stat_without_read_ea() {
         let root = tempfile::tempdir().unwrap();
@@ -1953,6 +1971,8 @@ mod tests {
         }
     }
 
+    // Test: Stat/read a dangling symlink whose handle denies READ_EA.
+    // Expected: Link type, target length and complete target remain available.
     #[test]
     fn no_follow_symlink_stat_without_read_ea() {
         let root = tempfile::tempdir().unwrap();
@@ -1982,6 +2002,8 @@ mod tests {
         assert_eq!(volume.read_link(path).unwrap(), target);
     }
 
+    // Test: Disable newer metadata-query capabilities to select older fallback paths.
+    // Expected: Every path reports correct file size and file/directory types.
     #[test]
     fn no_follow_stat_fallbacks() {
         for (query_by_name, stat_info) in [(true, true), (false, true), (false, false)] {
@@ -2011,6 +2033,8 @@ mod tests {
         }
     }
 
+    // Test: Perform ordinary nested namespace operations and reject parent/dot paths.
+    // Expected: Exact bytes and link identity survive; escaping paths return EINVAL.
     #[test]
     fn no_follow_normal_operations() {
         let root = tempfile::tempdir().unwrap();
@@ -2058,6 +2082,8 @@ mod tests {
         }
     }
 
+    // Test: Replace a legacy-rename destination's captured parent pathname.
+    // Expected: Rename reaches the original captured parent and preserves replacement peers.
     #[test]
     fn rename_fallback_uses_captured_parent() {
         for sandbox in [false, true] {
@@ -2130,6 +2156,8 @@ mod tests {
         }
     }
 
+    // Test: Hide the destination inside a captured parent after replacing its pathname.
+    // Expected: EACCES protects original target, source and replacement target bytes.
     #[test]
     fn rename_checks_captured_target_attributes() {
         let root = tempfile::tempdir().unwrap();
@@ -2200,6 +2228,10 @@ mod tests {
         );
     }
 
+    // IGNORED: Native Windows directory symlink creation needs host privilege. Retain
+    //       this coverage of actual native symlink behavior; Linux cannot validate it.
+    // Test: Exercise no-follow operations through a native directory symlink.
+    // Expected: Traversal is rejected; link operations and captured-parent operations are safe.
     #[test]
     #[ignore = "requires permission to create native Windows symlinks"]
     fn no_follow_native_directory_link() {
@@ -2208,6 +2240,8 @@ mod tests {
         });
     }
 
+    // Test: Exercise no-follow operations through a task-created directory junction.
+    // Expected: Traversal is rejected and namespace operations preserve peer contents.
     #[test]
     fn no_follow_directory_junction() {
         check_no_follow_directory_link(|target, link| {
@@ -2368,6 +2402,10 @@ mod tests {
         assert!(!outside.path().join("hard_link").exists());
     }
 
+    // IGNORED: Requires native Windows symlink creation privilege. The native tag
+    //       and no-follow semantics cannot be reproduced by running Linux tests.
+    // Test: Read/rename native symlinks and try destructive opens of a file symlink.
+    // Expected: Native tags/targets survive; ELOOP protects the target's complete bytes.
     #[test]
     #[ignore = "requires native Windows symlink creation privilege"]
     fn no_follow_preserves_native_symlinks() {

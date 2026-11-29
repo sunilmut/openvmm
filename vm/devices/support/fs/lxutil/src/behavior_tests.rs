@@ -153,14 +153,16 @@ fn native_volume_capabilities_match_stable_identity_across_rename() {
     );
 }
 
-// Test: Atomically replace an open destination, then write through its displaced handle.
-// Expected: Open handles retain their file identities and bytes; the destination names only the source.
+// Test: Replace an open destination, then read/write retained and reopened handles.
+// Expected: Identity and link ownership move correctly; displaced I/O/close leave the
+//       replacement and peer intact, and short/EOF reads preserve caller buffer guards.
 #[cfg(unix)]
 #[test]
 fn rename_replacement_preserves_displaced_open_handle_without_aliasing_new_file() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("source"), b"new-data").unwrap();
     std::fs::write(root.path().join("destination"), b"old-data").unwrap();
+    std::fs::write(root.path().join("peer"), b"peer").unwrap();
     let volume = LxVolume::new(root.path()).unwrap();
     let source = volume.open("source", lx::O_RDWR, None).unwrap();
     let displaced = volume.open("destination", lx::O_RDWR, None).unwrap();
@@ -174,6 +176,16 @@ fn rename_replacement_preserves_displaced_open_handle_without_aliasing_new_file(
     let displaced_stat: lx::Stat = displaced.fstat().unwrap().into();
     assert_eq!(source_stat.inode_nr, source_inode);
     assert_eq!(displaced_stat.inode_nr, old_inode);
+    assert_eq!(source_stat.link_count, 1);
+    assert_eq!(displaced_stat.link_count, 0);
+    assert_eq!(displaced_stat.file_size, 8);
+    let reopened = volume.open("destination", lx::O_RDONLY, None).unwrap();
+    assert_eq!(reopened.fstat().unwrap().inode_id, source_inode);
+    let mut guarded = [0xa5; 12];
+    assert_eq!(reopened.pread(&mut guarded[2..10], 2).unwrap(), 6);
+    assert_eq!(&guarded, b"\xa5\xa5w-data\xa5\xa5\xa5\xa5");
+    assert_eq!(reopened.pread(&mut guarded[3..9], 8).unwrap(), 0);
+    assert_eq!(&guarded, b"\xa5\xa5w-data\xa5\xa5\xa5\xa5");
     let mut bytes = [0xcc; 12];
     assert_eq!(displaced.pread(&mut bytes, 0).unwrap(), 8);
     assert_eq!(&bytes, b"old-data\xcc\xcc\xcc\xcc");
@@ -191,4 +203,13 @@ fn rename_replacement_preserves_displaced_open_handle_without_aliasing_new_file(
         std::fs::read(root.path().join("destination")).unwrap(),
         b"new-data"
     );
+    assert_eq!(source.pwrite(b"NEW", 0, 0).unwrap(), 3);
+    let mut replacement = [0; 8];
+    assert_eq!(reopened.pread(&mut replacement, 0).unwrap(), 8);
+    assert_eq!(&replacement, b"NEW-data");
+    assert_eq!(
+        std::fs::read(root.path().join("destination")).unwrap(),
+        b"NEW-data"
+    );
+    assert_eq!(std::fs::read(root.path().join("peer")).unwrap(), b"peer");
 }

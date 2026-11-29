@@ -1226,6 +1226,8 @@ mod tests {
     use tempfile::TempDir;
     use test_with_tracing::test;
 
+    // Test: Reject unsupported open flags combined with destructive creation flags.
+    // Expected: EINVAL leaves the existing contents and absent destination unchanged.
     #[test]
     fn unsupported_open_flags_do_not_change_files() {
         let env = TestEnv::new();
@@ -1258,6 +1260,8 @@ mod tests {
         assert!(!env.root_dir.path().join("new").exists());
     }
 
+    // Test: Open a regular file with the directory-only flag.
+    // Expected: ENOTDIR is returned without changing the file.
     #[test]
     fn directory_only_open_rejects_regular_files() {
         let env = TestEnv::new();
@@ -1275,6 +1279,8 @@ mod tests {
         );
     }
 
+    // Test: Stat a regular file, missing name and the volume root.
+    // Expected: Type, size, identity and link counts describe the objects; missing is ENOENT.
     #[test]
     fn lstat() {
         let env = TestEnv::new();
@@ -1298,6 +1304,8 @@ mod tests {
         assert_ne!(stat.mode & 0o777, 0);
     }
 
+    // Test: Query file and directory metadata through paths and open handles.
+    // Expected: Both forms report the same complete attributes.
     #[test]
     fn fstat() {
         let env = TestEnv::new();
@@ -1316,6 +1324,8 @@ mod tests {
         assert_eq!(stat, fstat);
     }
 
+    // Test: Create, positionally read/write and open each access mode.
+    // Expected: Exact bytes and lengths match; missing options and denied I/O return errors.
     #[test]
     fn read_write() {
         let env = TestEnv::new();
@@ -1376,6 +1386,8 @@ mod tests {
         assert_eq!(file.pread(&mut buffer, 0).unwrap_err().value(), lx::EBADF);
     }
 
+    // Test: Truncate a file opened append-only.
+    // Expected: Truncation succeeds and retains the prefix, then empties the file.
     #[test]
     fn append_truncate() {
         // A file opened with O_APPEND must still support ftruncate, matching Linux behavior. On
@@ -1397,11 +1409,22 @@ mod tests {
         // ftruncate on an O_APPEND descriptor should succeed.
         file.truncate(1, 0).unwrap();
         assert_eq!(file.fstat().unwrap().file_size, 1);
+        assert_eq!(
+            fs::read(env.root_dir.path().join("testfile")).unwrap(),
+            b"h"
+        );
 
         file.truncate(0, 0).unwrap();
         assert_eq!(file.fstat().unwrap().file_size, 0);
+        assert!(
+            fs::read(env.root_dir.path().join("testfile"))
+                .unwrap()
+                .is_empty()
+        );
     }
 
+    // Test: Truncate through a read-only descriptor.
+    // Expected: EINVAL preserves the entire file, not only its length.
     #[test]
     fn readonly_truncate() {
         // ftruncate on a descriptor that was not opened for writing must fail, matching Linux.
@@ -1414,8 +1437,14 @@ mod tests {
         assert_eq!(file.truncate(1, 0).unwrap_err().value(), lx::EINVAL);
         // The file must be unchanged.
         assert_eq!(file.fstat().unwrap().file_size, 5);
+        assert_eq!(
+            fs::read(env.root_dir.path().join("testfile")).unwrap(),
+            b"hello"
+        );
     }
 
+    // Test: Stop, continue, rewind and seek directory enumeration; return a callback error.
+    // Expected: Every entry appears once, cookies resume correctly and the error propagates.
     #[test]
     fn read_dir() {
         let env = TestEnv::new();
@@ -1515,6 +1544,8 @@ mod tests {
         assert_eq!(error.value(), lx::ECONNREFUSED);
     }
 
+    // Test: Panic from a directory callback, including the native Windows callback boundary.
+    // Expected: The original panic propagates safely to the caller.
     #[test]
     #[should_panic(expected = "at the disco")]
     fn read_dir_panic() {
@@ -1534,6 +1565,8 @@ mod tests {
         .unwrap();
     }
 
+    // Test: Create typed objects and change metadata using Linux options.
+    // Expected: Modes, sizes, ownership where supported and special-node types are preserved.
     #[test]
     fn metadata() {
         let env = TestEnv::with_options(LxVolumeOptions::new().metadata(true));
@@ -1690,6 +1723,8 @@ mod tests {
         assert_eq!(stat.device_nr_special, 0);
     }
 
+    // Test: Convert a guest filename containing a colon and create it below a directory.
+    // Expected: Handle and path metadata identify the same ordinary file.
     #[test]
     fn path_escape() {
         let env = TestEnv::new();
@@ -1714,6 +1749,8 @@ mod tests {
         assert_eq!(file_stat, env.volume.lstat(&path).unwrap());
     }
 
+    // Test: Create and read relative, dangling, absolute and parent-relative symlink targets.
+    // Expected: Targets round-trip exactly; missing and non-link reads return specific errors.
     #[test]
     fn symlink() {
         let env = TestEnv::new();
@@ -1736,6 +1773,8 @@ mod tests {
         );
     }
 
+    // Test: Perform metadata, namespace and data operations through a symlink ancestor.
+    // Expected: Traversal is rejected and target/source bytes, attributes and names survive.
     #[test]
     fn symlink_ancestors_are_not_walked() {
         fn expect_traversal_error<T>(result: lx::Result<T>) {
@@ -1842,6 +1881,8 @@ mod tests {
         assert!(!env.root_dir.path().join("hardlink").exists());
     }
 
+    // Test: Stat/read/rename/unlink a final symlink and attempt destructive data opens.
+    // Expected: Link operations work, data opens return ELOOP and target bytes are untouched.
     #[test]
     fn final_symlinks_remain_operable() {
         let env = TestEnv::new();
@@ -1874,6 +1915,8 @@ mod tests {
         );
     }
 
+    // Test: Use dot and parent components in paths beneath the volume.
+    // Expected: EINVAL rejects stat/open/unlink without altering the existing file.
     #[test]
     fn paths_cannot_escape_the_volume() {
         let env = TestEnv::new();
@@ -1896,6 +1939,8 @@ mod tests {
         );
     }
 
+    // Test: Unlink regular/read-only files, directories and directory/file symlinks.
+    // Expected: Wrong flags fail without removal; correct flags remove only the named object.
     #[test]
     fn unlink() {
         let env = TestEnv::new();
@@ -1930,6 +1975,8 @@ mod tests {
         check_unlink(&env.volume, "readonly", false);
     }
 
+    // Test: Set size, permissions and explicit timestamps through a path.
+    // Expected: The requested size, write bits and exact timestamp components are reported.
     #[test]
     fn set_attr() {
         let env = TestEnv::new();
@@ -1974,6 +2021,8 @@ mod tests {
         assert_eq!(stat.write_time.nanoseconds, 444400);
     }
 
+    // Test: Set size, permissions and explicit timestamps through an open file.
+    // Expected: The requested attributes are visible through the same handle.
     #[test]
     fn file_set_attr() {
         let env = TestEnv::new();
@@ -2021,6 +2070,8 @@ mod tests {
         assert_eq!(stat.write_time.nanoseconds, 444400);
     }
 
+    // Test: Write, truncate and change ownership of a file carrying set-ID bits.
+    // Expected: Privilege bits follow Linux rules for the caller and operation.
     #[test]
     fn kill_priv() {
         let env = TestEnv::with_options(LxVolumeOptions::new().metadata(true));
@@ -2085,8 +2136,8 @@ mod tests {
         assert_eq!(stat.mode as u32, lx::S_IFREG | 0o6777);
 
         // Chown no changes does not clear it.
-        let stat = file.fstat().unwrap();
         file.chown(None, None).unwrap();
+        let stat = file.fstat().unwrap();
         assert_eq!(stat.mode as u32, lx::S_IFREG | 0o6777);
 
         // Chown clears it.
@@ -2110,6 +2161,8 @@ mod tests {
         }
     }
 
+    // Test: Create regular files through mknod and mknod_stat without metadata options.
+    // Expected: Empty regular files exist and returned metadata matches a fresh stat.
     #[test]
     fn mknod() {
         let env = TestEnv::new();
@@ -2142,6 +2195,8 @@ mod tests {
         assert_eq!(stat, stat2);
     }
 
+    // Test: Move/replace files and directories, including read-only and case-only renames.
+    // Expected: Identity moves to the destination; old names disappear and type errors match.
     #[test]
     fn rename() {
         let env = TestEnv::new();
@@ -2249,6 +2304,8 @@ mod tests {
         assert_eq!(dirstat.inode_nr, dirstat2.inode_nr);
     }
 
+    // Test: Create two hard links using link and link_stat.
+    // Expected: Names share one inode with successively increased link counts.
     #[test]
     fn link() {
         let env = TestEnv::new();
@@ -2266,6 +2323,8 @@ mod tests {
         assert_eq!(stat2.link_count, 3);
     }
 
+    // Test: Query the containing filesystem through the volume root.
+    // Expected: Its block size agrees with the root's metadata.
     #[test]
     fn stat_fs() {
         let env = TestEnv::new();
@@ -2274,6 +2333,8 @@ mod tests {
         assert_eq!(stat_fs.block_size, stat.block_size as usize);
     }
 
+    // Test: Sync writable/read-only files and the containing directory in both modes.
+    // Expected: All supported sync calls succeed and reopening retains the complete bytes.
     #[test]
     fn fsync() {
         let env = TestEnv::new();
@@ -2287,7 +2348,7 @@ mod tests {
                 )
                 .unwrap();
 
-            file.pwrite(b"test", 0, 0).unwrap();
+            assert_eq!(file.pwrite(b"test", 0, 0).unwrap(), 4);
             file.fsync(false).unwrap();
             file.fsync(true).unwrap();
         }
@@ -2296,6 +2357,13 @@ mod tests {
         let file = env.volume.open("testfile", lx::O_RDONLY, None).unwrap();
         file.fsync(false).unwrap();
         file.fsync(true).unwrap();
+        let mut contents = [0; 4];
+        assert_eq!(file.pread(&mut contents, 0).unwrap(), 4);
+        assert_eq!(&contents, b"test");
+        assert_eq!(
+            fs::read(env.root_dir.path().join("testfile")).unwrap(),
+            b"test"
+        );
 
         let dir = env
             .volume
@@ -2305,6 +2373,8 @@ mod tests {
         dir.fsync_dir(true).unwrap();
     }
 
+    // Test: Query/create/replace/remove binary and empty extended attributes.
+    // Expected: Exact values and NUL-separated names survive; existence errors preserve values.
     #[test]
     fn xattr() {
         fn names(bytes: &[u8]) -> Vec<&[u8]> {
@@ -2454,6 +2524,8 @@ mod tests {
     // This test is disabled in CI on Windows only, because it requires NTFS support for setting
     // the case sensitive directory attribute, which is only enabled if the WSL optional component
     // is installed.
+    // Test: Create case-distinct names in a case-sensitive directory.
+    // Expected: Both names exist with different inode identities.
     #[test]
     #[cfg(not(all(windows, feature = "ci")))]
     fn case_sensitive() {
@@ -2492,6 +2564,8 @@ mod tests {
         assert_ne!(stat1.inode_nr, stat2.inode_nr);
     }
 
+    // Test: Create case-distinct names in a default Windows directory.
+    // Expected: The second creation fails with EEXIST.
     #[test]
     #[cfg(windows)]
     fn case_insensitive() {
@@ -2522,6 +2596,8 @@ mod tests {
 
     // This test is disabled in CI, because it requires NTFS support for setting the case sensitive
     // directory attribute, which is only enabled if the WSL optional component is installed.
+    // Test: Read and enable the case-sensitive-directory extended attribute.
+    // Expected: Exact attribute bytes switch from zero to one and distinct names become valid.
     #[test]
     #[cfg(all(windows, not(feature = "ci")))]
     fn case_sensitive_dir_xattr() {
@@ -2584,6 +2660,8 @@ mod tests {
         assert_ne!(stat1.inode_nr, stat2.inode_nr);
     }
 
+    // Test: Parse octal permission masks and malformed/out-of-range mask strings.
+    // Expected: Valid masks retain their bits; invalid values leave the unrestricted default.
     #[test]
     fn permission_mask_options() {
         for (value, mask) in [
@@ -2607,6 +2685,8 @@ mod tests {
         }
     }
 
+    // Test: Apply combined and file-type-specific masks with and without Windows metadata.
+    // Expected: File/directory modes agree through both path and handle metadata.
     #[test]
     #[cfg(windows)]
     fn permission_masks_apply_by_file_type() {
@@ -2652,6 +2732,83 @@ mod tests {
                 }
             }
         }
+    }
+
+    // Test: Read binary xattrs into short/exact/oversized caller buffers and reuse a buffer.
+    // Expected: Short reads return ERANGE without crossing guards; successful reads return
+    //       all bytes, retain saved results and leave another file's attribute untouched.
+    #[test]
+    fn xattr_buffers_preserve_bounds_and_peer_values() {
+        let env = TestEnv::new();
+        env.create_file("file", "file-bytes");
+        env.create_file("peer", "peer-bytes");
+        let value = b"\0\xffA=Z";
+        env.volume
+            .set_xattr("file", "user.binary", value, lx::XATTR_CREATE)
+            .unwrap();
+        env.volume
+            .set_xattr("peer", "user.binary", b"peer", lx::XATTR_CREATE)
+            .unwrap();
+        assert_eq!(
+            env.volume.get_xattr("file", "user.binary", None).unwrap(),
+            5
+        );
+
+        let mut buffer = [0xa5; 9];
+        assert_eq!(
+            env.volume
+                .get_xattr("file", "user.binary", Some(&mut buffer[2..6]))
+                .unwrap_err(),
+            lx::Error::ERANGE
+        );
+        assert_eq!(&buffer[..2], &[0xa5; 2]);
+        assert_eq!(&buffer[6..], &[0xa5; 3]);
+        for end in [7, 8] {
+            buffer.fill(0xa5);
+            assert_eq!(
+                env.volume
+                    .get_xattr("file", "user.binary", Some(&mut buffer[2..end]))
+                    .unwrap(),
+                5
+            );
+            let mut expected = [0xa5; 9];
+            expected[2..7].copy_from_slice(value);
+            assert_eq!(buffer, expected);
+        }
+
+        let saved = buffer;
+        buffer.fill(0xa5);
+        assert_eq!(
+            env.volume
+                .get_xattr("peer", "user.binary", Some(&mut buffer[2..7]))
+                .unwrap(),
+            4
+        );
+        let mut expected = [0xa5; 9];
+        expected[2..6].copy_from_slice(b"peer");
+        assert_eq!(buffer, expected);
+        assert_eq!(&saved[2..7], value);
+        assert_eq!(
+            env.volume
+                .set_xattr("file", "user.binary", b"wrong", lx::XATTR_CREATE)
+                .unwrap_err(),
+            lx::Error::EEXIST
+        );
+        assert_eq!(
+            env.volume
+                .get_xattr("file", "user.binary", Some(&mut buffer[2..7]))
+                .unwrap(),
+            5
+        );
+        assert_eq!(&buffer[2..7], value);
+        assert_eq!(
+            fs::read(env.root_dir.path().join("file")).unwrap(),
+            b"file-bytes"
+        );
+        assert_eq!(
+            fs::read(env.root_dir.path().join("peer")).unwrap(),
+            b"peer-bytes"
+        );
     }
 
     fn check_symlink(volume: &LxVolume, path: impl AsRef<Path>, target: &str) {
