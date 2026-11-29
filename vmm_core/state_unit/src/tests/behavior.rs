@@ -391,3 +391,256 @@ fn diamond_transitions_wait_for_both_completed_arms() {
     }
     assert!(!units.is_running());
 }
+
+// Test: Register each dependency edge twice through both builder directions.
+// Expected: Every unit starts once in dependency order and stops in reverse.
+#[async_test]
+async fn test_duplicate_dependency_edges(driver: DefaultDriver) {
+    let mut units = StateUnits::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let a = units
+        .add("a")
+        .spawn(&driver, |recv| {
+            run_async_unit(RecordingUnit::new("a", &calls), recv)
+        })
+        .unwrap();
+    let _b = units
+        .add("b")
+        .depends_on(a.handle())
+        .depends_on(a.handle())
+        .spawn(&driver, |recv| {
+            run_async_unit(RecordingUnit::new("b", &calls), recv)
+        })
+        .unwrap();
+    let _c = units
+        .add("c")
+        .dependency_of(a.handle())
+        .dependency_of(a.handle())
+        .spawn(&driver, |recv| {
+            run_async_unit(RecordingUnit::new("c", &calls), recv)
+        })
+        .unwrap();
+    units.start().await;
+    units.stop().await;
+    assert_eq!(
+        *calls.lock(),
+        [
+            ("c", Operation::Start),
+            ("a", Operation::Start),
+            ("b", Operation::Start),
+            ("b", Operation::Stop),
+            ("a", Operation::Stop),
+            ("c", Operation::Stop),
+        ]
+    );
+}
+
+// Test: Remove a middle unit with edges in both directions, then its dependency.
+// Expected: Remaining edges still order callbacks; removal leaves no stranded
+//       transitions, removed callbacks or saved state, including an empty set.
+#[async_test]
+async fn test_remove_prunes_dependency_edges(driver: DefaultDriver) {
+    let mut units = StateUnits::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let a = units
+        .add("a")
+        .spawn(&driver, |recv| {
+            run_async_unit(RecordingUnit::new("a", &calls), recv)
+        })
+        .unwrap();
+    let b = units
+        .add("b")
+        .depends_on(a.handle())
+        .spawn(&driver, |recv| {
+            run_async_unit(RecordingUnit::new("b", &calls), recv)
+        })
+        .unwrap();
+    let c = units
+        .add("c")
+        .depends_on(a.handle())
+        .depends_on(b.handle())
+        .spawn(&driver, |recv| {
+            run_async_unit(RecordingUnit::new("c", &calls), recv)
+        })
+        .unwrap();
+    b.remove().await;
+    units.start().await;
+    units.stop().await;
+    assert_eq!(
+        std::mem::take(&mut *calls.lock()),
+        [
+            ("a", Operation::Start),
+            ("c", Operation::Start),
+            ("c", Operation::Stop),
+            ("a", Operation::Stop),
+        ]
+    );
+    let saved = units.save().await.unwrap();
+    assert_eq!(
+        saved
+            .iter()
+            .map(|unit| unit.name.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "c"]
+    );
+    calls.lock().clear();
+    a.remove().await;
+    units.start().await;
+    units.stop().await;
+    assert_eq!(
+        std::mem::take(&mut *calls.lock()),
+        [("c", Operation::Start), ("c", Operation::Stop)]
+    );
+    c.remove().await;
+    units.start().await;
+    units.stop().await;
+    assert!(units.save().await.unwrap().is_empty());
+    assert!(calls.lock().is_empty());
+}
+
+#[derive(Debug, PartialEq, Eq, Protobuf, SavedStateRoot)]
+#[mesh(package = "state_unit.behavior_test")]
+struct Bytes {
+    #[mesh(1)]
+    bytes: Vec<u8>,
+    #[mesh(2)]
+    marker: u32,
+}
+
+#[derive(inspect::InspectMut)]
+struct ByteUnit {
+    #[inspect(skip)]
+    bytes: Vec<u8>,
+    marker: u32,
+}
+
+impl StateUnit for ByteUnit {
+    async fn start(&mut self) {}
+    async fn stop(&mut self) {}
+
+    async fn reset(&mut self) -> anyhow::Result<()> {
+        self.bytes.clear();
+        self.marker = 0;
+        Ok(())
+    }
+
+    async fn save(&mut self) -> Result<Option<SavedStateBlob>, SaveError> {
+        Ok(Some(SavedStateBlob::new(Bytes {
+            bytes: self.bytes.clone(),
+            marker: self.marker,
+        })))
+    }
+
+    async fn restore(&mut self, state: SavedStateBlob) -> Result<(), RestoreError> {
+        let state = state.parse::<Bytes>()?;
+        self.bytes = state.bytes;
+        self.marker = state.marker;
+        Ok(())
+    }
+}
+
+// Test: Restore one named byte payload into a fresh set, then reset and restore
+//       a source snapshot into the same destination with reversed registration.
+// Expected: Omitted peers are untouched; reset clears state and subsequent
+//       restore preserves every byte and boundary marker under the right name.
+#[async_test]
+async fn partial_restore_preserves_peer_and_reuses_reset_destination(driver: DefaultDriver) {
+    let mut source = StateUnits::new();
+    let mut destination = StateUnits::new();
+    let mut workers = Vec::new();
+    for (units, states) in [
+        (
+            &source,
+            [
+                ("target", vec![0, 1, 127, 128, 255], u32::MAX),
+                ("peer", vec![255, 0, 128, 1], 128),
+            ],
+        ),
+        (
+            &destination,
+            [("peer", vec![9, 8, 7], 7), ("target", vec![6, 5], 5)],
+        ),
+    ] {
+        for (name, bytes, marker) in states {
+            workers.push(
+                units
+                    .add(name)
+                    .spawn(&driver, |recv| run_unit(ByteUnit { bytes, marker }, recv))
+                    .unwrap(),
+            );
+        }
+    }
+    let snapshot = source.save().await.unwrap();
+    destination
+        .restore(vec![SavedStateUnit {
+            name: "target".into(),
+            state: SavedStateBlob::new(Bytes {
+                bytes: vec![0, 255, 0, 128],
+                marker: 0,
+            }),
+        }])
+        .await
+        .unwrap();
+    let read = |saved: Vec<SavedStateUnit>| {
+        saved
+            .into_iter()
+            .map(|unit| (unit.name, unit.state.parse::<Bytes>().unwrap()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    assert_eq!(
+        read(destination.save().await.unwrap()),
+        [
+            (
+                "peer".into(),
+                Bytes {
+                    bytes: vec![9, 8, 7],
+                    marker: 7
+                }
+            ),
+            (
+                "target".into(),
+                Bytes {
+                    bytes: vec![0, 255, 0, 128],
+                    marker: 0
+                }
+            ),
+        ]
+        .into()
+    );
+    destination.reset().await.unwrap();
+    let reset = read(destination.save().await.unwrap());
+    assert_eq!(reset.len(), 2);
+    for name in ["target", "peer"] {
+        assert_eq!(
+            reset[name],
+            Bytes {
+                bytes: vec![],
+                marker: 0
+            }
+        );
+    }
+    destination.restore(snapshot).await.unwrap();
+    assert_eq!(
+        read(destination.save().await.unwrap()),
+        [
+            (
+                "target".into(),
+                Bytes {
+                    bytes: vec![0, 1, 127, 128, 255],
+                    marker: u32::MAX
+                }
+            ),
+            (
+                "peer".into(),
+                Bytes {
+                    bytes: vec![255, 0, 128, 1],
+                    marker: 128
+                }
+            ),
+        ]
+        .into()
+    );
+    for worker in workers {
+        worker.remove().await;
+    }
+}

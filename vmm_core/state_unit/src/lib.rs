@@ -1047,7 +1047,6 @@ impl Ready {
 
 #[cfg(test)]
 mod tests {
-    use super::StateTransitionErrorKind;
     use super::StateUnit;
     use super::StateUnits;
     use crate::run_unit;
@@ -1059,7 +1058,6 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
-    use std::time::Duration;
     use test_with_tracing::test;
     use vmcore::save_restore::RestoreError;
     use vmcore::save_restore::SaveError;
@@ -1117,7 +1115,8 @@ mod tests {
 
     struct TestUnitSetDep {
         dep: Arc<AtomicBool>,
-        driver: DefaultDriver,
+        entered: mesh::Sender<()>,
+        release: mesh::Receiver<()>,
     }
 
     impl StateUnit for TestUnitSetDep {
@@ -1134,10 +1133,8 @@ mod tests {
         }
 
         async fn restore(&mut self, _state: SavedStateBlob) -> Result<(), RestoreError> {
-            pal_async::timer::PolledTimer::new(&self.driver)
-                .sleep(Duration::from_millis(100))
-                .await;
-
+            self.entered.send(());
+            self.release.recv().await.unwrap();
             self.dep.store(true, Ordering::Relaxed);
 
             Ok(())
@@ -1186,6 +1183,8 @@ mod tests {
         }
     }
 
+    // Test: Restore after construction, restore, reset and a start/stop cycle.
+    // Expected: Only construction or successful reset permits a restore callback.
     #[async_test]
     async fn restore_eligibility_requires_construction_or_reset(driver: DefaultDriver) {
         let mut units = StateUnits::new();
@@ -1209,10 +1208,10 @@ mod tests {
 
         let state = units.save().await.unwrap();
         let err = units.restore(state).await.unwrap_err();
-        assert!(matches!(
-            err.error,
-            StateTransitionErrorKind::RestoreRequiresReset
-        ));
+        assert!(
+            format!("{:#}", anyhow::Error::new(err))
+                .contains("restore requires a newly constructed or successfully reset destination")
+        );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
 
         units.reset().await.unwrap();
@@ -1226,6 +1225,8 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
+    // Test: Fail restore and reset, then recover with a successful reset.
+    // Expected: Failed operations forbid retries until reset succeeds.
     #[async_test]
     async fn failed_restore_and_reset_do_not_allow_restore_retry(driver: DefaultDriver) {
         let mut units = StateUnits::new();
@@ -1247,11 +1248,13 @@ mod tests {
             .unwrap();
         let state = units.save().await.unwrap();
         let err = units.restore(state).await.unwrap_err();
-        let StateTransitionErrorKind::Units(unit_errors) = err.error else {
-            panic!("expected named unit failures");
-        };
-        assert_eq!(unit_errors.0.len(), 1);
-        assert_eq!(unit_errors.0[0].0.as_ref(), "device");
+        let message = format!("{:#}", anyhow::Error::new(err));
+        assert_eq!(message.matches("device").count(), 1, "{message}");
+        assert_eq!(
+            message.matches("injected restore failure").count(),
+            1,
+            "{message}"
+        );
         let state = units.save().await.unwrap();
         assert!(units.restore(state).await.is_err());
         assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -1270,6 +1273,8 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
+    // Test: Save a running-then-stopped set, reset it and restore its saved value.
+    // Expected: The saved true value replaces the destination's false value.
     #[async_test]
     async fn test_state_change(driver: DefaultDriver) {
         let mut units = StateUnits::new();
@@ -1313,6 +1318,8 @@ mod tests {
         assert!(a_val.load(Ordering::Relaxed));
     }
 
+    // Test: Restore a dependency registered before its alphabetically earlier peer.
+    // Expected: The dependency's restored value is visible to the peer's callback.
     #[async_test]
     async fn test_dependencies(driver: DefaultDriver) {
         let mut units = StateUnits::new();
@@ -1358,126 +1365,8 @@ mod tests {
         units.restore(state).await.unwrap();
     }
 
-    /// Asserts every dependency/dependent edge points at a unit that still
-    /// exists in the set.
-    fn assert_no_dangling_edges(inner: &super::Inner) {
-        for unit in inner.units.values() {
-            for id in unit.dependencies.iter().chain(&unit.dependents) {
-                assert!(
-                    inner.units.contains_key(id),
-                    "dangling edge to id {id} from unit {}",
-                    unit.name
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_duplicate_dependency_edges() {
-        let units = StateUnits::new();
-        let a = units.add("a").build(mesh::channel().0).unwrap();
-        let b = units
-            .add("b")
-            .depends_on(&a)
-            .depends_on(&a)
-            .build(mesh::channel().0)
-            .unwrap();
-        let c = units
-            .add("c")
-            .dependency_of(&a)
-            .dependency_of(&a)
-            .build(mesh::channel().0)
-            .unwrap();
-
-        let inner = units.inner.lock();
-        assert_eq!(
-            inner.units[&a.id.id].dependents,
-            [b.id.id].into_iter().collect()
-        );
-        assert_eq!(
-            inner.units[&a.id.id].dependencies,
-            [c.id.id].into_iter().collect()
-        );
-        assert_eq!(
-            inner.units[&b.id.id].dependencies,
-            [a.id.id].into_iter().collect()
-        );
-        assert_eq!(
-            inner.units[&c.id.id].dependents,
-            [a.id.id].into_iter().collect()
-        );
-        assert_no_dangling_edges(&inner);
-    }
-
-    /// Removing a unit must prune the reverse dependency edges that `build`
-    /// created, so no remaining unit references the removed unit's id.
-    /// Regression test for a panic ("no entry found for key") when inspecting
-    /// or transitioning state after a unit with dependency edges was removed
-    /// (e.g. a surprise NVMe hot-remove).
-    #[async_test]
-    async fn test_remove_prunes_dependency_edges(driver: DefaultDriver) {
-        let mut units = StateUnits::new();
-
-        let a = units
-            .add("a")
-            .spawn(&driver, |recv| run_unit(TestUnit::default(), recv))
-            .unwrap();
-
-        let b = units
-            .add("b")
-            .depends_on(a.handle())
-            .spawn(&driver, |recv| run_unit(TestUnit::default(), recv))
-            .unwrap();
-
-        let c = units
-            .add("c")
-            .depends_on(a.handle())
-            .depends_on(b.handle())
-            .spawn(&driver, |recv| run_unit(TestUnit::default(), recv))
-            .unwrap();
-
-        {
-            let inner = units.inner.lock();
-            assert!(inner.units.values().any(|u| !u.dependents.is_empty()));
-            assert_no_dangling_edges(&inner);
-        }
-
-        // Remove both directions of b's edges without disturbing a -> c.
-        b.remove().await;
-        {
-            let inner = units.inner.lock();
-            assert_no_dangling_edges(&inner);
-            assert_eq!(
-                inner.units[&a.handle().id.id].dependents,
-                [c.handle().id.id].into_iter().collect()
-            );
-            assert_eq!(
-                inner.units[&c.handle().id.id].dependencies,
-                [a.handle().id.id].into_iter().collect()
-            );
-        }
-
-        units.start().await;
-        units.stop().await;
-
-        a.remove().await;
-        {
-            let inner = units.inner.lock();
-            assert_no_dangling_edges(&inner);
-            assert!(inner.units[&c.handle().id.id].dependencies.is_empty());
-        }
-
-        units.start().await;
-        units.stop().await;
-
-        // Removing the remaining unit leaves the set empty.
-        c.remove().await;
-        {
-            let inner = units.inner.lock();
-            assert!(inner.units.is_empty());
-        }
-    }
-
+    // Test: Restore through an omitted middle unit while its dependency waits.
+    // Expected: The leaf sees the dependency's completed restore, not dispatch.
     #[async_test]
     async fn test_dep_no_saved_state(driver: DefaultDriver) {
         let mut units = StateUnits::new();
@@ -1517,6 +1406,8 @@ mod tests {
             .unwrap();
 
         // A has a transitive dependency on C via B.
+        let (entered, mut entered_recv) = mesh::channel();
+        let (release_send, release) = mesh::channel();
         let _c = units
             .add("c")
             .dependency_of(b.handle())
@@ -1524,7 +1415,8 @@ mod tests {
                 run_unit(
                     TestUnitSetDep {
                         dep: shared_val,
-                        driver: driver.clone(),
+                        entered,
+                        release,
                     },
                     recv,
                 )
@@ -1533,7 +1425,11 @@ mod tests {
 
         let state = units.save().await.unwrap();
 
-        units.restore(state).await.unwrap();
+        let (result, ()) = futures::join!(units.restore(state), async {
+            entered_recv.recv().await.unwrap();
+            release_send.send(());
+        });
+        result.unwrap();
     }
 
     mod behavior;
