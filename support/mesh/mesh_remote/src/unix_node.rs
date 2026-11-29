@@ -1456,12 +1456,16 @@ mod tests {
         leader.shutdown().await;
     }
 
+    // Test: Replace an invitation socket with a task-owned regular file.
+    // Expected: Joining rejects the non-socket descriptor with ENOTSOCK.
     #[async_test]
     async fn test_join_non_socket_invitation(driver: DefaultDriver) {
         let leader = UnixNode::new(driver.clone());
         let (send, recv) = channel::<()>();
         let mut invitation = leader.invite(send.into()).await.unwrap();
-        invitation.fd = std::fs::File::open("/dev/null").unwrap().into();
+        let file = tempfile::tempfile().unwrap();
+        assert!(file.metadata().unwrap().is_file());
+        invitation.fd = file.into();
         let (send2, recv2) = channel::<()>();
         let err = UnixNode::join(driver, invitation, recv2.into())
             .await
