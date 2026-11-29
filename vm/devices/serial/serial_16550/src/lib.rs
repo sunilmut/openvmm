@@ -1066,6 +1066,7 @@ mod tests {
         rx: VecDeque<u8>,
         written: Vec<u8>,
         write_stalled: bool,
+        write_budget: Option<usize>,
         read_waker: Option<Waker>,
         write_waker: Option<Waker>,
         wait_waker: Option<Waker>,
@@ -1077,6 +1078,7 @@ mod tests {
                 rx: VecDeque::new(),
                 written: Vec::new(),
                 write_stalled: false,
+                write_budget: None,
                 read_waker: None,
                 write_waker: None,
                 wait_waker: None,
@@ -1140,16 +1142,22 @@ mod tests {
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
             let mut state = self.state.lock();
-            if state.write_stalled {
+            if state.write_stalled || state.write_budget == Some(0) {
                 state.write_waker = Some(cx.waker().clone());
                 return Poll::Pending;
             }
 
-            state.written.extend_from_slice(buf);
+            let n = state
+                .write_budget
+                .map_or(buf.len(), |budget| budget.min(buf.len()));
+            state.written.extend_from_slice(&buf[..n]);
+            if let Some(budget) = &mut state.write_budget {
+                *budget -= n;
+            }
             if let Some(waker) = state.wait_waker.take() {
                 waker.wake();
             }
-            Poll::Ready(Ok(buf.len()))
+            Poll::Ready(Ok(n))
         }
 
         fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1176,6 +1184,14 @@ mod tests {
         fn set_write_stalled(&self, stalled: bool) {
             let mut state = self.state.lock();
             state.write_stalled = stalled;
+            if let Some(waker) = state.write_waker.take() {
+                waker.wake();
+            }
+        }
+
+        fn set_write_budget(&self, budget: usize) {
+            let mut state = self.state.lock();
+            state.write_budget = Some(budget);
             if let Some(waker) = state.write_waker.take() {
                 waker.wake();
             }
@@ -1256,9 +1272,8 @@ mod tests {
         buf
     }
 
-    /// After the guest polls an empty RX FIFO enough times, a debugger-mode port
-    /// defers the read (rather than completing it immediately), throttling the
-    /// poll loop. The deferred intercept still completes with the correct value.
+    // Test: Repeatedly poll an empty debugger UART beyond the throttle threshold.
+    // Expected: The deferred read completes with the full empty line-status byte.
     #[async_test]
     async fn debugger_poll_throttle_defers_repeated_empty_polls(driver: DefaultDriver) {
         let (backend, _handle) = MockBackend::new();
@@ -1280,12 +1295,11 @@ mod tests {
 
         // But it still completes, with the (still empty) LSR value.
         let out = complete_deferred(&mut serial, token, 1).await;
-        assert_eq!(out[0] & 0x01, 0, "still no data ready");
+        assert_eq!(out, [0x60], "empty RX and empty transmit registers");
     }
 
-    /// A guest-controlled read wider than the deferred-read mechanism supports
-    /// (which packs its result into a `u64`) must not be deferred, even once the
-    /// throttle threshold has been reached. Otherwise completing it would panic.
+    // Test: Read more than eight bytes after reaching the debugger throttle threshold.
+    // Expected: The read completes synchronously with status and zero-extended bytes.
     #[async_test]
     async fn debugger_poll_throttle_ignores_oversized_reads(driver: DefaultDriver) {
         let (backend, _handle) = MockBackend::new();
@@ -1303,10 +1317,13 @@ mod tests {
             IoResult::Ok => {}
             other => panic!("expected synchronous read for oversized access, got {other:?}"),
         }
+        let mut expected = [0; 16];
+        expected[0] = 0x60;
+        assert_eq!(data, expected);
     }
 
-    /// A deferred debugger-mode poll completes early (without waiting out the
-    /// full delay) as soon as real data arrives, so debugger latency is not hurt.
+    // Test: Inject input while a debugger line-status read is deferred.
+    // Expected: Completion reports the full ready status and preserves the input byte.
     #[async_test]
     async fn debugger_poll_throttle_completes_early_when_data_arrives(driver: DefaultDriver) {
         let (backend, handle) = MockBackend::new();
@@ -1326,14 +1343,14 @@ mod tests {
 
         // The deferred LSR read completes reporting data-ready...
         let out = complete_deferred(&mut serial, token, 1).await;
-        assert_ne!(out[0] & 0x01, 0, "LSR should report data ready");
+        assert_eq!(out, [0x61], "data ready and empty transmit registers");
         // ...and the byte is now readable by the guest.
         poll_serial(&mut serial).await;
         assert_eq!(read_reg(&mut serial, Register::RHR), b'K');
     }
 
-    /// Without debugger mode (no throttle timer), reads are never deferred, no
-    /// matter how many times the guest polls an empty FIFO.
+    // Test: Poll empty receive status repeatedly without a debugger throttle timer.
+    // Expected: Every read is synchronous and returns the complete empty status.
     #[test]
     fn debugger_poll_throttle_disabled_without_debugger_mode() {
         let (backend, _handle) = MockBackend::new();
@@ -1354,11 +1371,12 @@ mod tests {
                 matches!(serial.read(Register::LSR.0.into(), &mut data), IoResult::Ok),
                 "reads must never be deferred without debugger mode"
             );
+            assert_eq!(data, [0x60]);
         }
     }
 
-    /// Resetting the device must leave the modem lines matching the backend, so
-    /// a port with no backend attached does not come back reporting carrier.
+    // Test: Reset a UART with a permanently disconnected backend.
+    // Expected: Modem status reports no carrier or modem-change interrupt bits.
     #[async_test]
     async fn reset_does_not_connect_disconnected_backend() {
         let mut serial = Serial16550::new(
@@ -1379,6 +1397,8 @@ mod tests {
         assert_eq!(read_reg(&mut serial, Register::MSR), 0);
     }
 
+    // Test: Send a receive burst larger than the debugger relay ring.
+    // Expected: The guest receives an ordered prefix without reporting overrun.
     #[async_test]
     async fn debugger_relay_rx_does_not_report_overrun(driver: DefaultDriver) {
         let (backend, handle) = MockBackend::new();
@@ -1423,6 +1443,8 @@ mod tests {
         assert_eq!(delivered, burst[..delivered.len()]);
     }
 
+    // Test: Queue debugger output while the downstream backend is stalled.
+    // Expected: Guest transmit registers empty independently of downstream progress.
     #[async_test]
     async fn debugger_relay_tx_stalled_backend_reports_thr_empty(driver: DefaultDriver) {
         let (backend, handle) = MockBackend::new();
@@ -1437,6 +1459,33 @@ mod tests {
         let lsr = read_reg(&mut serial, Register::LSR);
         assert_ne!(lsr & 0x20, 0, "THR should be empty with debugger relay");
         assert_ne!(lsr & 0x40, 0, "TSR should be empty with debugger relay");
+    }
+
+    // Test: Complete a wide deferred receive read with two queued binary bytes.
+    // Expected: Only the first byte is consumed, upper bytes are zero, and subsequent
+    //       input progress restarts the empty-poll allowance.
+    #[async_test]
+    async fn deferred_receive_consumes_one_byte_and_restarts_poll_allowance(driver: DefaultDriver) {
+        let (backend, handle) = MockBackend::new();
+        let mut serial = new_throttle_serial(driver, backend);
+        for _ in 0..DEBUGGER_EMPTY_POLL_THRESHOLD {
+            assert_eq!(read_reg(&mut serial, Register::RHR), 0);
+        }
+        let mut data = [0xff; 8];
+        let token = match serial.read(Register::RHR.0.into(), &mut data) {
+            IoResult::Defer(token) => token,
+            other => panic!("expected deferred receive read, got {other:?}"),
+        };
+        handle.inject_rx(&[0x80, 0xff]);
+        assert_eq!(
+            complete_deferred(&mut serial, token, 8).await,
+            [0x80, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(read_reg(&mut serial, Register::LSR), 0x61);
+        assert_eq!(read_reg(&mut serial, Register::RHR), 0xff);
+        for _ in 0..DEBUGGER_EMPTY_POLL_THRESHOLD {
+            assert_eq!(read_reg(&mut serial, Register::LSR), 0x60);
+        }
     }
 
     mod behavior;

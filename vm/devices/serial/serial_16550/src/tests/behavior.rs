@@ -151,6 +151,10 @@ async fn save_restore_preserves_registers_and_pending_streams() {
     let snapshot = serial.save().unwrap();
     let (backend, restored_handle) = MockBackend::new();
     let mut restored = new_serial(backend);
+    restored_handle.inject_rx(b"stale input");
+    poll_serial(&mut restored).await;
+    write(&mut restored, 0, b'!');
+    write(&mut restored, 7, 0x99);
     restored.restore(snapshot).unwrap();
     assert_eq!(read(&mut restored, 3), 0x03);
     assert_eq!(read(&mut restored, 1), 0x05);
@@ -162,8 +166,21 @@ async fn save_restore_preserves_registers_and_pending_streams() {
     write(&mut restored, 3, 0x03);
     assert_eq!(read(&mut restored, 0), b'r');
     assert_eq!(read(&mut restored, 0), b'x');
+    assert_eq!(read(&mut restored, 5) & 1, 0);
     poll_serial(&mut restored).await;
     assert_eq!(restored_handle.state.lock().written, b"tx");
+
+    restored.reset().await;
+    assert_eq!(read(&mut restored, 5), 0x60);
+    assert_eq!(read(&mut restored, 7), 0xff);
+    restored_handle.inject_rx(&[0x80, 0xff]);
+    write(&mut restored, 0, 0x00);
+    write(&mut restored, 0, 0x7f);
+    poll_serial(&mut restored).await;
+    assert_eq!(read(&mut restored, 0), 0x80);
+    assert_eq!(read(&mut restored, 0), 0xff);
+    assert_eq!(read(&mut restored, 5), 0x60);
+    assert_eq!(restored_handle.state.lock().written, [b't', b'x', 0, 0x7f]);
 
     let mut disconnected = new_serial(serial_core::disconnected::Disconnected);
     disconnected.restore(serial.save().unwrap()).unwrap();
@@ -371,4 +388,41 @@ fn receive_masking_and_status_reads_preserve_fifo_until_drained() {
     assert_eq!(read(&mut serial, 2), 0xc1);
     assert_eq!(read(&mut serial, 5) & 1, 0);
     assert!(!target.is_high(4));
+}
+
+// Test: Partially transmit binary output, stall, and clear only the receive FIFO.
+// Expected: Accepted bytes are not replayed, pending output stays ordered, and
+//       receive-only clearing preserves output; fresh output can reuse the UART.
+#[pal_async::async_test]
+async fn partial_transmit_preserves_suffix_across_receive_only_clear() {
+    let (backend, handle) = MockBackend::new();
+    handle.set_write_budget(2);
+    let mut serial = new_serial(backend);
+    let payload = [0x00, 0x7f, 0x80, 0xff, b'X'];
+    for &byte in &payload {
+        write(&mut serial, 0, byte);
+    }
+    handle.inject_rx(b"discard");
+    poll_serial(&mut serial).await;
+    assert_eq!(handle.state.lock().written, [0x00, 0x7f]);
+    assert_eq!(read(&mut serial, 5), 0x01);
+    write(&mut serial, 2, 0x03);
+    assert_eq!(read(&mut serial, 5), 0);
+    poll_serial(&mut serial).await;
+    assert_eq!(handle.state.lock().written, [0x00, 0x7f]);
+
+    handle.set_write_budget(3);
+    poll_serial(&mut serial).await;
+    assert_eq!(handle.state.lock().written, payload);
+    assert_eq!(read(&mut serial, 5), 0x60);
+
+    handle.set_write_budget(2);
+    write(&mut serial, 0, b'O');
+    write(&mut serial, 0, b'K');
+    poll_serial(&mut serial).await;
+    assert_eq!(
+        handle.state.lock().written,
+        [0x00, 0x7f, 0x80, 0xff, b'X', b'O', b'K']
+    );
+    assert_eq!(read(&mut serial, 5), 0x60);
 }
