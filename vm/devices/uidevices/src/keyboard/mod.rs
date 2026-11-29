@@ -362,6 +362,8 @@ mod tests {
         }
     }
 
+    // Test: Request cancellation while the first accepted input is being polled.
+    // Expected: Its complete event is delivered, but no second input is consumed.
     #[async_test]
     async fn stop_interrupts_active_input_before_consuming_next_event(driver: DefaultDriver) {
         let (_thread, worker_driver) = pal_async::DefaultPool::spawn_on_thread("keyboard-stop");
@@ -383,15 +385,17 @@ mod tests {
         assert!(task.start());
         gate.stop(&mut task, &driver).await;
         assert_eq!(gate.polls.load(Ordering::Relaxed), 1);
-        assert!(matches!(
-            recv_packet(&mut guest).await,
-            Some(Packet::Event(protocol::MessageKeystroke {
-                make_code: 0x1e,
-                ..
-            }))
-        ));
+        let mut bytes = [0; 64];
+        let n = guest.recv(&mut bytes).await.unwrap();
+        assert_eq!(
+            &bytes[..n],
+            &[3, 0, 0, 0, 0x1e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert!(guest.recv(&mut bytes).now_or_never().is_none());
     }
 
+    // Test: Cancel the active worker with two queued LED updates.
+    // Expected: Cancellation leaves the second accepted request on the input ring.
     #[async_test]
     async fn stop_interrupts_active_led_receive_loop(driver: DefaultDriver) {
         let (_thread, worker_driver) = pal_async::DefaultPool::spawn_on_thread("keyboard-led-stop");
@@ -443,10 +447,13 @@ mod tests {
         let (header, rest) = protocol::MessageHeader::read_from_prefix(packet).unwrap(); // TODO: zerocopy: unwrap (https://github.com/microsoft/openvmm/issues/759)
         Some(match header.message_type {
             protocol::MESSAGE_PROTOCOL_RESPONSE => {
-                Packet::ProtocolResponse(FromBytes::read_from_prefix(rest).unwrap().0)
-                // TODO: zerocopy: use-rest-of-range (https://github.com/microsoft/openvmm/issues/759)
+                Packet::ProtocolResponse(FromBytes::read_from_bytes(rest).unwrap())
             }
-            protocol::MESSAGE_EVENT => Packet::Event(FromBytes::read_from_prefix(rest).unwrap().0), // TODO: zerocopy: use-rest-of-range (https://github.com/microsoft/openvmm/issues/759)
+            protocol::MESSAGE_EVENT => {
+                let (event, padding) = protocol::MessageKeystroke::read_from_prefix(rest).unwrap();
+                assert_eq!(padding, &[0; 4]);
+                Packet::Event(event)
+            }
             _ => panic!("unknown packet type {}", header.message_type),
         })
     }
@@ -476,6 +483,8 @@ mod tests {
         })
     }
 
+    // Test: Negotiate a keyboard and send a make and a break event.
+    // Expected: Acceptance precedes ordered events with zero padding and exact flags.
     #[async_test]
     async fn test_channel_working(driver: DefaultDriver) {
         let (host, mut guest) = connected_raw_message_pipes(16384);
@@ -507,10 +516,11 @@ mod tests {
             match recv_packet(&mut guest).await.unwrap() {
                 Packet::Event(protocol::MessageKeystroke {
                     make_code,
-                    padding: _padding,
+                    padding,
                     flags,
                 }) => {
                     assert_eq!(make_code, event.0);
+                    assert_eq!(padding, 0);
                     assert_eq!(
                         flags,
                         if event.1 {
@@ -527,10 +537,12 @@ mod tests {
         worker.await.unwrap()
     }
 
+    // Test: Request an unsupported keyboard protocol version.
+    // Expected: The response rejects it without activating its input source.
     #[async_test]
     async fn test_channel_negotiation_failed(driver: DefaultDriver) {
         let (host, mut guest) = connected_raw_message_pipes(16384);
-        let (source, _sink) = input_pair();
+        let (source, sink) = input_pair();
         let worker = start_worker(&driver, Keyboard::new(Box::new(source)), host);
 
         send_packet(
@@ -545,6 +557,7 @@ mod tests {
             Packet::ProtocolResponse(protocol::MessageProtocolResponse { accepted: 0 }) => (),
             p => panic!("unexpected {:?}", p),
         }
+        assert!(!sink.is_active());
 
         drop(guest);
         worker.await.unwrap();

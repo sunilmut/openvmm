@@ -661,6 +661,7 @@ mod tests {
     use sparse_mmap::alloc_shared_memory;
     use std::io::ErrorKind;
     use std::sync::Arc;
+    use test_with_tracing::test;
     use vmbus_async::pipe::connected_message_pipes;
     use vmbus_channel::test_helpers::GatedRingMem;
     use vmbus_channel::test_helpers::gated_channels;
@@ -699,6 +700,8 @@ mod tests {
         }
     }
 
+    // Test: Cancel with a version response pending, then restart the worker.
+    // Expected: Both queued requests receive rejection once, without losing progress.
     #[async_test]
     async fn stop_preserves_pending_version_response_and_restart(driver: DefaultDriver) {
         let (_thread, worker_driver) = pal_async::DefaultPool::spawn_on_thread("video-stop");
@@ -724,17 +727,13 @@ mod tests {
         task.insert(&worker_driver, "video", ());
         assert!(task.start());
         gate.stop(&mut task, &driver).await;
-        assert!(matches!(
-            &task.task().state,
-            ChannelState::WriteVersion { .. }
-        ));
         let mut buffer = [0; 256];
         assert!(guest.recv(&mut buffer).now_or_never().is_none());
         assert!(task.start());
         let packet = with_timeout(&driver, recv_bytes(&mut guest)).await;
-        let (header, _) = parse_header(&packet);
-        assert_eq!(header.typ.to_ne(), protocol::MESSAGE_VERSION_RESPONSE);
-        with_timeout(&driver, recv_bytes(&mut guest)).await;
+        assert_eq!(&packet, &[2, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let packet = with_timeout(&driver, recv_bytes(&mut guest)).await;
+        assert_eq!(&packet, &[2, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
         stop_with_timeout(&mut task, &driver).await;
         assert!(guest.recv(&mut buffer).now_or_never().is_none());
     }
@@ -878,6 +877,8 @@ mod tests {
         })
     }
 
+    // Test: Negotiate video, update its framebuffer and forward signed dirty rectangles.
+    // Expected: Acks echo contexts, resolution changes and every rectangle is forwarded.
     #[async_test]
     async fn test_channel_updates_framebuffer_and_forwards_dirt(driver: DefaultDriver) {
         let (host, mut guest) = connected_message_pipes(16384);
@@ -966,11 +967,17 @@ mod tests {
                 right: 140.into(),
                 bottom: 180.into(),
             },
+            protocol::Rectangle {
+                left: i32::MIN.into(),
+                top: (-1).into(),
+                right: i32::MAX.into(),
+                bottom: 0.into(),
+            },
         ];
         send_dirt_packet(&mut guest, &rects).await;
 
         let dirt = dirt_recv.recv().await.unwrap();
-        assert_eq!(dirt.len(), 2);
+        assert_eq!(dirt.len(), 3);
         assert_eq!(dirt[0].left, 1);
         assert_eq!(dirt[0].top, 2);
         assert_eq!(dirt[0].right, 30);
@@ -979,11 +986,17 @@ mod tests {
         assert_eq!(dirt[1].top, 120);
         assert_eq!(dirt[1].right, 140);
         assert_eq!(dirt[1].bottom, 180);
+        assert_eq!(
+            (dirt[2].left, dirt[2].top, dirt[2].right, dirt[2].bottom),
+            (i32::MIN, -1, i32::MAX, 0)
+        );
 
         drop(guest);
         worker.await.unwrap();
     }
 
+    // Test: Query BIOS support, supported resolutions and disconnect capability.
+    // Expected: Exact payload lengths, reserved zeros and both resolutions reach the guest.
     #[async_test]
     async fn test_channel_reports_bios_resolutions_and_capability(driver: DefaultDriver) {
         let (host, mut guest) = connected_message_pipes(16384);
@@ -1016,6 +1029,9 @@ mod tests {
             .unwrap()
             .0;
         assert_eq!(bios.stop_device_supported.to_ne(), 1);
+        assert_eq!(header.size.to_ne(), 16);
+        assert_eq!(rest.len(), 16);
+        assert_eq!(bios.reserved, [0; 12]);
 
         send_packet(
             &mut guest,
@@ -1033,6 +1049,9 @@ mod tests {
         );
         let (response, rest) =
             Ref::<_, protocol::SupportedResolutionsResponseMessage>::from_prefix(rest).unwrap();
+        assert_eq!(header.size.to_ne(), 139);
+        assert_eq!(response.default_resolution_index, 0);
+        assert_eq!(response.is_standard, 0);
         assert_eq!(response.resolution_count as usize, 2);
         let (screens, tail) = <[protocol::ScreenInfo]>::ref_from_prefix_with_elems(
             rest,
@@ -1058,11 +1077,16 @@ mod tests {
             .unwrap()
             .0;
         assert_eq!(capability.lock_on_disconnect.to_ne(), 0);
+        assert_eq!(header.size.to_ne(), 64);
+        assert_eq!(rest.len(), 64);
+        assert!(capability.reserved.iter().all(|v| v.to_ne() == 0));
 
         drop(guest);
         worker.await.unwrap();
     }
 
+    // Test: Send a BIOS query before negotiating the video protocol.
+    // Expected: The worker returns UnexpectedPacketOrder rather than answering it.
     #[async_test]
     async fn test_channel_rejects_out_of_order_request(driver: DefaultDriver) {
         let (host, mut guest) = connected_message_pipes(16384);

@@ -108,7 +108,7 @@ async fn video_vram_updates_preserve_order_and_echo_context() {
 }
 
 // Test: Serialize and restore a negotiated video channel, then change its display layout.
-// Expected: No second handshake is needed; the format and acknowledgement context are preserved.
+// Expected: A fresh target needs no handshake; format and acknowledgement context are preserved.
 #[async_test]
 async fn video_restore_resumes_framebuffer_updates_without_renegotiation() {
     let (mut video, mut channel, mut guest, mut updates) = fixture();
@@ -116,6 +116,13 @@ async fn video_restore_resumes_framebuffer_updates_without_renegotiation() {
     let saved = video.supports_save_restore().unwrap().save_open(&channel);
     let saved = mesh::payload::decode(&mesh::payload::encode(saved)).unwrap();
     drop(channel);
+    drop(video);
+    assert!(matches!(
+        updates.try_recv(),
+        Err(mesh::TryRecvError::Closed)
+    ));
+    let (send, mut updates) = mesh::channel();
+    let mut video = Video::new(Box::new(RecordingControl(send)), None).unwrap();
     let (host, guest_channel, _memory) = connected_gpadl_channels();
     let mut guest = MessagePipe::new(guest_channel).unwrap();
     let mut channel = video.restore_open(saved, host).unwrap();
@@ -278,21 +285,28 @@ async fn video_optional_pointer_and_dirty_hints_keep_channel_usable() {
     assert!(matches!(updates.try_recv(), Err(mesh::TryRecvError::Empty)));
 }
 
-// Test: Parse truncated video requests and a dirty list whose declared rectangle is absent.
+// Test: Truncate every fixed video request and omit a declared dirty rectangle.
 // Expected: Malformed payloads return InvalidPacket; unknown messages retain their type.
 #[test]
 fn malformed_video_packets_return_typed_errors() {
-    for kind in [
-        protocol::MESSAGE_VERSION_REQUEST,
-        protocol::MESSAGE_VRAM_LOCATION,
-        protocol::MESSAGE_SITUATION_UPDATE,
-        protocol::MESSAGE_POINTER_POSITION,
-        protocol::MESSAGE_DIRT,
-        protocol::MESSAGE_SUPPORTED_RESOLUTIONS_REQUEST,
+    for (kind, payload_size) in [
+        (protocol::MESSAGE_VERSION_REQUEST, 4),
+        (protocol::MESSAGE_VRAM_LOCATION, 17),
+        (protocol::MESSAGE_SITUATION_UPDATE, 27),
+        (protocol::MESSAGE_POINTER_POSITION, 10),
+        (protocol::MESSAGE_DIRT, 2),
+        (protocol::MESSAGE_SUPPORTED_RESOLUTIONS_REQUEST, 1),
     ] {
         let mut bytes = kind.to_le_bytes().to_vec();
-        bytes.extend(0u32.to_le_bytes());
-        assert!(matches!(parse_packet(&bytes), Err(Error::InvalidPacket)));
+        bytes.extend((payload_size as u32).to_le_bytes());
+        bytes.resize(8 + payload_size, 0);
+        for end in 0..bytes.len() {
+            assert!(matches!(
+                parse_packet(&bytes[..end]),
+                Err(Error::InvalidPacket)
+            ));
+        }
+        assert!(parse_packet(&bytes).is_ok());
     }
 
     let mut bytes = protocol::MESSAGE_DIRT.to_le_bytes().to_vec();

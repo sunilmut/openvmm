@@ -6,7 +6,7 @@ use crate::test_helpers::connected_gpadl_channels;
 use test_with_tracing::test;
 
 // Test: Run the public keyboard device on guest-backed rings, then save and restore it.
-// Expected: Negotiated input resumes without another handshake, preserving E0/E1 and break flags.
+// Expected: A fresh device resumes without a handshake, preserving E0/E1 and break flags.
 #[async_test]
 async fn saved_keyboard_resumes_extended_keystrokes_without_renegotiation() {
     let (host, guest, memory) = connected_gpadl_channels();
@@ -49,6 +49,12 @@ async fn saved_keyboard_resumes_extended_keystrokes_without_renegotiation() {
         .save_open(&channel);
     let saved = mesh::payload::decode(&mesh::payload::encode(saved)).unwrap();
     drop(channel);
+    keyboard.close().await;
+    assert!(!sink.is_active());
+    drop(keyboard);
+    let (source, mut sink) = input_pair();
+    let mut keyboard = Keyboard::new(Box::new(source));
+    assert!(!sink.is_active());
     let (host, guest_channel, _memory) = connected_gpadl_channels();
     let mut guest = MessagePipe::new_raw(guest_channel).unwrap();
     let mut channel = keyboard.restore_open(saved, host).unwrap();
@@ -61,6 +67,7 @@ async fn saved_keyboard_resumes_extended_keystrokes_without_renegotiation() {
             make: false,
         });
         assert!(run.as_mut().now_or_never().is_none());
+        assert!(sink.is_active());
         assert_keystroke(
             &mut guest,
             0x1d,
@@ -81,13 +88,14 @@ async fn saved_keyboard_resumes_extended_keystrokes_without_renegotiation() {
 
 // Check the received event rather than the worker's saved/private state.
 async fn assert_keystroke(guest: &mut MessagePipe<GpadlRingMem>, code: u16, expected_flags: u32) {
-    let Some(Packet::Event(event)) = recv_packet(guest).await else {
-        panic!("expected keystroke");
-    };
-    assert_eq!(
-        (event.make_code, event.padding, event.flags),
-        (code, 0, expected_flags)
-    );
+    let mut bytes = [0; 64];
+    let length = guest.recv(&mut bytes).await.unwrap();
+    let mut expected = vec![3, 0, 0, 0];
+    expected.extend(code.to_le_bytes());
+    expected.extend([0, 0]);
+    expected.extend(expected_flags.to_le_bytes());
+    expected.extend([0; 4]); // Raw VMBus payloads are padded to eight-byte alignment.
+    assert_eq!(&bytes[..length], expected);
 }
 
 // Test: Send an LED update before negotiation, then renegotiate an active keyboard.
@@ -261,6 +269,7 @@ async fn keyboard_version_retry_preserves_queued_modifier_and_repeat_events() {
     ] {
         sink.send(KeyboardData { code, make });
     }
+
     let mut run = pin!(StopTask::run_unstoppable(async |stop| keyboard
         .run(stop, &mut channel)
         .await));
@@ -297,4 +306,30 @@ async fn keyboard_version_retry_preserves_queued_modifier_and_repeat_events() {
     }
     let mut buffer = [0; 64];
     assert!(guest.recv(&mut buffer).now_or_never().is_none());
+}
+
+// Test: Feed every truncated keyboard request prefix to its datagram decoder.
+// Expected: Incomplete messages fail; a complete request still decodes afterward.
+#[async_test]
+async fn keyboard_parser_rejects_every_truncated_request_prefix() {
+    // Framed pipes preserve exact lengths, without raw-ring alignment padding.
+    let (mut host, mut guest) = vmbus_async::pipe::connected_message_pipes(16384);
+    for (packet, version) in [
+        (vec![1, 0, 0, 0, 0, 0, 1, 0], Some(0x10000)),
+        (vec![4, 0, 0, 0, 7, 0, 0, 0], None),
+    ] {
+        for end in 0..packet.len() {
+            guest.send(&packet[..end]).await.unwrap();
+            assert!(matches!(
+                super::super::recv_packet(&mut host).await,
+                Err(Error::BadPacket)
+            ));
+        }
+        guest.send(&packet).await.unwrap();
+        match (super::super::recv_packet(&mut host).await.unwrap(), version) {
+            (Request::ProtocolRequest(actual), Some(expected)) => assert_eq!(actual, expected),
+            (Request::SetLedIndicators, None) => (),
+            result => panic!("unexpected request: {result:?}"),
+        }
+    }
 }

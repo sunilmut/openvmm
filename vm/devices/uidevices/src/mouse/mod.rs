@@ -420,6 +420,7 @@ async fn post_mouse_packet(
 mod tests {
     use super::*;
     use crate::test_helpers::gated_input;
+    use futures::FutureExt;
     use input_core::mesh_input::input_pair;
     use pal_async::DefaultDriver;
     use pal_async::async_test;
@@ -453,6 +454,8 @@ mod tests {
         }
     }
 
+    // Test: Request cancellation during the first accepted mouse input poll.
+    // Expected: The complete report is delivered once, without polling the next input.
     #[async_test]
     async fn stop_interrupts_active_input_before_consuming_next_event(driver: DefaultDriver) {
         let (_thread, worker_driver) = pal_async::DefaultPool::spawn_on_thread("mouse-stop");
@@ -477,11 +480,8 @@ mod tests {
         assert_eq!(gate.polls.load(Ordering::Relaxed), 1);
         let mut packet = [0; 256];
         let n = guest.recv(&mut packet).await.unwrap();
-        let (header, _) = protocol::MessageHeader::read_from_prefix(&packet[..n]).unwrap();
-        assert_eq!(
-            header.message_type,
-            protocol::SYNTHHID_PROTOCOL_INPUT_REPORT
-        );
+        assert_eq!(&packet[..n], &[4, 0, 0, 0, 7, 0, 0, 0, 0, 1, 0, 2, 0, 0, 0]);
+        assert!(guest.recv(&mut packet).now_or_never().is_none());
     }
 
     #[derive(Debug)]
@@ -500,12 +500,13 @@ mod tests {
         let (header, rest) = protocol::MessageHeader::read_from_prefix(packet).unwrap(); // TODO: zerocopy: unwrap (https://github.com/microsoft/openvmm/issues/759)
         Some(match header.message_type {
             protocol::SYNTHHID_PROTOCOL_RESPONSE => {
-                Packet::ProtocolResponse(FromBytes::read_from_prefix(rest).unwrap().0)
-                // TODO: zerocopy: use-rest-of-range (https://github.com/microsoft/openvmm/issues/759)
+                assert_eq!(header.message_size, 5);
+                Packet::ProtocolResponse(FromBytes::read_from_bytes(rest).unwrap())
             }
             protocol::SYNTHHID_INIT_DEVICE_INFO => {
-                Packet::DeviceInfo(FromBytes::read_from_prefix(rest).unwrap().0)
-                // TODO: zerocopy: use-rest-of-range (https://github.com/microsoft/openvmm/issues/759)
+                // The wire length excludes alignment padding after the HID report.
+                assert_eq!(header.message_size, 108);
+                Packet::DeviceInfo(FromBytes::read_from_bytes(rest).unwrap())
             }
             _ => panic!("unknown packet type {}", header.message_type),
         })
@@ -531,10 +532,12 @@ mod tests {
         })
     }
 
+    // Test: Negotiate the mouse before the guest acknowledges HID information.
+    // Expected: Its version is accepted and HID information arrives before activation.
     #[async_test]
     async fn test_channel_working(driver: DefaultDriver) {
         let (host, mut guest) = connected_message_pipes(16384);
-        let (source, _sink) = input_pair();
+        let (source, sink) = input_pair();
         let worker = start_worker(&driver, Mouse::new(Box::new(source)), host);
 
         send_packet(
@@ -555,6 +558,7 @@ mod tests {
             }) => (),
             p => panic!("unexpected {:?}", p),
         }
+        assert!(!sink.is_active());
 
         match recv_packet(&mut guest).await.unwrap() {
             Packet::DeviceInfo(protocol::MessageDeviceInfo {
@@ -569,10 +573,12 @@ mod tests {
         worker.await.unwrap();
     }
 
+    // Test: Request an unsupported mouse version.
+    // Expected: Rejection echoes the requested version and input remains inactive.
     #[async_test]
     async fn test_channel_negotiation_failed(driver: DefaultDriver) {
         let (host, mut guest) = connected_message_pipes(16384);
-        let (source, _sink) = input_pair();
+        let (source, sink) = input_pair();
         let worker = start_worker(&driver, Mouse::new(Box::new(source)), host);
 
         send_packet(
@@ -584,16 +590,15 @@ mod tests {
         .await
         .unwrap();
 
-        let mut failed = false;
         match recv_packet(&mut guest).await.unwrap() {
-            Packet::ProtocolResponse(protocol::MessageProtocolResponse {
-                version_requested: protocol::SYNTHHID_INPUT_VERSION,
-                accepted: 0,
-            }) => (),
-            _ => failed = true,
+            Packet::ProtocolResponse(response) => {
+                let requested = response.version_requested;
+                assert_eq!(requested, 0xbadf00d);
+                assert_eq!(response.accepted, 0);
+            }
+            packet => panic!("expected rejection, got {packet:?}"),
         }
-
-        assert_eq!(failed, true);
+        assert!(!sink.is_active());
 
         drop(guest);
         worker.await.unwrap();

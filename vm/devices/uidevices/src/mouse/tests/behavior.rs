@@ -71,7 +71,29 @@ async fn mouse_hid_ack_gates_input_and_preserves_reports() {
             info.descriptor_info.descriptor_list.report_length,
         );
         assert_eq!((vendor, product, report_length), (0x045e, 0x0621, 67));
-        assert_eq!(&info.report_descriptor[..67], &protocol::REPORT_DESCRIPTOR);
+        let attributes = info.device_attributes;
+        assert_eq!(
+            attributes.as_bytes(),
+            &[
+                32, 0, 0, 0, 0x5e, 4, 0x21, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0,
+            ]
+        );
+        assert_eq!(
+            info.descriptor_info.as_bytes(),
+            &[9, 0x21, 1, 1, 0, 1, 0x22, 67, 0]
+        );
+        assert_eq!(
+            &info.report_descriptor[..67],
+            &[
+                0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01,
+                0x29, 0x05, 0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01,
+                0x75, 0x03, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xff,
+                0x7f, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02, 0x05, 0x01, 0x09, 0x38, 0x16, 0x01, 0x80,
+                0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x01, 0x81, 0x06, 0xc0, 0xc0,
+            ]
+        );
+        assert_eq!(&info.report_descriptor[67..], &[0; 61]);
         assert!(!sink.is_active());
         let mut buffer = [0; 256];
         assert!(guest.recv(&mut buffer).now_or_never().is_none());
@@ -116,12 +138,12 @@ async fn mouse_hid_ack_gates_input_and_preserves_reports() {
 }
 
 // Test: Save after sending HID information but before the guest acknowledges it.
-// Expected: Restore waits for that acknowledgement, without repeating protocol negotiation.
+// Expected: A fresh mouse waits for the ack without repeating negotiation or HID information.
 #[async_test]
 async fn mouse_restore_resumes_pending_hid_ack() {
     let (host, guest, memory) = connected_gpadl_channels();
     let mut guest = MessagePipe::new(guest).unwrap();
-    let (source, mut sink) = input_pair();
+    let (source, sink) = input_pair();
     let mut mouse = Mouse::new(Box::new(source));
     let mut channel = mouse.open(host, memory).unwrap();
     {
@@ -136,6 +158,11 @@ async fn mouse_restore_resumes_pending_hid_ack() {
     let saved = mouse.supports_save_restore().unwrap().save_open(&channel);
     let saved = mesh::payload::decode(&mesh::payload::encode(saved)).unwrap();
     drop(channel);
+    mouse.close().await;
+    assert!(!sink.is_active());
+    drop(mouse);
+    let (source, mut sink) = input_pair();
+    let mut mouse = Mouse::new(Box::new(source));
     let (host, guest_channel, _memory) = connected_gpadl_channels();
     let mut guest = MessagePipe::new(guest_channel).unwrap();
     let mut channel = mouse.restore_open(saved, host).unwrap();
@@ -255,4 +282,67 @@ async fn mouse_input_eof_preserves_guest_request_handling() {
         .now_or_never()
         .expect("unexpected active-state request must terminate the public runner")
         .expect("protocol failure is not task cancellation");
+}
+
+// Test: Truncate mouse negotiation and HID acknowledgement at every byte boundary.
+// Expected: Incomplete packets fail, valid requests survive, and unknown types remain typed errors.
+#[async_test]
+async fn mouse_parser_rejects_every_truncated_request_prefix() {
+    let (mut host, mut guest) = connected_message_pipes(16384);
+    for (packet, is_version) in [
+        (vec![0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 2, 0], true),
+        (vec![3, 0, 0, 0, 1, 0, 0, 0, 1], false),
+    ] {
+        for end in 0..packet.len() {
+            guest.send(&packet[..end]).await.unwrap();
+            assert!(matches!(
+                super::super::recv_packet(&mut host).await,
+                Err(Error::BadPacket)
+            ));
+        }
+        guest.send(&packet).await.unwrap();
+        match (
+            super::super::recv_packet(&mut host).await.unwrap(),
+            is_version,
+        ) {
+            (Request::ProtocolRequest(version), true) => assert_eq!(version, 0x20000),
+            (Request::DeviceInfoAck, false) => (),
+            _ => panic!("unexpected mouse request"),
+        }
+    }
+    guest
+        .send(&[0xef, 0xbe, 0xad, 0xde, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    assert!(matches!(
+        super::super::recv_packet(&mut host).await,
+        Err(Error::UnknownMessageType(0xdeadbeef))
+    ));
+}
+
+// Test: Encode coordinate extremes, simultaneous wheel buttons and unused button bits.
+// Expected: Full-width coordinates survive; wheel-down wins and unused bits never become HID buttons.
+#[async_test]
+async fn mouse_report_preserves_coordinate_width_and_button_aliases() {
+    let (mut host, mut guest) = connected_message_pipes(16384);
+    for (mask, x, y, expected) in [
+        (0, 0, u16::MAX, [0, 0, 0, 0xff, 0xff, 0, 0]),
+        (0xf9, u16::MAX, 0, [1, 0xff, 0xff, 0, 0, 0xff, 0xff]),
+    ] {
+        post_mouse_packet(
+            MouseData {
+                button_mask: mask,
+                x,
+                y,
+            },
+            &mut host,
+        )
+        .await
+        .unwrap();
+        let mut bytes = [0; 64];
+        let length = guest.recv(&mut bytes).await.unwrap();
+        let mut report = vec![4, 0, 0, 0, 7, 0, 0, 0];
+        report.extend(expected);
+        assert_eq!(&bytes[..length], report);
+    }
 }
