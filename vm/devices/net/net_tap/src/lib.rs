@@ -835,6 +835,7 @@ fn parse_vnet_hdr(
 mod tests {
     use super::*;
     use net_backend::TxFlags;
+    use test_with_tracing::test;
 
     mod boundary_tests;
 
@@ -846,6 +847,8 @@ mod tests {
         }
     }
 
+    // Test: Encode IPv4 TCP checksum metadata into a vnet header.
+    // Expected: NEEDS_CSUM names the TCP checksum field at Ethernet + IPv4 + 16.
     #[test]
     fn vnet_hdr_from_tx_metadata_csum() {
         let meta = TxMetadata {
@@ -863,31 +866,57 @@ mod tests {
         assert_eq!(hdr.csum_offset, 16);
         assert_eq!(hdr.gso_type.protocol(), VirtioNetHdrGsoProtocol::NONE);
         assert_eq!(hdr.gso_size, 0);
+        assert_eq!(
+            zerocopy::IntoBytes::as_bytes(&hdr),
+            &[1, 0, 0, 0, 0, 0, 34, 0, 16, 0, 0, 0]
+        );
     }
 
+    // Test: Encode TCP segmentation metadata for IPv4 and IPv6.
+    // Expected: Exact vnet bytes select the IP version and preserve MSS, header
+    //       lengths and checksum placement without leaking reserved fields.
     #[test]
     fn vnet_hdr_from_tx_metadata_tso() {
-        let meta = TxMetadata {
-            flags: TxFlags::new()
-                .with_offload_tcp_segmentation(true)
-                .with_offload_tcp_checksum(true)
-                .with_is_ipv4(true),
-            l2_len: 14,
-            l3_len: 20,
-            l4_len: 32,
-            max_segment_size: 1460,
-            ..Default::default()
-        };
-        let hdr = build_vnet_hdr(&meta);
-        assert_eq!(hdr.gso_type.protocol(), VirtioNetHdrGsoProtocol::TCPV4);
-        assert_eq!(hdr.gso_size, 1460);
-        assert_eq!(hdr.hdr_len, 14 + 20 + 32);
-        assert!(hdr.flags.needs_csum());
-        assert!(!hdr.flags.data_valid());
-        assert_eq!(hdr.csum_start, 14 + 20);
-        assert_eq!(hdr.csum_offset, 16);
+        for (ipv4, l3_len, protocol, wire) in [
+            (
+                true,
+                20,
+                VirtioNetHdrGsoProtocol::TCPV4,
+                [1, 1, 66, 0, 180, 5, 34, 0, 16, 0, 0, 0],
+            ),
+            (
+                false,
+                40,
+                VirtioNetHdrGsoProtocol::TCPV6,
+                [1, 4, 86, 0, 180, 5, 54, 0, 16, 0, 0, 0],
+            ),
+        ] {
+            let meta = TxMetadata {
+                flags: TxFlags::new()
+                    .with_offload_tcp_segmentation(true)
+                    .with_offload_tcp_checksum(true)
+                    .with_is_ipv4(ipv4)
+                    .with_is_ipv6(!ipv4),
+                l2_len: 14,
+                l3_len,
+                l4_len: 32,
+                max_segment_size: 1460,
+                ..Default::default()
+            };
+            let hdr = build_vnet_hdr(&meta);
+            assert_eq!(hdr.gso_type.protocol(), protocol);
+            assert_eq!(hdr.gso_size, 1460);
+            assert_eq!(hdr.hdr_len, 14 + l3_len + 32);
+            assert!(hdr.flags.needs_csum());
+            assert!(!hdr.flags.data_valid());
+            assert_eq!(hdr.csum_start, 14 + l3_len);
+            assert_eq!(hdr.csum_offset, 16);
+            assert_eq!(zerocopy::IntoBytes::as_bytes(&hdr), &wire);
+        }
     }
 
+    // Test: Encode a packet with no requested offloads.
+    // Expected: Every vnet byte is zero, including reserved and buffer-count fields.
     #[test]
     fn vnet_hdr_from_tx_metadata_none() {
         let meta = TxMetadata::default();
@@ -899,8 +928,11 @@ mod tests {
         assert_eq!(hdr.gso_size, 0);
         assert_eq!(hdr.csum_start, 0);
         assert_eq!(hdr.csum_offset, 0);
+        assert_eq!(zerocopy::IntoBytes::as_bytes(&hdr), &[0; 12]);
     }
 
+    // Test: Encode UDP checksum metadata.
+    // Expected: The checksum offset is six, not TCP's sixteen, without GSO.
     #[test]
     fn vnet_hdr_from_tx_metadata_udp_csum() {
         let meta = TxMetadata {
@@ -918,6 +950,8 @@ mod tests {
         assert_eq!(hdr.gso_type.protocol(), VirtioNetHdrGsoProtocol::NONE);
     }
 
+    // Test: Decode a packet whose checksums were validated by the host.
+    // Expected: Both checksum states are good without inventing protocol/offloads.
     #[test]
     fn rx_metadata_from_vnet_hdr_valid() {
         let hdr = VirtioNetHdr {
@@ -931,6 +965,8 @@ mod tests {
         assert_eq!(meta.offload, RxOffload::default());
     }
 
+    // Test: Decode a packet requiring checksum completion at start 34, offset 16.
+    // Expected: The negotiated checksum request preserves both offsets.
     #[test]
     fn rx_metadata_from_vnet_hdr_checksum() {
         let hdr = VirtioNetHdr {
@@ -943,6 +979,8 @@ mod tests {
         assert_eq!(meta.offload, RxOffload::checksum(34, 16));
     }
 
+    // Test: Decode negotiated IPv6 TCP GSO with partial checksum metadata.
+    // Expected: TCP protocol, header length, MSS and checksum start are preserved.
     #[test]
     fn rx_metadata_from_vnet_hdr_tcp_gso() {
         let hdr = VirtioNetHdr {
@@ -962,6 +1000,8 @@ mod tests {
         );
     }
 
+    // Test: Validate and decode TCPv4 GSO with a host-validated checksum.
+    // Expected: The valid contract is accepted without requiring checksum offload.
     #[test]
     fn vnet_hdr_contract_accepts_data_valid_tcp_gso() {
         let hdr = VirtioNetHdr {
@@ -972,8 +1012,24 @@ mod tests {
             ..Default::default()
         };
         assert_vnet_hdr_contract(&hdr, 1514);
+        let meta = parse_vnet_hdr(
+            &hdr,
+            RxOffloadSupport {
+                tcpv4_gso: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(meta.ip_checksum, RxChecksumState::Good);
+        assert_eq!(meta.l4_checksum, RxChecksumState::Good);
+        assert_eq!(
+            meta.offload,
+            RxOffload::tcp_gso(RxGsoProtocol::TcpV4, 54, 1460, None)
+        );
     }
 
+    // Test: Validate and decode TCPv6 GSO with checksum completion requested.
+    // Expected: The valid contract preserves the TCPv6 GSO and checksum offsets.
     #[test]
     fn vnet_hdr_contract_accepts_needs_csum_tcp_gso() {
         let hdr = VirtioNetHdr {
@@ -986,8 +1042,15 @@ mod tests {
             ..Default::default()
         };
         assert_vnet_hdr_contract(&hdr, 1514);
+        let meta = parse_vnet_hdr(&hdr, all_rx_offloads()).unwrap();
+        assert_eq!(
+            meta.offload,
+            RxOffload::tcp_gso(RxGsoProtocol::TcpV6, 74, 1440, Some(54))
+        );
     }
 
+    // Test: Validate a TCP GSO header claiming both checksum states.
+    // Expected: The contradictory host contract fails with its specific diagnostic.
     #[test]
     #[should_panic(expected = "TAP returned conflicting checksum flags")]
     fn vnet_hdr_contract_rejects_conflicting_tcp_gso_checksum_state() {
@@ -1005,6 +1068,8 @@ mod tests {
         assert_vnet_hdr_contract(&hdr, 1514);
     }
 
+    // Test: Validate a TCP GSO header lacking either checksum state.
+    // Expected: The missing host checksum contract fails with its specific diagnostic.
     #[test]
     #[should_panic(expected = "TAP returned TCP GSO without a checksum state")]
     fn vnet_hdr_contract_rejects_missing_tcp_gso_checksum_state() {
@@ -1017,6 +1082,8 @@ mod tests {
         assert_vnet_hdr_contract(&hdr, 1514);
     }
 
+    // Test: Decode TCPv4 GSO when only checksum offload was negotiated.
+    // Expected: The typed error identifies unsupported TCPv4 segmentation.
     #[test]
     fn rx_metadata_rejects_unnegotiated_gso() {
         let hdr = VirtioNetHdr {
@@ -1041,6 +1108,8 @@ mod tests {
         );
     }
 
+    // Test: Decode a checksum request without negotiating checksum offload.
+    // Expected: The typed error identifies unsupported checksum offload.
     #[test]
     fn rx_metadata_rejects_unnegotiated_checksum() {
         let hdr = VirtioNetHdr {
@@ -1055,6 +1124,10 @@ mod tests {
         );
     }
 
+    // Test: Transition RX policy, discard obsolete GSO metadata, then accept a
+    //       current packet using the oldest posted buffer.
+    // Expected: Recovery permits only removed offloads and does not consume the
+    //       oldest buffer until a current packet completes.
     #[test]
     fn stale_offload_recovery_retains_oldest_buffer_until_current_packet() {
         let rx = RxId(7);
@@ -1143,6 +1216,8 @@ mod tests {
         assert!(recovery.permits(&InvalidRxMetadata::UnsupportedChecksumOffload));
     }
 
+    // Test: Observe Pending before and after reading inherited offload packets.
+    // Expected: An initially empty queue retains recovery; a drained queue closes it.
     #[test]
     fn initial_pending_does_not_close_inherited_recovery() {
         let mut recovery = StaleOffloadRecovery::all();
@@ -1167,6 +1242,8 @@ mod tests {
         assert!(!recovery.permits(&InvalidRxMetadata::UnsupportedGsoProtocol));
     }
 
+    // Test: Decode inherited ECN and UDP GSO metadata during initial recovery.
+    // Expected: Both stale formats are dropped instead of returned to the frontend.
     #[test]
     fn inherited_recovery_drops_ecn_and_udp_gso() {
         let recovery = StaleOffloadRecovery::all();
@@ -1196,6 +1273,8 @@ mod tests {
         assert!(parse_vnet_hdr_for_queue(&udp_gso, support, &recovery).is_none());
     }
 
+    // Test: Return unfinished recovery to its slot before reconfiguring a queue.
+    // Expected: Both earlier removed TCP offloads remain recoverable after recreation.
     #[test]
     fn unfinished_recovery_survives_queue_recreation() {
         let all = all_rx_offloads();
@@ -1229,6 +1308,8 @@ mod tests {
         );
     }
 
+    // Test: Decode an unnegotiated checksum request after recovery has ended.
+    // Expected: A steady-state host contract mismatch fails rather than being hidden.
     #[test]
     #[should_panic(expected = "TAP returned invalid vnet metadata")]
     fn steady_state_offload_mismatch_fails_fast() {
@@ -1241,6 +1322,8 @@ mod tests {
         parse_vnet_hdr_for_queue(&hdr, Default::default(), &StaleOffloadRecovery::default());
     }
 
+    // Test: Decode ECN TCPv4 GSO with no negotiated receive offloads.
+    // Expected: The unsupported ECN diagnostic takes precedence over GSO negotiation.
     #[test]
     fn rx_metadata_rejects_ecn_before_unnegotiated_gso() {
         let hdr = VirtioNetHdr {
@@ -1260,6 +1343,8 @@ mod tests {
         );
     }
 
+    // Test: Decode unsupported UDP GSO with all supported receive offloads enabled.
+    // Expected: Unsupported protocol is reported, not mapped to supported TCP GSO.
     #[test]
     fn rx_metadata_rejects_unsupported_udp_gso() {
         let hdr = VirtioNetHdr {
@@ -1271,6 +1356,8 @@ mod tests {
             InvalidRxMetadata::UnsupportedGsoProtocol
         );
     }
+    // Test: Encode UDP segmentation metadata.
+    // Expected: UDP_L4, eight-byte UDP header, MSS and checksum placement are preserved.
     #[test]
     fn vnet_hdr_from_tx_metadata_uso() {
         let meta = TxMetadata {
@@ -1292,6 +1379,8 @@ mod tests {
         assert_eq!(hdr.csum_offset, 6);
     }
 
+    // Test: Repair an IPv4 TCP segmentation checksum seed.
+    // Expected: The independent address-word sum includes protocol and full L4 length.
     #[test]
     fn gso_pseudo_header_seed_includes_length() {
         // 14 eth + 20 IPv4 (TCP) + 20 TCP + 100 payload; the seed must be rewritten to
@@ -1311,6 +1400,8 @@ mod tests {
         assert_eq!(seed, want as u16);
     }
 
+    // Test: Repair an IPv4 UDP segmentation checksum seed.
+    // Expected: The UDP field and eight-byte transport header determine the seed.
     #[test]
     fn gso_pseudo_header_seed_includes_length_udp() {
         // 14 eth + 20 IPv4 (UDP) + 8 UDP + 100 payload; the UDP checksum field sits at
@@ -1343,6 +1434,8 @@ mod tests {
         s as u16
     }
 
+    // Test: Repair a TCP seed behind the fixed IPv6 header.
+    // Expected: Both IPv6 addresses, TCP protocol and full transport length contribute.
     #[test]
     fn gso_pseudo_header_seed_ipv6_tcp() {
         // 14 eth + 40 IPv6 (TCP) + 20 TCP + 100 payload.
@@ -1359,6 +1452,8 @@ mod tests {
         assert_eq!(seed, ipv6_pseudo_seed(&pkt, 14, 6, 20 + 100));
     }
 
+    // Test: Repair a UDP seed behind an IPv6 hop-by-hop extension header.
+    // Expected: The extension is skipped and only the upper-layer length is used.
     #[test]
     fn gso_pseudo_header_seed_ipv6_udp_with_extension_header() {
         // 14 eth + 40 IPv6 + 8 hop-by-hop ext header + 8 UDP + 100 payload. The base
@@ -1380,6 +1475,8 @@ mod tests {
         assert_eq!(seed, ipv6_pseudo_seed(&pkt, 14, 17, 8 + 100));
     }
 
+    // Test: Attempt seed repair on first and later IPv4 fragments.
+    // Expected: Every byte remains unchanged for both fragment encodings.
     #[test]
     fn gso_pseudo_header_leaves_ipv4_fragments_unchanged() {
         // MF set (a first fragment), then a non-zero offset (a later fragment).
@@ -1396,6 +1493,8 @@ mod tests {
         }
     }
 
+    // Test: Attempt seed repair behind an IPv6 Fragment header.
+    // Expected: The complete frame remains byte-for-byte unchanged.
     #[test]
     fn gso_pseudo_header_leaves_ipv6_fragments_unchanged() {
         // 14 eth + 40 IPv6 + 8 Fragment header + 8 UDP + 100 payload.
@@ -1412,6 +1511,8 @@ mod tests {
         assert_eq!(pkt, orig);
     }
 
+    // Test: Repair an IPv4 header checksum from a zero checksum field.
+    // Expected: The repaired header folds to 0xffff and has a nonzero checksum.
     #[test]
     fn ipv4_header_checksum_fixup() {
         // Ethernet (14) + IPv4 header (20) with zero checksum field.
@@ -1440,6 +1541,8 @@ mod tests {
         assert_ne!(csum, 0, "checksum should be non-zero");
     }
 
+    // Test: Repair the zero IPv4 total length used by NDIS segmentation offload.
+    // Expected: The total length includes the full IP datagram, excluding Ethernet.
     #[test]
     fn ipv4_lso_total_length_fixup() {
         // NDIS/netvsp LSO guests zero the IPv4 total-length field, expecting
@@ -1466,6 +1569,8 @@ mod tests {
         );
     }
 
+    // Test: Repair the zero IPv6 payload length used by segmentation offload.
+    // Expected: The payload length excludes both Ethernet and the fixed IPv6 header.
     #[test]
     fn ipv6_lso_payload_length_fixup() {
         // NDIS/netvsp LSO guests zero the IPv6 payload-length field; the fixup
@@ -1490,6 +1595,8 @@ mod tests {
         );
     }
 
+    // Test: Repair an IPv4 super-frame exceeding the 16-bit datagram length.
+    // Expected: Total length is zero and the resulting header checksum is consistent.
     #[test]
     fn ipv4_oversize_total_length_is_zero_and_checksum_consistent() {
         // A super-frame whose datagram length exceeds the 16-bit IPv4
@@ -1512,6 +1619,8 @@ mod tests {
         assert_eq!(sum as u16, 0xffff, "checksum inconsistent with header");
     }
 
+    // Test: Repair an IPv6 super-frame exceeding the 16-bit payload length.
+    // Expected: Payload length is zero instead of wrapping to a smaller value.
     #[test]
     fn ipv6_oversize_payload_length_is_zero() {
         // A super-frame whose payload exceeds the 16-bit IPv6 payload-length
