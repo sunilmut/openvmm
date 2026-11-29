@@ -10,11 +10,16 @@ use fuse::*;
 use std::fs;
 use std::os::linux::fs::MetadataExt;
 use std::path::Path;
+#[cfg(not(feature = "ci"))]
+use test_with_tracing::test;
 use zerocopy::FromZeros;
 
-// Implements a file system similar to libfuse's hello_ll sample.
-// This test is excluded from CI because it requires root.
-#[cfg_attr(not(feature = "ci"), test_with_tracing::test)]
+// IGNORED: This kernel FUSE integration test requires root and changes the host
+//       mount table. It is not part of isolated unit-test validation.
+//
+// Test: Mount the sample filesystem and read its metadata, contents and entries.
+// Expected: The kernel exposes the hello file and its declared inode attributes.
+#[cfg_attr(not(feature = "ci"), test)]
 #[cfg_attr(feature = "ci", expect(dead_code))]
 #[ignore]
 fn fuse_hello() {

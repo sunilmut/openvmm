@@ -269,7 +269,10 @@ impl RequestReader for &[u8] {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use test_with_tracing::test;
 
+    // Test: Decode a captured legacy INIT request.
+    // Expected: Version, readahead and flags survive, and absent flags2 is zero.
     #[test]
     fn parse_init() {
         let request = Request::new(FUSE_INIT_REQUEST).unwrap();
@@ -285,6 +288,8 @@ pub(crate) mod tests {
         }
     }
 
+    // Test: Decode INIT with less than the legacy minimum payload.
+    // Expected: The operation is invalid rather than partially initialized.
     #[test]
     fn parse_init_too_small_payload_is_invalid() {
         // Build a FUSE_INIT request with only 8 bytes of payload (less than
@@ -306,6 +311,8 @@ pub(crate) mod tests {
         assert!(matches!(request.operation, FuseOperation::Invalid));
     }
 
+    // Test: Decode the extended INIT layout with an advertised flags2 capability.
+    // Expected: Both flag words, version and readahead retain their wire values.
     #[test]
     fn parse_init_extended_preserves_flags2() {
         // Build a full 64-byte extended FUSE_INIT payload with FUSE_INIT_EXT
@@ -344,6 +351,8 @@ pub(crate) mod tests {
         }
     }
 
+    // Test: Decode a captured GETATTR request.
+    // Expected: Header identity, handle and attribute flags match the packet.
     #[test]
     fn parse_get_attr() {
         let request = Request::new(FUSE_GETATTR_REQUEST).unwrap();
@@ -356,6 +365,8 @@ pub(crate) mod tests {
         }
     }
 
+    // Test: Decode a captured STATX request with a mask and synchronization flag.
+    // Expected: Metadata selection and synchronization semantics are preserved.
     #[test]
     fn parse_statx() {
         let request = Request::new(FUSE_STATX_REQUEST).unwrap();
@@ -384,6 +395,8 @@ pub(crate) mod tests {
         }
     }
 
+    // Test: Decode a captured LOOKUP request.
+    // Expected: The child name and requesting inode match the packet.
     #[test]
     fn parse_lookup() {
         let request = Request::new(FUSE_LOOKUP_REQUEST).unwrap();
@@ -395,6 +408,8 @@ pub(crate) mod tests {
         }
     }
 
+    // Test: Decode a captured OPEN request.
+    // Expected: Linux open flags and header identity retain their wire values.
     #[test]
     fn parse_open() {
         let request = Request::new(FUSE_OPEN_REQUEST).unwrap();
@@ -406,6 +421,8 @@ pub(crate) mod tests {
         }
     }
 
+    // Test: Decode a captured READ request.
+    // Expected: Handle, offset, size, owner and flags match the packet.
     #[test]
     fn parse_read() {
         let request = Request::new(FUSE_READ_REQUEST).unwrap();
@@ -422,6 +439,8 @@ pub(crate) mod tests {
         }
     }
 
+    // Test: Decode a captured FLUSH request with a full-width lock owner.
+    // Expected: Neither the handle nor the lock owner is truncated.
     #[test]
     fn parse_flush() {
         let request = Request::new(FUSE_FLUSH_REQUEST).unwrap();
@@ -436,6 +455,8 @@ pub(crate) mod tests {
         }
     }
 
+    // Test: Decode a captured RELEASE request.
+    // Expected: Handle, open flags, release flags and lock owner are preserved.
     #[test]
     fn parse_release() {
         let request = Request::new(FUSE_RELEASE_REQUEST).unwrap();
@@ -450,6 +471,8 @@ pub(crate) mod tests {
         }
     }
 
+    // Test: Decode a captured OPENDIR request.
+    // Expected: Directory open flags and inode identity are preserved.
     #[test]
     fn parse_opendir() {
         let request = Request::new(FUSE_OPENDIR_REQUEST).unwrap();
@@ -461,6 +484,8 @@ pub(crate) mod tests {
         }
     }
 
+    // Test: Decode a captured READDIR request with a nonzero directory offset.
+    // Expected: Offset, handle, size, owner and flags match the packet.
     #[test]
     fn parse_readdir() {
         let request = Request::new(FUSE_READDIR_REQUEST).unwrap();
@@ -477,6 +502,8 @@ pub(crate) mod tests {
         }
     }
 
+    // Test: Decode a captured RELEASEDIR request.
+    // Expected: The directory handle and release parameters match the packet.
     #[test]
     fn parse_releasedir() {
         let request = Request::new(FUSE_RELEASEDIR_REQUEST).unwrap();
@@ -568,6 +595,8 @@ pub(crate) mod tests {
         0, 255, 15, 0, 0,
     ];
 
+    // Test: Parse a terminated component one byte beyond NAME_MAX.
+    // Expected: The overlong name returns ENAMETOOLONG.
     #[test]
     fn name_too_long_returns_enametoolong() {
         // Create a name with 256 characters (exceeds NAME_MAX of 255) + null terminator
@@ -580,6 +609,8 @@ pub(crate) mod tests {
         assert_eq!(result, Err(lx::Error::ENAMETOOLONG));
     }
 
+    // Test: Parse empty, traversal, slash-containing and valid components.
+    // Expected: Invalid components return EINVAL; the valid bytes are retained.
     #[test]
     fn name_rejects_path_traversal() {
         // ".." must be rejected to prevent directory traversal
@@ -605,6 +636,7 @@ pub(crate) mod tests {
         // Valid single-component names must be accepted
         let data = b"valid_file.txt\0";
         let mut reader: &[u8] = &data[..];
-        assert!(reader.name().is_ok());
+        assert_eq!(reader.name().unwrap(), "valid_file.txt");
+        assert!(reader.is_empty());
     }
 }

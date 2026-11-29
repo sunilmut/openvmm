@@ -547,3 +547,41 @@ fn malformed_and_out_of_sequence_messages_do_not_poison_session() {
     );
     capture.check(0);
 }
+
+// Test: Decode WRITE with extra transport bytes, then reuse its input buffer;
+//       also decode a payload shorter than its advertised write length.
+// Expected: The request owns exactly the advertised binary data and full-width
+//       fields; a truncated payload yields EINVAL, not a partial write.
+#[test]
+fn write_requests_own_exactly_the_advertised_payload() {
+    let arg = fuse_write_in {
+        fh: 0x1234_5678_9abc_def0,
+        offset: 0x2345_6789_abcd_ef01,
+        size: 4,
+        write_flags: FUSE_WRITE_LOCKOWNER,
+        lock_owner: 0x3456_789a_bcde_f012,
+        flags: lx::O_RDWR as u32,
+        padding: 0,
+    };
+    let mut input = wire(FUSE_WRITE, &args(arg, b"\0\xff\x80xunused"));
+    let decoded = Request::new(input.as_slice()).unwrap();
+    input.fill(0);
+    let FuseOperation::Write { arg, data } = decoded.operation() else {
+        panic!("expected an owned WRITE request");
+    };
+    assert_eq!(
+        (arg.fh, arg.offset, arg.lock_owner),
+        (
+            0x1234_5678_9abc_def0,
+            0x2345_6789_abcd_ef01,
+            0x3456_789a_bcde_f012
+        )
+    );
+    assert_eq!(
+        (arg.size, arg.write_flags, arg.flags),
+        (4, FUSE_WRITE_LOCKOWNER, 2)
+    );
+    assert_eq!(data.as_ref(), b"\0\xff\x80x");
+    let short = request(FUSE_WRITE, &[arg.as_bytes(), b"\0\xff\x80"].concat());
+    assert!(matches!(short.operation(), FuseOperation::Error(e) if *e == lx::Error::EINVAL));
+}

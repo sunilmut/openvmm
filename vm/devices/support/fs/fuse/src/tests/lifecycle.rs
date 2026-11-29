@@ -311,3 +311,119 @@ fn init_version_retry_accepts_legacy_payload_without_reusing_probe_capabilities(
         &[(FUSE_INIT, 0, 0), (FUSE_DESTROY, 0, 0)]
     );
 }
+
+struct MappingFs;
+impl Fuse for MappingFs {
+    fn remove_mapping(
+        &self,
+        request: &Request,
+        mapper: &dyn Mapper,
+        offset: u64,
+        len: u64,
+    ) -> lx::Result<()> {
+        assert_eq!(
+            (request.opcode(), request.node_id()),
+            (FUSE_REMOVEMAPPING, 27)
+        );
+        mapper.unmap(offset, len)
+    }
+}
+
+struct RangeMapper {
+    live: Mutex<Vec<(u64, u64)>>,
+    calls: Mutex<Vec<(u64, u64)>>,
+    fail_at: Option<u64>,
+}
+
+impl Mapper for RangeMapper {
+    fn map(&self, _: u64, _: FileRef<'_>, _: u64, _: u64, _: bool) -> lx::Result<()> {
+        panic!("this protocol fixture must not map host files")
+    }
+    fn unmap(&self, offset: u64, len: u64) -> lx::Result<()> {
+        self.calls.lock().push((offset, len));
+        if self.fail_at == Some(offset) {
+            return Err(lx::Error::EACCES);
+        }
+        let mut live = self.live.lock();
+        let index = live
+            .iter()
+            .position(|&range| range == (offset, len))
+            .unwrap();
+        live.remove(index);
+        Ok(())
+    }
+    fn clear(&self) {
+        panic!("batch removal must not clear untargeted mappings")
+    }
+}
+
+// Test: Remove a counted DAX batch, fail its second callback, or truncate its
+//       second record, with full-width offsets and untargeted peer mappings.
+// Expected: Only completed prefix ranges disappear, processing stops on error,
+//       peers survive and the initialized session can serve the next request.
+#[test]
+fn mapping_batches_preserve_completed_prefix_and_untargeted_peers() {
+    let first = (0x1_0000_1000, 4096);
+    let second = (0x2_0000_3000, 8192);
+    let peer = (0x3_0000_6000, 4096);
+    let records = [first, second, peer]
+        .into_iter()
+        .flat_map(|(moffset, len)| fuse_removemapping_one { moffset, len }.as_bytes().to_vec())
+        .collect::<Vec<_>>();
+    for (count, bytes, fail_at, error, expected_calls, remaining) in [
+        (
+            1,
+            records.as_slice(),
+            None,
+            0,
+            vec![first],
+            vec![second, peer],
+        ),
+        (
+            3,
+            records.as_slice(),
+            Some(second.0),
+            lx::Error::EACCES.value(),
+            vec![first, second],
+            vec![second, peer],
+        ),
+        (
+            2,
+            &records[..size_of::<fuse_removemapping_one>() + 7],
+            None,
+            lx::Error::EINVAL.value(),
+            vec![first],
+            vec![second, peer],
+        ),
+    ] {
+        let mapper = RangeMapper {
+            live: Mutex::new(vec![first, second, peer]),
+            calls: Mutex::new(Vec::new()),
+            fail_at,
+        };
+        let session = Session::new(MappingFs);
+        initialize(&session);
+        let mut capture = Capture::default();
+        session.dispatch(
+            request(
+                FUSE_REMOVEMAPPING,
+                &args(fuse_removemapping_in { count }, bytes),
+            ),
+            &mut capture,
+            Some(&mapper),
+        );
+        assert!(capture.check(error).is_empty());
+        assert_eq!(capture.messages.len(), 1);
+        assert_eq!(*mapper.calls.lock(), expected_calls);
+        assert_eq!(*mapper.live.lock(), remaining);
+        assert!(session.is_initialized());
+        session.dispatch(
+            request(FUSE_SYNCFS, fuse_syncfs_in::new_zeroed().as_bytes()),
+            &mut capture,
+            Some(&mapper),
+        );
+        assert!(capture.check(0).is_empty());
+        assert_eq!(capture.messages.len(), 2);
+        assert_eq!(*mapper.live.lock(), remaining);
+    }
+}

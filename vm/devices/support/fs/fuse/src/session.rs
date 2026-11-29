@@ -654,9 +654,12 @@ mod tests {
     use crate::request::tests::*;
     use parking_lot::Mutex;
     use std::sync::Arc;
+    use test_with_tracing::test;
     use zerocopy::FromBytes;
     use zerocopy::IntoBytes;
 
+    // Test: Dispatch a LOOKUP with an overlong name after successful INIT.
+    // Expected: ENAMETOOLONG is delivered instead of invoking the filesystem.
     #[test]
     fn dispatch_error_name_too_long() {
         let fs = TestFs::default();
@@ -690,6 +693,9 @@ mod tests {
         );
     }
 
+    // Test: Dispatch captured INIT, GETATTR and LOOKUP packets in sequence.
+    // Expected: Each callback receives the original arguments and replies match
+    //       the independent captured wire fixtures byte for byte.
     #[test]
     fn dispatch() {
         let mut sender = MockSender::default();
@@ -925,6 +931,8 @@ mod tests {
         }
     }
 
+    // Test: Negotiate an advertised extended direct-I/O mmap capability.
+    // Expected: The filesystem and client both see the negotiated flags2 bit.
     #[test]
     fn init_with_ext_negotiates_flags2_and_direct_io_allow_mmap() {
         // Kernel advertises FUSE_INIT_EXT among its capabilities.
@@ -978,6 +986,8 @@ mod tests {
         );
     }
 
+    // Test: Initialize without advertising extended INIT.
+    // Expected: Neither the filesystem nor the reply negotiates flags2.
     #[test]
     fn init_without_ext_does_not_negotiate_flags2() {
         // Kernel does NOT advertise FUSE_INIT_EXT.
@@ -1013,6 +1023,8 @@ mod tests {
         assert_eq!(init_out.flags2, 0, "Reply flags2 must be zero");
     }
 
+    // Test: Advertise extended INIT without the direct-I/O mmap capability.
+    // Expected: The extension is accepted but no flags2 bits are requested.
     #[test]
     fn init_ext_without_direct_io_mmap_results_in_zero_flags2() {
         // Kernel supports FUSE_INIT_EXT but does NOT advertise
@@ -1046,6 +1058,8 @@ mod tests {
         assert_eq!(init_out.flags2, 0, "Reply flags2 must be zero");
     }
 
+    // Test: Probe INIT using a higher protocol major version.
+    // Expected: The supported version is returned without filesystem startup.
     #[test]
     fn init_higher_major_version_replies_with_supported_version() {
         // Kernel reports major version 8, higher than FUSE_KERNEL_VERSION (7).
@@ -1075,6 +1089,8 @@ mod tests {
         assert_eq!(init_out.minor, FUSE_KERNEL_MINOR_VERSION);
     }
 
+    // Test: Initialize with a protocol minor version below the supported floor.
+    // Expected: The client receives EIO and the session remains uninitialized.
     #[test]
     fn init_old_unsupported_version_returns_error() {
         // Kernel reports version 7.26, below the minimum (7.27).
@@ -1094,9 +1110,11 @@ mod tests {
         assert!(!session.is_initialized());
 
         // An error reply should have been sent.
-        assert!(sender.last_error.is_some());
+        assert_eq!(sender.last_error, Some(lx::Error::EIO.value()));
     }
 
+    // Test: Advertise FUSE_MAX_PAGES during initialization.
+    // Expected: The reply advertises the capability and matching write/page limits.
     #[test]
     fn init_negotiates_fuse_max_pages_when_kernel_supports_it() {
         // Kernel advertises FUSE_MAX_PAGES.
@@ -1139,6 +1157,8 @@ mod tests {
         assert_eq!(init_out.max_pages, 256);
     }
 
+    // Test: Initialize without advertising FUSE_MAX_PAGES.
+    // Expected: The reply does not enable the unsupported capability.
     #[test]
     fn init_without_max_pages_does_not_advertise_it() {
         // Kernel does NOT advertise FUSE_MAX_PAGES.
@@ -1165,6 +1185,8 @@ mod tests {
         );
     }
 
+    // Test: Negotiate a maximum write spanning one page plus one byte.
+    // Expected: The reply rounds max_pages up to two and preserves max_write.
     #[test]
     fn init_max_pages_uses_ceiling_division() {
         // The fix replaced integer division with div_ceil so that a max_write
