@@ -55,21 +55,19 @@ impl Param {
 }
 
 fn alloc_slice_inner(val: &[u8]) -> Result<*mut c_void, ErrorStack> {
-    Ok(if val.is_empty() {
-        ptr::null_mut()
-    } else {
-        // SAFETY: Passing a non-zero size and immediately validating the return value.
-        let p = unsafe {
-            cvt_p(ffi::CRYPTO_malloc(
-                val.len(),
-                concat!(file!(), "\0").as_ptr().cast(),
-                line!() as c_int,
-            ))
-        }?;
-        // SAFETY: We have validated that p is non-null, and it will be the same length as val.
-        unsafe { ptr::copy_nonoverlapping(val.as_ptr(), p.cast::<u8>(), val.len()) };
-        p
-    })
+    // OpenSSL can reject NULL even for an explicitly supplied zero-length value.
+    // Keep owned storage for empty values without changing their parameter length.
+    // SAFETY: Passing a non-zero size and immediately validating the return value.
+    let p = unsafe {
+        cvt_p(ffi::CRYPTO_malloc(
+            val.len().max(1),
+            concat!(file!(), "\0").as_ptr().cast(),
+            line!() as c_int,
+        ))
+    }?;
+    // SAFETY: p is non-null and has room for val, including a zero-length copy.
+    unsafe { ptr::copy_nonoverlapping(val.as_ptr(), p.cast::<u8>(), val.len()) };
+    Ok(p)
 }
 
 macro_rules! drop_param {
@@ -95,6 +93,10 @@ impl Drop for Param {
     }
 }
 
+/// Builds parameters with owned, stable storage for their values.
+///
+/// `add_slice` preserves explicitly supplied empty values as zero-length octet
+/// strings with non-null storage. Omitting a parameter requires not adding it.
 pub struct ParamsBuilder(Vec<(&'static CStr, Param)>);
 
 impl ParamsBuilder {

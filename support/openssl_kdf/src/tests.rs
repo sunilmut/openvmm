@@ -272,3 +272,47 @@ fn binary_labels_and_contexts_preserve_bytes_after_embedded_nuls() {
         assert_eq!(output.as_slice(), hex::decode(expected).unwrap());
     }
 }
+
+struct EphemeralHkdf {
+    explicit_salt: bool,
+}
+
+impl KdfParams for EphemeralHkdf {
+    fn kdf_name(&self) -> String {
+        "HKDF".into()
+    }
+
+    fn to_params(&self) -> Result<Params, KdfError> {
+        let digest = std::ffi::CString::new("SHA256").unwrap();
+        let key = vec![0x0b; 22];
+        let empty = Vec::new();
+        let mut builder = ParamsBuilder::with_capacity(0);
+        if self.explicit_salt {
+            builder.add_slice(c"salt", &empty)?;
+        }
+        builder.add_slice(c"info", &empty)?;
+        builder.add_string(c"digest", &digest)?;
+        builder.add_slice(c"key", &key)?;
+        let params = builder.build();
+        assert_eq!(params.len(), if self.explicit_salt { 5 } else { 4 });
+        Ok(params)
+    }
+}
+
+// Test: Supply explicit empty salt or omit it while growing a builder whose
+//       input buffers are dropped before OpenSSL consumes the built parameters.
+// Expected: Explicit salt remains present; both bundles retain their values
+//       and produce the complete 42-byte RFC5869 case 3 answer.
+#[test]
+fn empty_parameters_remain_explicit_and_own_their_storage() {
+    let expected = hex::decode(concat!(
+        "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d",
+        "9d201395faa4b61a96c8",
+    ))
+    .unwrap();
+    for explicit_salt in [true, false] {
+        let mut output = [0xa5; 42];
+        derive(EphemeralHkdf { explicit_salt }, &mut output).unwrap();
+        assert_eq!(output.as_slice(), expected);
+    }
+}
