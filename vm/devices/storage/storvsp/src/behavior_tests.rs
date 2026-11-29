@@ -4,6 +4,7 @@
 use super::state;
 use crate::*;
 use futures::StreamExt;
+use guestmem::PAGE_SIZE;
 use mesh::rpc::RpcSend;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
@@ -106,6 +107,7 @@ struct Offer {
 struct Bus {
     memory: GuestMemory,
     offers: Arc<Mutex<Vec<Offer>>>,
+    offered: Arc<event_listener::Event>,
     driver: DefaultDriver,
 }
 
@@ -148,6 +150,7 @@ impl ParentBus for Bus {
             plan,
             task,
         });
+        self.offered.notify(usize::MAX);
         Ok(OfferResources::new(self.memory.clone(), None))
     }
 
@@ -216,19 +219,23 @@ impl Guest {
     }
 
     async fn submit_scsi_bytes(&mut self, request: &[u8], length: usize) -> u64 {
-        let header = storvsp_protocol::Packet {
-            operation: storvsp_protocol::Operation::EXECUTE_SRB,
-            flags: 0,
-            status: storvsp_protocol::NtStatus::SUCCESS,
-        };
         let ranges: Vec<_> = (length != 0)
             .then(|| PagedRange::new(0, length, &[8]).unwrap())
             .into_iter()
             .collect();
+        self.submit_scsi_ranges(request, &ranges).await
+    }
+
+    async fn submit_scsi_ranges(&mut self, request: &[u8], ranges: &[PagedRange<'_>]) -> u64 {
+        let header = storvsp_protocol::Packet {
+            operation: storvsp_protocol::Operation::EXECUTE_SRB,
+            flags: 1,
+            status: storvsp_protocol::NtStatus::SUCCESS,
+        };
         let packet_type = if ranges.is_empty() {
             OutgoingPacketType::InBandWithCompletion
         } else {
-            OutgoingPacketType::GpaDirect(&ranges)
+            OutgoingPacketType::GpaDirect(ranges)
         };
         let transaction_id = self.transaction;
         self.transaction += 1;
@@ -252,7 +259,7 @@ impl Guest {
     ) -> (storvsp_protocol::Packet, Vec<u8>) {
         let header = storvsp_protocol::Packet {
             operation,
-            flags: 0,
+            flags: 1,
             status: storvsp_protocol::NtStatus::SUCCESS,
         };
         let transaction_id = self.transaction;
@@ -300,6 +307,7 @@ impl Fixture {
         let bus = Bus {
             memory,
             offers: Default::default(),
+            offered: Default::default(),
             driver: driver.clone(),
         };
         let device = StorageDevice::build_scsi(
@@ -313,18 +321,31 @@ impl Fixture {
         Self { bus, handle }
     }
 
-    fn channel(&self) -> (mesh::Sender<ChannelRequest>, Interrupt) {
+    fn channel_at(&self, index: u16) -> (mesh::Sender<ChannelRequest>, Interrupt) {
         let offers = self.bus.offers.lock();
-        (offers[0].send.clone(), offers[0].signal.clone())
+        (
+            offers[usize::from(index)].send.clone(),
+            offers[usize::from(index)].signal.clone(),
+        )
     }
 
     fn rings(&self, driver: &DefaultDriver) -> (Guest, OpenRequest, GpadlRequest) {
+        self.rings_for_channel(driver, 0)
+    }
+
+    fn rings_for_channel(
+        &self,
+        driver: &DefaultDriver,
+        index: u16,
+    ) -> (Guest, OpenRequest, GpadlRequest) {
+        let id = GpadlId(u32::from(index) + 1);
+        let first_page = u64::from(index) * 8;
         let notify = Notify::from_slim_event(Arc::new(SlimEvent::new()));
         let open = OpenRequest {
             open_data: OpenData {
                 target_vp: Some(0),
                 ring_offset: 4,
-                ring_gpadl_id: GpadlId(1),
+                ring_gpadl_id: id,
                 event_flag: 0,
                 connection_id: 0,
                 user_data: UserDefinedData::new_zeroed(),
@@ -335,16 +356,18 @@ impl Fixture {
             is_external_memory_pinned: false,
         };
         let request = GpadlRequest {
-            id: GpadlId(1),
+            id,
             count: 1,
-            buf: std::iter::once(32768).chain(0..8).collect(),
+            buf: std::iter::once(32768)
+                .chain(first_page..first_page + 8)
+                .collect(),
         };
         let guest_map = GpadlMap::new();
-        let pages = std::iter::once(32768).chain(4..8).chain(0..4).collect();
-        guest_map.add(
-            GpadlId(1),
-            MultiPagedRangeBuf::from_range_buffer(1, pages).unwrap(),
-        );
+        let pages = std::iter::once(32768)
+            .chain(first_page + 4..first_page + 8)
+            .chain(first_page..first_page + 4)
+            .collect();
+        guest_map.add(id, MultiPagedRangeBuf::from_range_buffer(1, pages).unwrap());
         let (in_ring, out_ring) =
             make_rings(&self.bus.memory, &guest_map.view(), &open.open_data).unwrap();
         let guest = Guest {
@@ -352,21 +375,32 @@ impl Fixture {
                 in_ring,
                 out_ring,
                 signal: Box::new(GuestSignal {
-                    host: self.channel().1,
+                    host: self.channel_at(index).1,
                     receive: notify.pollable(driver).unwrap(),
                 }),
             })
             .unwrap(),
-            transaction: 100,
+            transaction: 100 + u64::from(index) * 100,
             driver: driver.clone(),
         };
         (guest, open, request)
     }
 
     async fn open(&self, driver: &DefaultDriver) -> Guest {
-        let (guest, open, gpadl) = self.rings(driver);
         self.handle.start();
-        let send = self.channel().0;
+        self.open_channel(driver, 0).await
+    }
+
+    async fn open_channel(&self, driver: &DefaultDriver, index: u16) -> Guest {
+        loop {
+            let offered = self.bus.offered.listen();
+            if self.bus.offers.lock().len() > usize::from(index) {
+                break;
+            }
+            bounded(driver, offered).await;
+        }
+        let (guest, open, gpadl) = self.rings_for_channel(driver, index);
+        let send = self.channel_at(index).0;
         assert!(send.call(ChannelRequest::Gpadl, gpadl).await.unwrap());
         assert!(send.call(ChannelRequest::Open, open).await.unwrap());
         guest
@@ -683,8 +717,8 @@ async fn closed_snapshots_restore_legacy_and_subchannel_protocol_states(driver: 
 }
 
 // Test: Read through the performance-test guest helper with multiple queued reads.
-// Expected: Every read receives a successful storage completion without needing
-//       a VM, physical disk or product binary.
+// Expected: Each queued transaction completes successfully exactly once,
+//       without requiring FIFO completion, a VM or a physical disk.
 #[cfg(feature = "ioperf")]
 #[async_test]
 async fn performance_guest_helper_completes_batched_reads(driver: DefaultDriver) {
@@ -716,6 +750,7 @@ async fn inquiry_error_sense_does_not_leak_into_successful_retry(driver: Default
     assert_eq!(response.scsi_status, ScsiStatus::CHECK_CONDITION);
     assert_eq!(response.srb_status.status(), SrbStatus::INVALID_REQUEST);
     assert!(response.srb_status.autosense_valid());
+    assert_eq!(response.sense_info_ex_length, 20);
     assert_eq!(response.data_transfer_length, 0);
     // Fixed-format sense: ILLEGAL REQUEST / INVALID FIELD IN CDB.
     assert_eq!(response.payload[0] & 0x7f, 0x70);
@@ -773,6 +808,11 @@ fn block_request(path: ScsiPath, write: bool) -> storvsp_protocol::ScsiRequest {
         cdb_length: 10,
         data_in: u8::from(!write),
         data_transfer_length: 512,
+        srb_flags: if write {
+            scsi::srb::SRB_FLAGS_DATA_OUT
+        } else {
+            scsi::srb::SRB_FLAGS_DATA_IN
+        },
         ..FromZeros::new_zeroed()
     };
     request.payload[..10].copy_from_slice(cdb.as_bytes());
@@ -799,9 +839,10 @@ async fn assert_report_luns(fixture: &Fixture, guest: &mut Guest, path: ScsiPath
     assert_eq!(&data[expected.len()..], &vec![0xa5; 64 - expected.len()]);
 }
 
-// Test: Negotiate every supported version and send a version-sized SCSI request.
-// Expected: Version echoes, channel capabilities, padding and the complete SCSI
-//       reply match the selected wire format, including legacy request sizes.
+// Test: Negotiate supported versions, falling back from 0x0602 to 0x0600, and
+//       send a version-sized SCSI request without reopening the channel.
+// Expected: Rejection permits fallback; capabilities, padding and complete
+//       SCSI replies match the selected wire format, including legacy sizes.
 #[async_test]
 async fn negotiated_versions_preserve_capabilities_and_completion_framing(driver: DefaultDriver) {
     use storvsp_protocol::{NtStatus, Operation};
@@ -814,6 +855,21 @@ async fn negotiated_versions_preserve_capabilities_and_completion_framing(driver
         let fixture = Fixture::new(&driver, &controller(), GuestMemory::allocate(65536)).await;
         let mut guest = fixture.open(&driver).await;
         guest.negotiate_step(0).await;
+        if version == 0x0600 {
+            let newer_version = storvsp_protocol::ProtocolVersion {
+                major_minor: 0x0602,
+                reserved: 0,
+            };
+            let mut newer_request = vec![0xa5; size];
+            newer_request[..4].copy_from_slice(newer_version.as_bytes());
+            let (header, payload) = guest
+                .exchange(Operation::QUERY_PROTOCOL_VERSION, &newer_request)
+                .await;
+            assert_eq!(header.status, NtStatus::REVISION_MISMATCH);
+            let mut expected = vec![0; 52];
+            expected[..4].copy_from_slice(newer_version.as_bytes());
+            assert_eq!(payload, expected);
+        }
         let mut version_request = vec![0xa5; size];
         version_request[..4].copy_from_slice(&[version as u8, (version >> 8) as u8, 0, 0]);
         let (header, payload) = guest
@@ -848,6 +904,73 @@ async fn negotiated_versions_preserve_capabilities_and_completion_framing(driver
         drop(guest);
         fixture.finish().await;
     }
+}
+
+// Test: Write and read a page-crossing transfer and the advertised maximum
+//       transfer using nonzero offsets and noncontiguous guest PFNs.
+// Expected: Both directions transfer every byte correctly without touching
+//       page prefixes, suffixes or intervening physical-page guards.
+#[async_test]
+async fn scatter_gather_disk_io_preserves_physical_guards(driver: DefaultDriver) {
+    let fixture = Fixture::new(&driver, &controller(), GuestMemory::allocate(1024 * 1024)).await;
+    let mut guest = fixture.open(&driver).await;
+    for step in 0..4 {
+        guest.negotiate_step(step).await;
+    }
+    let offset = 3584;
+    for length in [1024usize, 0x40000] {
+        let gpns: Vec<_> = (0..(offset + length).div_ceil(PAGE_SIZE))
+            .map(|index| 16 + 2 * u64::try_from(index).unwrap())
+            .collect();
+        let range = PagedRange::new(offset, length, &gpns).unwrap();
+        let data: Vec<_> = (0..length)
+            .map(|index| ((index * 17 + index / PAGE_SIZE) % 251) as u8)
+            .collect();
+        let arena_gpa = gpns[0] * PAGE_SIZE as u64;
+        let arena_length = usize::try_from(gpns.last().unwrap() + 2 - gpns[0]).unwrap() * PAGE_SIZE;
+        let guards = vec![0xa5; arena_length];
+        let mut expected = guards.clone();
+        let mut consumed = 0;
+        for (index, &gpn) in gpns.iter().enumerate() {
+            let start = if index == 0 { offset } else { 0 };
+            let count = (PAGE_SIZE - start).min(length - consumed);
+            let physical_offset = usize::try_from(gpn - gpns[0]).unwrap() * PAGE_SIZE + start;
+            expected[physical_offset..physical_offset + count]
+                .copy_from_slice(&data[consumed..consumed + count]);
+            consumed += count;
+        }
+        assert_eq!(consumed, length);
+        for write in [true, false] {
+            fixture.bus.memory.write_at(arena_gpa, &guards).unwrap();
+            if write {
+                RequestBuffers::new(&fixture.bus.memory, range, true)
+                    .writer()
+                    .write(&data)
+                    .unwrap();
+            }
+            let cdb = scsi::Cdb10 {
+                operation_code: if write { ScsiOp::WRITE } else { ScsiOp::READ },
+                logical_block: 3.into(),
+                transfer_blocks: u16::try_from(length / 512).unwrap().into(),
+                ..FromZeros::new_zeroed()
+            };
+            let mut request = block_request(ScsiPath::default(), write);
+            request.data_transfer_length = u32::try_from(length).unwrap();
+            request.payload[..10].copy_from_slice(cdb.as_bytes());
+            let transaction = guest.submit_scsi_ranges(request.as_bytes(), &[range]).await;
+            let (header, payload) = guest.completion(transaction).await;
+            assert_eq!(header.status, storvsp_protocol::NtStatus::SUCCESS);
+            assert_eq!(
+                payload,
+                successful_completion(u32::try_from(length).unwrap()).as_bytes()
+            );
+            let mut actual = vec![0; arena_length];
+            fixture.bus.memory.read_at(arena_gpa, &mut actual).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+    drop(guest);
+    fixture.finish().await;
 }
 
 // Test: Enumerate sparse LUNs, reject a duplicate and remove one addressed disk.

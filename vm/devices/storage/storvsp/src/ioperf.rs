@@ -12,7 +12,6 @@ use crate::test_helpers::TestWorker;
 use disklayer_ram::ram_disk;
 use guestmem::GuestMemory;
 use pal_async::driver::SpawnDriver;
-use scsi_defs::srb::SrbStatus;
 use scsidisk::SimpleScsiDisk;
 use std::sync::Arc;
 use vmbus_async::queue::Queue;
@@ -120,17 +119,14 @@ impl PerfTester {
 
     pub async fn read(&mut self, count: usize) {
         const IO_LEN: usize = 4 * 1024;
+        let mut check = test_helpers::read_completion_checker(self.guest.transaction_id, count);
         for _ in 0..count {
             self.guest
                 .send_read_packet(ScsiPath::default(), 0, 1, IO_LEN)
                 .await;
         }
         for _ in 0..count {
-            self.guest
-                .verify_completion(|p| {
-                    test_helpers::parse_guest_completed_io(p, SrbStatus::SUCCESS)
-                })
-                .await;
+            self.guest.verify_completion(&mut check).await;
         }
     }
 }

@@ -191,6 +191,35 @@ pub(crate) fn parse_guest_enumerate_bus<T: ring::RingMem>(
     }
 }
 
+// Unit tests additionally reject unexpected or duplicate completions.
+#[cfg(all(test, feature = "ioperf"))]
+pub(crate) fn read_completion_checker(
+    first: u64,
+    count: usize,
+) -> impl FnMut(&IncomingPacket<'_, FlatRingMem>) -> Result<(), PacketError> {
+    let mut pending: std::collections::BTreeSet<_> =
+        (first..first + u64::try_from(count).unwrap()).collect();
+    move |packet| {
+        parse_guest_completed_io(packet, SrbStatus::SUCCESS)?;
+        let IncomingPacket::Completion(packet) = packet else {
+            panic!("expected storage completion");
+        };
+        assert!(
+            pending.remove(&packet.transaction_id()),
+            "unexpected or duplicate storage completion"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(all(not(test), feature = "ioperf"))]
+pub(crate) fn read_completion_checker(
+    _: u64,
+    _: usize,
+) -> impl FnMut(&IncomingPacket<'_, FlatRingMem>) -> Result<(), PacketError> {
+    |packet| parse_guest_completed_io(packet, SrbStatus::SUCCESS)
+}
+
 pub struct TestGuest {
     pub queue: Queue<FlatRingMem>,
     pub transaction_id: u64,
@@ -362,7 +391,7 @@ impl TestGuest {
 
     pub(crate) async fn verify_completion<F>(&mut self, f: F)
     where
-        F: Clone + FnOnce(&IncomingPacket<'_, FlatRingMem>) -> Result<(), PacketError>,
+        F: FnOnce(&IncomingPacket<'_, FlatRingMem>) -> Result<(), PacketError>,
     {
         let (mut reader, _) = self.queue.split();
         let packet = reader.read().await.unwrap();
