@@ -13,6 +13,7 @@ use test_with_tracing::test;
 
 mod async_tests;
 mod builder_tests;
+mod dispatch_tests;
 
 struct Device {
     region: Option<Box<dyn ControlMmioIntercept>>,

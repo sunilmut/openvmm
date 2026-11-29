@@ -190,6 +190,7 @@ impl MmioInterceptServices for TestChipsetServicesImpl<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     mod sample_dev {
         use super::*;
@@ -235,6 +236,9 @@ mod tests {
         }
     }
 
+    // Test: Register static and dynamic routes through the fallible builder.
+    // Expected: Only mapped addresses dispatch, unmapping removes the dynamic
+    //       route, and the device records exactly the two accepted reads.
     #[test]
     fn closure() -> Result<(), Box<dyn std::error::Error>> {
         let vm_chipset = TestChipset::default();
