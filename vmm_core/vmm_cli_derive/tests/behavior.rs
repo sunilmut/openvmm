@@ -131,6 +131,18 @@ fn completion_metadata_matches_the_accepted_option_names() {
     );
     assert_eq!(options[7].help, "Use guest memory.");
     assert_eq!(options[1].help, "");
+    let mut appended_keys = vec!["outer"];
+    Disk::append_keys(&mut appended_keys);
+    assert_eq!(appended_keys[0], "outer");
+    assert_eq!(&appended_keys[1..], expected);
+    let prefix = vmm_cli::KeyValueOption {
+        key: "outer",
+        help: "Parent option.",
+    };
+    let mut appended_options = vec![prefix];
+    Disk::append_options(&mut appended_options);
+    assert_eq!(appended_options[0], prefix);
+    assert_eq!(&appended_options[1..], options);
 }
 
 // Test: Parse paths and scalar/group values containing additional equals signs.
@@ -159,5 +171,156 @@ fn generated_parser_preserves_equals_inside_user_values() {
             },
             backend: Backend::File("backing=2026.raw".into()),
         }
+    );
+}
+
+// Test: Parse zero and maximum scalar/optional-group values through a flattened parser.
+// Expected: Values retain their full widths; overflows, absent and empty values fail.
+#[test]
+fn numeric_boundaries_and_missing_values_are_not_defaulted() {
+    for (input, size, queues, raw_device) in [
+        ("disk0,size=0,count=0,raw_device=0", 0, 0, 0),
+        (
+            "disk0,size=18446744073709551615,count=65535,raw_device=65535",
+            u64::MAX,
+            u16::MAX,
+            u16::MAX,
+        ),
+    ] {
+        assert_eq!(
+            input.parse::<Disk>().unwrap(),
+            Disk {
+                path: "disk0".into(),
+                common: Common {
+                    size,
+                    queues,
+                    label: String::new(),
+                    serial: None,
+                    readonly: false,
+                    cache: None,
+                    policy: 3,
+                },
+                backend: Backend::RawDevice(Some(raw_device)),
+            }
+        );
+    }
+    for (input, message) in [
+        (
+            "disk0,size=18446744073709551616",
+            "invalid value for option 'size': number too large to fit in target type",
+        ),
+        (
+            "disk0,size=1,count=65536",
+            "invalid value for option 'count': number too large to fit in target type",
+        ),
+        (
+            "disk0,size=1,raw_device=65536",
+            "invalid value for option 'raw_device': number too large to fit in target type",
+        ),
+        ("disk0,size", "option 'size' requires a value"),
+        ("disk0,size=", "option 'size' requires a value"),
+        ("disk0,size=1,count=", "option 'count' requires a value"),
+        ("disk0,size=1,serial=", "option 'serial' requires a value"),
+        (
+            "disk0,size=1,raw_device=",
+            "option 'raw_device' requires a value after '='",
+        ),
+    ] {
+        assert_eq!(input.parse::<Disk>().unwrap_err().to_string(), message);
+    }
+}
+
+// Test: Apply each documented toggle spelling to boolean, tri-state and mapped flags.
+// Expected: Bare/on select presence, off selects absence, and other spellings fail.
+#[test]
+fn flag_spellings_apply_all_three_field_modes() {
+    for (suffix, enabled) in [("", true), ("=on", true), ("=off", false)] {
+        let input = format!("size=512,readonly{suffix},cache{suffix},policy{suffix}");
+        assert_eq!(
+            input.parse::<Common>().unwrap(),
+            Common {
+                size: 512,
+                queues: 4,
+                label: String::new(),
+                serial: None,
+                readonly: enabled,
+                cache: Some(enabled),
+                policy: if enabled { 8 } else { 3 },
+            }
+        );
+    }
+    for key in ["readonly", "cache", "policy"] {
+        for value in ["", "true", "ON"] {
+            assert_eq!(
+                format!("size=512,{key}={value}")
+                    .parse::<Common>()
+                    .unwrap_err()
+                    .to_string(),
+                format!("flag '{key}' expects no value, 'on', or 'off', got '{value}'")
+            );
+        }
+    }
+}
+
+// Test: Continue using a public flattened accumulator after unknown and rejected keys.
+// Expected: Errors preserve accepted scalar, flag and group values and sibling fields.
+#[test]
+fn rejected_tokens_preserve_previously_accepted_values() {
+    let mut accum = <FlatOnly as KeyValueFields>::Accum::default();
+    assert!(FlatOnly::accept(&mut accum, "size", Some("4096")).unwrap());
+    assert!(FlatOnly::accept(&mut accum, "serial", Some("first=token")).unwrap());
+    assert!(FlatOnly::accept(&mut accum, "cache", Some("off")).unwrap());
+    assert!(!FlatOnly::accept(&mut accum, "unknown", Some("ignored")).unwrap());
+    for (key, value, message) in [
+        ("size", "8192", "duplicate option 'size'"),
+        ("serial", "replacement", "duplicate option 'serial'"),
+        ("cache", "on", "duplicate flag 'cache'"),
+        (
+            "count",
+            "65536",
+            "invalid value for option 'count': number too large to fit in target type",
+        ),
+    ] {
+        assert_eq!(
+            FlatOnly::accept(&mut accum, key, Some(value))
+                .unwrap_err()
+                .to_string(),
+            message
+        );
+    }
+    assert!(FlatOnly::accept(&mut accum, "count", Some("9")).unwrap());
+    assert_eq!(
+        FlatOnly::finish(accum).unwrap(),
+        FlatOnly {
+            common: Common {
+                size: 4096,
+                queues: 9,
+                label: String::new(),
+                serial: Some("first=token".into()),
+                readonly: false,
+                cache: Some(false),
+                policy: 3,
+            },
+        }
+    );
+
+    let mut backend = <Backend as KeyValueFields>::Accum::default();
+    assert!(Backend::accept(&mut backend, "host-file", Some("first=image")).unwrap());
+    assert!(!Backend::accept(&mut backend, "size", Some("512")).unwrap());
+    assert_eq!(
+        Backend::accept(&mut backend, "mem", None)
+            .unwrap_err()
+            .to_string(),
+        "only one of 'mem', 'host-file', 'raw_device' may be specified"
+    );
+    assert_eq!(
+        Backend::accept(&mut backend, "host-file", Some("replacement"))
+            .unwrap_err()
+            .to_string(),
+        "only one of 'mem', 'host-file', 'raw_device' may be specified"
+    );
+    assert_eq!(
+        Backend::finish(backend).unwrap(),
+        Backend::File("first=image".into())
     );
 }

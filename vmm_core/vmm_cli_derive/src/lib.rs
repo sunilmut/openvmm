@@ -573,11 +573,14 @@ fn expand_group(input: DeriveInput) -> syn::Result<TokenStream2> {
 mod tests {
     use super::*;
     use syn::parse_quote;
+    use test_with_tracing::test;
 
     fn expansion_error(input: DeriveInput) -> String {
         expand_struct(input).unwrap_err().to_string()
     }
 
+    // Test: Combine field attributes that have no meaning for their declared mode.
+    // Expected: Each invalid combination reports its specific compile diagnostic.
     #[test]
     fn rejects_attributes_without_meaning_for_field_kind() {
         assert_eq!(
