@@ -471,6 +471,7 @@ struct ViewWrapper(framebuffer::View);
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod adapter_tests;
     mod broadcast_tests;
     mod lifecycle_tests;
     use framebuffer::FRAMEBUFFER_SIZE;
@@ -485,6 +486,7 @@ mod tests {
     use std::thread;
     use std::thread::JoinHandle;
     use std::time::Duration;
+    use test_with_tracing::test;
     use video_core::DirtyRect;
     use video_core::FramebufferFormat;
 
@@ -505,6 +507,7 @@ mod tests {
         stream: TcpStream,
         width: u16,
         height: u16,
+        bytes_per_pixel: usize,
     }
 
     impl Client {
@@ -540,6 +543,10 @@ mod tests {
             stream.read_exact(&mut init).unwrap();
             let width = u16::from_be_bytes([init[0], init[1]]);
             let height = u16::from_be_bytes([init[2], init[3]]);
+            assert_eq!(
+                &init[4..20],
+                &[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0]
+            );
             let name_len = u32::from_be_bytes([init[20], init[21], init[22], init[23]]) as usize;
             let mut name = vec![0; name_len];
             stream.read_exact(&mut name).unwrap();
@@ -549,7 +556,15 @@ mod tests {
                 stream,
                 width,
                 height,
+                bytes_per_pixel: 4,
             }
+        }
+
+        fn use_rgb332(&mut self) {
+            self.stream
+                .write_all(&[0, 0, 0, 0, 8, 8, 0, 1, 0, 7, 0, 7, 0, 3, 0, 3, 6, 0, 0, 0])
+                .unwrap();
+            self.bytes_per_pixel = 1;
         }
 
         fn send_update_request(&mut self, incremental: bool) {
@@ -615,7 +630,7 @@ mod tests {
                 let height = u16::from_be_bytes([rect[6], rect[7]]);
                 let encoding = u32::from_be_bytes([rect[8], rect[9], rect[10], rect[11]]);
                 let payload_len = match encoding {
-                    ENCODING_TYPE_RAW => width as usize * height as usize * 4,
+                    ENCODING_TYPE_RAW => width as usize * height as usize * self.bytes_per_pixel,
                     ENCODING_TYPE_DESKTOP_SIZE => {
                         self.width = width;
                         self.height = height;
@@ -659,6 +674,20 @@ mod tests {
             if let Some(join) = self.join.take() {
                 let result = join.join().unwrap();
                 assert!(result.is_ok(), "{result:?}");
+            }
+        }
+    }
+
+    impl Drop for WorkerServer {
+        fn drop(&mut self) {
+            if let Some(stop) = self.stop_send.take() {
+                stop.send(());
+            }
+            if let Some(join) = self.join.take() {
+                let result = join.join();
+                if !thread::panicking() {
+                    result.unwrap().unwrap();
+                }
             }
         }
     }
@@ -749,15 +778,42 @@ mod tests {
     }
 
     fn wait_for_input(recv: &mut mesh::Receiver<InputData>) -> InputData {
-        for _ in 0..100 {
-            if let Ok(data) = recv.try_recv() {
-                return data;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        panic!("timed out waiting for input");
+        block_with_io(async |_driver| {
+            mesh::CancelContext::new()
+                .with_timeout(Duration::from_secs(5))
+                .until_cancelled(recv.recv())
+                .await
+                .expect("timed out waiting for input")
+                .expect("input channel closed")
+        })
     }
 
+    fn assert_raw(rects: &[UpdateRect], width: u16, height: u16, payload: &[u8]) {
+        assert_eq!(rects.len(), 1);
+        assert_eq!(
+            (
+                rects[0].x,
+                rects[0].y,
+                rects[0].width,
+                rects[0].height,
+                rects[0].encoding
+            ),
+            (0, 0, width, height, ENCODING_TYPE_RAW)
+        );
+        assert_eq!(rects[0].payload, payload);
+    }
+
+    fn assert_closed(stream: &mut TcpStream) {
+        let mut byte = [0];
+        match stream.read(&mut byte) {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("expected closed connection, got {other:?}"),
+        }
+    }
+
+    // Test: Broadcast a changed tile to two clients and forward pointer input.
+    // Expected: Both clients receive the exact tile bytes and absolute input.
     #[test]
     fn e2e_multiclient_broadcasts_updates_and_forwards_input() {
         let mut server = start_server(32, 32, true);
@@ -770,6 +826,7 @@ mod tests {
         assert_eq!(first[0].width, 32);
         assert_eq!(first[0].height, 32);
         assert_eq!(first[0].encoding, 0);
+        assert_raw(&first, 32, 32, &[0; 32 * 32 * 4]);
 
         client2.send_update_request(false);
         let second = client2.read_update();
@@ -777,6 +834,7 @@ mod tests {
         assert_eq!(second[0].width, 32);
         assert_eq!(second[0].height, 32);
         assert_eq!(second[0].encoding, 0);
+        assert_raw(&second, 32, 32, &[0; 32 * 32 * 4]);
 
         let pixel_offset = (20usize * 32 + 20) * 4;
         server
@@ -799,6 +857,10 @@ mod tests {
         assert_eq!(update1[0].height, 16);
         assert_eq!(update1[0].encoding, 0);
         assert_eq!(update1[0].payload.len(), 16 * 16 * 4);
+        let mut expected = vec![0; 16 * 16 * 4];
+        let offset = (4 * 16 + 4) * 4;
+        expected[offset..offset + 4].copy_from_slice(&pixel(0x12, 0x34, 0x56));
+        assert_eq!(update1[0].payload, expected);
 
         client2.send_update_request(true);
         let update2 = client2.read_update();
@@ -809,6 +871,7 @@ mod tests {
         assert_eq!(update2[0].height, 16);
         assert_eq!(update2[0].encoding, 0);
         assert_eq!(update2[0].payload.len(), 16 * 16 * 4);
+        assert_eq!(update2[0].payload, expected);
 
         client1.send_pointer_event(1, 31, 31);
         match wait_for_input(&mut server.input_recv) {
@@ -825,6 +888,8 @@ mod tests {
         server.stop();
     }
 
+    // Test: Close the dirty producer after a notified update and change VRAM.
+    // Expected: Tile diff resumes and delivers the exact newly changed tile.
     #[test]
     fn e2e_dirty_channel_close_falls_back_to_tile_diff() {
         let mut server = start_server(32, 32, true);
@@ -854,6 +919,9 @@ mod tests {
         assert_eq!(dirty_update[0].y, 0);
         assert_eq!(dirty_update[0].width, 16);
         assert_eq!(dirty_update[0].height, 16);
+        let mut expected = vec![0; 16 * 16 * 4];
+        expected[(2 * 16 + 2) * 4..(2 * 16 + 3) * 4].copy_from_slice(&pixel(0xaa, 0xbb, 0xcc));
+        assert_eq!(dirty_update[0].payload, expected);
 
         let second_offset = (20usize * 32 + 20) * 4;
         drop(server.dirty_send.take());
@@ -879,11 +947,16 @@ mod tests {
         }
         let fallback_update = fallback_update.expect("dirty-close fallback update not observed");
         assert_eq!(fallback_update.len(), 1);
+        expected.fill(0);
+        expected[(4 * 16 + 4) * 4..(4 * 16 + 5) * 4].copy_from_slice(&pixel(0x11, 0x22, 0x33));
+        assert_eq!(fallback_update[0].payload, expected);
 
         drop(client);
         server.stop();
     }
 
+    // Test: Fill the default limit with clients waiting in the RFB handshake.
+    // Expected: A seventeenth connection closes, not merely times out.
     #[test]
     fn e2e_rejects_connections_over_limit() {
         let server = start_server(1, 1, false);
@@ -903,15 +976,15 @@ mod tests {
         rejected
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let mut version = [0; 12];
-        let read = rejected.read(&mut version);
-        assert!(matches!(read, Ok(0) | Err(_)));
+        assert_closed(&mut rejected);
 
         drop(rejected);
         drop(accepted);
         server.stop();
     }
 
+    // Test: Serve one client with a one-client reject-new policy.
+    // Expected: The first receives exact pixels and the second closes.
     #[test]
     fn e2e_max_clients_1_allows_single_connection() {
         let server = start_server_with_max_clients(4, 4, false, 1);
@@ -920,22 +993,22 @@ mod tests {
         // First client works.
         client.send_update_request(false);
         let update = client.read_update();
-        assert!(!update.is_empty());
+        assert_raw(&update, 4, 4, &[0; 4 * 4 * 4]);
 
         // Second client is rejected.
         let mut rejected = TcpStream::connect(server.addr).unwrap();
         rejected
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let mut buf = [0; 12];
-        let read = rejected.read(&mut buf);
-        assert!(matches!(read, Ok(0) | Err(_)));
+        assert_closed(&mut rejected);
 
         drop(rejected);
         drop(client);
         server.stop();
     }
 
+    // Test: Fill a custom three-client limit during the RFB handshake.
+    // Expected: Exactly three clients get the banner and the fourth closes.
     #[test]
     fn e2e_max_clients_custom_limit_accepts_up_to_limit() {
         let limit = 3;
@@ -959,37 +1032,89 @@ mod tests {
         rejected
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let mut buf = [0; 12];
-        let read = rejected.read(&mut buf);
-        assert!(matches!(read, Ok(0) | Err(_)));
+        assert_closed(&mut rejected);
 
         drop(rejected);
         drop(accepted);
         server.stop();
     }
 
+    // Test: Disconnect a client under reject-new policy and reuse its slot.
+    // Expected: After reaping, the replacement serves a complete framebuffer.
     #[test]
     fn e2e_max_clients_slot_freed_after_disconnect() {
-        let server = start_server_with_max_clients(4, 4, false, 1);
-        let mut client1 = Client::connect(server.addr);
-        client1.send_update_request(false);
-        let _ = client1.read_update();
-
-        // Disconnect first client.
-        drop(client1);
-        // Give the server time to reap the disconnected client.
-        thread::sleep(Duration::from_millis(100));
-
-        // A new client can now connect.
-        let mut client2 = Client::connect(server.addr);
-        client2.send_update_request(false);
-        let update = client2.read_update();
-        assert!(!update.is_empty());
-
-        drop(client2);
-        server.stop();
+        block_with_io(async |driver| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let memory = alloc_shared_memory(FRAMEBUFFER_SIZE, "vnc-slot-test").unwrap();
+            let (framebuffer, access) =
+                framebuffer::framebuffer(memory, FRAMEBUFFER_SIZE, 0).unwrap();
+            let format_send = framebuffer.format_send();
+            format_send.send(FramebufferFormat {
+                width: 4,
+                height: 4,
+                bytes_per_line: 16,
+                offset: 0,
+            });
+            let (input_send, _input_recv) = mesh::channel();
+            let mut server = MultiClientServer {
+                listener: PolledSocket::new(&driver, listener).unwrap(),
+                view: Arc::new(Mutex::new(ViewWrapper(access.view().unwrap()))),
+                input_send,
+                dirty_recv: None,
+                dirty_senders: Vec::new(),
+                clients: unicycle::FuturesUnordered::new(),
+                abort_senders: Vec::new(),
+                next_client_id: 0,
+                max_clients: 1,
+                evict_oldest: false,
+            };
+            let (disconnected_send, disconnected_recv) = mesh::oneshot();
+            let first = thread::spawn(move || {
+                let mut client = Client::connect(address);
+                client.send_update_request(false);
+                assert_raw(&client.read_update(), 4, 4, &[0; 4 * 4 * 4]);
+                drop(client);
+                disconnected_send.send(());
+            });
+            futures::select! {
+                result = server.process(&driver).fuse() => panic!("{result:?}"),
+                result = disconnected_recv.fuse() => result.unwrap(),
+            }
+            first.join().unwrap();
+            // Poll the fixture-owned coordinator until the disconnect is reaped.
+            // Socket/future wakeups drive this wait; no timed scheduling guess.
+            mesh::CancelContext::new()
+                .with_timeout(Duration::from_secs(5))
+                .until_cancelled(futures::future::poll_fn(|cx| {
+                    let result = Box::pin(server.process(&driver)).poll_unpin(cx);
+                    assert!(result.is_pending());
+                    if server.abort_senders.is_empty() {
+                        std::task::Poll::Ready(())
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                }))
+                .await
+                .unwrap();
+            let (done_send, done_recv) = mesh::oneshot();
+            let second = thread::spawn(move || {
+                let mut client = Client::connect(address);
+                client.send_update_request(false);
+                assert_raw(&client.read_update(), 4, 4, &[0; 4 * 4 * 4]);
+                done_send.send(());
+            });
+            futures::select! {
+                result = server.process(&driver).fuse() => panic!("{result:?}"),
+                result = done_recv.fuse() => result.unwrap(),
+            }
+            second.join().unwrap();
+            server.abort_all_clients().await;
+        });
     }
 
+    // Test: Replace a client under one-client evict-oldest policy.
+    // Expected: Only the old client closes; the replacement serves exact pixels.
     #[test]
     fn e2e_evict_oldest_disconnects_first_client() {
         let server = start_server_with_options(4, 4, false, 1, true);
@@ -1007,23 +1132,20 @@ mod tests {
             .stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let mut buf = [0; 1];
-        let read = client_a.stream.read(&mut buf);
-        assert!(
-            matches!(read, Ok(0) | Err(_)),
-            "client A should be disconnected"
-        );
+        assert_closed(&mut client_a.stream);
 
         // Client B should work.
         client_b.send_update_request(false);
         let update = client_b.read_update();
-        assert!(!update.is_empty());
+        assert_raw(&update, 4, 4, &[0; 4 * 4 * 4]);
 
         drop(client_a);
         drop(client_b);
         server.stop();
     }
 
+    // Test: Reject a new client while an established client owns the only slot.
+    // Expected: The rejected socket closes and the peer retains exact pixels.
     #[test]
     fn e2e_evict_oldest_false_rejects_new_client() {
         let server = start_server_with_options(4, 4, false, 1, false);
@@ -1038,22 +1160,22 @@ mod tests {
         rejected
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let mut buf = [0; 12];
-        let read = rejected.read(&mut buf);
-        assert!(matches!(read, Ok(0) | Err(_)));
+        assert_closed(&mut rejected);
 
         // Client A should still work — send a non-incremental request
         // to force a full update (incremental with no changes produces
         // no response).
         client_a.send_update_request(false);
         let update = client_a.read_update();
-        assert!(!update.is_empty());
+        assert_raw(&update, 4, 4, &[0; 4 * 4 * 4]);
 
         drop(rejected);
         drop(client_a);
         server.stop();
     }
 
+    // Test: Connect a third client to a two-client evict-oldest server.
+    // Expected: Only the oldest closes; both survivors serve exact pixels.
     #[test]
     fn e2e_evict_oldest_with_multiple_clients() {
         let server = start_server_with_options(4, 4, false, 2, true);
@@ -1075,19 +1197,17 @@ mod tests {
             .stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let mut buf = [0; 1];
-        let read = client_a.stream.read(&mut buf);
-        assert!(matches!(read, Ok(0) | Err(_)), "client A should be evicted");
+        assert_closed(&mut client_a.stream);
 
         // Client B should still work (non-incremental to force response).
         client_b.send_update_request(false);
         let update_b = client_b.read_update();
-        assert!(!update_b.is_empty());
+        assert_raw(&update_b, 4, 4, &[0; 4 * 4 * 4]);
 
         // Client C should work.
         client_c.send_update_request(false);
         let update_c = client_c.read_update();
-        assert!(!update_c.is_empty());
+        assert_raw(&update_c, 4, 4, &[0; 4 * 4 * 4]);
 
         drop(client_a);
         drop(client_b);
@@ -1095,6 +1215,8 @@ mod tests {
         server.stop();
     }
 
+    // Test: Change framebuffer dimensions after negotiating desktop-size support.
+    // Expected: The resize marker precedes a complete, correctly sized refresh.
     #[test]
     fn e2e_resize_parses_desktop_size_before_full_refresh() {
         let server = start_server(4, 2, false);
@@ -1105,6 +1227,7 @@ mod tests {
         let initial = client.read_update();
         assert_eq!(initial.len(), 1);
         assert_eq!(initial[0].encoding, ENCODING_TYPE_RAW);
+        assert_raw(&initial, 4, 2, &[0; 4 * 2 * 4]);
 
         server.format_send.send(FramebufferFormat {
             width: 6,
@@ -1124,6 +1247,7 @@ mod tests {
         assert_eq!(refresh[0].encoding, ENCODING_TYPE_RAW);
         assert_eq!(refresh[0].width, 6);
         assert_eq!(refresh[0].height, 3);
+        assert_raw(&refresh, 6, 3, &[0; 6 * 3 * 4]);
 
         drop(client);
         server.stop();

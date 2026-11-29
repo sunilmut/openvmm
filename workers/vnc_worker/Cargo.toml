@@ -33,5 +33,6 @@ tracing.workspace = true
 workspace = true
 
 [dev-dependencies]
+inspect = { workspace = true, features = ["initiate"] }
 sparse_mmap.workspace = true
 test_with_tracing.workspace = true
