@@ -104,6 +104,10 @@ impl TestHarness {
     }
 
     async fn enable(&mut self) {
+        self.enable_with_state(None).await;
+    }
+
+    async fn enable_with_state(&mut self, state: Option<virtio::queue::QueueState>) {
         let interrupt = Interrupt::from_event(self.interrupt_event.clone());
         self.device
             .start_queue(
@@ -121,7 +125,7 @@ impl TestHarness {
                     guest_memory: self.mem.clone(),
                 },
                 &VirtioDeviceFeatures::new(),
-                None,
+                state,
             )
             .await
             .unwrap();
@@ -305,26 +309,47 @@ impl TestHarness {
         let (unique, resp_gpa) =
             self.post_fuse_request(head_desc, FUSE_INIT, 0, init_args.as_bytes(), resp_size);
 
-        let (_used_id, used_len) = self.wait_for_used().await;
-        assert!(used_len > 0, "FUSE_INIT response should not be empty");
+        let (used_id, used_len) = self.wait_for_used().await;
+        assert_eq!(used_id, head_desc);
+        assert_eq!(used_len, resp_size);
 
         let out_header = self.read_out_header(resp_gpa);
+        assert_eq!(out_header.len, resp_size);
         assert_eq!(out_header.unique, unique);
         assert_eq!(out_header.error, 0, "FUSE_INIT failed");
 
         let init_out: fuse_init_out = self.read_response(resp_gpa);
         assert_eq!(init_out.major, FUSE_KERNEL_VERSION);
+        assert_eq!(init_out.minor, FUSE_KERNEL_MINOR_VERSION);
+        assert_eq!(init_out.max_write, 1_048_576);
     }
 
     /// Return the path to the temp directory backing the filesystem.
     fn tmpdir_path(&self) -> &std::path::Path {
         self._tmpdir.path()
     }
+
+    async fn lookup_missing(&mut self, head_desc: u16) {
+        let (unique, response) = self.post_fuse_request(
+            head_desc,
+            FUSE_LOOKUP,
+            FUSE_ROOT_ID,
+            b"missing\0",
+            OUT_HEADER_SIZE,
+        );
+        assert_eq!(self.wait_for_used().await, (head_desc, OUT_HEADER_SIZE));
+        let reply = self.read_out_header(response);
+        assert_eq!(
+            (reply.unique, reply.len, reply.error),
+            (unique, OUT_HEADER_SIZE, -lx::ENOENT)
+        );
+    }
 }
 
 // --- Tests ---
 
-/// FUSE_INIT handshake succeeds and returns the correct protocol version.
+// Test: Send INIT through the guest descriptor ring.
+// Expected: Reply identity, exact length, protocol version and write limit agree.
 #[async_test]
 async fn fuse_init_succeeds(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -332,7 +357,8 @@ async fn fuse_init_succeeds(driver: DefaultDriver) {
     harness.fuse_init(0).await;
 }
 
-/// GETATTR on the root inode returns a directory after INIT.
+// Test: Send GETATTR for the root after INIT.
+// Expected: The reply identifies the request and reports a directory.
 #[async_test]
 async fn getattr_root_returns_directory(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -370,11 +396,8 @@ async fn getattr_root_returns_directory(driver: DefaultDriver) {
     );
 }
 
-/// FUSE_FORGET is a no-reply operation — the descriptor should still be
-/// completed (with 0 bytes written) so the virtqueue doesn't stall.
-///
-/// This exercises the path that currently relies on
-/// `VirtioQueueCallbackWork::Drop` auto-completing the descriptor.
+// Test: Send a no-reply FORGET followed by a normal LOOKUP on the same queue.
+// Expected: FORGET completes its own descriptor with zero bytes; work continues.
 #[async_test]
 async fn forget_completes_descriptor(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -387,13 +410,15 @@ async fn forget_completes_descriptor(driver: DefaultDriver) {
 
     harness.post_fuse_no_reply(2, FUSE_FORGET, FUSE_ROOT_ID, forget_args.as_bytes());
 
-    let (_used_id, used_len) = harness.wait_for_used().await;
+    let (used_id, used_len) = harness.wait_for_used().await;
     // FORGET has no reply, so the device should complete with 0 bytes.
+    assert_eq!(used_id, 2);
     assert_eq!(used_len, 0, "FORGET should complete with 0 bytes written");
+    harness.lookup_missing(4).await;
 }
 
-/// A malformed FUSE request (header too short) should complete the
-/// descriptor rather than hanging the queue.
+// Test: Send a truncated header with a sentinel response buffer, then INIT.
+// Expected: The malformed descriptor completes without writing; INIT still replies.
 #[async_test]
 async fn malformed_request_completes_descriptor(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -408,7 +433,7 @@ async fn malformed_request_completes_descriptor(driver: DefaultDriver) {
     let resp_gpa = harness.alloc_data(resp_size);
     harness
         .mem
-        .write_at(resp_gpa, &vec![0u8; resp_size as usize])
+        .write_at(resp_gpa, &vec![0xA5u8; resp_size as usize])
         .unwrap();
 
     // desc 0: garbage request (readable)
@@ -436,13 +461,45 @@ async fn malformed_request_completes_descriptor(driver: DefaultDriver) {
     );
     harness.queue_event.signal();
 
-    let (_used_id, used_len) = harness.wait_for_used().await;
-    // The device should complete the descriptor (possibly with 0 bytes)
-    // rather than hanging.
-    let _ = used_len; // Any completion is acceptable.
+    let (used_id, used_len) = harness.wait_for_used().await;
+    assert_eq!((used_id, used_len), (0, 0));
+    let mut response = vec![0; resp_size as usize];
+    harness.mem.read_at(resp_gpa, &mut response).unwrap();
+    assert_eq!(response, vec![0xA5; resp_size as usize]);
+    harness.fuse_init(2).await;
 }
 
-/// LOOKUP on a file that exists in the temp directory succeeds.
+// Test: Stop a queue, publish a request while stopped, then restore its saved state.
+// Expected: The pending request completes exactly once with ENOENT; an unrelated
+//       inactive queue cannot stop progress on the restored queue.
+#[async_test]
+async fn stopped_queue_resumes_pending_request_once(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver);
+    harness.enable().await;
+    harness.fuse_init(0).await;
+    let state = harness.device.stop_queue(0).await.unwrap();
+    assert!(harness.device.stop_queue(0).await.is_none());
+    let (unique, response) =
+        harness.post_fuse_request(2, FUSE_LOOKUP, FUSE_ROOT_ID, b"missing\0", OUT_HEADER_SIZE);
+    harness.enable_with_state(Some(state)).await;
+    assert!(harness.device.stop_queue(1).await.is_none());
+    assert_eq!(harness.wait_for_used().await, (2, OUT_HEADER_SIZE));
+    let reply = harness.read_out_header(response);
+    assert_eq!(
+        (reply.unique, reply.len, reply.error),
+        (unique, OUT_HEADER_SIZE, -lx::ENOENT)
+    );
+    assert_eq!(
+        virtio::test_helpers::read_used_idx(&harness.mem, USED_ADDR),
+        harness.used_idx
+    );
+    assert_eq!(harness.used_idx, harness.avail_idx);
+    harness.lookup_missing(4).await;
+    assert_eq!(harness.used_idx, harness.avail_idx);
+}
+
+// Test: LOOKUP a regular file created in the isolated directory.
+// Expected: The identified successful reply contains a nonzero regular-file node.
 #[async_test]
 async fn lookup_existing_file(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -479,7 +536,8 @@ async fn lookup_existing_file(driver: DefaultDriver) {
     );
 }
 
-/// LOOKUP on a non-existent file returns ENOENT.
+// Test: LOOKUP a missing name in the isolated directory.
+// Expected: The reply preserves request identity and returns ENOENT.
 #[async_test]
 async fn lookup_nonexistent_returns_enoent(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -503,9 +561,8 @@ async fn lookup_nonexistent_returns_enoent(driver: DefaultDriver) {
     );
 }
 
-/// When the kernel advertises FUSE_INIT_EXT and FUSE_DIRECT_IO_ALLOW_MMAP_FLAG2,
-/// VirtioFs::init should request that flag and the INIT response should include
-/// it in flags2.
+// Test: Advertise extended INIT and direct-I/O mmap capability.
+// Expected: The successful INIT reply negotiates both extended flags.
 #[async_test]
 async fn init_negotiates_direct_io_allow_mmap(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -547,6 +604,8 @@ async fn init_negotiates_direct_io_allow_mmap(driver: DefaultDriver) {
     );
 }
 
+// Test: Apply child operations to regular-file and symlink parents in both modes.
+// Expected: Each returns ENOTDIR, preserving file bytes and the namespace.
 #[test]
 fn child_operations_require_directory_parents() {
     for aggregate in [false, true] {
@@ -606,6 +665,8 @@ fn child_operations_require_directory_parents() {
     }
 }
 
+// Test: Send CREATE with a symlink parent through the guest queue.
+// Expected: A header-only ENOTDIR reply is returned and no child is created.
 #[async_test]
 async fn fuse_create_rejects_symlink_parent(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -641,6 +702,8 @@ async fn fuse_create_rejects_symlink_parent(driver: DefaultDriver) {
     assert!(!harness.tmpdir_path().join("child").exists());
 }
 
+// Test: Open/create final symlinks and a stale file replaced by a symlink.
+// Expected: Both modes reject traversal with ELOOP and preserve target bytes.
 #[test]
 fn final_symlinks_are_not_opened_or_created() {
     for aggregate in [false, true] {
@@ -707,6 +770,8 @@ fn final_symlinks_are_not_opened_or_created() {
     }
 }
 
+// Test: Send OPEN and CREATE for a final symlink through FUSE descriptors.
+// Expected: Both return exact header-only ELOOP replies without changing the target.
 #[async_test]
 async fn fuse_open_and_create_reject_final_symlink(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -746,6 +811,8 @@ async fn fuse_open_and_create_reject_final_symlink(driver: DefaultDriver) {
     );
 }
 
+// Test: LOOKUP, OPEN with guest execute intent, then READ a regular file.
+// Expected: OPEN succeeds and the identified READ reply contains all original bytes.
 #[async_test]
 async fn execute_intent_open_reads_file(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -803,6 +870,8 @@ async fn execute_intent_open_reads_file(driver: DefaultDriver) {
     assert_eq!(actual, contents);
 }
 
+// Test: Combine unsupported flags with truncation on existing, new and invalid nodes.
+// Expected: OPEN/OPENDIR/CREATE return EINVAL without truncating or creating files.
 #[async_test]
 async fn unsupported_open_flags_do_not_change_files(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -861,6 +930,8 @@ async fn unsupported_open_flags_do_not_change_files(driver: DefaultDriver) {
     assert!(!harness.tmpdir_path().join("new").exists());
 }
 
+// Test: OPENDIR the synthetic root with unsupported or creation flags.
+// Expected: Flag validation returns EINVAL rather than handing out a directory handle.
 #[test]
 fn synthetic_root_open_dir_rejects_unsupported_flags() {
     let fs = VirtioFs::new_aggregate();
@@ -888,6 +959,8 @@ fn synthetic_root_open_dir_rejects_unsupported_flags() {
     }
 }
 
+// Test: Replace a looked-up regular file with an isolated task-created FIFO.
+// Expected: Reading does not wait for a peer; writing/creating returns ENXIO.
 #[test]
 #[cfg(unix)]
 fn replaced_regular_file_does_not_wait_for_fifo_peer() {
@@ -917,6 +990,11 @@ fn replaced_regular_file_does_not_wait_for_fifo_peer() {
     );
 }
 
+// IGNORED: Windows requires native symlink-creation permission, unavailable on
+//         ordinary unprivileged hosts. Linux runs using isolated directory fixtures.
+//
+// Test: Replace a stale directory path with a link to a second isolated fixture.
+// Expected: Access fails closed and the second fixture's bytes/namespace are unchanged.
 #[test]
 #[cfg_attr(
     windows,
@@ -1021,12 +1099,16 @@ pub(crate) mod user_token {
         }
     }
 
+    // Test: Duplicate a regular-file handle as an impersonation token.
+    // Expected: The Windows API rejects the non-token handle.
     #[test]
     fn rejects_non_token_handle() {
         let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
         duplicate_impersonation_token(file.as_handle()).unwrap_err();
     }
 
+    // Test: Impersonate a duplicated process token until its guard is dropped.
+    // Expected: A thread token exists inside the guard and is absent afterward.
     #[test]
     fn impersonates_until_dropped() {
         let process_token = process_token();
@@ -1132,6 +1214,9 @@ pub(crate) mod user_token {
         }
     }
 
+    // Test: Send INIT/GETATTR on a worker configured with a restricted token.
+    // Expected: Both callbacks see that token, EACCES reaches the guest, and
+    //       the calling thread retains no impersonation token.
     #[async_test]
     async fn device_requests_run_under_user_token(driver: DefaultDriver) {
         let token = restricted_token();
@@ -1163,6 +1248,8 @@ pub(crate) mod user_token {
         );
     }
 
+    // Test: Configure an impersonating driver with a regular-file handle.
+    // Expected: Driver creation fails closed rather than accepting a non-token.
     #[test]
     fn impersonating_driver_source_fails_closed() {
         // A non-token handle makes impersonation fail.

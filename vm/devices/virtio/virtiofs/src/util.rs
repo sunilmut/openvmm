@@ -146,6 +146,8 @@ mod tests {
     use super::*;
     use test_with_tracing::test;
 
+    // Test: Convert supported access, sync, nonblocking and directory flags with guest intent.
+    // Expected: Guest-only flags are consumed while every supported host flag is preserved.
     #[test]
     fn fuse_flags_only_consume_guest_flags() {
         let guest_flags = lx::__FMODE_EXEC | lx::O_LARGEFILE | lx::O_NOFOLLOW;
@@ -159,6 +161,8 @@ mod tests {
         }
     }
 
+    // Test: Combine unsupported flag bits with guest intent and truncation.
+    // Expected: Both OPEN and CREATE validation return EINVAL for each combination.
     #[test]
     fn fuse_flags_reject_unsupported_bits() {
         let guest_flags = (lx::__FMODE_EXEC | lx::O_LARGEFILE | lx::O_NOFOLLOW) as u32;
@@ -176,6 +180,8 @@ mod tests {
         }
     }
 
+    // Test: Apply creation flags to OPEN and CREATE requests.
+    // Expected: OPEN rejects them; CREATE preserves them and consumes only guest flags.
     #[test]
     fn fuse_creation_flags_require_create_request() {
         for flags in [lx::O_CREAT, lx::O_EXCL, lx::O_CREAT | lx::O_EXCL] {

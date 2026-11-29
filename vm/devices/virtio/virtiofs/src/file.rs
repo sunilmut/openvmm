@@ -201,6 +201,9 @@ mod tests {
     use std::sync::Arc;
     use test_with_tracing::test;
 
+    // Test: Inject a lookup error after one child during READDIRPLUS.
+    // Expected: The accepted entry holds its reference, continuation reports EIO,
+    //       and FORGET invalidates its guest-visible node.
     #[test]
     fn failed_readdirplus_returns_entries_holding_references() {
         let root = tempfile::tempdir().unwrap();
@@ -244,6 +247,10 @@ mod tests {
 
         // The guest's forget for the entry it received releases the child.
         fs.forget(node_id, 1);
-        assert!(fs.get_inode(node_id).is_err(), "inode leaked");
+        assert_eq!(
+            fs.get_attr(&crate::tests::request(node_id), 0, 0)
+                .unwrap_err(),
+            lx::Error::EINVAL
+        );
     }
 }

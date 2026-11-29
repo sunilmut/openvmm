@@ -476,6 +476,8 @@ mod tests {
     use crate::InodeMap;
     use test_with_tracing::test;
 
+    // Test: Forget zero, partial, excess and maximum lookup references.
+    // Expected: Returned counts subtract without underflow and saturate at zero.
     #[test]
     fn forget_saturates_and_returns_updated_count() {
         let tmp = tempfile::tempdir().unwrap();
@@ -498,10 +500,12 @@ mod tests {
         ] {
             inode.lookup_count.store(initial, Ordering::Release);
             assert_eq!(inode.forget(42, forgotten), expected);
-            assert_eq!(inode.lookup_count.load(Ordering::Acquire), expected);
+            assert_eq!(inode.forget(42, 0), expected);
         }
     }
 
+    // Test: Validate root/child directory handles on a fixture without stable file IDs.
+    // Expected: Root access succeeds; a non-root sandbox handle fails closed with EACCES.
     #[test]
     fn directory_handle_checks_fail_closed_without_stable_ids() {
         let tmp = tempfile::tempdir().unwrap();
@@ -527,6 +531,10 @@ mod tests {
         );
     }
 
+    // Test: Enumerate a path-keyed Windows sandbox with hidden/disallowed entries,
+    //       then remove/hide cached names and replace the directory.
+    // Expected: Both enumeration modes enforce policy, retain lookup ownership and
+    //       return no entries when the open directory loses its allowed path.
     #[cfg(windows)]
     #[test]
     fn path_keyed_sandbox_readdir_preserves_lookup_checks() {
@@ -574,7 +582,23 @@ mod tests {
                 entries.keys().map(String::as_str).collect::<Vec<_>>(),
                 [".", "..", "allowed"]
             );
-            assert_eq!(fs.inner.inodes.read().inodes_by_node_id.values.len(), 1);
+            assert_eq!(
+                fs.get_attr(&crate::tests::request(FUSE_ROOT_ID), 0, 0)
+                    .unwrap()
+                    .attr
+                    .mode
+                    & lx::S_IFMT,
+                lx::S_IFDIR
+            );
+            let probed = fs
+                .lookup(&crate::tests::request(FUSE_ROOT_ID), "allowed".as_ref())
+                .unwrap();
+            fs.forget(probed.nodeid, 1);
+            assert_eq!(
+                fs.get_attr(&crate::tests::request(probed.nodeid), 0, 0)
+                    .unwrap_err(),
+                lx::Error::EINVAL
+            );
             let entry = fs.lookup_helper(&root_inode, "allowed".as_ref()).unwrap();
             let inode = fs.get_inode(entry.nodeid).unwrap();
             let file = Arc::clone(&inode)
@@ -590,18 +614,29 @@ mod tests {
                 let attr = inode.lookup_child(name.as_str().as_ref()).unwrap().1;
                 expected.insert(name, (attr.ino, lx::DT_REG as u32));
             }
-            let initial_inodes = fs.inner.inodes.read().inodes_by_node_id.values.len();
             for size in [256, 4096] {
                 for plus in [false, true] {
                     assert_eq!(read_directory(&fs, &file, 0, size, plus), expected);
-                    assert_eq!(
-                        fs.inner.inodes.read().inodes_by_node_id.values.len(),
-                        initial_inodes
-                    );
+                    for i in 1..16 {
+                        let name = format!("entry{i:02}");
+                        let entry = fs
+                            .lookup(&crate::tests::request(entry.nodeid), name.as_str().as_ref())
+                            .unwrap();
+                        fs.forget(entry.nodeid, 1);
+                        assert_eq!(
+                            fs.get_attr(&crate::tests::request(entry.nodeid), 0, 0)
+                                .unwrap_err(),
+                            lx::Error::EINVAL
+                        );
+                    }
                 }
             }
             fs.forget(existing.nodeid, 1);
-            assert!(fs.inner.inodes.read().get(existing.nodeid).is_none());
+            assert_eq!(
+                fs.get_attr(&crate::tests::request(existing.nodeid), 0, 0)
+                    .unwrap_err(),
+                lx::Error::EINVAL
+            );
 
             let data = file.read_dir(&fs, 0, 96, false).unwrap();
             let mut remaining = data.as_slice();
@@ -645,6 +680,9 @@ mod tests {
         Arc::new(volume)
     }
 
+    // Test: Insert a directory with a recycled stable inode number formerly used by a file.
+    // Expected: The directory receives a fresh node, rejects stale-file child access,
+    //       and remains registered after forgetting the old file.
     #[test]
     fn stable_inode_key_file_to_directory() {
         for aggregate in [false, true] {
@@ -692,6 +730,8 @@ mod tests {
         }
     }
 
+    // Test: Replace a path-keyed file with a directory containing a child.
+    // Expected: Directory identity is fresh and survives removal of the stale file node.
     #[test]
     fn path_keyed_file_to_directory() {
         for aggregate in [false, true] {
@@ -729,6 +769,9 @@ mod tests {
         }
     }
 
+    // Test: Replace a path-keyed directory with a regular file.
+    // Expected: The new node rejects child access and remains deduplicated after
+    //       forgetting/removing the old directory.
     #[test]
     fn path_keyed_directory_to_file() {
         for aggregate in [false, true] {
@@ -759,6 +802,9 @@ mod tests {
         }
     }
 
+    // Test: Reserve and insert a directory after a path-keyed file disappears.
+    // Expected: The reserved ID is used without aliasing the stale file; current
+    //       directory/child lookup remains valid after forgetting the old node.
     #[test]
     fn path_keyed_reserved_insert_file_to_directory() {
         for aggregate in [false, true] {

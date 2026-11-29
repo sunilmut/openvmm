@@ -12,6 +12,39 @@ use lxutil::LxVolumeOptions;
 use std::sync::Arc;
 use test_with_tracing::test;
 
+fn request(node_id: u64) -> fuse::Request {
+    use fuse::protocol::fuse_in_header;
+    use zerocopy::FromZeros;
+    use zerocopy::IntoBytes;
+
+    let header = fuse_in_header {
+        len: (size_of::<fuse_in_header>() + 2) as u32,
+        opcode: fuse::protocol::FUSE_LOOKUP,
+        nodeid: node_id,
+        ..fuse_in_header::new_zeroed()
+    };
+    let mut bytes = header.as_bytes().to_vec();
+    bytes.extend_from_slice(b".\0");
+    fuse::Request::new(bytes.as_slice()).unwrap()
+}
+
+fn assert_root_links(fs: &VirtioFs, root: &fuse::Request, expected: u32) {
+    assert_eq!(fs.get_attr(root, 0, 0).unwrap().attr.nlink, expected);
+    assert_eq!(
+        fs.get_statx(
+            root,
+            0,
+            0,
+            fuse::protocol::StatxFlags::new(),
+            lx::StatExMask::new(),
+        )
+        .unwrap()
+        .statx
+        .nlink,
+        expected
+    );
+}
+
 fn assert_config_errno(error: crate::CreateError, expected: lx::Error) {
     match error {
         crate::CreateError::Filesystem(actual) => assert_eq!(actual, expected),
@@ -19,6 +52,8 @@ fn assert_config_errno(error: crate::CreateError, expected: lx::Error) {
     }
 }
 
+// Test: Construct a direct share or aggregate child from a missing fixture path.
+// Expected: Both errors preserve the underlying ENOENT volume error.
 #[test]
 fn setup_failures_preserve_error_sources() {
     let tmp = tempfile::tempdir().unwrap();
@@ -44,6 +79,9 @@ fn setup_failures_preserve_error_sources() {
     }
 }
 
+// Test: Add distinct read-only/writable children, reject a duplicate and remove one.
+// Expected: Guest link counts, node identities, open permissions and remaining
+//       names reflect only the named child changes.
 #[test]
 fn aggregate_child_registry() {
     let a = tempfile::tempdir().unwrap();
@@ -51,9 +89,12 @@ fn aggregate_child_registry() {
     let mut readonly = LxVolumeOptions::default();
     readonly.readonly(true);
     let fs = VirtioFs::new_aggregate();
+    let root = request(FUSE_ROOT_ID);
+    for directory in [&a, &b] {
+        std::fs::write(directory.path().join("file"), b"data").unwrap();
+    }
 
-    assert_eq!(fs.synthetic_root_attr().nlink, 2);
-    assert_eq!(fs.synthetic_root_statx(lx::StatExMask::new()).nlink, 2);
+    assert_root_links(&fs, &root, 2);
 
     fs.add_child("share_a", a.path(), Some(&readonly)).unwrap();
     fs.add_child("share_b", b.path(), None).unwrap();
@@ -64,34 +105,46 @@ fn aggregate_child_registry() {
         lx::Error::EEXIST,
     );
 
-    // Each child gets a distinct, non-zero volume id (0 is reserved for
-    // direct mode).
-    {
-        let aggregate = fs.inner.aggregate().unwrap();
-        let children = aggregate.registry.read();
-        assert_eq!(children.entries.len(), 2);
-        assert_ne!(children.entries[0].volume.id(), 0);
-        assert_ne!(
-            children.entries[0].volume.id(),
-            children.entries[1].volume.id()
-        );
-        assert!(children.entries[0].volume.readonly());
-        assert!(!children.entries[1].volume.readonly());
+    let first = fs.lookup(&root, "share_a".as_ref()).unwrap();
+    let second = fs.lookup(&root, "share_b".as_ref()).unwrap();
+    assert_ne!(first.nodeid, second.nodeid);
+    assert_ne!(first.attr.ino, second.attr.ino);
+    for (node, expected) in [(first.nodeid, true), (second.nodeid, false)] {
+        let file = fs.lookup(&request(node), "file".as_ref()).unwrap();
+        let opened = fs.open(&request(file.nodeid), lx::O_RDWR as u32);
+        if expected {
+            assert_eq!(opened.unwrap_err(), lx::Error::EROFS);
+        } else {
+            use zerocopy::FromZeros;
+            let opened = opened.unwrap();
+            fs.release(
+                &request(file.nodeid),
+                &fuse::protocol::fuse_release_in {
+                    fh: opened.fh,
+                    ..fuse::protocol::fuse_release_in::new_zeroed()
+                },
+            )
+            .unwrap();
+        }
     }
-    assert_eq!(fs.synthetic_root_attr().nlink, 4);
-    assert_eq!(fs.synthetic_root_statx(lx::StatExMask::new()).nlink, 4);
+    assert_root_links(&fs, &root, 4);
 
     // Removal drops only the named child.
     fs.remove_child("share_a").unwrap();
     assert_eq!(fs.remove_child("share_a").unwrap_err(), lx::Error::ENOENT);
     assert_eq!(
-        fs.inner.aggregate().unwrap().registry.read().entries.len(),
-        1
+        fs.lookup(&root, "share_a".as_ref()).unwrap_err(),
+        lx::Error::ENOENT
     );
-    assert_eq!(fs.synthetic_root_attr().nlink, 3);
-    assert_eq!(fs.synthetic_root_statx(lx::StatExMask::new()).nlink, 3);
+    assert_eq!(
+        fs.lookup(&root, "share_b".as_ref()).unwrap().nodeid,
+        second.nodeid
+    );
+    assert_root_links(&fs, &root, 3);
 }
 
+// Test: Apply aggregate configuration operations to a direct share.
+// Expected: Direct-mode operations return EINVAL and synthetic handle detection is scoped.
 #[test]
 fn aggregate_operations_are_scoped_to_aggregate_mode() {
     let aggregate = VirtioFs::new_aggregate();
@@ -108,6 +161,8 @@ fn aggregate_operations_are_scoped_to_aggregate_mode() {
     assert_eq!(fs.remove_child("x").unwrap_err(), lx::Error::EINVAL);
 }
 
+// Test: Add empty, special, path-containing, NUL and maximum-length child names.
+// Expected: Invalid names return EINVAL, 255 bytes succeeds, and 256 bytes is too long.
 #[test]
 fn add_child_validates_name() {
     let root = tempfile::tempdir().unwrap();
@@ -128,6 +183,8 @@ fn add_child_validates_name() {
     );
 }
 
+// Test: LOOKUP the first child of a synthetic aggregate root.
+// Expected: Its node ID is distinct from the reserved root.
 #[test]
 fn synthetic_root_node_ids_start_after_root() {
     // In aggregate mode the synthetic root occupies FUSE_ROOT_ID, so the
@@ -141,6 +198,8 @@ fn synthetic_root_node_ids_start_after_root() {
     assert!(entry.nodeid > FUSE_ROOT_ID);
 }
 
+// Test: Map the largest host inode through an aggregated child's volume.
+// Expected: The mapping is namespaced rather than the direct-mode identity transform.
 #[test]
 fn aggregate_children_namespace_inodes() {
     // Under the single shared superblock, each aggregated child namespaces its
@@ -156,6 +215,8 @@ fn aggregate_children_namespace_inodes() {
     assert_ne!(volume.map_inode(u64::MAX), u64::MAX);
 }
 
+// Test: Map boundary and distinct inode values within/across volumes.
+// Expected: Direct mapping is identity; per-volume mapping keeps distinct inputs distinct.
 #[test]
 fn inode_namespacing_avoids_cross_volume_collisions() {
     // Direct mode (volume id 0) is the identity transform.
@@ -165,8 +226,14 @@ fn inode_namespacing_avoids_cross_volume_collisions() {
     // Namespacing uses the full 64-bit inode space, so even the largest host
     // inode numbers map without overflowing or being rejected, and there is no
     // limit on the number of volumes.
-    let _ = inode::namespace_ino(1, u64::MAX);
-    let _ = inode::namespace_ino(1000, u64::MAX);
+    assert_ne!(
+        inode::namespace_ino(1, u64::MAX),
+        inode::namespace_ino(1, u64::MAX - 1)
+    );
+    assert_ne!(
+        inode::namespace_ino(1000, u64::MAX),
+        inode::namespace_ino(1000, u64::MAX - 1)
+    );
 
     // The transform is a bijection within a volume: distinct host inode numbers
     // stay distinct.
@@ -177,6 +244,8 @@ fn inode_namespacing_avoids_cross_volume_collisions() {
     assert_ne!(inode::namespace_ino(1, 42), inode::namespace_ino(2, 42));
 }
 
+// Test: Hard-link a file from one aggregate volume into another.
+// Expected: EXDEV is returned and the destination namespace remains untouched.
 #[test]
 fn hard_link_rejects_cross_volume_target() {
     let first = tempfile::tempdir().unwrap();
@@ -213,6 +282,8 @@ fn hard_link_rejects_cross_volume_target() {
     assert!(!second.path().join("link").exists());
 }
 
+// Test: Add a child, begin teardown, then attempt to add another.
+// Expected: The new child is rejected with EAGAIN; the original remains visible.
 #[test]
 fn add_child_rejected_after_teardown() {
     let a = tempfile::tempdir().unwrap();
@@ -226,12 +297,16 @@ fn add_child_rejected_after_teardown() {
         fs.add_child("after", a.path(), None).unwrap_err(),
         lx::Error::EAGAIN,
     );
+    let root = request(FUSE_ROOT_ID);
+    assert!(fs.lookup(&root, "before".as_ref()).unwrap().nodeid > FUSE_ROOT_ID);
     assert_eq!(
-        fs.inner.aggregate().unwrap().registry.read().entries.len(),
-        1
+        fs.lookup(&root, "after".as_ref()).unwrap_err(),
+        lx::Error::ENOENT
     );
 }
 
+// Test: Inject a second-child lookup error during aggregate READDIRPLUS.
+// Expected: The first entry is returned, continuation reports EIO and FORGET reclaims it.
 #[test]
 fn failed_synthetic_root_readdirplus_returns_entries_holding_references() {
     let first = tempfile::tempdir().unwrap();
@@ -273,5 +348,8 @@ fn failed_synthetic_root_readdirplus_returns_entries_holding_references() {
     // The guest's forget for the entry it received releases the first child's
     // root.
     fs.forget(node_id, 1);
-    assert!(fs.get_inode(node_id).is_err(), "inode leaked");
+    assert_eq!(
+        fs.get_attr(&request(node_id), 0, 0).unwrap_err(),
+        lx::Error::EINVAL
+    );
 }

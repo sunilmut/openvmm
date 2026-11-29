@@ -341,6 +341,8 @@ mod tests {
         resource
     }
 
+    // Test: Parse empty tags/roots and a root containing NUL.
+    // Expected: Resource validation rejects each malformed configuration.
     #[test]
     fn parse_rejects_invalid_tag_and_root_path() {
         assert!(ParsedVirtioFs::parse(host_fs("", "root", "")).is_err());
@@ -348,6 +350,8 @@ mod tests {
         assert!(ParsedVirtioFs::parse(host_fs("tag", "root\0path", "")).is_err());
     }
 
+    // Test: Parse empty, unrelated, read-only and combined host mount options.
+    // Expected: Only the read-only option selects a read-only backend.
     #[test]
     fn parse_applies_read_only_mount_option() {
         for (options, readonly) in [
@@ -365,6 +369,8 @@ mod tests {
         }
     }
 
+    // Test: Parse a resource selecting shared memory with no host options.
+    // Expected: Windows selects SectionFs; other platforms reject the backend.
     #[test]
     fn parse_shared_memory_options() {
         let result = ParsedVirtioFs::parse(shared_mem_fs(""));
@@ -377,6 +383,8 @@ mod tests {
         assert!(result.is_err());
     }
 
+    // Test: Combine shared memory with host mount options or an impersonation token.
+    // Expected: Incompatible host-only configuration is rejected.
     #[cfg(windows)]
     #[test]
     fn parse_rejects_host_options_for_shared_memory() {
@@ -396,6 +404,8 @@ mod tests {
         assert!(ParsedVirtioFs::parse(resource).is_err());
     }
 
+    // Test: Attach empty Windows options to a host resource on another platform.
+    // Expected: Harmless default options do not prevent parsing.
     #[cfg(not(windows))]
     #[test]
     fn parse_accepts_empty_windows_options_on_non_windows() {
@@ -410,6 +420,8 @@ mod tests {
         assert!(ParsedVirtioFs::parse(resource).is_ok());
     }
 
+    // Test: Select the Windows-only SectionFs backend on another platform.
+    // Expected: Parsing returns the explicit unsupported-platform error.
     #[cfg(not(windows))]
     #[test]
     fn parse_rejects_windows_backends_on_non_windows() {
@@ -426,6 +438,8 @@ mod tests {
         );
     }
 
+    // Test: Open isolated public/private directories with and without a restricted token.
+    // Expected: Token access respects directory ACLs and never leaks thread impersonation.
     #[cfg(windows)]
     #[test]
     fn open_fs_uses_user_token() {

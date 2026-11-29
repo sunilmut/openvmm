@@ -1072,7 +1072,7 @@ mod tests {
     use zerocopy::FromZeros;
     use zerocopy::IntoBytes;
 
-    fn request(node_id: u64) -> Request {
+    pub(super) fn request(node_id: u64) -> Request {
         let header = fuse_in_header {
             len: (size_of::<fuse_in_header>() + 2) as u32,
             opcode: FUSE_LOOKUP,
@@ -1166,16 +1166,22 @@ mod tests {
                     let file = Arc::clone(&inode)
                         .open(lx::O_RDONLY | lx::O_DIRECTORY)
                         .unwrap();
-                    let initial_inodes = fs.inner.inodes.read().inodes_by_node_id.values.len();
                     assert_eq!(
                         read_directory(&fs, &file, 0, size, plus),
                         expected,
                         "aggregate={aggregate}, size={size}, plus={plus}"
                     );
-                    assert_eq!(
-                        fs.inner.inodes.read().inodes_by_node_id.values.len(),
-                        initial_inodes
-                    );
+                    for name in names.keys() {
+                        let entry = fs
+                            .lookup(&request(node_id), name.as_str().as_ref())
+                            .unwrap();
+                        fs.forget(entry.nodeid, 1);
+                        assert_eq!(
+                            fs.get_attr(&request(entry.nodeid), 0, 0).unwrap_err(),
+                            lx::Error::EINVAL,
+                            "directory enumeration leaked a reference for {name}"
+                        );
+                    }
                     assert_eq!(
                         file.read_dir(&fs, 0, 0, plus).unwrap_err(),
                         lx::Error::EINVAL
@@ -1185,6 +1191,9 @@ mod tests {
         }
     }
 
+    // Test: Enumerate empty/large mixed directories in both modes with small/large buffers.
+    // Expected: READDIR and READDIRPLUS agree through EOF, advance offsets and
+    //       preserve entry types without leaking lookup references.
     #[test]
     fn readdir_and_readdirplus_match_through_eof() {
         for count in [0, 150] {
@@ -1205,6 +1214,8 @@ mod tests {
         }
     }
 
+    // Test: Plain READDIR twice after one LOOKUP, then FORGET that reference.
+    // Expected: The node becomes invalid; plain enumeration took no lookup references.
     #[test]
     fn plain_readdir_does_not_increment_existing_lookup() {
         let root = tempfile::tempdir().unwrap();
@@ -1217,9 +1228,14 @@ mod tests {
             assert!(!file.read_dir(&fs, 0, 4096, false).unwrap().is_empty());
         }
         fs.forget(entry.nodeid, 1);
-        assert!(fs.inner.inodes.read().get(entry.nodeid).is_none());
+        assert_eq!(
+            fs.get_attr(&request(entry.nodeid), 0, 0).unwrap_err(),
+            lx::Error::EINVAL
+        );
     }
 
+    // Test: READDIRPLUS a previously looked-up file, then FORGET each reference.
+    // Expected: One FORGET leaves the node valid; the second invalidates it.
     #[test]
     fn readdirplus_retains_lookup_references() {
         let root = tempfile::tempdir().unwrap();
@@ -1244,11 +1260,19 @@ mod tests {
         }
         assert!(found);
         fs.forget(entry.nodeid, 1);
-        assert!(fs.inner.inodes.read().get(entry.nodeid).is_some());
+        assert_eq!(
+            fs.get_attr(&request(entry.nodeid), 0, 0).unwrap().attr.ino,
+            entry.attr.ino
+        );
         fs.forget(entry.nodeid, 1);
-        assert!(fs.inner.inodes.read().get(entry.nodeid).is_none());
+        assert_eq!(
+            fs.get_attr(&request(entry.nodeid), 0, 0).unwrap_err(),
+            lx::Error::EINVAL
+        );
     }
 
+    // Test: Enumerate mixed visible/hidden/disallowed Windows entries through EOF.
+    // Expected: Both enumeration modes preserve types and apply the selected sandbox policy.
     #[cfg(windows)]
     #[test]
     fn readdir_and_readdirplus_match_sandbox_filtering_through_eof() {
@@ -1310,6 +1334,8 @@ mod tests {
         }
     }
 
+    // Test: Remove or hide a cached entry between directory reads.
+    // Expected: Plain cached enumeration retains it; READDIRPLUS revalidates and omits it.
     #[cfg(windows)]
     #[test]
     fn readdirplus_skips_cached_entries_that_no_longer_pass_lookup() {
@@ -1374,6 +1400,9 @@ mod tests {
         }
     }
 
+    // Test: Rename/replace an open sandbox directory before reading or continuing.
+    // Expected: Enumeration fails closed with EACCES, then resumes after restoring
+    //       the original directory at its original path.
     #[cfg(windows)]
     #[test]
     fn plain_readdir_rejects_renamed_and_replaced_directory() {
@@ -1447,6 +1476,8 @@ mod tests {
         }
     }
 
+    // Test: Refresh an open directory's path beneath a disallowed sandbox ancestor.
+    // Expected: Plain enumeration rechecks policy and returns EACCES.
     #[cfg(windows)]
     #[test]
     fn plain_readdir_revalidates_sandbox_ancestors() {
@@ -1478,6 +1509,8 @@ mod tests {
         );
     }
 
+    // Test: Reserve the last file/inode IDs, exhaust allocation, then drop the guards.
+    // Expected: Exhaustion returns ENOSPC and dropping unused guards permits reuse.
     #[test]
     fn unused_reservations_release_on_drop() {
         let root = tempfile::tempdir().unwrap();
@@ -1496,6 +1529,8 @@ mod tests {
         assert_eq!(fs.reserve_inode().unwrap().reservation.handle, u64::MAX);
     }
 
+    // Test: Drop pre-destroy guards after new guards reuse their numeric IDs.
+    // Expected: Old generations cannot release or overwrite current reservations.
     #[test]
     fn stale_guard_drop_preserves_current_reservations() {
         let root = tempfile::tempdir().unwrap();
@@ -1527,6 +1562,8 @@ mod tests {
         );
     }
 
+    // Test: Drop older reservations while newer reservations remain live.
+    // Expected: Allocation advances beyond the newer IDs instead of reusing them.
     #[test]
     fn older_guard_drop_preserves_newer_reservations() {
         let root = tempfile::tempdir().unwrap();
@@ -1548,6 +1585,8 @@ mod tests {
         );
     }
 
+    // Test: CREATE when the file-handle allocator is exhausted.
+    // Expected: ENOSPC leaves no host file and releases the reserved inode ID.
     #[test]
     fn create_releases_inode_when_file_reservation_fails() {
         let root = tempfile::tempdir().unwrap();
@@ -1566,6 +1605,8 @@ mod tests {
         assert_eq!(fs.reserve_inode().unwrap().reservation.handle, u64::MAX);
     }
 
+    // Test: CREATE an existing file exclusively with last-ID reservations.
+    // Expected: EEXIST preserves original bytes and makes both unused IDs reusable.
     #[test]
     fn create_releases_both_reservations_on_host_failure() {
         let root = tempfile::tempdir().unwrap();
@@ -1593,6 +1634,8 @@ mod tests {
         assert_eq!(fs.reserve_inode().unwrap().reservation.handle, u64::MAX);
     }
 
+    // Test: Insert a reserved lookup of an already-registered host inode.
+    // Expected: Node identity is reused and the unused reserved ID is available again.
     #[test]
     fn deduplicated_inode_releases_unused_reservation() {
         let root = tempfile::tempdir().unwrap();
@@ -1616,6 +1659,8 @@ mod tests {
         assert_eq!(fs.reserve_inode().unwrap().reservation.handle, u64::MAX);
     }
 
+    // Test: Open a directory, perform full/data-only FSYNC, then release its handle.
+    // Expected: Sync succeeds, and the released handle cannot be reused for directory I/O.
     #[test]
     fn fsync_dir_with_fdatasync() {
         let root = tempfile::tempdir().unwrap();
@@ -1637,8 +1682,26 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(
+            fs.read_dir(
+                &request,
+                &fuse_read_in {
+                    fh: open.fh,
+                    size: 4096,
+                    ..fuse_read_in::new_zeroed()
+                },
+            )
+            .unwrap_err(),
+            lx::Error::EBADF
+        );
+        assert_eq!(
+            fs.fsync_dir(&request, open.fh, 0).unwrap_err(),
+            lx::Error::EBADF
+        );
     }
 
+    // Test: FORGET the direct root and destroy filesystem session state.
+    // Expected: The preserved root still reports a directory through GETATTR.
     #[test]
     fn direct_root_ignores_forget_across_destroy() {
         let root = tempfile::tempdir().unwrap();
@@ -1647,9 +1710,14 @@ mod tests {
         fs.forget(FUSE_ROOT_ID, 1);
         fs.destroy();
 
-        assert!(fs.get_inode(FUSE_ROOT_ID).is_ok());
+        assert_eq!(
+            fs.get_attr(&request(FUSE_ROOT_ID), 0, 0).unwrap().attr.mode & lx::S_IFMT,
+            lx::S_IFDIR
+        );
     }
 
+    // Test: Clear with a deliberately corrupted internal root-ID allocator fixture.
+    // Expected: The root identity invariant fails with the documented panic.
     #[test]
     #[should_panic(expected = "root inode ID changed during clear")]
     fn clear_rejects_corrupt_root_allocator() {
@@ -1660,6 +1728,8 @@ mod tests {
         fs.destroy();
     }
 
+    // Test: Commit a stale file reservation after destroy, then use a new generation.
+    // Expected: The stale reservation returns ENOSPC; new IDs allocate normally.
     #[test]
     fn file_reservation_does_not_survive_destroy() {
         let root = tempfile::tempdir().unwrap();
@@ -1695,6 +1765,8 @@ mod tests {
         assert_eq!(next.reservation.handle, 2);
     }
 
+    // Test: Commit a pre-destroy inode reservation, then register two current nodes.
+    // Expected: The stale commit fails and current nodes receive distinct fresh IDs.
     #[test]
     fn inode_reservation_does_not_survive_destroy() {
         let root = tempfile::tempdir().unwrap();
@@ -1727,6 +1799,8 @@ mod tests {
         assert_eq!(second_node_id, FUSE_ROOT_ID + 2);
     }
 
+    // Test: Insert at the largest representable handle and attempt another insertion.
+    // Expected: The last value remains readable and allocation rejects overflow.
     #[test]
     fn handle_map_stops_after_max_handle() {
         let mut handles = HandleMap::starting_at(u64::MAX);
@@ -1736,6 +1810,8 @@ mod tests {
         assert_eq!(handles.insert("overflow"), None);
     }
 
+    // Test: Set the next handle to an already occupied ID and attempt insertion.
+    // Expected: The collision is rejected without overwriting its existing value.
     #[test]
     fn handle_map_rejects_occupied_next_handle() {
         let mut handles = HandleMap::starting_at(7);
@@ -1746,6 +1822,8 @@ mod tests {
         assert_eq!(handles.get(7), Some(&"existing"));
     }
 
+    // Test: Clear a non-default handle map and insert a new value.
+    // Expected: Old values disappear and allocation restarts at the configured ID.
     #[test]
     fn handle_map_clear_resets_allocation() {
         let mut handles = HandleMap::starting_at(7);
@@ -1756,6 +1834,8 @@ mod tests {
         assert_eq!(handles.insert("new"), Some(7));
     }
 
+    // Test: Release an old-generation reservation whose number was reused after clear.
+    // Expected: The current reservation remains usable and its value is preserved.
     #[test]
     fn handle_map_ignores_stale_reservation_release() {
         let mut handles = HandleMap::starting_at(7);
@@ -1767,9 +1847,12 @@ mod tests {
         assert_eq!(current.handle, 7);
         handles.release_reservation(&stale);
         assert!(handles.insert_reserved(&current, "current").is_ok());
+        assert_eq!(handles.get(7), Some(&"current"));
         assert_eq!(handles.insert("next"), Some(8));
     }
 
+    // Test: Release the latest unused reservation at the maximum handle.
+    // Expected: The last ID can be allocated again without wrapping.
     #[test]
     fn handle_map_reuses_latest_released_reservation() {
         let mut handles = HandleMap::starting_at(u64::MAX);

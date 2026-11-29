@@ -426,41 +426,42 @@ mod tests {
         (device, tmpdir)
     }
 
+    // Test: Construct a device without an explicit request-queue count.
+    // Expected: Guest config advertises two request queues plus one high-priority queue.
     #[async_test]
     async fn new_uses_default_num_request_queues(driver: DefaultDriver) {
-        let (device, _tmp) = make_device(&driver, None);
-        assert_eq!(device.num_request_queues, DEFAULT_NUM_REQUEST_QUEUES);
-        assert_eq!(device.config.num_request_queues, DEFAULT_NUM_REQUEST_QUEUES);
-        assert_eq!(
-            device.traits().max_queues,
-            1 + DEFAULT_NUM_REQUEST_QUEUES as u16
-        );
+        let (mut device, _tmp) = make_device(&driver, None);
+        assert_eq!(device.read_registers_u32(36).await, 2);
+        assert_eq!(device.traits().max_queues, 3);
     }
 
+    // Test: Request more queues than the device supports.
+    // Expected: Guest config clamps to eight requests and nine total queues.
     #[async_test]
     async fn with_num_request_queues_clamps_above_max(driver: DefaultDriver) {
-        let (device, _tmp) = make_device(&driver, Some(1000));
-        assert_eq!(device.num_request_queues, MAX_REQUEST_QUEUES);
-        assert_eq!(device.config.num_request_queues, MAX_REQUEST_QUEUES);
-        assert_eq!(device.traits().max_queues, 1 + MAX_REQUEST_QUEUES as u16);
+        let (mut device, _tmp) = make_device(&driver, Some(1000));
+        assert_eq!(device.read_registers_u32(36).await, 8);
+        assert_eq!(device.traits().max_queues, 9);
     }
 
+    // Test: Request zero queues.
+    // Expected: Guest config exposes one request queue and two total queues.
     #[async_test]
     async fn with_num_request_queues_clamps_below_one(driver: DefaultDriver) {
         // A request for zero queues must be clamped up to one so the device
         // always exposes at least one request virtqueue.
-        let (device, _tmp) = make_device(&driver, Some(0));
-        assert_eq!(device.num_request_queues, 1);
-        assert_eq!(device.config.num_request_queues, 1);
+        let (mut device, _tmp) = make_device(&driver, Some(0));
+        assert_eq!(device.read_registers_u32(36).await, 1);
         // 1 hiprio queue + 1 request queue.
         assert_eq!(device.traits().max_queues, 2);
     }
 
+    // Test: Request a queue count within the supported range.
+    // Expected: Guest config preserves three request queues and four total queues.
     #[async_test]
     async fn with_num_request_queues_accepts_value_in_range(driver: DefaultDriver) {
-        let (device, _tmp) = make_device(&driver, Some(3));
-        assert_eq!(device.num_request_queues, 3);
-        assert_eq!(device.config.num_request_queues, 3);
+        let (mut device, _tmp) = make_device(&driver, Some(3));
+        assert_eq!(device.read_registers_u32(36).await, 3);
         assert_eq!(device.traits().max_queues, 4);
     }
 }
