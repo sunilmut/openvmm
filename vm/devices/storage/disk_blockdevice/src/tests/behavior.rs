@@ -343,3 +343,69 @@ async fn shared_bounce_tracker_keeps_concurrent_disks_isolated() {
         }
     }
 }
+
+// Test: Reject writes and discards beyond a file disk, then reopen it for I/O.
+// Expected: Rejected requests preserve every byte and capacity; a fresh disk
+//       reads the last-sector payload and successfully writes the first sector.
+#[async_test]
+async fn rejected_ranges_preserve_data_and_reopened_disk_progress() {
+    let backing = tempfile::NamedTempFile::new().unwrap();
+    backing.as_file().write_all_at(&[0x68; 4096], 0).unwrap();
+    let disk = disk_backend::Disk::new(
+        new_block_device_from(open_file_for_block(backing.path(), false, false).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let gm = GuestMemory::allocate(4096);
+    gm.write_at(0, &[0xa3; 1024]).unwrap();
+    let one_sector = OwnedRequestBuffers::linear(0, 512, true);
+    let two_sectors = OwnedRequestBuffers::linear(0, 1024, true);
+    disk.write_vectored(&one_sector.buffer(&gm), 7, false)
+        .await
+        .unwrap();
+    disk.sync_cache().await.unwrap();
+
+    for (sector, buffers) in [(8, &one_sector), (7, &two_sectors)] {
+        assert!(matches!(
+            disk.write_vectored(&buffers.buffer(&gm), sector, false)
+                .await,
+            Err(DiskError::IllegalBlock)
+        ));
+    }
+    for (sector, count) in [(8, 1), (7, 2), (u64::MAX, 1)] {
+        assert!(matches!(
+            disk.unmap(sector, count, false).await,
+            Err(DiskError::IllegalBlock)
+        ));
+    }
+    let mut expected = [0x68; 4096];
+    expected[3584..].fill(0xa3);
+    let mut actual = [0; 4096];
+    backing.as_file().read_exact_at(&mut actual, 0).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(backing.as_file().metadata().unwrap().len(), 4096);
+    drop(disk);
+
+    let reopened = disk_backend::Disk::new(
+        new_block_device_from(open_file_for_block(backing.path(), false, false).unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reopened.sector_count(), 8);
+    let read = OwnedRequestBuffers::linear(0, 4096, true);
+    gm.write_at(0, &[0xff; 4096]).unwrap();
+    reopened.read_vectored(&read.buffer(&gm), 0).await.unwrap();
+    gm.read_at(0, &mut actual).unwrap();
+    assert_eq!(actual, expected);
+
+    gm.write_at(0, &[0x17; 512]).unwrap();
+    reopened
+        .write_vectored(&one_sector.buffer(&gm), 0, false)
+        .await
+        .unwrap();
+    reopened.sync_cache().await.unwrap();
+    expected[..512].fill(0x17);
+    backing.as_file().read_exact_at(&mut actual, 0).unwrap();
+    assert_eq!(actual, expected);
+    reopened.read_vectored(&read.buffer(&gm), 0).await.unwrap();
+    gm.read_at(0, &mut actual).unwrap();
+    assert_eq!(actual, expected);
+}

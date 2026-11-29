@@ -908,7 +908,6 @@ mod tests {
     use super::*;
     use futures::executor::block_on;
     use guestmem::GuestMemory;
-    use hvdef::HV_PAGE_SIZE;
     use hvdef::HV_PAGE_SIZE_USIZE;
     use once_cell::sync::OnceCell;
     use pal_async::async_test;
@@ -917,6 +916,8 @@ mod tests {
     use scsi_buffers::OwnedRequestBuffers;
     use test_with_tracing::test;
 
+    // Test: Resolve a whole-device alias with its own queue directory.
+    // Expected: Queue selection preserves the alias and its sector-size data.
     #[test]
     fn whole_device_queue_path_is_unchanged() {
         let root = tempfile::tempdir().unwrap();
@@ -934,6 +935,8 @@ mod tests {
         );
     }
 
+    // Test: Resolve a partition alias whose parent owns the queue directory.
+    // Expected: Both sector sizes come from the parent, not the partition.
     #[test]
     fn partition_queue_path_uses_parent_device() {
         let root = tempfile::tempdir().unwrap();
@@ -960,6 +963,8 @@ mod tests {
         assert!(!alias.join("queue").exists());
     }
 
+    // Test: Resolve a partition with a child queue but no parent queue.
+    // Expected: Missing parent metadata is not masked by the child queue.
     #[test]
     fn partition_queue_path_does_not_fall_back_to_child_queue() {
         let root = tempfile::tempdir().unwrap();
@@ -972,20 +977,6 @@ mod tests {
         let queue = block_device_queue_path(&partition).unwrap();
         assert_eq!(queue, device.join("queue"));
         assert!(fs::read_to_string(queue.join("logical_block_size")).is_err());
-    }
-
-    fn is_buggy_kernel() -> bool {
-        // 5.13 kernels seem to have a bug with io_uring where tests hang.
-        let output = String::from_utf8(
-            std::process::Command::new("uname")
-                .arg("-r")
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .unwrap();
-
-        output.contains("5.13")
     }
 
     fn test_pool() -> Result<PoolClient, NewDeviceError> {
@@ -1062,37 +1053,17 @@ mod tests {
         }
     }
 
-    macro_rules! get_block_device_or_skip {
-        () => {
-            match new_block_device() {
-                Ok(pool) => {
-                    if is_buggy_kernel() {
-                        println!("Test case skipped (buggy kernel version)");
-                        return;
-                    }
-
-                    pool
-                }
-                Err(NewDeviceError::IoctlError(DiskError::Io(err)))
-                    if err.raw_os_error() == Some(libc::ENOSYS) =>
-                {
-                    println!("Test case skipped (no IO-Uring support)");
-                    return;
-                }
-                Err(err) => panic!("{}", err),
-            }
-        };
-    }
-
     /// The shared sector-range conformance suite.
     ///
     /// This exercises the `DeviceType::File` path, where the kernel does not
     /// enforce bounds and the backend's own checks are the only thing stopping
     /// a write past the end from extending the file. See
     /// [`sector_range_conformance_loop_device`] for the other path.
+    // Test: Submit representability and capacity boundary requests to a file disk.
+    // Expected: Invalid ranges fail and valid final-sector and empty reads work.
     #[async_test]
     async fn sector_range_conformance() {
-        let disk = disk_backend::Disk::new(get_block_device_or_skip!()).unwrap();
+        let disk = disk_backend::Disk::new(new_block_device().unwrap()).unwrap();
         storage_tests::sector_range::test_disk_sector_range_conformance(&disk).await;
     }
 
@@ -1110,6 +1081,12 @@ mod tests {
     /// sudo -E $(which cargo) nextest run -p disk_blockdevice \
     ///     --run-ignored all -E 'test(loop_device)'
     /// ```
+    // IGNORED: This fixture attaches and detaches a loop device using losetup.
+    // It requires CAP_SYS_ADMIN and explicit ownership authorization; ordinary
+    // shared-host validation must not run it.
+    //
+    // Test: Submit sector-range conformance requests to a real block device.
+    // Expected: Kernel-enforced bounds reject invalid ranges and allow valid I/O.
     #[async_test]
     #[ignore = "needs root to attach a loop device"]
     async fn sector_range_conformance_loop_device() {
@@ -1124,12 +1101,18 @@ mod tests {
     }
 
     async fn run_async_disk_io(fua: bool) {
-        let disk = get_block_device_or_skip!();
+        use std::os::unix::fs::FileExt;
+
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(65536).unwrap();
+        let observer = file.try_clone().unwrap();
+        let disk = new_block_device_from(file).unwrap();
 
         let test_guest_mem = GuestMemory::allocate(0x8000);
-        test_guest_mem
-            .write_at(0, &(0..0x8000).map(|x| x as u8).collect::<Vec<_>>())
-            .unwrap();
+        let payload: Vec<_> = (0..0x8000)
+            .map(|x| (x / HV_PAGE_SIZE_USIZE * 31 + x % 251) as u8)
+            .collect();
+        test_guest_mem.write_at(0, &payload).unwrap();
 
         let write_buffers = OwnedRequestBuffers::new(&[3, 2, 1, 0]);
         disk.write_vectored(&write_buffers.buffer(&test_guest_mem), 0, fua)
@@ -1145,32 +1128,49 @@ mod tests {
             .await
             .unwrap();
 
-        let mut source = vec![0u8; 4 * HV_PAGE_SIZE_USIZE];
-        test_guest_mem.read_at(0, &mut source).unwrap();
-        let mut target = vec![0u8; 4 * HV_PAGE_SIZE_USIZE];
-        test_guest_mem
-            .read_at(4 * HV_PAGE_SIZE, &mut target)
-            .unwrap();
-        assert_eq!(source, target);
+        let mut expected_guest = payload.clone();
+        expected_guest[0x4000..].copy_from_slice(&payload[..0x4000]);
+        let mut actual_guest = vec![0; 0x8000];
+        test_guest_mem.read_at(0, &mut actual_guest).unwrap();
+        assert_eq!(actual_guest, expected_guest);
+
+        let mut expected_file = vec![0; 65536];
+        for (index, page) in payload[..0x4000].chunks_exact(4096).rev().enumerate() {
+            expected_file[index * 4096..(index + 1) * 4096].copy_from_slice(page);
+        }
+        let mut actual_file = vec![0; 65536];
+        observer.read_exact_at(&mut actual_file, 0).unwrap();
+        assert_eq!(actual_file, expected_file);
+        assert_eq!(observer.metadata().unwrap().len(), 65536);
     }
 
+    // Test: Gather reversed, distinct guest pages and scatter them after flushing.
+    // Expected: Full guest and backing payloads retain page order and neighbors.
     #[async_test]
     async fn test_async_disk_io() {
         run_async_disk_io(false).await;
     }
 
+    // Test: Gather reversed, distinct guest pages with a force-unit-access write.
+    // Expected: Full guest and backing payloads retain page order and neighbors.
     #[async_test]
     async fn test_async_disk_io_fua() {
         run_async_disk_io(true).await;
     }
 
     async fn run_async_disk_io_unaligned(fua: bool) {
-        let disk = get_block_device_or_skip!();
+        use std::os::unix::fs::FileExt;
+
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(65536).unwrap();
+        let observer = file.try_clone().unwrap();
+        let disk = new_block_device_from(file).unwrap();
 
         let test_guest_mem = GuestMemory::allocate(0x8000);
-        test_guest_mem
-            .write_at(0, &(0..0x8000).map(|x| x as u8).collect::<Vec<_>>())
-            .unwrap();
+        let payload: Vec<_> = (0..0x8000)
+            .map(|x| (x / HV_PAGE_SIZE_USIZE * 31 + x % 251) as u8)
+            .collect();
+        test_guest_mem.write_at(0, &payload).unwrap();
 
         let write_buffers =
             OwnedRequestBuffers::new_unaligned(&[0, 1, 2, 3], 512, 3 * HV_PAGE_SIZE_USIZE);
@@ -1189,28 +1189,39 @@ mod tests {
             .await
             .unwrap();
 
-        let mut source = vec![0u8; 3 * HV_PAGE_SIZE_USIZE];
-        test_guest_mem.read_at(512, &mut source).unwrap();
-        let mut target = vec![0u8; 3 * HV_PAGE_SIZE_USIZE];
-        test_guest_mem
-            .read_at(4 * HV_PAGE_SIZE + 512, &mut target)
-            .unwrap();
-        assert_eq!(source, target);
+        let mut expected_guest = payload.clone();
+        expected_guest[0x4200..0x7200].copy_from_slice(&payload[0x200..0x3200]);
+        let mut actual_guest = vec![0; 0x8000];
+        test_guest_mem.read_at(0, &mut actual_guest).unwrap();
+        assert_eq!(actual_guest, expected_guest);
+
+        let mut expected_file = vec![0; 65536];
+        expected_file[..0x3000].copy_from_slice(&payload[0x200..0x3200]);
+        let mut actual_file = vec![0; 65536];
+        observer.read_exact_at(&mut actual_file, 0).unwrap();
+        assert_eq!(actual_file, expected_file);
+        assert_eq!(observer.metadata().unwrap().len(), 65536);
     }
 
+    // Test: Write and read a sector-aligned subrange crossing guest pages.
+    // Expected: Its distinct payload survives flushing without changing guards.
     #[async_test]
     async fn test_async_disk_io_unaligned() {
         run_async_disk_io_unaligned(false).await;
     }
 
+    // Test: Write and read a sector-aligned subrange with force-unit-access.
+    // Expected: Its distinct payload survives without changing guest/file guards.
     #[async_test]
     async fn test_async_disk_io_unaligned_fua() {
         run_async_disk_io_unaligned(true).await;
     }
 
+    // Test: Write beyond a regular file's capacity at a large representable LBA.
+    // Expected: The backend rejects the request with IllegalBlock.
     #[async_test]
     async fn test_illegal_lba() {
-        let disk = get_block_device_or_skip!();
+        let disk = new_block_device().unwrap();
         let gm = GuestMemory::allocate(512);
         match disk
             .write_vectored(
@@ -1225,16 +1236,19 @@ mod tests {
         }
     }
 
+    // Test: Discard one page of a file disk containing two nonzero pages.
+    // Expected: Discarded bytes read as zero while the neighboring page survives.
     #[async_test]
     async fn test_unmap_file_punch_hole() {
-        let disk = get_block_device_or_skip!();
+        let disk = new_block_device().unwrap();
 
         // A writable file-backed device should advertise discard support via
         // punch-hole and report that unmapped ranges read back as zero.
-        if disk.optimal_unmap_sectors() == 0 {
-            println!("Test case skipped (filesystem does not support punch hole)");
-            return;
-        }
+        assert_ne!(
+            disk.optimal_unmap_sectors(),
+            0,
+            "fixture filesystem must support punch-hole discard"
+        );
         assert_eq!(disk.unmap_behavior(), UnmapBehavior::Zeroes);
 
         let gm = GuestMemory::allocate(0x2000);

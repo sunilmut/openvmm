@@ -325,3 +325,27 @@ impl BlockDevice {
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::check_nvme_status;
+    use test_with_tracing::test;
+
+    // Test: Convert successful, reservation-conflict, and other NVMe completions.
+    // Expected: Success is accepted, conflict maps to EBADE, and other failures
+    //       retain their status instead of being mistaken for a conflict.
+    #[test]
+    fn completion_status_preserves_conflict_and_other_errors() {
+        check_nvme_status(0).unwrap();
+        assert_eq!(
+            check_nvme_status(0x83).unwrap_err().raw_os_error(),
+            Some(libc::EBADE)
+        );
+        for status in [1, 2, 0x80] {
+            let error = check_nvme_status(status).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::Other);
+            assert_eq!(error.raw_os_error(), None);
+            assert!(error.to_string().starts_with("nvme error "));
+        }
+    }
+}
