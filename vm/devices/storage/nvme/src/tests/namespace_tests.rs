@@ -63,7 +63,7 @@ async fn split_prp_roundtrip_and_transfer_boundaries() {
         .with_fua(true)
         .into();
     mem.fill_at(0x2f00, 0x71, 256).unwrap();
-    mem.fill_at(0x6000, 0x71, 768).unwrap();
+    mem.fill_at(0x6000, 0xc3, 768).unwrap();
     assert_eq!(execute(&ns, &cmd).await.status, spec::Status::SUCCESS);
     for opcode in [nvm::NvmOpcode::READ, nvm::NvmOpcode::WRITE] {
         cmd.cdw0.set_opcode(opcode.0);
@@ -91,7 +91,7 @@ async fn split_prp_roundtrip_and_transfer_boundaries() {
     mem.read_at(0x2f00, &mut head).unwrap();
     mem.read_at(0x6000, &mut tail).unwrap();
     assert_eq!(head, [0x71; 256]);
-    assert_eq!(tail, [0x71; 768]);
+    assert_eq!(tail, [0xc3; 768]);
 }
 
 // Test: Deallocate two nonadjacent sectors of a RAM-backed namespace.
@@ -422,6 +422,11 @@ async fn backend_errors_are_translated_without_poisoning_later_io() {
     })
     .unwrap();
     let ns = Namespace::new(mem.clone(), 1, disk);
+    mem.fill_at(DATA, 0x79, 512).unwrap();
+    assert_eq!(
+        execute(&ns, &command(nvm::NvmOpcode::WRITE)).await.status,
+        spec::Status::SUCCESS,
+    );
     let mut cases = vec![
         (
             DiskError::ReservationConflict,
@@ -481,6 +486,7 @@ async fn backend_errors_are_translated_without_poisoning_later_io() {
         ));
     }
     for (failure, expected) in cases {
+        mem.fill_at(DATA, 0xa5, 512).unwrap();
         *error.lock() = Some(failure);
         let err = ns
             .nvm_command(MAX_TRANSFER, &command(nvm::NvmOpcode::READ))
@@ -491,10 +497,12 @@ async fn backend_errors_are_translated_without_poisoning_later_io() {
         let completion = CommandResult::from(err).completion_status();
         assert_eq!(completion.status(), expected.0);
         assert!(!completion.dnr());
+        assert_eq!(mem.read_plain::<[u8; 512]>(DATA).unwrap(), [0xa5; 512]);
         assert_eq!(
             execute(&ns, &command(nvm::NvmOpcode::READ)).await.status,
             spec::Status::SUCCESS
         );
+        assert_eq!(mem.read_plain::<[u8; 512]>(DATA).unwrap(), [0x79; 512]);
     }
     let mut descriptor = [0u8; size_of::<nvm::NamespaceIdentificationDescriptor>()];
     ns.namespace_id_descriptor(&mut descriptor);

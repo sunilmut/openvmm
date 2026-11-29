@@ -11,11 +11,16 @@ use crate::prp::PrpRange;
 use crate::spec;
 use chipset_device::io::IoError;
 use chipset_device::io::IoResult;
+use disk_backend::Disk;
+use disk_backend::DiskError;
+use disk_backend::DiskIo;
 use disklayer_ram::ram_disk;
 use guestmem::GuestMemory;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
+use parking_lot::Mutex;
 use pci_core::test_helpers::TestPciInterruptController;
+use scsi_buffers::RequestBuffers;
 use test_with_tracing::test;
 use vmcore::device_state::ChangeDeviceState;
 use zerocopy::FromZeros;
@@ -82,6 +87,12 @@ impl Controller {
         .await;
         assert_eq!(completion.cid, command.cdw0.cid());
         assert_eq!(completion.status.status(), expected.0, "{command:?}");
+        assert_eq!(
+            (completion.sqid, completion.sqhd),
+            (0, self.slot as u16 + 1)
+        );
+        assert!(completion.status.phase());
+        assert_eq!(completion.dw1, 0);
         self.slot += 1;
         self.device
             .write_bar0(0x1004, self.slot.as_bytes())
@@ -415,6 +426,71 @@ fn register(device: &mut NvmeController, offset: u64) -> u32 {
     value
 }
 
+#[derive(inspect::Inspect)]
+struct GatedWriteDisk {
+    inner: Disk,
+    #[inspect(skip)]
+    gate: Mutex<Option<(mesh::OneshotSender<()>, mesh::OneshotReceiver<()>)>>,
+}
+
+impl DiskIo for GatedWriteDisk {
+    fn disk_type(&self) -> &str {
+        "nvme-test-gated-write"
+    }
+    fn sector_count(&self) -> u64 {
+        self.inner.sector_count()
+    }
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+    fn physical_sector_size(&self) -> u32 {
+        self.inner.physical_sector_size()
+    }
+    fn disk_id(&self) -> Option<[u8; 16]> {
+        self.inner.disk_id()
+    }
+    fn unmap_behavior(&self) -> disk_backend::UnmapBehavior {
+        self.inner.unmap_behavior()
+    }
+    fn is_fua_respected(&self) -> bool {
+        self.inner.is_fua_respected()
+    }
+    fn is_read_only(&self) -> bool {
+        self.inner.is_read_only()
+    }
+    async fn read_vectored(
+        &self,
+        buffers: &RequestBuffers<'_>,
+        sector: u64,
+    ) -> Result<(), DiskError> {
+        self.inner.read_vectored(buffers, sector).await
+    }
+    async fn write_vectored(
+        &self,
+        buffers: &RequestBuffers<'_>,
+        sector: u64,
+        fua: bool,
+    ) -> Result<(), DiskError> {
+        let gate = self.gate.lock().take();
+        if let Some((entered, release)) = gate {
+            entered.send(());
+            release.await.unwrap();
+        }
+        self.inner.write_vectored(buffers, sector, fua).await
+    }
+    async fn sync_cache(&self) -> Result<(), DiskError> {
+        self.inner.sync_cache().await
+    }
+    async fn unmap(
+        &self,
+        sector: u64,
+        count: u64,
+        block_level_only: bool,
+    ) -> Result<(), DiskError> {
+        self.inner.unmap(sector, count, block_level_only).await
+    }
+}
+
 // Test: Exercise split 64-bit queue-address registers and interrupt-mask
 //       set/clear registers while the controller is disabled.
 // Expected: Address low bits are masked, untouched halves are preserved, and
@@ -531,7 +607,7 @@ async fn reset_and_configuration_failures_are_reported_in_registers(driver: Defa
 // Test: Submit the same command ID on two submission queues sharing one
 //       completion queue, then reuse that ID for reads after both writes finish.
 // Expected: Completions identify both submission queues, and each read returns
-//       its own sector's data without cross-queue command or buffer confusion.
+//       its own sector's data; deleting one SQ leaves the peer usable.
 #[async_test]
 async fn shared_completion_queue_preserves_submission_identity(driver: DefaultDriver) {
     let mut c = Controller::new(driver.clone()).await;
@@ -612,4 +688,123 @@ async fn shared_completion_queue_preserves_submission_identity(driver: DefaultDr
     for (_, _, buffer, value) in queues {
         assert_eq!(c.mem.read_plain::<[u8; 512]>(buffer).unwrap(), [value; 512]);
     }
+
+    c.send(
+        delete(spec::AdminOpcode::DELETE_IO_SUBMISSION_QUEUE, 1),
+        spec::Status::SUCCESS,
+    )
+    .await;
+    let peer_before = c.mem.read_plain::<[u8; 512]>(0x8000).unwrap();
+    c.mem.fill_at(0x9000, 0xa5, 512).unwrap();
+    let mut read = spec::Command::new_zeroed();
+    read.cdw0.set_opcode(spec::nvm::NvmOpcode::READ.0);
+    read.cdw0.set_cid(42);
+    read.nsid = 1;
+    read.dptr[0] = 0x9000;
+    read.cdw10 = 1;
+    c.mem
+        .write_plain(0x6000 + 2 * size_of::<spec::Command>() as u64, &read)
+        .unwrap();
+    c.device.write_bar0(0x1010, 3u32.as_bytes()).unwrap();
+    let mut backoff = user_driver::backoff::Backoff::new(&driver);
+    let mut completed = None;
+    for _ in 0..100 {
+        let entry: spec::Completion = c
+            .mem
+            .read_plain(0x4000 + 4 * size_of::<spec::Completion>() as u64)
+            .unwrap();
+        if entry.status.phase() {
+            completed = Some(entry);
+            break;
+        }
+        backoff.back_off().await;
+    }
+    let entry = completed.expect("surviving submission queue did not complete");
+    assert_eq!((entry.cid, entry.sqid, entry.sqhd), (42, 2, 3));
+    assert_eq!(entry.status.status(), spec::Status::SUCCESS.0);
+    assert_eq!((entry.dw0, entry.dw1, entry.status.dnr()), (0, 0, false));
+    assert_eq!(c.mem.read_plain::<[u8; 512]>(0x9000).unwrap(), [0xb9; 512]);
+    assert_eq!(c.mem.read_plain::<[u8; 512]>(0x8000).unwrap(), peer_before);
+}
+
+// Test: Disable a controller while an accepted write is held by its RAM backend,
+//       then rebuild fresh queues and read the written sector and its neighbor.
+// Expected: Reset drains the write; fresh queues return its full payload without
+//       leaking old queue state or modifying the adjacent sector.
+#[async_test]
+async fn controller_reset_drains_accepted_write_before_fresh_queues(driver: DefaultDriver) {
+    let mut c = Controller::new(driver.clone()).await;
+    let (entered_send, entered_recv) = mesh::oneshot();
+    let (release_send, release_recv) = mesh::oneshot();
+    let disk = Disk::new(GatedWriteDisk {
+        inner: ram_disk(4096, false).unwrap(),
+        gate: Mutex::new(Some((entered_send, release_recv))),
+    })
+    .unwrap();
+    c.device.client().add_namespace(1, disk).await.unwrap();
+    c.send(create_cq(1, 7, true, 1), spec::Status::SUCCESS)
+        .await;
+    c.send(create_sq(1, 1, 7, true), spec::Status::SUCCESS)
+        .await;
+    c.mem.fill_at(0x8000, 0x5a, 512).unwrap();
+    let mut io = spec::Command::new_zeroed();
+    io.cdw0.set_opcode(spec::nvm::NvmOpcode::WRITE.0);
+    io.cdw0.set_cid(0x5678);
+    io.nsid = 1;
+    io.dptr[0] = 0x8000;
+    c.mem.write_plain(0x5000, &io).unwrap();
+    c.device.write_bar0(0x1008, 1u32.as_bytes()).unwrap();
+    entered_recv.await.unwrap();
+
+    c.device.write_bar0(0x14, 0u32.as_bytes()).unwrap();
+    assert!(spec::Csts::from(register(&mut c.device, 0x1c)).rdy());
+    release_send.send(());
+    let mut backoff = user_driver::backoff::Backoff::new(&driver);
+    for _ in 0..100 {
+        if !spec::Csts::from(register(&mut c.device, 0x1c)).rdy() {
+            break;
+        }
+        backoff.back_off().await;
+    }
+    assert!(!spec::Csts::from(register(&mut c.device, 0x1c)).rdy());
+
+    for address in [0, 0x1000, 0x4000, 0x5000] {
+        c.mem.fill_at(address, 0, 4096).unwrap();
+    }
+    c.slot = 0;
+    c.device.write_bar0(0x14, 1u32.as_bytes()).unwrap();
+    for _ in 0..100 {
+        if spec::Csts::from(register(&mut c.device, 0x1c)).rdy() {
+            break;
+        }
+        backoff.back_off().await;
+    }
+    assert!(spec::Csts::from(register(&mut c.device, 0x1c)).rdy());
+    c.send(create_cq(1, 7, true, 1), spec::Status::SUCCESS)
+        .await;
+    c.send(create_sq(1, 1, 7, true), spec::Status::SUCCESS)
+        .await;
+    c.mem.fill_at(0x9000, 0xa5, 1024).unwrap();
+    io.cdw0.set_opcode(spec::nvm::NvmOpcode::READ.0);
+    io.cdw0.set_cid(0x6789);
+    io.dptr[0] = 0x9000;
+    io.cdw12 = spec::nvm::Cdw12ReadWrite::new().with_nlb_z(1).into();
+    c.mem.write_plain(0x5000, &io).unwrap();
+    c.device.write_bar0(0x1008, 1u32.as_bytes()).unwrap();
+    let mut completed = None;
+    for _ in 0..100 {
+        let entry: spec::Completion = c.mem.read_plain(0x4000).unwrap();
+        if entry.status.phase() {
+            completed = Some(entry);
+            break;
+        }
+        backoff.back_off().await;
+    }
+    let entry = completed.expect("fresh I/O queue did not complete");
+    assert_eq!((entry.cid, entry.sqid, entry.sqhd), (0x6789, 1, 1));
+    assert_eq!(entry.status.status(), spec::Status::SUCCESS.0);
+    assert_eq!((entry.dw0, entry.dw1, entry.status.dnr()), (0, 0, false));
+    assert_eq!(c.mem.read_plain::<[u8; 512]>(0x9000).unwrap(), [0x5a; 512]);
+    assert_eq!(c.mem.read_plain::<[u8; 512]>(0x9200).unwrap(), [0; 512]);
+    assert_eq!(c.mem.read_plain::<[u8; 512]>(0x8000).unwrap(), [0x5a; 512]);
 }

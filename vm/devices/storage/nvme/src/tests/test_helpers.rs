@@ -60,17 +60,19 @@ pub struct TestNvmeMmioRegistration {}
 /// A trait to register device-specific IO intercept regions.
 impl RegisterMmioIntercept for TestNvmeMmioRegistration {
     /// Registers a new IO region of the given length.
-    fn new_io_region(&mut self, _debug_name: &str, _len: u64) -> Box<dyn ControlMmioIntercept> {
-        Box::new(TestNvmeControlMmioIntercept::new())
+    fn new_io_region(&mut self, debug_name: &str, len: u64) -> Box<dyn ControlMmioIntercept> {
+        Box::new(TestNvmeControlMmioIntercept {
+            name: debug_name.to_owned(),
+            len,
+            addr: None,
+        })
     }
 }
 
-pub struct TestNvmeControlMmioIntercept {}
-
-impl TestNvmeControlMmioIntercept {
-    pub fn new() -> TestNvmeControlMmioIntercept {
-        TestNvmeControlMmioIntercept {}
-    }
+pub struct TestNvmeControlMmioIntercept {
+    name: String,
+    len: u64,
+    addr: Option<u64>,
 }
 
 /// A trait to map/unmap a device-specific IO memory region.
@@ -79,20 +81,24 @@ impl ControlMmioIntercept for TestNvmeControlMmioIntercept {
     ///
     /// This method will never fail, as devices are not expected to gracefully
     /// handle the case where an IO region overlaps with an existing region.
-    fn map(&mut self, _addr: u64) {}
+    fn map(&mut self, addr: u64) {
+        self.addr = Some(addr);
+    }
 
     /// Disables the IO region.
-    fn unmap(&mut self) {}
+    fn unmap(&mut self) {
+        self.addr = None;
+    }
 
     /// Return the currently mapped address.
     ///
     /// Returns `None` if the region is currently unmapped.
     fn addr(&self) -> Option<u64> {
-        None
+        self.addr
     }
 
     fn len(&self) -> u64 {
-        8096
+        self.len
     }
 
     /// Return the offset of `addr` from the region's base address.
@@ -111,12 +117,13 @@ impl ControlMmioIntercept for TestNvmeControlMmioIntercept {
     /// foo_region.unmap();
     /// assert_eq!(foo_region.offset_of(0x1003), None);
     /// ```
-    fn offset_of(&self, _addr: u64) -> Option<u64> {
-        None
+    fn offset_of(&self, addr: u64) -> Option<u64> {
+        let offset = addr.checked_sub(self.addr?)?;
+        (offset < self.len).then_some(offset)
     }
 
     fn region_name(&self) -> &str {
-        "???"
+        &self.name
     }
 }
 

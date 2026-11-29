@@ -29,6 +29,7 @@ use pci_core::bus_range::AssignedBusRange;
 use pci_core::dma::DmaTarget;
 use pci_core::msi::MsiConnection;
 use pci_core::test_helpers::TestPciInterruptController;
+use test_with_tracing::test;
 use user_driver::backoff::Backoff;
 use vmcore::vm_task::SingleDriverBackend;
 use vmcore::vm_task::VmTaskDriverSource;
@@ -228,6 +229,8 @@ pub async fn instantiate_and_build_admin_queue(
     nvmec
 }
 
+// Test: Read capability/version registers and program a queue address.
+// Expected: Wire values advertise the emulator and the aligned address persists.
 #[async_test]
 async fn test_basic_registers(driver: DefaultDriver) {
     let gm = test_memory();
@@ -252,6 +255,8 @@ async fn test_basic_registers(driver: DefaultDriver) {
     assert_eq!(qword, 0x1000);
 }
 
+// Test: Program an unsupported memory page size.
+// Expected: CSTS reports a fatal configuration error.
 #[async_test]
 async fn test_invalid_configuration(driver: DefaultDriver) {
     let gm = test_memory();
@@ -266,6 +271,8 @@ async fn test_invalid_configuration(driver: DefaultDriver) {
     assert!(dword & 2 != 0);
 }
 
+// Test: Enable a controller with four-entry admin queues.
+// Expected: CC retains enable and CSTS does not report a fatal error.
 #[async_test]
 async fn test_enable_controller(driver: DefaultDriver) {
     let gm = test_memory();
@@ -293,33 +300,59 @@ async fn test_enable_controller(driver: DefaultDriver) {
     assert!(dword & 2 == 0);
 }
 
+// Test: Enable a controller whose admin queues span multiple guest pages.
+// Expected: Commands cross both page boundaries with intact payloads and status.
 #[async_test]
 async fn test_multi_page_admin_queues(driver: DefaultDriver) {
     let gm = test_memory();
-    let mut nvmec = instantiate_controller(driver, &gm, None);
-
-    // Set the ACQ base to 0x1000 and the ASQ base to 0x3000.
-    let mut qword = 0x1000;
-    nvmec.write_bar0(0x30, qword.as_bytes()).unwrap();
-    qword = 0x3000;
-    nvmec.write_bar0(0x28, qword.as_bytes()).unwrap();
-
-    // Set the queues so that they have 512 entries apiece.
-    let mut dword = 0x1ff01ff;
-    nvmec.write_bar0(0x24, dword.as_bytes()).unwrap();
-
-    // Enable the controller.
-    nvmec.read_bar0(0x14, dword.as_mut_bytes()).unwrap();
-    dword |= 1;
-    nvmec.write_bar0(0x14, dword.as_bytes()).unwrap();
-    nvmec.read_bar0(0x14, dword.as_mut_bytes()).unwrap();
-    assert!(dword & 1 != 0);
-
-    // Read CSTS
-    nvmec.read_bar0(0x1c, dword.as_mut_bytes()).unwrap();
-    assert!(dword & 2 == 0);
+    let cq = PrpRange::new(vec![0x1000, 0x2000], 0, 8192).unwrap();
+    let sq = PrpRange::new((3..11).map(|i| i * PAGE_SIZE64).collect(), 0, 32768).unwrap();
+    let interrupts = TestPciInterruptController::new();
+    let mut nvmec = instantiate_and_build_admin_queue(
+        &cq,
+        512,
+        &sq,
+        512,
+        true,
+        Some(&interrupts),
+        driver.clone(),
+        &gm,
+    )
+    .await;
+    for slot in 0..257 {
+        gm.fill_at(0xb000, 0xa5, 4096).unwrap();
+        let mut identify = spec::Command::new_zeroed();
+        identify.cdw0.set_opcode(spec::AdminOpcode::IDENTIFY.0);
+        identify.cdw0.set_cid(0x1000 + slot as u16);
+        identify.cdw10 = spec::Cdw10Identify::new()
+            .with_cns(spec::Cns::CONTROLLER.0)
+            .into();
+        identify.dptr[0] = 0xb000;
+        let completion = submit_admin_command(
+            &mut nvmec,
+            &gm,
+            &sq,
+            &cq,
+            &interrupts,
+            driver.clone(),
+            slot,
+            &identify,
+        )
+        .await;
+        assert_eq!(
+            (completion.cid, completion.sqid, completion.sqhd),
+            (0x1000 + slot as u16, 0, slot as u16 + 1)
+        );
+        assert_eq!(completion.status.status(), spec::Status::SUCCESS.0);
+        assert!(completion.status.phase());
+        let id: spec::IdentifyController = gm.read_plain(0xb000).unwrap();
+        assert_eq!((id.vid, id.ver, id.nn), (0x1414, 0x0002_0000, 1024));
+        nvmec.write_bar0(0x1004, (slot + 1).as_bytes()).unwrap();
+    }
 }
 
+// Test: Identify a controller through its admin queue into a separate buffer.
+// Expected: Completion identifies the command and the payload advertises NVMe.
 #[async_test]
 async fn test_send_identify(driver: DefaultDriver) {
     let dm1 = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
@@ -349,7 +382,8 @@ async fn test_send_identify(driver: DefaultDriver) {
     entry.cdw0.set_opcode(spec::AdminOpcode::IDENTIFY.0);
     let cdw10 = spec::Cdw10Identify::new().with_cns(spec::Cns::CONTROLLER.0);
     entry.cdw10 = u32::from(cdw10);
-    entry.dptr[0] = 1;
+    entry.cdw0.set_cid(0x1234);
+    entry.dptr[0] = 0x8000;
 
     write_command_to_queue(&gm, &dm2, 0, &entry);
 
@@ -359,7 +393,10 @@ async fn test_send_identify(driver: DefaultDriver) {
     wait_for_msi(driver.clone(), &int_controller, 1000, 0xfeed0000, 0x1111).await;
 
     let cqe = read_completion_from_queue(&gm, &dm1, 0);
+    assert_eq!((cqe.cid, cqe.sqid, cqe.sqhd), (0x1234, 0, 1));
     assert_eq!(cqe.status.status(), spec::Status::SUCCESS.0);
+    let id: spec::IdentifyController = gm.read_plain(0x8000).unwrap();
+    assert_eq!((id.vid, id.ver, id.nn), (0x1414, 0x0002_0000, 1024));
 }
 
 // =============================================================================
@@ -476,6 +513,8 @@ const fn cq_db(qid: u16) -> u64 {
 /// The original bug here was an unconditional `sq.io_count -= 1` at the
 /// bottom of the I/O worker loop, which underflowed because the inline
 /// invalid-namespace completion never incremented `io_count`.
+// Test: Read from an invalid namespace through an I/O queue.
+// Expected: The matching completion returns Invalid Namespace or Format.
 #[async_test]
 async fn test_io_command_invalid_namespace(driver: DefaultDriver) {
     let admin_cq_buf = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
@@ -552,6 +591,8 @@ async fn test_io_command_invalid_namespace(driver: DefaultDriver) {
 ///
 /// The rows to the attached namespace run last on the same SQ, so the rows
 /// above cannot pass by refusing every NSID or every Flush.
+// Test: Submit reads, flushes and a reserved opcode across NSID classes.
+// Expected: Each completion has its specified status and DNR policy.
 #[async_test]
 async fn test_io_command_status_per_nsid(driver: DefaultDriver) {
     let admin_cq_buf = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
@@ -730,6 +771,8 @@ async fn test_io_command_status_per_nsid(driver: DefaultDriver) {
 /// underflowed (the worker had `io_count == 0`) and panicked. The panic
 /// killed the admin worker task, so the DELETE_SQ completion would never
 /// be posted and this test would time out waiting for its admin MSI.
+// Test: Delete an SQ after invalid-namespace completions back up behind a full CQ.
+// Expected: Deletion completes and a later admin Identify still responds.
 #[async_test]
 async fn test_invalid_namespace_queued_then_delete_sq(driver: DefaultDriver) {
     let admin_cq_buf = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
@@ -774,11 +817,30 @@ async fn test_invalid_namespace_queued_then_delete_sq(driver: DefaultDriver) {
     )
     .await;
 
+    let mut shadow = spec::Command::new_zeroed();
+    shadow
+        .cdw0
+        .set_opcode(spec::AdminOpcode::DOORBELL_BUFFER_CONFIG.0);
+    shadow.dptr = [0x2000, 0x3000];
+    let completion = submit_admin_command(
+        &mut nvmec,
+        &gm,
+        &admin_sq_buf,
+        &admin_cq_buf,
+        &int_controller,
+        driver.clone(),
+        admin_slot,
+        &shadow,
+    )
+    .await;
+    assert_eq!(completion.status.status(), spec::Status::SUCCESS.0);
+    admin_slot += 1;
+
     let io_sq_buf = PrpRange::new(vec![io_sq_gpa], 0, PAGE_SIZE64).unwrap();
 
     // Submit four invalid-NS READs without consuming any CQ completions.
     // The first one fills the CQ; the remaining three are queued in
-    // `state.completions` with `decrement_io_count: false`.
+    // the worker until space becomes available.
     for i in 0..4u16 {
         let mut io_cmd = spec::Command::new_zeroed();
         io_cmd.cdw0.set_opcode(nvm::NvmOpcode::READ.0);
@@ -788,20 +850,21 @@ async fn test_invalid_namespace_queued_then_delete_sq(driver: DefaultDriver) {
     }
     nvmec.write_bar0(sq_db(1), 4u32.as_bytes()).unwrap();
 
-    // Wait for the single CQ slot to be filled (the first interrupt), so we
-    // know the worker has had a chance to process the SQ entries and queue
-    // the rest in `state.completions`. (We deliberately do *not* bump the
-    // CQ head doorbell — leaving the queued completions in place for
-    // `delete_sq` to encounter.)
+    // Do not release the full CQ. EventIdx catching up to the submitted
+    // tail proves the worker consumed all four SQ entries before deletion.
     wait_for_msi(driver.clone(), &int_controller, 1000, 0xfeed0000, 0x2222).await;
-    // Let the worker finish queueing the rest before we issue DELETE_SQ.
     let mut backoff = Backoff::new(&driver);
-    backoff.back_off().await;
+    for _ in 0..100 {
+        if gm.read_plain::<u32>(0x3008).unwrap() == 4 {
+            break;
+        }
+        backoff.back_off().await;
+    }
+    assert_eq!(gm.read_plain::<u32>(0x3008).unwrap(), 4);
 
     // DELETE_IO_SUBMISSION_QUEUE for our SQ. Pre-fix, `delete_sq` would
-    // panic on `sq.io_count -= 1` while retaining `state.completions`
-    // (io_count was zero throughout because invalid-NS never increments
-    // it). The admin worker would die and we'd never see this completion.
+    // panic on the decrement while removing queued inline completions.
+    // The admin worker would die and we'd never see this completion.
     let mut command = spec::Command::new_zeroed();
     command
         .cdw0
@@ -857,6 +920,8 @@ async fn test_invalid_namespace_queued_then_delete_sq(driver: DefaultDriver) {
 /// scheme, only the first ~9 dispatch and complete; the remaining SQ
 /// entries are abandoned because `io_count` stays at `MAX_IO_QUEUE_DEPTH`,
 /// and waiting for those completions times out.
+// Test: Drain sixteen dispatched commands through a two-entry completion ring.
+// Expected: Every CID completes once, with the correct queue identity and phase.
 #[async_test]
 async fn test_full_cq_does_not_leak_io_count(driver: DefaultDriver) {
     let admin_cq_buf = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
@@ -929,12 +994,18 @@ async fn test_full_cq_does_not_leak_io_count(driver: DefaultDriver) {
     // drops below `MAX_IO_QUEUE_DEPTH`). With a leaking `io_count`, the
     // SQ stalls and not all N will arrive.
     let mut received = std::collections::BTreeSet::new();
+    let mut last_head = 0;
     for i in 0..N as usize {
         // CQ has 2 slots (qsize_z=1 → len 2), so the producer's tail
         // alternates between slots 0 and 1 as it wraps.
         let slot = i % 2;
         wait_for_msi(driver.clone(), &int_controller, 5000, 0xfeed0000, 0x2222).await;
         let cqe = read_completion_from_queue(&gm, &io_cq_buf, slot);
+        assert_eq!(cqe.sqid, 1);
+        assert!((last_head..=N).contains(&cqe.sqhd));
+        last_head = cqe.sqhd;
+        assert_eq!(cqe.status.phase(), (i / 2) % 2 == 0);
+        assert_eq!((cqe.dw0, cqe.dw1, cqe.status.dnr()), (0, 0, false));
         assert_eq!(
             cqe.status.status(),
             spec::Status::SUCCESS.0,
@@ -955,6 +1026,7 @@ async fn test_full_cq_does_not_leak_io_count(driver: DefaultDriver) {
 
     // Every submitted command must have completed exactly once.
     let expected: std::collections::BTreeSet<u16> = (200..200 + N).collect();
+    assert_eq!(last_head, N);
     assert_eq!(
         received, expected,
         "missing FLUSH completions — likely io_count leak throttled the SQ"
@@ -974,6 +1046,8 @@ async fn test_full_cq_does_not_leak_io_count(driver: DefaultDriver) {
 ///
 /// This test pins the contract: Set Features 0Bh must succeed and Get
 /// Features 0Bh must return the same value the host last wrote.
+// Test: Set and get a nontrivial asynchronous-event configuration mask.
+// Expected: Both commands succeed and Get returns the exact supplied mask.
 #[async_test]
 async fn test_set_get_features_async_event_config(driver: DefaultDriver) {
     let admin_cq_buf = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
@@ -1061,6 +1135,8 @@ async fn test_set_get_features_async_event_config(driver: DefaultDriver) {
 /// emitted completion encodes the correct event type and log page
 /// identifier so a host that reads it knows to fetch the
 /// CHANGED_NAMESPACE_LIST log page.
+// Test: Park an AER while namespace notices are masked, then enable notices.
+// Expected: A public command completes first; enabling releases the retained AEN.
 #[async_test]
 async fn test_async_event_config_masks_namespace_aen(driver: DefaultDriver) {
     let admin_cq_buf = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
@@ -1121,17 +1197,17 @@ async fn test_async_event_config_masks_namespace_aen(driver: DefaultDriver) {
     let disk = ram_disk(1 << 20, /* read_only = */ false).unwrap();
     nvmec.client().add_namespace(2, disk).await.unwrap();
 
-    // Wait ~500ms watching for any MSI. None should fire.
-    let mut backoff = Backoff::new(&driver);
-    for _ in 0..50 {
-        if let Some(int) = int_controller.get_next_interrupt() {
-            panic!(
-                "unexpected AEN MSI while AEC mask=0: addr={:#x} data={:#x}",
-                int.0, int.1
-            );
-        }
-        backoff.back_off().await;
-    }
+    // A subsequent command completion is an ordering barrier: the admin
+    // worker checks pending notices before taking the next command.
+    let mut barrier = get_feature_command(spec::Feature::ASYNC_EVENT_CONFIG, 0);
+    barrier.cdw0.set_cid(704);
+    write_command_to_queue(&gm, &admin_sq_buf, 2, &barrier);
+    nvmec.write_bar0(0x1000, 3u32.as_bytes()).unwrap();
+    wait_for_msi(driver.clone(), &int_controller, 1000, 0xfeed0000, 0x1111).await;
+    let barrier_cqe = read_completion_from_queue(&gm, &admin_cq_buf, 1);
+    assert_eq!((barrier_cqe.cid, barrier_cqe.dw0), (704, 0));
+    assert_eq!(barrier_cqe.status.status(), spec::Status::SUCCESS.0);
+    nvmec.write_bar0(cq_db(0), 2u32.as_bytes()).unwrap();
 
     // -------------------------------------------------------------
     // Step 4: Toggle the mask back on (just bit 8 / NAN). The
@@ -1148,20 +1224,20 @@ async fn test_async_event_config_masks_namespace_aen(driver: DefaultDriver) {
     cmd.cdw10 =
         u32::from(spec::Cdw10SetFeatures::new().with_fid(spec::Feature::ASYNC_EVENT_CONFIG.0));
     cmd.cdw11 = mask_on;
-    write_command_to_queue(&gm, &admin_sq_buf, 2, &cmd);
-    nvmec.write_bar0(0x1000, 3u32.as_bytes()).unwrap();
+    write_command_to_queue(&gm, &admin_sq_buf, 3, &cmd);
+    nvmec.write_bar0(0x1000, 4u32.as_bytes()).unwrap();
 
-    // Set Features completion arrives in admin CQ slot 1.
+    // Set Features completion arrives in admin CQ slot 2.
     wait_for_msi(driver.clone(), &int_controller, 1000, 0xfeed0000, 0x1111).await;
-    let set_cqe = read_completion_from_queue(&gm, &admin_cq_buf, 1);
+    let set_cqe = read_completion_from_queue(&gm, &admin_cq_buf, 2);
     assert_eq!(set_cqe.cid, 703);
     assert_eq!(set_cqe.status.status(), spec::Status::SUCCESS.0);
-    nvmec.write_bar0(cq_db(0), 2u32.as_bytes()).unwrap();
+    nvmec.write_bar0(cq_db(0), 3u32.as_bytes()).unwrap();
 
     // The AEN completion (against the AER parked in step 2) arrives in
-    // admin CQ slot 2.
+    // admin CQ slot 3.
     wait_for_msi(driver.clone(), &int_controller, 1000, 0xfeed0000, 0x1111).await;
-    let aen_cqe = read_completion_from_queue(&gm, &admin_cq_buf, 2);
+    let aen_cqe = read_completion_from_queue(&gm, &admin_cq_buf, 3);
     assert_eq!(
         aen_cqe.cid, 702,
         "AEN completion must be posted against the parked AER's cid"
@@ -1185,6 +1261,8 @@ async fn test_async_event_config_masks_namespace_aen(driver: DefaultDriver) {
 /// (`1..=MAX_NSID`) and rejects duplicates. Verify each failure mode maps to
 /// the right `AddNamespaceError` variant and that the boundary NSIDs are
 /// accepted.
+// Test: Add boundary, invalid and duplicate namespace identifiers.
+// Expected: Valid IDs succeed and failures retain their precise error variants.
 #[async_test]
 async fn test_add_namespace_validation(driver: DefaultDriver) {
     let gm = test_memory();
@@ -1265,6 +1343,8 @@ async fn identify_controller_nn(
 /// The `NN` field of Identify Controller reports the fixed size of the NSID
 /// address space (`MAX_NSID`), independent of how many namespaces are
 /// actually present.
+// Test: Identify NN before and after adding a namespace.
+// Expected: NN remains the fixed subsystem address-space limit.
 #[async_test]
 async fn test_identify_reports_fixed_nn(driver: DefaultDriver) {
     let acq = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
@@ -1367,6 +1447,8 @@ pub(super) async fn submit_admin_command(
     read_completion_from_queue(gm, acq, admin_slot as usize)
 }
 
+// Test: Set/get mandatory features and submit unsupported save/select controls.
+// Expected: Supported values round-trip; unsupported controls return errors.
 #[async_test]
 async fn test_mandatory_features_roundtrip(driver: DefaultDriver) {
     let acq = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
@@ -1551,6 +1633,8 @@ async fn test_mandatory_features_roundtrip(driver: DefaultDriver) {
 /// with Invalid Namespace or Format and an inactive one with Invalid Field in
 /// Command (Figure 92, section 3.2.1.5), and an attached namespace with
 /// reservations with its PTPL state.
+// Test: Get reservation persistence using broadcast, invalid and active NSIDs.
+// Expected: Invalid NSIDs return their specified errors; the active one returns PTPL.
 #[async_test]
 async fn test_get_features_reservation_persistence_status_per_nsid(driver: DefaultDriver) {
     let acq = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
@@ -1650,6 +1734,8 @@ async fn test_get_features_reservation_persistence_status_per_nsid(driver: Defau
 /// (CSI 0h) defines no such data structure, so the controller must return a
 /// zero-filled 4096-byte structure (NVMe Base 2.3 §5.2.13.2.6). A request for
 /// an unsupported command set is rejected with Invalid Field in Command.
+// Test: Identify the NVM and an unsupported I/O command set.
+// Expected: NVM returns a full zeroed structure; the other set is rejected.
 #[async_test]
 async fn test_identify_io_command_set_specific_controller(driver: DefaultDriver) {
     let acq = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
@@ -1724,6 +1810,8 @@ async fn test_identify_io_command_set_specific_controller(driver: DefaultDriver)
 /// The Supported Log Pages log page (LID 00h) is mandatory for an NVMe 2.0 I/O
 /// controller. It must report an LSUPP bit for each supported log page (NVMe
 /// Base 2.3 §5.2.12.1.1, Figures 207/208).
+// Test: Fetch the supported-log-pages bitmap into a sentinel-filled buffer.
+// Expected: Only the five supported log pages advertise LSUPP.
 #[async_test]
 async fn test_get_supported_log_pages(driver: DefaultDriver) {
     let acq = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
@@ -1786,6 +1874,8 @@ async fn test_get_supported_log_pages(driver: DefaultDriver) {
 /// (LPA.SMARTS is 0), so NSID 0h and FFFFFFFFh both return the controller log
 /// page and any other NSID is Invalid Field in Command (NVMe Base 2.1 section
 /// 5.1.12.1.3).
+// Test: Fetch SMART information for controller and namespace NSIDs.
+// Expected: Controller selectors return a zero page; namespace scope is rejected.
 #[async_test]
 async fn test_get_smart_log_page_nsid(driver: DefaultDriver) {
     let acq = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
@@ -1851,6 +1941,8 @@ async fn test_get_smart_log_page_nsid(driver: DefaultDriver) {
 
 /// An admin command that asks for SGLs (PSDT not 00b) fails with Invalid
 /// Field in Command and does not run.
+// Test: Identify using all PSDT encodings, then the supported PRP encoding.
+// Expected: SGL requests preserve the entire buffer; the PRP request succeeds.
 #[async_test]
 async fn test_admin_command_with_psdt_set_is_refused(driver: DefaultDriver) {
     let acq = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
@@ -1918,6 +2010,8 @@ async fn test_admin_command_with_psdt_set_is_refused(driver: DefaultDriver) {
 
 /// An I/O command that asks for SGLs (PSDT not 00b) fails with Invalid Field
 /// in Command and never reaches the disk.
+// Test: Read using all PSDT encodings, then the supported PRP encoding.
+// Expected: SGL requests preserve the sector buffer; the PRP request returns data.
 #[async_test]
 async fn test_io_command_with_psdt_set_is_refused(driver: DefaultDriver) {
     let admin_cq_buf = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
@@ -2001,6 +2095,8 @@ async fn test_io_command_with_psdt_set_is_refused(driver: DefaultDriver) {
 }
 
 /// An admin command with a non-zero FUSE field fails without running.
+// Test: Identify with every fused-operation encoding.
+// Expected: Unsupported encodings preserve the full buffer; ordinary Identify runs.
 #[async_test]
 async fn test_admin_command_with_fuse_refused(driver: DefaultDriver) {
     let acq = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
@@ -2054,12 +2150,18 @@ async fn test_admin_command_with_fuse_refused(driver: DefaultDriver) {
                 "FUSE {fuse:#04b}"
             );
             assert!(cqe.status.dnr(), "FUSE {fuse:#04b}");
-            assert_eq!(id.vid, 0xa5a5, "FUSE {fuse:#04b}: Identify ran");
+            assert_eq!(
+                id.as_bytes(),
+                &[0xa5; 4096],
+                "FUSE {fuse:#04b}: Identify ran"
+            );
         }
     }
 }
 
 /// An I/O command with a non-zero FUSE field fails without reaching the disk.
+// Test: Read with every fused-operation encoding.
+// Expected: Unsupported encodings preserve the sector; ordinary Read returns data.
 #[async_test]
 async fn test_io_command_with_fuse_refused(driver: DefaultDriver) {
     let admin_cq_buf = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();

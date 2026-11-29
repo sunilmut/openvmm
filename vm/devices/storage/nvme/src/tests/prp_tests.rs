@@ -41,10 +41,12 @@ fn chained_prp_lists_preserve_logical_data_order() {
     bytes.fill(0x6a);
     range.write(&mem, &bytes).unwrap();
     let mut page = [0; PAGE_SIZE];
-    mem.read_at(address(514), &mut page).unwrap();
-    assert_eq!(page, [0x6a; PAGE_SIZE]);
+    for i in 0..PAGES {
+        mem.read_at(address(i), &mut page).unwrap();
+        assert_eq!(page, [0x6a; PAGE_SIZE]);
+    }
     range.zero(&mem, bytes.len()).unwrap();
-    for i in [0, 511, 512, 514] {
+    for i in 0..PAGES {
         mem.read_at(address(i), &mut page).unwrap();
         assert_eq!(page, [0; PAGE_SIZE]);
     }

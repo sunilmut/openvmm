@@ -9,10 +9,12 @@ use crate::tests::controller_tests::wait_for_msi;
 use crate::tests::test_helpers::read_completion_from_queue;
 use crate::tests::test_helpers::test_memory;
 use crate::tests::test_helpers::write_command_to_queue;
+use disklayer_ram::ram_disk;
 use guestmem::GuestMemory;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
 use pci_core::test_helpers::TestPciInterruptController;
+use test_with_tracing::test;
 use user_driver::backoff::Backoff;
 use vmcore::device_state::ChangeDeviceState;
 use zerocopy::FromZeros;
@@ -49,8 +51,6 @@ async fn setup_shadow_doorbells(
     .await;
 
     let mut slot = 0;
-    let mut backoff = Backoff::new(&driver);
-
     if let Some((cq_base, sq_base)) = dq_bases {
         let mut command = spec::Command::new_zeroed();
         command
@@ -73,9 +73,7 @@ async fn setup_shadow_doorbells(
         nvmec
             .write_bar0(0x1000, (slot as u32 + 1).as_bytes())
             .unwrap();
-        backoff.back_off().await;
         wait_for_msi(driver.clone(), int_controller, 1000, 0xfeed0000, 0x1111).await;
-        backoff.back_off().await;
         let cqe = read_completion_from_queue(gm, cq_buf, slot);
         assert_eq!(cqe.cid, 10);
         assert_eq!(
@@ -104,9 +102,7 @@ async fn setup_shadow_doorbells(
         nvmec
             .write_bar0(0x1000, (slot as u32 + 1).as_bytes())
             .unwrap();
-        backoff.back_off().await;
         wait_for_msi(driver.clone(), int_controller, 1000, 0xfeed0000, 0x1111).await;
-        backoff.back_off().await;
         let cqe = read_completion_from_queue(gm, cq_buf, slot);
         assert_eq!(cqe.cid, 11);
         assert_eq!(
@@ -133,9 +129,7 @@ async fn setup_shadow_doorbells(
         .unwrap();
     nvmec.write_bar0(0x1000, new_sq_db.as_bytes()).unwrap();
 
-    backoff.back_off().await;
     wait_for_msi(driver.clone(), int_controller, 1000, 0xfeed0000, 0x1111).await;
-    backoff.back_off().await;
 
     let cqe = read_completion_from_queue(gm, cq_buf, slot);
     assert_eq!(
@@ -146,6 +140,8 @@ async fn setup_shadow_doorbells(
     nvmec
 }
 
+// Test: Configure shadow doorbells through an admin command.
+// Expected: The successful completion copies the current admin tail to shadow RAM.
 #[async_test]
 async fn test_setup_shadow_doorbells(driver: DefaultDriver) {
     let cq_buf = PrpRange::new(vec![CQ_BASE], 0, PAGE_SIZE64).unwrap();
@@ -156,8 +152,11 @@ async fn test_setup_shadow_doorbells(driver: DefaultDriver) {
     let int_controller = TestPciInterruptController::new();
 
     setup_shadow_doorbells(driver.clone(), &cq_buf, &sq_buf, &gm, &int_controller, None).await;
+    assert_eq!(gm.read_plain::<u32>(DOORBELL_BUFFER_BASE).unwrap(), 1);
 }
 
+// Test: Perform a full device reset after configuring shadow doorbells.
+// Expected: Later MMIO doorbells do not overwrite the former shadow buffer.
 #[async_test]
 async fn test_reset_shadow_doorbells(driver: DefaultDriver) {
     let cq_buf = PrpRange::new(vec![CQ_BASE], 0, PAGE_SIZE64).unwrap();
@@ -181,6 +180,8 @@ async fn test_reset_shadow_doorbells(driver: DefaultDriver) {
     );
 }
 
+// Test: Disable/re-enable a controller after configuring shadow doorbells.
+// Expected: Fresh admin commands complete without touching the old shadow buffers.
 #[async_test]
 async fn test_controller_reset_shadow_doorbells(driver: DefaultDriver) {
     let cq_buf = PrpRange::new(vec![CQ_BASE], 0, PAGE_SIZE64).unwrap();
@@ -213,6 +214,7 @@ async fn test_controller_reset_shadow_doorbells(driver: DefaultDriver) {
         .unwrap();
     gm.write_plain::<u64>(EVT_IDX_BUFFER_BASE, &SENTINEL)
         .unwrap();
+    gm.fill_at(CQ_BASE, 0, PAGE_SIZE64 as usize).unwrap();
 
     cc |= 1;
     nvmec.write_bar0(0x14, cc.as_bytes()).unwrap();
@@ -228,8 +230,24 @@ async fn test_controller_reset_shadow_doorbells(driver: DefaultDriver) {
     }
     assert!(ready);
 
-    nvmec.write_bar0(0x1000, 0_u32.as_bytes()).unwrap();
-    backoff.back_off().await;
+    let mut identify = spec::Command::new_zeroed();
+    identify.cdw0.set_opcode(spec::AdminOpcode::IDENTIFY.0);
+    identify.cdw0.set_cid(0x3456);
+    identify.cdw10 = spec::Cdw10Identify::new()
+        .with_cns(spec::Cns::CONTROLLER.0)
+        .into();
+    identify.dptr[0] = 0x6000;
+    write_command_to_queue(&gm, &sq_buf, 0, &identify);
+    nvmec.write_bar0(0x1000, 1_u32.as_bytes()).unwrap();
+    wait_for_msi(driver, &int_controller, 1000, 0xfeed0000, 0x1111).await;
+    let completion = read_completion_from_queue(&gm, &cq_buf, 0);
+    assert_eq!(
+        (completion.cid, completion.sqid, completion.sqhd),
+        (0x3456, 0, 1)
+    );
+    assert_eq!(completion.status.status(), spec::Status::SUCCESS.0);
+    let id: spec::IdentifyController = gm.read_plain(0x6000).unwrap();
+    assert_eq!((id.vid, id.ver), (0x1414, 0x0002_0000));
 
     assert_eq!(
         gm.read_plain::<u64>(DOORBELL_BUFFER_BASE).unwrap(),
@@ -238,6 +256,8 @@ async fn test_controller_reset_shadow_doorbells(driver: DefaultDriver) {
     assert_eq!(gm.read_plain::<u64>(EVT_IDX_BUFFER_BASE).unwrap(), SENTINEL);
 }
 
+// Test: Submit Identify after updating the admin shadow tail.
+// Expected: The command completes with its payload and EventIdx catches up.
 #[async_test]
 async fn test_setup_sq_ring_with_shadow(driver: DefaultDriver) {
     let cq_buf = PrpRange::new(vec![CQ_BASE], 0, PAGE_SIZE64).unwrap();
@@ -295,9 +315,10 @@ async fn test_setup_sq_ring_with_shadow(driver: DefaultDriver) {
 
     let mut entry = spec::Command::new_zeroed();
     entry.cdw0.set_opcode(spec::AdminOpcode::IDENTIFY.0);
+    entry.cdw0.set_cid(0x4567);
     let cdw10 = spec::Cdw10Identify::new().with_cns(spec::Cns::CONTROLLER.0);
     entry.cdw10 = u32::from(cdw10);
-    entry.dptr[0] = 0x6000; // unused
+    entry.dptr[0] = 0x6000;
     write_command_to_queue(&gm, &sq_buf, 1, &entry);
 
     let new_sq_db = 2u32;
@@ -307,13 +328,28 @@ async fn test_setup_sq_ring_with_shadow(driver: DefaultDriver) {
 
     // Ring the admin queue doorbell.
     nvmec.write_bar0(0x1000, new_sq_db.as_bytes()).unwrap();
-    backoff.back_off().await;
+    wait_for_msi(driver.clone(), &int_controller, 1000, 0xfeed0000, 0x1111).await;
+    let completion = read_completion_from_queue(&gm, &cq_buf, 1);
+    assert_eq!(
+        (completion.cid, completion.sqid, completion.sqhd),
+        (0x4567, 0, 2)
+    );
+    assert_eq!(completion.status.status(), spec::Status::SUCCESS.0);
+    let id: spec::IdentifyController = gm.read_plain(0x6000).unwrap();
+    assert_eq!((id.vid, id.ver), (0x1414, 0x0002_0000));
 
-    // The current implementation will advance the event index immediately.
+    for _ in 0..100 {
+        if gm.read_plain::<u32>(EVT_IDX_BUFFER_BASE).unwrap() == new_sq_db {
+            break;
+        }
+        backoff.back_off().await;
+    }
     let sq_evt_idx = gm.read_plain::<u32>(EVT_IDX_BUFFER_BASE).unwrap();
     assert_eq!(sq_evt_idx, new_sq_db);
 }
 
+// Test: Write/read a RAM namespace using shadow doorbells on an I/O queue.
+// Expected: Both matching completions succeed and the entire sector round-trips.
 #[async_test]
 async fn test_update_data_queues_with_shadow_doorbells(driver: DefaultDriver) {
     let cq_buf = PrpRange::new(vec![CQ_BASE], 0, PAGE_SIZE64).unwrap();
@@ -322,7 +358,7 @@ async fn test_update_data_queues_with_shadow_doorbells(driver: DefaultDriver) {
     let int_controller = TestPciInterruptController::new();
     let mut backoff = Backoff::new(&driver);
 
-    let _nvmec = setup_shadow_doorbells(
+    let mut nvmec = setup_shadow_doorbells(
         driver.clone(),
         &cq_buf,
         &sq_buf,
@@ -331,6 +367,46 @@ async fn test_update_data_queues_with_shadow_doorbells(driver: DefaultDriver) {
         Some((DCQ_BASE, DSQ_BASE)),
     )
     .await;
-
-    backoff.back_off().await;
+    nvmec
+        .client()
+        .add_namespace(1, ram_disk(4096, false).unwrap())
+        .await
+        .unwrap();
+    let io_sq = PrpRange::new(vec![DSQ_BASE], 0, PAGE_SIZE64).unwrap();
+    let io_cq = PrpRange::new(vec![DCQ_BASE], 0, PAGE_SIZE64).unwrap();
+    for (slot, opcode) in [spec::nvm::NvmOpcode::WRITE, spec::nvm::NvmOpcode::READ]
+        .into_iter()
+        .enumerate()
+    {
+        gm.fill_at(0x6000, if slot == 0 { 0x79 } else { 0xa5 }, 512)
+            .unwrap();
+        let mut command = spec::Command::new_zeroed();
+        command.cdw0.set_opcode(opcode.0);
+        command.cdw0.set_cid(0x500 + slot as u16);
+        command.nsid = 1;
+        command.dptr[0] = 0x6000;
+        write_command_to_queue(&gm, &io_sq, slot, &command);
+        let tail = slot as u32 + 1;
+        gm.write_plain(DOORBELL_BUFFER_BASE + 8, &tail).unwrap();
+        nvmec.write_bar0(0x1008, tail.as_bytes()).unwrap();
+        let mut completed = None;
+        for _ in 0..100 {
+            let entry = read_completion_from_queue(&gm, &io_cq, slot);
+            if entry.status.phase() {
+                completed = Some(entry);
+                break;
+            }
+            backoff.back_off().await;
+        }
+        let entry = completed.expect("shadow-doorbell I/O did not complete");
+        assert_eq!(
+            (entry.cid, entry.sqid, entry.sqhd),
+            (0x500 + slot as u16, 1, tail as u16)
+        );
+        assert_eq!(entry.status.status(), spec::Status::SUCCESS.0);
+        assert_eq!((entry.dw0, entry.dw1, entry.status.dnr()), (0, 0, false));
+        assert_eq!(gm.read_plain::<[u8; 512]>(0x6000).unwrap(), [0x79; 512]);
+        gm.write_plain(DOORBELL_BUFFER_BASE + 12, &tail).unwrap();
+        nvmec.write_bar0(0x100c, tail.as_bytes()).unwrap();
+    }
 }

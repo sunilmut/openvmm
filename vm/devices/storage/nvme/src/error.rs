@@ -109,7 +109,10 @@ mod tests {
     use super::CommandResult;
     use super::NvmeError;
     use crate::spec;
+    use test_with_tracing::test;
 
+    // Test: Convert refusal, backend-error and successful results to wire status.
+    // Expected: Only explicit refusals carry DNR, preserving result dwords.
     #[test]
     fn completion_status_carries_do_not_retry() {
         let refused = CommandResult::from(NvmeError::do_not_retry(

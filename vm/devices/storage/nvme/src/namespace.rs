@@ -284,6 +284,7 @@ mod tests {
     use disklayer_ram::ram_disk;
     use guestmem::GuestMemory;
     use pal_async::async_test;
+    use test_with_tracing::test;
     use zerocopy::FromZeros;
     use zerocopy::IntoBytes;
 
@@ -312,6 +313,8 @@ mod tests {
         }
     }
 
+    // Test: Write to a read-only namespace and read the same sector afterward.
+    // Expected: The write is rejected and the original full sector survives.
     #[async_test]
     async fn write_to_read_only_namespace_fails() {
         let (mem, namespace) = read_only_namespace();
@@ -333,6 +336,8 @@ mod tests {
         assert_eq!(data, [0; SECTOR_SIZE]);
     }
 
+    // Test: Identify writable and read-only namespaces.
+    // Expected: Write protection reflects each backend's access policy.
     #[test]
     fn identify_reports_read_only_as_write_protected() {
         for read_only in [false, true] {
@@ -348,6 +353,8 @@ mod tests {
         }
     }
 
+    // Test: Deallocate a read-only sector with and without the AD attribute.
+    // Expected: A non-deallocating hint succeeds; deallocation is rejected.
     #[async_test]
     async fn deallocate_on_read_only_namespace_fails() {
         let (mem, namespace) = read_only_namespace();
