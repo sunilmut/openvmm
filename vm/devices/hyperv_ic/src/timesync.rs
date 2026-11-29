@@ -6,10 +6,6 @@
 use crate::common::IcPipe;
 use crate::common::NegotiateState;
 use crate::common::Versions;
-#[cfg(test)]
-#[path = "timesync_tests.rs"]
-mod tests;
-
 use async_trait::async_trait;
 use guestmem::GuestMemory;
 use hyperv_ic_protocol::timesync as proto;
@@ -282,3 +278,7 @@ impl SaveRestoreSimpleVmbusDevice for TimesyncIc {
         TimesyncChannel::new(channel, None)
     }
 }
+
+#[cfg(test)]
+#[path = "timesync_tests.rs"]
+mod tests;

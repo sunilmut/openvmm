@@ -5,4 +5,4 @@ mod kvp;
 mod kvp_ip;
 mod resolver;
 mod shutdown;
-mod timesync;
+pub(crate) mod timesync;

@@ -25,6 +25,7 @@ use vmbus_channel::simple::SimpleVmbusDevice;
 use vmbus_channel::test_helpers::with_timeout;
 use vmbus_ring::IncomingRing;
 use vmbus_ring::OutgoingRing;
+use vmbus_ring::RingMem;
 use vmbus_ring::gparange::MultiPagedRangeBuf;
 use zerocopy::FromBytes;
 use zerocopy::FromZeros;
@@ -99,15 +100,22 @@ pub struct Frame {
     pub body: Vec<u8>,
 }
 
-pub struct Guest {
-    pub pipe: MessagePipe<GpadlRingMem>,
+pub struct Guest<M: RingMem = GpadlRingMem> {
+    pub pipe: MessagePipe<M>,
     driver: DefaultDriver,
 }
 
-impl Guest {
-    pub fn new(driver: &DefaultDriver, channel: RawAsyncChannel<GpadlRingMem>) -> Self {
+impl<M: RingMem> Guest<M> {
+    pub fn new(driver: &DefaultDriver, channel: RawAsyncChannel<M>) -> Self {
         Self {
             pipe: MessagePipe::new(channel).unwrap(),
+            driver: driver.clone(),
+        }
+    }
+
+    pub fn from_pipe(driver: &DefaultDriver, pipe: MessagePipe<M>) -> Self {
+        Self {
+            pipe,
             driver: driver.clone(),
         }
     }
@@ -121,6 +129,9 @@ impl Guest {
         assert_eq!(header.message_type, expected);
         assert!(header.flags.transaction());
         assert!(header.flags.request());
+        assert!(!header.flags.response());
+        assert_eq!(header.status, Status::SUCCESS);
+        assert_eq!(header.reserved, [0; 2]);
         assert_eq!(header.message_size as usize, body.len());
         Frame {
             header,
@@ -159,6 +170,8 @@ impl Guest {
             .map(|bytes| Version::read_from_bytes(bytes).unwrap())
             .collect();
         assert_eq!(versions.len(), count);
+        assert_eq!(counts.reserved, 0);
+        assert_eq!(table.len(), count * 4);
         assert!(versions[..framework_count].contains(&hyperv_ic_protocol::FRAMEWORK_VERSION_3));
         assert!(versions[framework_count..].contains(&version));
         let counts = NegotiateMessage {
@@ -174,4 +187,25 @@ impl Guest {
         )
         .await;
     }
+}
+
+pub fn negotiation_response(version: Version) -> Vec<u8> {
+    let counts = NegotiateMessage {
+        framework_version_count: 1,
+        message_version_count: 1,
+        reserved: 0,
+    };
+    let versions = [hyperv_ic_protocol::FRAMEWORK_VERSION_3, version];
+    let body = [counts.as_bytes(), versions.as_bytes()].concat();
+    let header = Header {
+        message_type: MessageType::VERSION_NEGOTIATION,
+        message_size: body.len() as u16,
+        transaction_id: 0,
+        status: Status::SUCCESS,
+        flags: HeaderFlags::new()
+            .with_transaction(true)
+            .with_response(true),
+        ..FromZeros::new_zeroed()
+    };
+    [header.as_bytes(), &body].concat()
 }

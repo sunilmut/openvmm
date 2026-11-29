@@ -2,17 +2,17 @@
 // Licensed under the MIT License.
 
 use super::*;
-use futures::FutureExt;
+use mesh::rpc::RpcSend;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
 use task_control::AsyncRun;
 use task_control::TaskControl;
 use test_with_tracing::test;
-use vmbus_async::async_dgram::AsyncRecvExt;
 use vmbus_async::pipe::MessagePipe;
 use vmbus_channel::test_helpers::GatedRingMem;
 use vmbus_channel::test_helpers::gated_channels;
 use vmbus_channel::test_helpers::stop_with_timeout;
+use vmbus_channel::test_helpers::with_timeout;
 
 struct Worker {
     ic: KvpIc,
@@ -27,6 +27,9 @@ impl AsyncRun<()> for Worker {
     }
 }
 
+// Test: Stop after rejecting one packet with a valid negotiation already queued.
+// Expected: Restart consumes the preserved response and public KVP RPCs progress
+//       without sending another negotiation request.
 #[async_test]
 async fn stop_between_rejected_responses_keeps_kvp_negotiation(driver: DefaultDriver) {
     let (_thread, worker_driver) = pal_async::DefaultPool::spawn_on_thread("kvp-stop");
@@ -43,8 +46,12 @@ async fn stop_between_rejected_responses_keeps_kvp_negotiation(driver: DefaultDr
         guest
             .try_send(if malformed { &[0] } else { response.as_bytes() })
             .unwrap();
-        guest.try_send(response.as_bytes()).unwrap();
-        let (_send, recv) = mesh::channel();
+        guest
+            .try_send(&crate::test_helpers::negotiation_response(
+                proto::KVP_VERSION_5,
+            ))
+            .unwrap();
+        let (send, recv) = mesh::channel();
         let mut task = TaskControl::new(Worker {
             ic: KvpIc::new(recv),
             channel: KvpChannel::new(host, None).unwrap(),
@@ -52,22 +59,27 @@ async fn stop_between_rejected_responses_keeps_kvp_negotiation(driver: DefaultDr
         task.insert(&worker_driver, "kvp", ());
         assert!(task.start());
         gate.stop(&mut task, &driver).await;
-        assert!(matches!(
-            &task.task().channel.state,
-            ChannelState::Negotiate(NegotiateState::WaitVersion)
-        ));
-        let mut buffer = [0; 256];
-        let n = task
-            .task_mut()
-            .channel
-            .pipe
-            .pipe
-            .recv(&mut buffer)
-            .now_or_never()
-            .unwrap()
-            .unwrap();
-        assert_eq!(&buffer[..n], response.as_bytes());
+        let mut guest = crate::test_helpers::Guest::from_pipe(&driver, guest);
+        let offer = guest
+            .receive(hyperv_ic_protocol::MessageType::VERSION_NEGOTIATION)
+            .await;
+        assert_eq!(offer.header.transaction_id, 0);
+        let ready = send.call_failable(KvpConnectRpc::WaitForGuest, ());
         assert!(task.start());
+        let (rpc, _disconnected) = with_timeout(&driver, ready).await.unwrap();
+        let result = rpc.call_failable(
+            KvpRpc::Enumerate,
+            hyperv_ic_resources::kvp::EnumerateParams {
+                pool: hyperv_ic_resources::kvp::KvpPool::Guest,
+                index: 7,
+            },
+        );
+        let frame = guest
+            .receive(hyperv_ic_protocol::MessageType::KVP_EXCHANGE)
+            .await;
+        assert_eq!(frame.header.transaction_id, 1);
+        guest.respond(&frame, Status::NO_MORE_ITEMS, &[]).await;
+        assert!(with_timeout(&driver, result).await.unwrap().is_none());
         stop_with_timeout(&mut task, &driver).await;
     }
 }

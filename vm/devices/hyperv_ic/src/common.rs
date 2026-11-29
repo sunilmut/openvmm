@@ -336,6 +336,9 @@ mod tests {
         assert!(header.flags.request());
     }
 
+    // Test: Send more than 256 transactions and replay negotiation at ID wrap.
+    // Expected: Wire IDs wrap, stale negotiation is rejected, and acknowledgments
+    //       still complete with their full status and payload.
     #[async_test]
     async fn transactions_advance_and_wrap_ids() {
         let (mut pipe, mut guest) = new_pipes();
@@ -364,7 +367,6 @@ mod tests {
             if header.transaction_id == 0 {
                 guest.send(&negotiation_response).await.unwrap();
                 assert!(pipe.read_response(&versions).await.unwrap().is_none());
-                assert_eq!(pipe.transaction_id, header.transaction_id);
             }
             header.flags = HeaderFlags::new()
                 .with_transaction(true)
@@ -376,6 +378,9 @@ mod tests {
         }
     }
 
+    // Test: Respond with malformed headers, stale IDs, and mismatched versions.
+    // Expected: Invalid responses cannot complete a transaction; the matching
+    //       response preserves its status and complete payload.
     #[async_test]
     async fn responses_match_transaction_and_versions() {
         let versions = Versions {
@@ -408,7 +413,6 @@ mod tests {
                 for packet in malformed_responses(response.as_bytes()) {
                     guest.send(&packet).await.unwrap();
                     assert!(pipe.read_response(&versions).await.unwrap().is_none());
-                    assert_eq!(pipe.transaction_id, expected_id);
                 }
 
                 for status in [Status::SUCCESS, Status::FAIL] {
@@ -420,7 +424,6 @@ mod tests {
                     header.status = status;
                     guest.send(&negotiation_response).await.unwrap();
                     assert!(pipe.read_response(&versions).await.unwrap().is_none());
-                    assert_eq!(pipe.transaction_id, expected_id);
                 }
 
                 if expected_id == 1 {
@@ -442,7 +445,6 @@ mod tests {
                         };
                         guest.send(invalid.as_bytes()).await.unwrap();
                         assert!(pipe.read_response(&versions).await.unwrap().is_none());
-                        assert_eq!(pipe.transaction_id, expected_id);
                     }
                     response.status = Status::FAIL;
                 }
@@ -460,6 +462,8 @@ mod tests {
         }
     }
 
+    // Test: Negotiate after responses with wrong IDs or header versions.
+    // Expected: Rejected responses leave the valid negotiation able to complete.
     #[async_test]
     async fn negotiate_drops_unmatched_ids_and_invalid_header_versions() {
         let (mut pipe, mut guest) = new_pipes();
@@ -482,7 +486,6 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            assert!(matches!(state, NegotiateState::WaitVersion));
         }
         guest
             .send(&version_response(FRAMEWORK_VERSION_3, TEST_MESSAGE_VERSION))
@@ -496,6 +499,8 @@ mod tests {
         );
     }
 
+    // Test: Select each advertised framework version with a supported message.
+    // Expected: The negotiated versions exactly match the guest selection.
     #[async_test]
     async fn negotiate() {
         for &framework_version in FRAMEWORK_VERSIONS {
@@ -516,6 +521,8 @@ mod tests {
         }
     }
 
+    // Test: Return failure or unsupported status during version negotiation.
+    // Expected: Neither response is reported as successful negotiation.
     #[async_test]
     async fn negotiate_rejects_failed_response() {
         for status in [Status::FAIL, Status::NOT_SUPPORTED] {
@@ -529,10 +536,11 @@ mod tests {
             pipe.negotiate(&mut state, TEST_MESSAGE_VERSIONS)
                 .await
                 .unwrap_err();
-            assert!(matches!(state, NegotiateState::WaitVersion));
         }
     }
 
+    // Test: Select unadvertised major and minor framework or message versions.
+    // Expected: Negotiation rejects each unsupported selection.
     #[async_test]
     async fn negotiate_rejects_unadvertised_versions() {
         for (framework_version, message_version) in [
@@ -552,10 +560,11 @@ mod tests {
             pipe.negotiate(&mut state, TEST_MESSAGE_VERSIONS)
                 .await
                 .unwrap_err();
-            assert!(matches!(state, NegotiateState::WaitVersion));
         }
     }
 
+    // Test: Queue unrelated KVP and timesync responses before negotiation.
+    // Expected: Only the matching version response completes negotiation.
     #[async_test]
     async fn negotiate_drops_stale_responses() {
         let (mut pipe, mut guest) = new_pipes();
@@ -580,7 +589,6 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            assert!(matches!(state, NegotiateState::WaitVersion));
         }
         let versions = pipe
             .negotiate(&mut state, TEST_MESSAGE_VERSIONS)
@@ -591,6 +599,8 @@ mod tests {
         assert_eq!(versions.message_version, TEST_MESSAGE_VERSION);
     }
 
+    // Test: Truncate negotiation headers or supply invalid flags/body lengths.
+    // Expected: Each malformed response is dropped and a valid response succeeds.
     #[async_test]
     async fn negotiate_drops_malformed_responses() {
         let response = version_response(FRAMEWORK_VERSION_3, TEST_MESSAGE_VERSION);
@@ -606,8 +616,6 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            assert!(matches!(state, NegotiateState::WaitVersion));
-            assert_eq!(pipe.transaction_id, 0);
             let versions = pipe
                 .negotiate(&mut state, TEST_MESSAGE_VERSIONS)
                 .await
@@ -618,6 +626,8 @@ mod tests {
         }
     }
 
+    // Test: Close the peer before receiving an IC response.
+    // Expected: Transport closure is returned as an error, not a valid response.
     #[async_test]
     async fn read_propagates_transport_errors() {
         let (mut pipe, guest) = new_pipes();

@@ -5,6 +5,7 @@ use crate::kvp::KvpIc;
 use crate::test_helpers::Guest;
 use crate::test_helpers::Worker;
 use crate::test_helpers::start;
+use futures::FutureExt;
 use hyperv_ic_protocol::MessageType;
 use hyperv_ic_protocol::Status;
 use hyperv_ic_protocol::kvp as proto;
@@ -110,6 +111,17 @@ async fn set_and_delete_preserve_values_pools_and_status(driver: DefaultDriver) 
             assert_eq!(message.value.value_type, kind);
             assert_eq!(message.value.value_size as usize, expected.len());
             assert_eq!(&message.value.value[..expected.len()], expected);
+            assert!(
+                message.value.key.as_bytes()[expected_key.len()..]
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+            assert!(
+                message.value.value[expected.len()..]
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+            assert_eq!(frame.body.len(), size_of::<proto::KvpMessage>());
             guest.respond(&frame, Status::SUCCESS, &[]).await;
             with_timeout(&driver, result).await.unwrap();
         }
@@ -127,6 +139,11 @@ async fn set_and_delete_preserve_values_pools_and_status(driver: DefaultDriver) 
         let expected = text_bytes("key \u{1f680}");
         assert_eq!(message.key_size as usize, expected.len());
         assert_eq!(&message.key.as_bytes()[..expected.len()], expected);
+        assert!(
+            message.key.as_bytes()[expected.len()..]
+                .iter()
+                .all(|&b| b == 0)
+        );
         guest.respond(&frame, status, &[]).await;
         assert_eq!(
             with_timeout(&driver, result).await.is_ok(),
@@ -326,7 +343,7 @@ async fn multiple_clients_connect_before_and_after_negotiation(driver: DefaultDr
     let second = send.call_failable(r::KvpConnectRpc::WaitForGuest, ());
     guest.negotiate(proto::KVP_VERSION_5).await;
     let (_, first_closed) = with_timeout(&driver, first).await.unwrap();
-    let (_second_rpc, _second_closed) = with_timeout(&driver, second).await.unwrap();
+    let (second_rpc, mut second_closed) = with_timeout(&driver, second).await.unwrap();
     drop(first_closed);
     let (rpc, _closed) = with_timeout(
         &driver,
@@ -344,7 +361,29 @@ async fn multiple_clients_connect_before_and_after_negotiation(driver: DefaultDr
     let request = guest.receive(MessageType::KVP_EXCHANGE).await;
     guest.respond(&request, Status::NO_MORE_ITEMS, &[]).await;
     assert!(with_timeout(&driver, result).await.unwrap().is_none());
+    let result = second_rpc.call_failable(
+        r::KvpRpc::Enumerate,
+        r::EnumerateParams {
+            pool: r::KvpPool::Auto,
+            index: 9,
+        },
+    );
+    let request = guest.receive(MessageType::KVP_EXCHANGE).await;
+    let message: proto::MessageEnumerate = body(&request.body, proto::KvpOperation::ENUMERATE);
+    assert_eq!(message.index, 9);
+    let response = enumerate_response(r::Value::U64(0xfedcba9876543210));
+    guest
+        .respond(
+            &request,
+            Status::SUCCESS,
+            &packet(proto::KvpOperation::ENUMERATE, &response),
+        )
+        .await;
+    let actual = with_timeout(&driver, result).await.unwrap().unwrap();
+    assert_eq!(actual.key, "item");
+    assert_eq!(actual.value, r::Value::U64(0xfedcba9876543210));
     stop_with_timeout(&mut task, &driver).await;
+    assert!((&mut second_closed).now_or_never().is_none());
 }
 
 // Test: Reject negotiation with an unsupported version or guest failure status.
@@ -400,35 +439,103 @@ async fn negotiation_failure_reaches_queued_and_later_clients(driver: DefaultDri
     }
 }
 
-// Test: Save and restore a connected KVP device using its public device hooks.
-// Expected: Old clients disconnect, the guest renegotiates, and a new connection
-//       can enumerate normally without inheriting the old transaction.
+// Test: Save and restore KVP both idle and awaiting an enumeration response.
+// Expected: Old callers and clients disconnect, the guest renegotiates, and a
+//       new connection can enumerate without inheriting the pending transaction.
 #[async_test]
 async fn restore_requires_fresh_negotiation_and_new_clients(driver: DefaultDriver) {
-    let (send, recv) = mesh::channel();
-    let (mut task, mut guest) = start(&driver, KvpIc::new(recv));
-    let ready = send.call_failable(r::KvpConnectRpc::WaitForGuest, ());
-    guest.negotiate(proto::KVP_VERSION_5).await;
-    let (_old_rpc, disconnected) = with_timeout(&driver, ready).await.unwrap();
+    for pending_request in [false, true] {
+        let (send, recv) = mesh::channel();
+        let (mut task, mut guest) = start(&driver, KvpIc::new(recv));
+        let ready = send.call_failable(r::KvpConnectRpc::WaitForGuest, ());
+        guest.negotiate(proto::KVP_VERSION_5).await;
+        let (old_rpc, disconnected) = with_timeout(&driver, ready).await.unwrap();
+        let old_result = if pending_request {
+            let old_result = old_rpc.call_failable(
+                r::KvpRpc::Enumerate,
+                r::EnumerateParams {
+                    pool: r::KvpPool::Guest,
+                    index: 11,
+                },
+            );
+            let old_request = guest.receive(MessageType::KVP_EXCHANGE).await;
+            let old_body: proto::MessageEnumerate =
+                body(&old_request.body, proto::KvpOperation::ENUMERATE);
+            assert_eq!(old_body.index, 11);
+            Some(old_result)
+        } else {
+            None
+        };
+        stop_with_timeout(&mut task, &driver).await;
+        let mut guest = crate::test_helpers::restore(&driver, &mut task);
+        assert!(with_timeout(&driver, disconnected).await.is_err());
+        if let Some(old_result) = old_result {
+            assert!(with_timeout(&driver, old_result).await.is_err());
+        }
+        assert!(task.start());
+        let ready = send.call_failable(r::KvpConnectRpc::WaitForGuest, ());
+        guest.negotiate(proto::KVP_VERSION_4).await;
+        let (rpc, _disconnected) = with_timeout(&driver, ready).await.unwrap();
+        let result = rpc.call_failable(
+            r::KvpRpc::Enumerate,
+            r::EnumerateParams {
+                pool: r::KvpPool::Guest,
+                index: 0,
+            },
+        );
+        let frame = guest.receive(MessageType::KVP_EXCHANGE).await;
+        assert_eq!(frame.header.message_version, proto::KVP_VERSION_4);
+        guest.respond(&frame, Status::NO_MORE_ITEMS, &[]).await;
+        assert!(with_timeout(&driver, result).await.unwrap().is_none());
+        stop_with_timeout(&mut task, &driver).await;
+    }
+}
+
+// Test: Abandon an accepted KVP request, queue a peer request, and stop/restart.
+// Expected: The accepted transaction is not replayed; its reply cannot complete
+//       the peer request, whose own full value and readiness remain intact.
+#[async_test]
+async fn abandoned_request_and_worker_stop_preserve_peer_correlation(driver: DefaultDriver) {
+    let (mut task, mut guest, rpc, mut disconnected) =
+        connected(&driver, proto::KVP_VERSION_5).await;
+    let params = |index| r::EnumerateParams {
+        pool: r::KvpPool::Guest,
+        index,
+    };
+    let abandoned = rpc.call_failable(r::KvpRpc::Enumerate, params(7));
+    let first = guest.receive(MessageType::KVP_EXCHANGE).await;
+    let request: proto::MessageEnumerate = body(&first.body, proto::KvpOperation::ENUMERATE);
+    assert_eq!(request.index, 7);
+    drop(abandoned);
+    let mut peer = rpc.call_failable(r::KvpRpc::Enumerate, params(8));
     stop_with_timeout(&mut task, &driver).await;
-    let mut guest = crate::test_helpers::restore(&driver, &mut task);
-    assert!(with_timeout(&driver, disconnected).await.is_err());
+    assert!((&mut peer).now_or_never().is_none());
+    guest.respond(&first, Status::NO_MORE_ITEMS, &[]).await;
     assert!(task.start());
-    let ready = send.call_failable(r::KvpConnectRpc::WaitForGuest, ());
-    guest.negotiate(proto::KVP_VERSION_4).await;
-    let (rpc, _disconnected) = with_timeout(&driver, ready).await.unwrap();
-    let result = rpc.call_failable(
-        r::KvpRpc::Enumerate,
-        r::EnumerateParams {
-            pool: r::KvpPool::Guest,
-            index: 0,
-        },
+    let second = guest.receive(MessageType::KVP_EXCHANGE).await;
+    let request: proto::MessageEnumerate = body(&second.body, proto::KvpOperation::ENUMERATE);
+    assert_eq!(request.index, 8);
+    assert_eq!(
+        second.header.transaction_id,
+        first.header.transaction_id.wrapping_add(1)
     );
-    let frame = guest.receive(MessageType::KVP_EXCHANGE).await;
-    assert_eq!(frame.header.message_version, proto::KVP_VERSION_4);
-    guest.respond(&frame, Status::NO_MORE_ITEMS, &[]).await;
-    assert!(with_timeout(&driver, result).await.unwrap().is_none());
     stop_with_timeout(&mut task, &driver).await;
+    assert!((&mut peer).now_or_never().is_none());
+    guest.respond(&first, Status::NO_MORE_ITEMS, &[]).await;
+    let response = enumerate_response(r::Value::U64(0xfedcba9876543210));
+    guest
+        .respond(
+            &second,
+            Status::SUCCESS,
+            &packet(proto::KvpOperation::ENUMERATE, &response),
+        )
+        .await;
+    assert!(task.start());
+    let actual = with_timeout(&driver, peer).await.unwrap().unwrap();
+    assert_eq!(actual.key, "item");
+    assert_eq!(actual.value, r::Value::U64(0xfedcba9876543210));
+    stop_with_timeout(&mut task, &driver).await;
+    assert!((&mut disconnected).now_or_never().is_none());
 }
 
 // IGNORED: A response with the right transaction ID but the wrong message type

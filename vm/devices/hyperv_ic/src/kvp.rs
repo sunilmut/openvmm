@@ -7,10 +7,6 @@ use crate::common::IcPipe;
 use crate::common::NegotiateState;
 use crate::common::Versions;
 use anyhow::Context;
-#[cfg(test)]
-#[path = "kvp_tests.rs"]
-mod tests;
-
 use async_trait::async_trait;
 use futures::FutureExt;
 use futures::StreamExt;
@@ -768,3 +764,7 @@ fn write_value(buf: &mut [u8], v: &Value) -> anyhow::Result<(proto::ValueType, u
     };
     Ok(r)
 }
+
+#[cfg(test)]
+#[path = "kvp_tests.rs"]
+mod tests;

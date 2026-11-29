@@ -9,18 +9,17 @@ use hyperv_ic_protocol::Status;
 use hyperv_ic_protocol::timesync as proto;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
-use pal_async::timer::PolledTimer;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 use test_with_tracing::test;
+use vmbus_async::async_dgram::AsyncRecvExt;
 use vmbus_channel::test_helpers::stop_with_timeout;
 use vmcore::reference_time::GetReferenceTime;
 use vmcore::reference_time::ReferenceTimeResult;
 use vmcore::reference_time::ReferenceTimeSource;
 use zerocopy::FromBytes;
 
-pub(super) struct TimeSource {
+pub(crate) struct TimeSource {
     pub snapshot: Option<jiff::Timestamp>,
     pub counter: AtomicU64,
 }
@@ -50,18 +49,48 @@ async fn sync_sample_and_restore_preserve_timestamp_and_flags(driver: DefaultDri
     let message = proto::TimesyncMessageV4::read_from_bytes(&frame.body).unwrap();
     assert_eq!(message.parent_time.get(), 133_444_736_001_234_567);
     assert_eq!(message.vm_reference_time, 42);
+    let expected = [
+        133_444_736_001_234_567u64.to_le_bytes().as_slice(),
+        42u64.to_le_bytes().as_slice(),
+        &[1, 0, 0, 0, 0, 0, 0, 0],
+    ]
+    .concat();
+    assert_eq!(frame.body, expected);
     assert!(message.flags.sync());
     assert!(!message.flags.sample());
     guest.respond(&frame, Status::SUCCESS, &[]).await;
-    // Samples are deliberately periodic. Wait outside the shared five-second
-    // response deadline, then use that deadline to bound receiving the sample.
-    PolledTimer::new(&driver)
-        .sleep(Duration::from_secs(5))
-        .await;
-    let frame = guest.receive(MessageType::TIME_SYNC).await;
+    // Wait for public wire progress, allowing two sample periods rather than
+    // sleeping and assuming the worker has progressed.
+    let mut bytes = vec![0; hyperv_ic_protocol::MAX_MESSAGE_SIZE];
+    let mut timer = pal_async::timer::PolledTimer::new(&driver);
+    let size = match futures::future::select(
+        std::pin::pin!(guest.pipe.recv(&mut bytes)),
+        std::pin::pin!(timer.sleep(std::time::Duration::from_secs(10))),
+    )
+    .await
+    {
+        futures::future::Either::Left((result, _)) => result.unwrap(),
+        futures::future::Either::Right(_) => panic!("periodic sample did not arrive"),
+    };
+    let (header, body) = hyperv_ic_protocol::Header::read_from_prefix(&bytes[..size]).unwrap();
+    assert_eq!(header.message_type, MessageType::TIME_SYNC);
+    assert_eq!(header.message_size as usize, body.len());
+    assert!(header.flags.transaction());
+    assert!(header.flags.request());
+    let frame = crate::test_helpers::Frame {
+        header,
+        body: body.to_vec(),
+    };
     let message = proto::TimesyncMessageV4::read_from_bytes(&frame.body).unwrap();
     assert_eq!(message.parent_time.get(), 133_444_736_001_234_567);
     assert_eq!(message.vm_reference_time, 43);
+    let expected = [
+        133_444_736_001_234_567u64.to_le_bytes().as_slice(),
+        43u64.to_le_bytes().as_slice(),
+        &[2, 0, 0, 0, 0, 0, 0, 0],
+    ]
+    .concat();
+    assert_eq!(frame.body, expected);
     assert!(!message.flags.sync());
     assert!(message.flags.sample());
     stop_with_timeout(&mut task, &driver).await;
@@ -73,6 +102,10 @@ async fn sync_sample_and_restore_preserve_timestamp_and_flags(driver: DefaultDri
     assert_eq!(message.vm_reference_time, 44);
     assert!(message.flags.sync());
     assert!(!message.flags.sample());
+    assert_eq!(message.parent_time.get(), 133_444_736_001_234_567);
+    assert_eq!(message.leap_indicator, 0);
+    assert_eq!(message.stratum, 0);
+    assert_eq!(message.reserved, [0; 5]);
     stop_with_timeout(&mut task, &driver).await;
 }
 
