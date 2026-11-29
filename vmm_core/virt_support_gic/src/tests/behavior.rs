@@ -356,6 +356,11 @@ fn shared_interrupt_system_registers_retain_primary_cpu_ownership() {
 #[test]
 fn invalid_mmio_is_contained_without_corrupting_neighboring_registers() {
     let (distributor, _) = controller();
+    let shared_group = DIST + u64::from(D::IGROUPR.start) + 4;
+    write32(&distributor, shared_group, 0x1357_9bdf);
+    write32(&distributor, sgi_address(0, S::IGROUPR0), 0x2468_ace0);
+    write32(&distributor, sgi_address(1, S::IGROUPR0), 0x7654_3210);
+    write32(&distributor, REDIST + u64::from(R::WAKER.0), 2);
     let mut outside = [0x55; 4];
     assert!(!distributor.read(DIST - 4, &mut outside));
     assert_eq!(outside, [0x55; 4]);
@@ -391,7 +396,16 @@ fn invalid_mmio_is_contained_without_corrupting_neighboring_registers() {
         assert!(distributor.write(address, &u64::MAX.to_le_bytes()));
     }
     assert_eq!(read32(&distributor, DIST + u64::from(D::CTLR.0)), 0x50);
-    assert_eq!(read32(&distributor, sgi_address(0, S::IGROUPR0)), 0);
+    assert_eq!(read32(&distributor, shared_group), 0x1357_9bdf);
+    assert_eq!(
+        read32(&distributor, sgi_address(0, S::IGROUPR0)),
+        0x2468_ace0
+    );
+    assert_eq!(
+        read32(&distributor, sgi_address(1, S::IGROUPR0)),
+        0x7654_3210
+    );
+    assert_eq!(read32(&distributor, REDIST + u64::from(R::WAKER.0)), 6);
 }
 
 // IGNORED: Distributor storage omits the private-interrupt bank from its sizing.
@@ -479,4 +493,41 @@ fn masked_private_interrupt_cannot_steal_another_interrupt_acknowledgement() {
         distributor.read_sysreg(&mut second, SystemReg::ICC_IAR1_EL1),
         Some(19)
     );
+}
+
+// Test: Program adjacent shared/private priority words, reject narrow and unaligned
+//       writes, then replace one word through its supported four-byte MMIO width.
+// Expected: Full byte readback is exact; invalid accesses and a valid replacement
+//       preserve adjacent words and the other CPU's independently programmed bytes.
+#[test]
+fn priority_mmio_widths_preserve_neighbors_and_other_cpus() {
+    let (distributor, _) = controller();
+    let shared = DIST + u64::from(D::IPRIORITYR.start) + 32;
+    let private = sgi_address(1, S::IPRIORITYR0);
+    let peer = sgi_address(0, S::IPRIORITYR0);
+    let initial = [0x10, 0x32, 0x54, 0x76];
+    let neighbor = [0x98, 0xba, 0xdc, 0xfe];
+    let peer_bytes = [0x21, 0x43, 0x65, 0x87];
+    assert!(distributor.write(peer, &peer_bytes));
+    for address in [shared, private] {
+        assert!(distributor.write(address, &initial));
+        assert!(distributor.write(address + 4, &neighbor));
+        for (offset, bytes) in [(0, &[0xff][..]), (0, &[0xff; 2][..]), (1, &[0xff; 4][..])] {
+            assert!(distributor.write(address + offset, bytes));
+        }
+        let mut actual = [0xff; 4];
+        assert!(distributor.read(address, &mut actual));
+        assert_eq!(actual, initial);
+        let replacement = [0x02, 0x24, 0x46, 0x68];
+        assert!(distributor.write(address, &replacement));
+        actual.fill(0xff);
+        assert!(distributor.read(address, &mut actual));
+        assert_eq!(actual, replacement);
+        actual.fill(0xff);
+        assert!(distributor.read(address + 4, &mut actual));
+        assert_eq!(actual, neighbor);
+        actual.fill(0xff);
+        assert!(distributor.read(peer, &mut actual));
+        assert_eq!(actual, peer_bytes);
+    }
 }

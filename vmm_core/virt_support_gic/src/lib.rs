@@ -822,6 +822,8 @@ mod gicr {
         use super::*;
         use test_with_tracing::test;
 
+        // Test: Acknowledge empty, simultaneous and re-raised active shared interrupts.
+        // Expected: The highest inactive pending ID is selected; active IDs stay pending.
         #[test]
         fn distributor_ack_skips_active_and_empty_bits() {
             let mut distributor = crate::Distributor::new(
@@ -844,6 +846,9 @@ mod gicr {
             assert_eq!(distributor.ack(&mut gicr, true), 1023);
         }
 
+        // Test: Raise multiple private IDs and re-raise the highest while it is active.
+        // Expected: Acknowledgement drains inactive IDs in descending order and EOI
+        //       makes the re-raised active ID available again.
         #[test]
         fn ack_selects_highest_pending_inactive_bit() {
             let (mut gicr, _) = Redistributor::new(0, 0, true);
@@ -891,6 +896,8 @@ mod tests {
         (distributor, redistributor)
     }
 
+    // Test: Pulse edge-triggered SPIs across configuration-bank boundaries twice.
+    // Expected: Deassertion retains each pulse until acknowledgement; EOI permits reuse.
     #[test]
     fn edge_triggered_spi_pulse_stays_pending_until_acknowledged() {
         for intid in [32, 39, 47, 48, 63] {
@@ -912,6 +919,8 @@ mod tests {
         }
     }
 
+    // Test: Assert and deassert a level-triggered SPI before acknowledgement.
+    // Expected: Deassertion clears IRQ and leaves no interrupt to acknowledge.
     #[test]
     fn level_triggered_spi_deassertion_clears_pending() {
         let (distributor, mut redistributor) = spi(39, false);
@@ -922,6 +931,8 @@ mod tests {
         assert_eq!(distributor.ack(&mut redistributor, true), 1023);
     }
 
+    // Test: Program priority bytes sharing an index with a level SPI configuration.
+    // Expected: Priority readback is exact and cannot turn the level SPI into an edge SPI.
     #[test]
     fn priority_write_preserves_level_triggered_spi_configuration() {
         let (distributor, mut redistributor) = spi(130, false);
