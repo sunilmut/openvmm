@@ -1108,6 +1108,9 @@ mod tests {
         }
     }
 
+    // Test: Read supported register widths, register aliases and invalid addresses.
+    // Expected: Reads succeed at aligned aliases; misaligned and write-only
+    //       registers return their specific errors.
     #[test]
     fn test_read() {
         let serial_io = SerialIoMock::new();
@@ -1122,12 +1125,15 @@ mod tests {
 
         let mut data = vec![0; 1];
         serial.mmio_read(0, &mut data).unwrap();
+        assert_eq!(data, [0]);
 
         let mut data = vec![0; 2];
         serial.mmio_read(0, &mut data).unwrap();
+        assert_eq!(data, [0, 0]);
 
         let mut data = vec![0; 4];
         serial.mmio_read(0, &mut data).unwrap();
+        assert_eq!(data, [0, 0, 0, 0]);
 
         assert!(matches!(
             serial.mmio_read(1, &mut data),
@@ -1213,8 +1219,44 @@ mod tests {
         serial
             .mmio_read(Register::UARTPCELLID3.0 as u64, &mut data)
             .unwrap();
+        for (register, expected) in [
+            (Register::UARTDR, 0),
+            (Register::UARTRSR, 0),
+            (Register::UARTFR, 0x97),
+            (Register::UARTILPR, 0),
+            (Register::UARTIBRD, 0),
+            (Register::UARTFBRD, 0),
+            (Register::UARTLCR_H, 0x10),
+            (Register::UARTCR, 0x301),
+            (Register::UARTIFLS, 0x12),
+            (Register::UARTIMSC, 0),
+            (Register::UARTRIS, 0x0e),
+            (Register::UARTMIS, 0),
+            (Register::UARTDMACR, 0),
+            (Register::UARTPERIPHID0, 0x11),
+            (Register::UARTPERIPHID1, 0x10),
+            (Register::UARTPERIPHID2, 0x34),
+            (Register::UARTPERIPHID3, 0),
+            (Register::UARTPCELLID0, 0x0d),
+            (Register::UARTPCELLID1, 0xf0),
+            (Register::UARTPCELLID2, 5),
+            (Register::UARTPCELLID3, 0xb1),
+        ] {
+            let mut actual = [0xa5; 4];
+            serial
+                .mmio_read(PL011_SERIAL0_BASE + u64::from(register.0), &mut actual)
+                .unwrap();
+            assert_eq!(
+                actual,
+                [expected as u8, (expected >> 8) as u8, 0, 0],
+                "{register:?}"
+            );
+        }
     }
 
+    // Test: Write supported access widths and attempt invalid register writes.
+    // Expected: Legal writes succeed; short, misaligned and read-only accesses
+    //       report the corresponding errors without changing the register.
     #[test]
     fn test_write() {
         let serial_io = SerialIoMock::new();
@@ -1335,20 +1377,35 @@ mod tests {
             serial.mmio_write(Register::UARTPCELLID3.0 as u64, &data),
             IoResult::Err(IoError::InvalidRegister)
         ));
+        for register in [
+            Register::UARTILPR,
+            Register::UARTIBRD,
+            Register::UARTFBRD,
+            Register::UARTCR,
+            Register::UARTIFLS,
+            Register::UARTIMSC,
+            Register::UARTDMACR,
+        ] {
+            assert_eq!(read(&mut serial, register), 0, "{register:?}");
+        }
+        // LCR writes occurred while enabled, so the FIFO setting is unchanged.
+        assert_eq!(read(&mut serial, Register::UARTLCR_H), 0x10);
     }
 
     fn read(serial: &mut SerialPl011, r: Register) -> u16 {
         let mut data = vec![0; 2];
         serial.mmio_read(r.0 as u64, &mut data).unwrap();
-        u16::from_ne_bytes(data[..2].try_into().unwrap())
+        u16::from_le_bytes(data[..2].try_into().unwrap())
     }
 
     fn write(serial: &mut SerialPl011, r: Register, val: u16) {
         let mut data = vec![0; 2];
-        data[..2].copy_from_slice(&val.to_ne_bytes());
+        data[..2].copy_from_slice(&val.to_le_bytes());
         serial.mmio_write(r.0 as u64, &data).unwrap();
     }
 
+    // Test: Identify the UART and configure baud, FIFO, interrupt and DMA state.
+    // Expected: Identification and committed configuration read back correctly.
     #[test]
     fn test_init() {
         let serial_io = SerialIoMock::new();
@@ -1406,11 +1463,26 @@ mod tests {
             Register::UARTCR,
             UARTCR_RXE | UARTCR_TXE | UARTCR_UARTEN,
         );
+        for (register, expected) in [
+            (Register::UARTIMSC, 0),
+            (Register::UARTMIS, 0),
+            (Register::UARTDMACR, 0),
+            (Register::UARTIBRD, 0x27),
+            (Register::UARTFBRD, 4),
+            (Register::UARTLCR_H, 0x70),
+            (Register::UARTCR, 0x301),
+        ] {
+            assert_eq!(read(&mut serial, register), expected, "{register:?}");
+        }
     }
 
+    // Test: Send a FIFO-sized sequence through a short-writing host backend.
+    // Expected: Every byte returns in order, including zero and high-bit bytes,
+    //       and both guest FIFOs are empty after the transfer.
     #[async_test]
     async fn test_writeread_data() {
-        let serial_io = SerialIoMock::new();
+        let mut serial_io = SerialIoMock::new();
+        serial_io.pending_read_when_empty = true;
         let mut serial = SerialPl011::new(
             "com1".to_string(),
             PL011_SERIAL0_BASE,
@@ -1420,10 +1492,9 @@ mod tests {
         )
         .unwrap();
 
-        write(&mut serial, Register::UARTCR, 0x400 | 0x800); // UARTCR_DTR | UARTCR_RTS
-
-        for n in 1..FIFO_SIZE as u16 {
-            write(&mut serial, Register::UARTDR, n);
+        let payload: Vec<_> = (0..32).map(|n| (n * 17) as u8).collect();
+        for byte in &payload {
+            write(&mut serial, Register::UARTDR, u16::from(*byte));
         }
 
         poll_fn(|cx| {
@@ -1432,11 +1503,17 @@ mod tests {
         })
         .await;
 
-        for n in FIFO_SIZE as u16..1 {
-            assert_eq!(read(&mut serial, Register::UARTDR), n);
+        let mut received = Vec::new();
+        for _ in &payload {
+            assert_eq!(read(&mut serial, Register::UARTFR) & 0x10, 0);
+            received.push(read(&mut serial, Register::UARTDR) as u8);
         }
+        assert_eq!(received, payload);
+        assert_eq!(read(&mut serial, Register::UARTFR) & 0x90, 0x90);
     }
 
+    // Test: Drain a short output batch after acknowledging TX status.
+    // Expected: The guest sees TX empty and a newly asserted TX interrupt.
     #[test]
     fn tx_interrupt_asserts_after_short_fifo_drain() {
         let serial_io = SerialIoMock::new();
@@ -1459,10 +1536,12 @@ mod tests {
 
         serial.poll_device(&mut Context::from_waker(Waker::noop()));
 
-        assert!(serial.state.tx_buffer.is_empty());
+        assert_ne!(read(&mut serial, Register::UARTFR) & 0x80, 0);
         assert_ne!(read(&mut serial, Register::UARTMIS) & UARTINT_TX, 0);
     }
 
+    // Test: Break the host output pipe while a byte is queued.
+    // Expected: Output is dropped, TX becomes empty and TX interrupt reasserts.
     #[test]
     fn tx_interrupt_asserts_after_broken_pipe_drain() {
         let serial_io = SerialIoMock::with_write_error(ErrorKind::BrokenPipe);
@@ -1481,10 +1560,12 @@ mod tests {
 
         serial.poll_device(&mut Context::from_waker(Waker::noop()));
 
-        assert!(serial.state.tx_buffer.is_empty());
+        assert_ne!(read(&mut serial, Register::UARTFR) & 0x80, 0);
         assert_ne!(read(&mut serial, Register::UARTMIS) & UARTINT_TX, 0);
     }
 
+    // Test: Write FIFO threshold selections with and without reserved bits.
+    // Expected: Both selection fields round-trip and reserved bits read as zero.
     #[test]
     fn test_write_ifls() {
         let serial_io = SerialIoMock::new();
@@ -1498,18 +1579,21 @@ mod tests {
         .unwrap();
 
         write(&mut serial, Register::UARTIFLS, 0b000000);
-        assert_eq!(u16::from(serial.state.ifls), 0b000000);
+        assert_eq!(read(&mut serial, Register::UARTIFLS), 0b000000);
 
         write(&mut serial, Register::UARTIFLS, 0b001001);
-        assert_eq!(u16::from(serial.state.ifls), 0b001001);
+        assert_eq!(read(&mut serial, Register::UARTIFLS), 0b001001);
 
         write(&mut serial, Register::UARTIFLS, 0b100100);
-        assert_eq!(u16::from(serial.state.ifls), 0b100100);
+        assert_eq!(read(&mut serial, Register::UARTIFLS), 0b100100);
 
         write(&mut serial, Register::UARTIFLS, 0b11001001);
-        assert_eq!(u16::from(serial.state.ifls), 0b001001); // Drop extra bits
+        assert_eq!(read(&mut serial, Register::UARTIFLS), 0b001001);
     }
 
+    // Test: Seed all raw interrupt sources, including errors not generated by
+    //       this model, and acknowledge zero, reserved, all and selective bits.
+    // Expected: Only requested sources clear; the empty-FIFO timeout stays low.
     #[test]
     fn test_write_icr() {
         let serial_io = SerialIoMock::new();
@@ -1524,23 +1608,23 @@ mod tests {
 
         serial.state.ris = InterruptRegister::from(0b11111111111).clear_reserved();
         write(&mut serial, Register::UARTICR, 0b00000000000);
-        assert_eq!(u16::from(serial.state.ris), 0b11110111111);
+        assert_eq!(read(&mut serial, Register::UARTRIS), 0b11110111111);
 
         serial.state.ris = InterruptRegister::from(0b11111111111).clear_reserved();
         write(&mut serial, Register::UARTICR, 0b100000000000); // extra bit
-        assert_eq!(u16::from(serial.state.ris), 0b11110111111);
+        assert_eq!(read(&mut serial, Register::UARTRIS), 0b11110111111);
 
         serial.state.ris = InterruptRegister::from(0b11111111111).clear_reserved();
         write(&mut serial, Register::UARTICR, 0b11111111111);
-        assert_eq!(u16::from(serial.state.ris), 0b00000000000);
+        assert_eq!(read(&mut serial, Register::UARTRIS), 0b00000000000);
 
         serial.state.ris = InterruptRegister::from(0b11111111111).clear_reserved();
         write(&mut serial, Register::UARTICR, 0b111111111111); // extra bit
-        assert_eq!(u16::from(serial.state.ris), 0b00000000000);
+        assert_eq!(read(&mut serial, Register::UARTRIS), 0b00000000000);
 
         serial.state.ris = InterruptRegister::from(0b11111111111).clear_reserved();
         write(&mut serial, Register::UARTICR, 0b01111011110);
-        assert_eq!(u16::from(serial.state.ris), 0b10000100001);
+        assert_eq!(read(&mut serial, Register::UARTRIS), 0b10000100001);
     }
 
     struct DebuggerBackend {
@@ -1704,8 +1788,8 @@ mod tests {
         .await
     }
 
-    /// Resetting the device must leave the modem lines matching the backend, so
-    /// a port with no backend attached does not come back reporting carrier.
+    // Test: Reset a UART with a disconnected backend.
+    // Expected: Carrier flags and modem-change interrupt sources remain clear.
     #[async_test]
     async fn reset_does_not_connect_disconnected_backend() {
         let mut serial = SerialPl011::new(
@@ -1730,6 +1814,9 @@ mod tests {
         );
     }
 
+    // Test: Inject a burst larger than the debugger relay's bounded receive ring.
+    // Expected: The guest receives the earliest bytes in order, fewer than sent,
+    //       without a guest-visible overrun interrupt.
     #[async_test]
     async fn debugger_relay_rx_does_not_report_overrun(driver: DefaultDriver) {
         let (backend, handle) = DebuggerBackend::new();
@@ -1776,6 +1863,9 @@ mod tests {
         assert_eq!(delivered, burst[..delivered.len()]);
     }
 
+    // Test: Send debugger output while the backend is stalled, then resume it.
+    // Expected: Guest TX is empty and not busy; the backend later receives the
+    //       exact queued bytes in order.
     #[async_test]
     async fn debugger_relay_tx_stalled_backend_reports_tx_empty(driver: DefaultDriver) {
         let (backend, handle) = DebuggerBackend::new();
@@ -1798,6 +1888,9 @@ mod tests {
             0,
             "TX FIFO should be empty with debugger relay"
         );
+        handle.set_write_stalled(false);
+        handle.wait_until(|state| state.written.len() >= 6).await;
+        assert_eq!(handle.state.lock().written, b"windbg");
     }
 
     fn new_throttle_serial(driver: DefaultDriver, backend: DebuggerBackend) -> SerialPl011 {
@@ -1828,9 +1921,9 @@ mod tests {
         buf
     }
 
-    /// After the guest polls an empty RX FIFO enough times, a debugger-mode port
-    /// defers the read (rather than completing it immediately), throttling the
-    /// poll loop. The deferred intercept still completes with the correct value.
+    // Test: Repeatedly poll an empty debugger UART until the read is deferred.
+    // Expected: Initial polls complete normally; the deferred read eventually
+    //       completes with the same empty-FIFO flags.
     #[async_test]
     async fn debugger_poll_throttle_defers_repeated_empty_polls(driver: DefaultDriver) {
         let (backend, _handle) = DebuggerBackend::new();
@@ -1852,13 +1945,13 @@ mod tests {
 
         // But it still completes, with the (still empty) FR value.
         let out = complete_deferred(&mut serial, token, 2).await;
-        let fr = u16::from_ne_bytes(out[..2].try_into().unwrap());
+        let fr = u16::from_le_bytes(out[..2].try_into().unwrap());
         assert_ne!(fr & 0x0010, 0, "RXFE should still be set");
     }
 
-    /// A guest-controlled read wider than the deferred-read mechanism supports
-    /// (which packs its result into a `u64`) must not be deferred, even once the
-    /// throttle threshold has been reached. Otherwise completing it would panic.
+    // Test: Read sixteen bytes after reaching the debugger throttle threshold.
+    // Expected: The access completes synchronously with little-endian flags
+    //       and zero padding, avoiding the limited deferred completion buffer.
     #[async_test]
     async fn debugger_poll_throttle_ignores_oversized_reads(driver: DefaultDriver) {
         let (backend, _handle) = DebuggerBackend::new();
@@ -1871,15 +1964,16 @@ mod tests {
 
         // A wider-than-8-byte access is answered synchronously rather than
         // deferred, so it does not reach the u64-packed completion path.
-        let mut data = vec![0u8; 16];
+        let mut data = vec![0xa5; 16];
         match serial.mmio_read(Register::UARTFR.0 as u64, &mut data) {
             IoResult::Ok => {}
             other => panic!("expected synchronous read for oversized access, got {other:?}"),
         }
+        assert_eq!(data, [0x97, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     }
 
-    /// A deferred debugger-mode poll completes early (without waiting out the
-    /// full delay) as soon as real data arrives, so debugger latency is not hurt.
+    // Test: Inject input while an empty-FIFO flag read is deferred.
+    // Expected: Completion reports data ready and preserves the received byte.
     #[async_test]
     async fn debugger_poll_throttle_completes_early_when_data_arrives(driver: DefaultDriver) {
         let (backend, handle) = DebuggerBackend::new();
@@ -1899,15 +1993,15 @@ mod tests {
 
         // The deferred FR read completes reporting data-ready (RXFE clear)...
         let out = complete_deferred(&mut serial, token, 2).await;
-        let fr = u16::from_ne_bytes(out[..2].try_into().unwrap());
+        let fr = u16::from_le_bytes(out[..2].try_into().unwrap());
         assert_eq!(fr & 0x0010, 0, "RXFE should be clear: data ready");
         // ...and the byte is now readable by the guest.
         poll_serial(&mut serial).await;
         assert_eq!(read(&mut serial, Register::UARTDR) as u8, b'K');
     }
 
-    /// Without debugger mode (no throttle timer), reads are never deferred, no
-    /// matter how many times the guest polls an empty FIFO.
+    // Test: Poll an empty UART beyond the throttle threshold without a timer.
+    // Expected: Every read completes synchronously with empty-FIFO flags.
     #[test]
     fn debugger_poll_throttle_disabled_without_debugger_mode() {
         let (backend, _handle) = DebuggerBackend::new();
@@ -1929,6 +2023,7 @@ mod tests {
                 ),
                 "reads must never be deferred without debugger mode"
             );
+            assert_eq!(data, [0x97, 0]);
         }
     }
 }
