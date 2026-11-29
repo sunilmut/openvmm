@@ -5,7 +5,8 @@ use super::*;
 use test_with_tracing::test;
 
 // Test: Negotiate with the wrong first packet or an unsupported protocol version.
-// Expected: Invalid order and unsupported version return distinct typed errors and publish no successful negotiation response.
+// Expected: Invalid order and unsupported version return distinct typed errors
+//       and publish no successful negotiation response.
 #[test]
 fn invalid_negotiation_is_rejected_without_a_success_response() {
     for (header, version, bad_order) in [
@@ -46,8 +47,10 @@ fn invalid_negotiation_is_rejected_without_a_success_response() {
     }
 }
 
-// Test: Decode truncated headers/TX messages, invalid versions/types, unknown request/notification IDs, and oversized TX lengths.
-// Expected: Every malformed packet returns its specific typed protocol error rather than panicking, produces no response, and never writes bytes to the serial backend.
+// Test: Decode truncated headers/TX, invalid versions/types, unknown IDs,
+//       and oversized TX lengths.
+// Expected: Each malformed packet returns its typed error without panic,
+//       response, or backend output.
 #[test]
 fn malformed_wire_packets_return_typed_errors_without_backend_output() {
     let (mut serial, mut channel, mut guest, backend) = fixture();
@@ -103,8 +106,9 @@ fn malformed_wire_packets_return_typed_errors_without_backend_output() {
     assert!(guest.recv(&mut bytes).now_or_never().is_none());
 }
 
-// Test: Hold the serial backend pending while a TX is accepted, then submit another TX before completion and finally release the backend.
-// Expected: The overlapping batch is rejected as in flight, accepted bytes survive backpressure exactly once, and the next legal TX is accepted after the completion notification.
+// Test: Hold accepted TX pending, submit overlapping TX, then release the backend.
+// Expected: Overlapping TX is rejected; accepted bytes survive exactly once,
+//       and the next legal TX is accepted after completion.
 #[test]
 fn overlapping_tx_is_rejected_without_losing_the_accepted_batch() {
     let (mut serial, mut channel, mut guest, backend) = fixture();
@@ -138,8 +142,9 @@ fn overlapping_tx_is_rejected_without_losing_the_accepted_batch() {
     assert_eq!(backend.lock().output, b"acceptedlater");
 }
 
-// Test: Read host input into the RX cache, clear it over the ring, query the empty cache, then provide new input.
-// Expected: Cleared bytes are not returned, the empty response is fully zero padded, and new input triggers a fresh availability notification with only the new bytes.
+// Test: Cache RX, clear it over the ring, query the empty cache, then add input.
+// Expected: Cleared bytes are not returned, the empty response is zero padded,
+//       and new input triggers a notification and returns only the new bytes.
 #[test]
 fn rx_clear_discards_old_bytes_and_new_input_rearms_notification() {
     let (mut serial, mut channel, mut guest, backend) = fixture();

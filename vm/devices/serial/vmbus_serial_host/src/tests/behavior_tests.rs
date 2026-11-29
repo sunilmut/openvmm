@@ -188,8 +188,10 @@ fn tx_message(bytes: &[u8]) -> protocol::TxDataAvailableMessage {
     message
 }
 
-// Test: Negotiate the actual ring protocol, observe the connected modem, receive 150 binary bytes through repeated GET_RX_DATA requests, then query the empty buffer.
-// Expected: Exact version/modem headers and status are emitted, RX notification occurs once, chunks are ordered 64/64/22 with correct more-data flags and zero padding, and an empty response leaks no stale bytes.
+// Test: Negotiate the ring protocol, observe the modem, receive 150 binary bytes
+//       through repeated GET_RX_DATA requests, then query the empty buffer.
+// Expected: Exact version/modem packets, one RX notification, ordered 64/64/22
+//       chunks with correct more-data flags and zero padding, and no stale bytes.
 #[test]
 fn negotiated_rx_stream_has_exact_chunks_notifications_and_zero_padding() {
     let (mut serial, mut channel, mut guest, backend) = fixture();
@@ -238,8 +240,10 @@ fn negotiated_rx_stream_has_exact_chunks_notifications_and_zero_padding() {
     assert!(guest.recv(&mut buffer).now_or_never().is_none());
 }
 
-// Test: Send two binary guest TX batches through the ring while the host backend accepts only two bytes per write, then fail one batch and submit a later batch.
-// Expected: Every accepted byte is written exactly once in order, each batch gets one completion, failed bytes are dropped rather than replayed, and later TX still works.
+// Test: Send binary TX batches with two-byte backend writes, fail one batch,
+//       then submit a later batch.
+// Expected: Accepted bytes are written once in order, each batch completes once,
+//       failed bytes are not replayed, and later TX still works.
 #[test]
 fn tx_partial_writes_complete_once_and_failed_batches_are_not_replayed() {
     let (mut serial, mut channel, mut guest, backend) = fixture();
@@ -274,8 +278,9 @@ fn tx_partial_writes_complete_once_and_failed_batches_are_not_replayed() {
     assert!(guest.recv(&mut buffer).now_or_never().is_none());
 }
 
-// Test: Keep TX backpressured while clearing cached RX and reading fresh binary input through the real ring.
-// Expected: RX continues independently, its purge leaves pending TX intact, and releasing TX delivers its exact bytes with one completion.
+// Test: Keep TX backpressured while clearing RX and reading fresh binary input.
+// Expected: RX continues independently, its purge leaves pending TX intact,
+//       and releasing TX delivers its exact bytes with one completion.
 #[test]
 fn rx_purge_and_delivery_continue_while_tx_is_backpressured() {
     let (mut serial, mut channel, mut guest, backend) = fixture();
@@ -340,4 +345,128 @@ fn rx_purge_and_delivery_continue_while_tx_is_backpressured() {
     );
     assert_eq!(backend.lock().output, transmitted);
     assert!(guest.recv(&mut buffer).now_or_never().is_none());
+}
+
+// Test: Send empty, one-byte, near-full and full TX with nonzero unused payload.
+// Expected: Only declared bytes reach the backend, in order; each accepted batch
+//       completes exactly once, including the empty batch.
+#[test]
+fn tx_length_boundaries_do_not_transmit_unused_payload() {
+    let (mut serial, mut channel, mut guest, backend) = fixture();
+    negotiate(&mut channel, &mut guest);
+    step(&mut channel, &mut serial);
+    receive(&mut guest);
+    backend.lock().max_write = Some(3);
+    let mut expected = Vec::new();
+    for length in [0, 1, 63, 64] {
+        let bytes: Vec<_> = (0..length).map(|value| value as u8 ^ 0x80).collect();
+        let mut message = tx_message(&bytes);
+        message.buffer[length..].fill(0xff);
+        guest.try_send(message.as_bytes()).unwrap();
+        step(&mut channel, &mut serial);
+        step(&mut channel, &mut serial);
+        expected.extend_from_slice(&bytes);
+        assert_eq!(backend.lock().output, expected);
+        assert_eq!(
+            receive(&mut guest),
+            protocol::Header::new_guest_notification(protocol::GuestNotifications::TX_COMPLETED)
+                .as_bytes()
+        );
+        let mut buffer = [0; protocol::MAX_MESSAGE_SIZE];
+        assert!(guest.recv(&mut buffer).now_or_never().is_none());
+    }
+}
+
+// Test: Request stop while the real worker admits binary TX, then restart it
+//       and submit another batch after the first completion.
+// Expected: Accepted bytes survive cancellation and partial writes, with one
+//       completion per batch; the restarted worker remains usable.
+#[async_test]
+async fn accepted_tx_survives_stop_and_restart_without_replay(driver: DefaultDriver) {
+    let (_thread, worker_driver) = pal_async::DefaultPool::spawn_on_thread("serial-tx-stop");
+    let (host, guest, gate) = gated_channels(16384);
+    let mut guest = MessagePipe::new(guest).unwrap();
+    let backend = Arc::new(Mutex::new(Backend {
+        write_pending: true,
+        max_write: Some(2),
+        ..Default::default()
+    }));
+    let mut task = TaskControl::new(Worker {
+        serial: Serial::new(
+            Port::Com1,
+            Box::new(RecordingIo {
+                backend: backend.clone(),
+            }),
+        ),
+        channel: SerialChannel::new(MessagePipe::new(host).unwrap()),
+    });
+    task.insert(&worker_driver, "serial-tx", ());
+    guest
+        .try_send(
+            protocol::VersionRequestMessage {
+                header: protocol::Header::new_host_request(HostRequests::VERSION),
+                requested_version: protocol::ProtocolVersions::MANGANESE,
+            }
+            .as_bytes(),
+        )
+        .unwrap();
+    assert!(task.start());
+    gate.stop(&mut task, &driver).await;
+    let mut buffer = [0; protocol::MAX_MESSAGE_SIZE];
+    let n = with_timeout(&driver, guest.recv(&mut buffer))
+        .await
+        .unwrap();
+    assert_eq!(
+        &buffer[..n],
+        protocol::VersionRequestResponse {
+            header: protocol::Header::new_host_response(HostRequests::VERSION),
+            version_accepted: 1,
+            pad: 0,
+        }
+        .as_bytes()
+    );
+
+    let accepted = b"accepted\0\x81\xff";
+    gate.rearm();
+    guest.try_send(tx_message(accepted).as_bytes()).unwrap();
+    assert!(task.start());
+    gate.stop(&mut task, &driver).await;
+    let n = with_timeout(&driver, guest.recv(&mut buffer))
+        .await
+        .unwrap();
+    assert_eq!(
+        &buffer[..n],
+        protocol::SetModumStatusMessage {
+            header: protocol::Header::new_guest_notification(
+                protocol::GuestNotifications::SET_MODEM_STATUS,
+            ),
+            is_connected: 1,
+            modem_status: 0xbb,
+        }
+        .as_bytes()
+    );
+    assert!(guest.recv(&mut buffer).now_or_never().is_none());
+    assert!(backend.lock().output.is_empty());
+
+    backend.lock().write_pending = false;
+    assert!(task.start());
+    let completion =
+        protocol::Header::new_guest_notification(protocol::GuestNotifications::TX_COMPLETED);
+    let n = with_timeout(&driver, guest.recv(&mut buffer))
+        .await
+        .unwrap();
+    assert_eq!(&buffer[..n], completion.as_bytes());
+    assert_eq!(backend.lock().output, accepted);
+    let later = b"later\xff\0";
+    guest.try_send(tx_message(later).as_bytes()).unwrap();
+    let n = with_timeout(&driver, guest.recv(&mut buffer))
+        .await
+        .unwrap();
+    assert_eq!(&buffer[..n], completion.as_bytes());
+    assert_eq!(
+        backend.lock().output,
+        [accepted.as_slice(), later.as_slice()].concat()
+    );
+    assert!(guest.recv(&mut buffer).now_or_never().is_none());
+    stop_with_timeout(&mut task, &driver).await;
 }

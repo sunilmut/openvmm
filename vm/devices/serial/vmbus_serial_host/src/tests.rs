@@ -39,6 +39,9 @@ impl AsyncRun<()> for Worker {
     }
 }
 
+// Test: Stop during negotiation with a legal RX request queued, then restart.
+// Expected: Negotiation completes once; the deferred modem packet and queued
+//       request survive, and later requests work without renegotiation.
 #[async_test]
 async fn stop_after_negotiation_preserves_channel_state(driver: DefaultDriver) {
     let (_thread, worker_driver) = pal_async::DefaultPool::spawn_on_thread("serial-stop");
@@ -48,8 +51,9 @@ async fn stop_after_negotiation_preserves_channel_state(driver: DefaultDriver) {
         header: protocol::Header::new_host_request(HostRequests::VERSION),
         requested_version: protocol::ProtocolVersions::MANGANESE,
     };
+    let rx_request = protocol::Header::new_host_request(HostRequests::GET_RX_DATA);
     guest.try_send(request.as_bytes()).unwrap();
-    guest.try_send(request.as_bytes()).unwrap();
+    guest.try_send(rx_request.as_bytes()).unwrap();
     let mut task = TaskControl::new(Worker {
         serial: Serial::new(Port::Com1, Box::new(Disconnected)),
         channel: SerialChannel::new(MessagePipe::new(host).unwrap()),
@@ -57,31 +61,50 @@ async fn stop_after_negotiation_preserves_channel_state(driver: DefaultDriver) {
     task.insert(&worker_driver, "serial", ());
     assert!(task.start());
     gate.stop(&mut task, &driver).await;
-    assert!(matches!(
-        &task.task().channel.protocol,
-        ProtocolState::Ready
-    ));
-    assert!(task.task().channel.state.pending_modem_status);
     let mut buffer = [0; 256];
     let n = with_timeout(&driver, guest.recv(&mut buffer))
         .await
         .unwrap();
-    let (response, _) = protocol::VersionRequestResponse::read_from_prefix(&buffer[..n]).unwrap();
-    assert_eq!(response.version_accepted, 1);
+    assert_eq!(
+        &buffer[..n],
+        protocol::VersionRequestResponse {
+            header: protocol::Header::new_host_response(HostRequests::VERSION),
+            version_accepted: 1,
+            pad: 0,
+        }
+        .as_bytes()
+    );
     assert!(guest.recv(&mut buffer).now_or_never().is_none());
-    let n = task
-        .task_mut()
-        .channel
-        .channel
-        .recv(&mut buffer)
-        .now_or_never()
-        .unwrap()
-        .unwrap();
-    assert_eq!(&buffer[..n], request.as_bytes());
     assert!(task.start());
+    let n = with_timeout(&driver, guest.recv(&mut buffer))
+        .await
+        .unwrap();
+    assert_eq!(
+        &buffer[..n],
+        protocol::SetModumStatusMessage {
+            header: protocol::Header::new_guest_notification(
+                protocol::GuestNotifications::SET_MODEM_STATUS,
+            ),
+            is_connected: 0,
+            modem_status: 0x0b,
+        }
+        .as_bytes()
+    );
+    let expected = protocol::RxDataResponse {
+        header: protocol::Header::new_host_response(HostRequests::GET_RX_DATA),
+        buffer_length: 0,
+        more_data_available: 0,
+        buffer: [0; protocol::UART_MSG_MAX_PAYLOAD],
+    };
+    for queued in [true, false] {
+        if !queued {
+            guest.try_send(rx_request.as_bytes()).unwrap();
+        }
+        let n = with_timeout(&driver, guest.recv(&mut buffer))
+            .await
+            .unwrap();
+        assert_eq!(&buffer[..n], expected.as_bytes());
+    }
+    assert!(guest.recv(&mut buffer).now_or_never().is_none());
     stop_with_timeout(&mut task, &driver).await;
-    assert!(matches!(
-        &task.task().channel.protocol,
-        ProtocolState::Ready
-    ));
 }

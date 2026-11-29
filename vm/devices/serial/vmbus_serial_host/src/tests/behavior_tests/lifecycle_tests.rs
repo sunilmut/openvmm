@@ -19,7 +19,8 @@ fn modem(guest: &mut MessagePipe<FlatRingMem>, connected: bool) {
 }
 
 // Test: Offer COM1 and COM2 and query their migration capability.
-// Expected: Each port advertises its distinct protocol instance/name and common message-pipe interface, and unsupported save/restore is reported as unavailable.
+// Expected: Ports advertise distinct instances/names and the common message-pipe
+//       interface; unsupported save/restore is reported as unavailable.
 #[test]
 fn serial_ports_advertise_distinct_message_pipe_offers_without_migration() {
     for (port, name, instance) in [
@@ -50,8 +51,10 @@ fn serial_ports_advertise_distinct_message_pipe_offers_without_migration() {
     }
 }
 
-// Test: Report EOF after negotiation, fail a reconnect once, then reconnect and deliver binary input after a transient read error.
-// Expected: The guest observes exact disconnected/connected modem transitions, backend errors produce no false data notification, and subsequent real input is delivered intact.
+// Test: Report EOF, fail reconnect once, then reconnect and deliver binary input
+//       after a transient read error.
+// Expected: Exact modem transitions, no false data notification on errors,
+//       and subsequent input delivered intact.
 #[test]
 fn eof_reconnect_and_read_errors_preserve_modem_and_input_contracts() {
     let (mut serial, mut channel, mut guest, backend) = fixture();
@@ -88,8 +91,10 @@ fn eof_reconnect_and_read_errors_preserve_modem_and_input_contracts() {
     assert_eq!(&response.buffer[..3], &[0, 0x81, 0xff]);
 }
 
-// Test: Fill the 1024-byte RX cache, leave extra input pending, encounter a disconnect-poll error, and disconnect/reconnect before draining it.
-// Expected: Full-cache polling neither overreads nor loses input, actual disconnect/reconnect produces exact modem packets, and all 1100 original bytes are eventually returned once in order.
+// Test: Fill the RX cache with extra input pending, fail disconnect polling,
+//       then disconnect/reconnect before draining.
+// Expected: No overread or input loss, exact modem packets on transitions,
+//       and all 1100 original bytes returned once in order.
 #[test]
 fn full_rx_cache_preserves_pending_input_across_disconnect_and_reconnect() {
     let (mut serial, mut channel, mut guest, backend) = fixture();
@@ -131,8 +136,10 @@ fn full_rx_cache_preserves_pending_input_across_disconnect_and_reconnect() {
     assert!(backend.lock().input.is_empty());
 }
 
-// Test: Drive the public test protocol runner concurrently with a guest that negotiates, observes modem status, and closes its real ring endpoint.
-// Expected: The full ready-state processing loop sends exact responses and returns cleanly when the guest closes, without requiring cancellation or panicking.
+// Test: Drive the public test runner while the guest negotiates, observes modem
+//       status, and closes its ring endpoint.
+// Expected: Exact responses and a clean return on peer closure without
+//       cancellation or panic.
 #[async_test]
 async fn full_protocol_runner_finishes_cleanly_after_guest_channel_closes(driver: DefaultDriver) {
     let (mut serial, mut channel, mut guest, _) = fixture();
