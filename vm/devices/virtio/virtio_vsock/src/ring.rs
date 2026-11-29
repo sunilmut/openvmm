@@ -109,12 +109,15 @@ impl RingBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     /// Helper: write a single byte slice with no offset.
     fn write_bytes(ring: &mut RingBuffer, data: &[u8]) {
         ring.write(&[IoSlice::new(data)], 0);
     }
 
+    // Test: Construct an unused receive buffer.
+    // Expected: No bytes are readable and the entire capacity is writable.
     #[test]
     fn new_buffer_is_empty() {
         let ring = RingBuffer::new(16);
@@ -123,6 +126,8 @@ mod tests {
         assert_eq!(ring.available(), 16);
     }
 
+    // Test: Buffer and drain a short byte sequence.
+    // Expected: Bytes retain their order and draining restores empty capacity.
     #[test]
     fn write_and_read() {
         let mut ring = RingBuffer::new(8);
@@ -136,6 +141,8 @@ mod tests {
         assert!(ring.is_empty());
     }
 
+    // Test: Drain one sequence, then write across the physical end of the ring.
+    // Expected: The second sequence is returned in logical byte order.
     #[test]
     fn write_wraps_around() {
         let mut ring = RingBuffer::new(8);
@@ -149,6 +156,8 @@ mod tests {
         assert_eq!(&buf, b"ghijk");
     }
 
+    // Test: Write a sequence larger than the buffer capacity.
+    // Expected: The capacity invariant rejects the overflowing write.
     #[test]
     #[should_panic(expected = "write of 6 bytes exceeds available space of 4")]
     fn write_panics_when_overflowing() {
@@ -156,6 +165,8 @@ mod tests {
         write_bytes(&mut ring, b"abcdef");
     }
 
+    // Test: Append a byte to a completely full buffer.
+    // Expected: The capacity invariant rejects overwriting unread bytes.
     #[test]
     #[should_panic(expected = "exceeds available space")]
     fn write_panics_when_full() {
@@ -164,6 +175,8 @@ mod tests {
         write_bytes(&mut ring, b"x");
     }
 
+    // Test: Buffer data supplied in multiple I/O slices.
+    // Expected: Draining returns their concatenation without losing boundaries.
     #[test]
     fn write_multiple_slices() {
         let mut ring = RingBuffer::new(16);
@@ -176,6 +189,8 @@ mod tests {
         assert_eq!(&buf, b"hello world");
     }
 
+    // Test: Start a vectored write at a slice boundary.
+    // Expected: Bytes before the logical offset are omitted from the output.
     #[test]
     fn write_with_offset_skips_bytes() {
         let mut ring = RingBuffer::new(16);
@@ -189,6 +204,8 @@ mod tests {
         assert_eq!(&buf, b"world");
     }
 
+    // Test: Start a vectored write inside a slice after skipping an earlier one.
+    // Expected: Only the suffix of the logical concatenation is returned.
     #[test]
     fn write_with_offset_spanning_slices() {
         let mut ring = RingBuffer::new(16);
@@ -203,6 +220,8 @@ mod tests {
         assert_eq!(&buf, b"defgh");
     }
 
+    // Test: Start a write at the end of its input.
+    // Expected: No input bytes are buffered.
     #[test]
     fn write_with_offset_equal_to_total_writes_nothing() {
         let mut ring = RingBuffer::new(8);
@@ -210,6 +229,8 @@ mod tests {
         assert!(ring.is_empty());
     }
 
+    // Test: Drain a contiguous sequence to an external writer.
+    // Expected: The count and full output match the input and the ring empties.
     #[test]
     fn read_to_contiguous() {
         let mut ring = RingBuffer::new(16);
@@ -221,6 +242,8 @@ mod tests {
         assert!(ring.is_empty());
     }
 
+    // Test: Drain data spanning the physical end of the ring.
+    // Expected: Both fragments reach the writer in logical order.
     #[test]
     fn read_to_wrapped() {
         let mut ring = RingBuffer::new(8);
@@ -237,6 +260,8 @@ mod tests {
         assert!(ring.is_empty());
     }
 
+    // Test: Drain an empty buffer.
+    // Expected: The writer receives no bytes and the returned count is zero.
     #[test]
     fn read_to_empty() {
         let mut ring = RingBuffer::new(8);
@@ -251,5 +276,52 @@ mod tests {
         let size = ring.read_to(&mut out).unwrap();
         out.truncate(size);
         out
+    }
+
+    // Test: Partially drain wrapped data before a writer reports WouldBlock,
+    //       then retry and reuse the emptied destination at full capacity.
+    // Expected: Accepted bytes are not replayed, unread bytes survive the error,
+    //       and subsequent writes contain no stale data.
+    #[test]
+    fn partial_write_error_preserves_unread_bytes() {
+        struct LimitedWriter {
+            output: Vec<u8>,
+        }
+
+        impl Write for LimitedWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if !self.output.is_empty() {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                let count = bytes.len().min(3);
+                self.output.extend_from_slice(&bytes[..count]);
+                Ok(count)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut ring = RingBuffer::new(8);
+        write_bytes(&mut ring, b"abcd");
+        assert_eq!(read_to_vec(&mut ring), b"abcd");
+        write_bytes(&mut ring, b"efghij");
+        let mut writer = LimitedWriter { output: Vec::new() };
+        assert_eq!(
+            ring.read_to(&mut writer).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(writer.output, b"efg");
+        assert_eq!(ring.len(), 3);
+        assert_eq!(ring.available(), 5);
+        assert_eq!(read_to_vec(&mut ring), b"hij");
+        assert!(ring.is_empty());
+        assert_eq!(ring.available(), 8);
+
+        write_bytes(&mut ring, b"\0\xffnew123");
+        assert_eq!(read_to_vec(&mut ring), b"\0\xffnew123");
+        assert!(ring.is_empty());
+        assert_eq!(ring.available(), 8);
     }
 }

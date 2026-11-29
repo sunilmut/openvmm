@@ -33,6 +33,18 @@ async fn expect_reset(harness: &mut TestHarness, header: &VsockHeader, data: &[u
         (VSOCK_CID_HOST, GUEST_CID, header.dst_port, header.src_port)
     );
     assert_eq!((reply.operation(), reply.len), (Operation::RST, 0));
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&2u64.to_le_bytes());
+    expected.extend_from_slice(&3u64.to_le_bytes());
+    expected.extend_from_slice(&header.dst_port.to_le_bytes());
+    expected.extend_from_slice(&header.src_port.to_le_bytes());
+    expected.extend_from_slice(&0u32.to_le_bytes());
+    expected.extend_from_slice(&1u16.to_le_bytes()); // STREAM
+    expected.extend_from_slice(&3u16.to_le_bytes()); // RST
+    expected.extend_from_slice(&[0; 12]); // flags and both credit fields
+    let mut actual = [0; 44];
+    harness.mem.read_at(address, &mut actual).unwrap();
+    assert_eq!(actual.as_slice(), expected);
 }
 
 fn rx_resources(harness: &TestHarness) -> QueueResources {
@@ -275,9 +287,9 @@ async fn send_half_close_drains_data_and_keeps_reply_direction_alive(driver: Def
 }
 
 // Test: Submit oversized and truncated RW payload declarations on an established
-// connection, followed by a valid binary packet.
+//       connection, followed by a valid binary packet.
 // Expected: Invalid descriptors complete without forwarding their bytes or
-// breaking the connection; the host receives only the valid packet.
+//       breaking the connection; the host receives only the valid packet.
 #[async_test]
 async fn malformed_payload_lengths_do_not_poison_the_connection(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver, tempfile::tempdir().unwrap());
@@ -300,4 +312,98 @@ async fn malformed_payload_lengths_do_not_poison_the_connection(driver: DefaultD
     let mut received = [0; 8];
     stream.read_exact(&mut received).await.unwrap();
     assert_eq!(&received, expected);
+}
+
+// Test: Reset one of two connections sharing a host port, then reconnect using
+//       the reset tuple while the other connection remains open.
+// Expected: The reset socket reaches EOF, the other peer retains its bytes,
+//       and the reused tuple transfers fresh binary data in both directions.
+#[async_test]
+async fn reset_isolates_peers_and_reused_tuple_transfers_fresh_data(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver, tempfile::tempdir().unwrap());
+    let mut listener = harness.create_port_listener(1234);
+    harness.enable().await;
+    let old = harness
+        .connect_guest_to_host(&mut listener, 1024, 1234)
+        .await;
+    let peer = harness
+        .connect_guest_to_host(&mut listener, 1025, 1234)
+        .await;
+    let mut old = PolledSocket::new(&driver, old).unwrap();
+    let mut peer = PolledSocket::new(&driver, peer).unwrap();
+
+    let reset = harness.guest_header(1024, 1234, Operation::RST, 0, 0);
+    let descriptor = harness.post_tx_packet(&reset, &[]);
+    assert_eq!(harness.wait_for_tx_used().await, (descriptor, 0));
+    let mut eof = [0; 1];
+    assert_eq!(old.read(&mut eof).await.unwrap(), 0);
+
+    let payload = b"peer\0\xff";
+    let data = harness.guest_header(1025, 1234, Operation::RW, payload.len() as u32, 0);
+    let descriptor = harness.post_tx_packet(&data, payload);
+    assert_eq!(harness.wait_for_tx_used().await, (descriptor, 0));
+    let mut received = [0; 6];
+    peer.read_exact(&mut received).await.unwrap();
+    assert_eq!(&received, payload);
+    let (descriptor, address) = harness.post_rx_buffer(HDR_SIZE);
+    assert_eq!(harness.wait_for_rx_used().await, (descriptor, HDR_SIZE));
+    let credit = harness.read_header(address);
+    assert_eq!(
+        (
+            credit.src_cid,
+            credit.dst_cid,
+            credit.src_port,
+            credit.dst_port
+        ),
+        (2, 3, 1234, 1025)
+    );
+    assert_eq!(
+        (credit.operation(), credit.len),
+        (Operation::CREDIT_UPDATE, 0)
+    );
+    let forwarded = credit.fwd_cnt;
+    assert_eq!(forwarded, payload.len() as u32);
+
+    let fresh = harness
+        .connect_guest_to_host(&mut listener, 1024, 1234)
+        .await;
+    let mut fresh = PolledSocket::new(&driver, fresh).unwrap();
+    let payload = b"new\0\xfe\xff";
+    let data = harness.guest_header(1024, 1234, Operation::RW, payload.len() as u32, 0);
+    let descriptor = harness.post_tx_packet(&data, payload);
+    assert_eq!(harness.wait_for_tx_used().await, (descriptor, 0));
+    received.fill(0x55);
+    fresh.read_exact(&mut received).await.unwrap();
+    assert_eq!(&received, payload);
+
+    let reply = b"reply\0\xff";
+    fresh.write_all(reply).await.unwrap();
+    let mut received = Vec::new();
+    while received.len() < reply.len() {
+        let (descriptor, address) = harness.post_rx_buffer(HDR_SIZE + 2);
+        let (used_descriptor, used_length) = harness.wait_for_rx_used().await;
+        assert_eq!(used_descriptor, descriptor);
+        let header = harness.read_header(address);
+        assert_eq!(
+            (
+                header.src_cid,
+                header.dst_cid,
+                header.src_port,
+                header.dst_port
+            ),
+            (2, 3, 1234, 1024)
+        );
+        let (length, forwarded) = (header.len, header.fwd_cnt);
+        assert_eq!(used_length, HDR_SIZE + length);
+        assert_eq!(forwarded, payload.len() as u32);
+        match header.operation() {
+            Operation::CREDIT_UPDATE => assert_eq!(length, 0),
+            Operation::RW => {
+                assert!((1..=2).contains(&length));
+                received.extend(harness.read_rx_data(address, length));
+            }
+            operation => panic!("unexpected reply on reused tuple: {operation:?}"),
+        }
+    }
+    assert_eq!(received, reply);
 }

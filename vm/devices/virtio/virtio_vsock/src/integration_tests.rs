@@ -467,6 +467,8 @@ impl TestHarness {
 
 /// Test that the device can be constructed and its config space returns the
 /// correct guest CID.
+// Test: Read both halves of the public guest CID configuration register.
+// Expected: They reconstruct the configured guest identity.
 #[async_test]
 async fn config_returns_guest_cid(driver: DefaultDriver) {
     let tmp_dir = tempfile::tempdir().unwrap();
@@ -478,6 +480,8 @@ async fn config_returns_guest_cid(driver: DefaultDriver) {
     assert_eq!(cid, GUEST_CID);
 }
 
+// Test: Construct devices at valid and reserved guest CID boundaries.
+// Expected: Supported CIDs construct successfully; reserved/overflow CIDs fail.
 #[async_test]
 async fn validates_guest_cid(driver: DefaultDriver) {
     let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
@@ -511,6 +515,8 @@ async fn validates_guest_cid(driver: DefaultDriver) {
 
 /// Guest-initiated connection: guest sends REQUEST, device connects to the
 /// host Unix socket and sends RESPONSE back to the guest.
+// Test: Initiate a guest connection through the TX and RX descriptor rings.
+// Expected: The host accepts it and the response addresses the guest port.
 #[async_test]
 async fn guest_connect_handshake(driver: DefaultDriver) {
     let tmp_dir = tempfile::tempdir().unwrap();
@@ -524,6 +530,8 @@ async fn guest_connect_handshake(driver: DefaultDriver) {
 }
 
 /// Guest sends data to the host through an established connection.
+// Test: Send a guest payload over an established connection.
+// Expected: The host reads exactly the original bytes.
 #[async_test]
 async fn guest_to_host_data(driver: DefaultDriver) {
     let tmp_dir = tempfile::tempdir().unwrap();
@@ -548,6 +556,8 @@ async fn guest_to_host_data(driver: DefaultDriver) {
 }
 
 /// Host sends data to the guest through an established connection.
+// Test: Send a host payload through the guest receive ring.
+// Expected: The RW header length and all delivered bytes match the payload.
 #[async_test]
 async fn host_to_guest_data(driver: DefaultDriver) {
     let tmp_dir = tempfile::tempdir().unwrap();
@@ -581,6 +591,8 @@ async fn host_to_guest_data(driver: DefaultDriver) {
 }
 
 /// Bidirectional data transfer: guest writes, host echoes, guest reads back.
+// Test: Echo guest bytes through the host socket and receive ring.
+// Expected: Both directions preserve the entire payload.
 #[async_test]
 async fn bidirectional_echo(driver: DefaultDriver) {
     let tmp_dir = tempfile::tempdir().unwrap();
@@ -634,6 +646,8 @@ async fn bidirectional_echo(driver: DefaultDriver) {
 }
 
 /// REQUEST to a port with no listener results in RST.
+// Test: Request a connection to an unbound task-owned socket path.
+// Expected: The guest receives a reset addressed to its requesting port.
 #[async_test]
 async fn connect_to_nonexistent_port_gets_rst(driver: DefaultDriver) {
     let tmp_dir = tempfile::tempdir().unwrap();
@@ -662,6 +676,8 @@ async fn connect_to_nonexistent_port_gets_rst(driver: DefaultDriver) {
 }
 
 /// Multiple simultaneous connections to different ports.
+// Test: Send distinct payloads to two simultaneous host ports.
+// Expected: Each host socket receives only its own connection's bytes.
 #[async_test]
 async fn multiple_simultaneous_connections(driver: DefaultDriver) {
     let tmp_dir = tempfile::tempdir().unwrap();
@@ -704,6 +720,8 @@ async fn multiple_simultaneous_connections(driver: DefaultDriver) {
 }
 
 /// Multiple connections to the same host port from different guest ports.
+// Test: Connect two guest ports to the same host port and send distinct data.
+// Expected: Guest port identity keeps each stream's bytes separate.
 #[async_test]
 async fn multiple_connections_same_host_port(driver: DefaultDriver) {
     let tmp_dir = tempfile::tempdir().unwrap();
@@ -743,6 +761,8 @@ async fn multiple_connections_same_host_port(driver: DefaultDriver) {
 }
 
 /// Guest-initiated graceful shutdown (both send and receive).
+// Test: Shut down both directions of an established guest connection.
+// Expected: The host observes EOF.
 #[async_test]
 async fn guest_shutdown(driver: DefaultDriver) {
     let tmp_dir = tempfile::tempdir().unwrap();
@@ -767,6 +787,8 @@ async fn guest_shutdown(driver: DefaultDriver) {
 }
 
 /// Guest-initiated graceful shutdown (send only).
+// Test: Shut down only the guest's send direction.
+// Expected: The host observes EOF on its receive direction.
 #[async_test]
 async fn guest_shutdown_send_only(driver: DefaultDriver) {
     let tmp_dir = tempfile::tempdir().unwrap();
@@ -791,6 +813,8 @@ async fn guest_shutdown_send_only(driver: DefaultDriver) {
 }
 
 /// Guest-initiated graceful shutdown (receive only).
+// Test: Shut down guest receive while continuing to send to the host.
+// Expected: The host can still receive the subsequent payload.
 #[async_test]
 async fn guest_shutdown_receive_only(driver: DefaultDriver) {
     let tmp_dir = tempfile::tempdir().unwrap();
@@ -815,16 +839,17 @@ async fn guest_shutdown_receive_only(driver: DefaultDriver) {
     harness.wait_for_tx_used().await;
 
     // The host socket should not see EOF when reading.
-    let mut buf = [0u8; 64];
-    let n = stream.read(&mut buf).unwrap();
+    let mut buf = vec![0; payload.len()];
+    stream.read_exact(&mut buf).unwrap();
     assert_eq!(
-        n,
-        payload.len(),
-        "read should succeed after receive-only shutdown"
+        buf, payload,
+        "send remains usable after receive-only shutdown"
     );
 }
 
 /// Sending a large payload (multiple KB) from guest to host.
+// Test: Transfer a patterned 4KB guest payload through a descriptor.
+// Expected: The host receives every byte in order.
 #[async_test]
 async fn large_payload_guest_to_host(driver: DefaultDriver) {
     let tmp_dir = tempfile::tempdir().unwrap();
@@ -851,6 +876,8 @@ async fn large_payload_guest_to_host(driver: DefaultDriver) {
 /// Host-initiated connection: a host Unix client connects to the device's
 /// listener, sends `CONNECT <port>\n`, the device forwards a REQUEST to the
 /// guest, the guest responds with RESPONSE, and data flows bidirectionally.
+// Test: Complete a numeric CONNECT handshake and exchange both directions.
+// Expected: The requested guest port accepts and payload bytes round-trip.
 #[async_test]
 async fn host_connect_to_guest(driver: DefaultDriver) {
     use unix_socket::UnixStream as StdUnixStream;
@@ -971,6 +998,8 @@ async fn host_connect_to_guest(driver: DefaultDriver) {
 /// CONNECT message. The device should parse the GUID, extract the embedded
 /// port, deliver a REQUEST to the guest, and reply with an OK containing the
 /// same GUID format.
+// Test: Complete a CONNECT handshake using the Hyper-V vsock port template.
+// Expected: The wire request targets the embedded port and OK uses that template.
 #[async_test]
 async fn host_connect_to_guest_with_guid(driver: DefaultDriver) {
     use unix_socket::UnixStream as StdUnixStream;
@@ -1060,6 +1089,8 @@ async fn host_connect_to_guest_with_guid(driver: DefaultDriver) {
 
 /// Two simultaneous host-to-guest connections must receive different local
 /// port numbers in their OK responses. This exercises port allocation.
+// Test: Establish two host-initiated connections concurrently.
+// Expected: Their OK responses contain distinct allocated local ports.
 #[async_test]
 async fn host_connect_two_connections_get_different_ports(driver: DefaultDriver) {
     use unix_socket::UnixStream as StdUnixStream;
@@ -1209,6 +1240,10 @@ async fn host_connect_two_connections_get_different_ports(driver: DefaultDriver)
 ///  6. Assert that all bytes arrive and at least one CREDIT_UPDATE was seen.
 ///
 /// N.B. Temporarily ignore on Windows since it seems to occasionally fail.
+// IGNORED: Windows intermittently fails this existing backpressure scenario.
+// Keep its platform-specific ignore until the upstream failure is resolved.
+// Test: Saturate the host socket, drain buffered guest data and receive credit.
+// Expected: All bytes retain order and final credit counts all forwarded bytes.
 #[async_test]
 #[cfg_attr(windows, ignore)]
 async fn guest_send_exercises_ring_buffer(driver: DefaultDriver) {
@@ -1304,6 +1339,8 @@ async fn guest_send_exercises_ring_buffer(driver: DefaultDriver) {
 }
 
 /// Host sends data to the guest through an established connection.
+// Test: Transfer host data across exhausted and replenished guest credit.
+// Expected: A credit request stops delivery until updated; all bytes arrive.
 #[async_test]
 async fn host_send_respects_credit(driver: DefaultDriver) {
     let tmp_dir = tempfile::tempdir().unwrap();
@@ -1458,6 +1495,8 @@ async fn host_send_respects_credit(driver: DefaultDriver) {
 /// RX queue form a non-contiguous, non-page-aligned memory layout that cannot
 /// be directly mapped. This test splits the RX buffer into two fragments
 /// separated by a gap at non-page-aligned offsets.
+// Test: Receive host data into a noncontiguous writable descriptor chain.
+// Expected: The header and reassembled payload span both fragments correctly.
 #[async_test]
 async fn bounce_buffer_rx_fragmented_descriptor(driver: DefaultDriver) {
     let tmp_dir = tempfile::tempdir().unwrap();
@@ -1583,6 +1622,8 @@ async fn bounce_buffer_rx_fragmented_descriptor(driver: DefaultDriver) {
 /// be directly mapped. This test splits the TX packet's data payload into two
 /// fragments separated by a gap at non-page-aligned offsets (the header is in
 /// its own descriptor).
+// Test: Send guest data through a noncontiguous readable descriptor chain.
+// Expected: The host receives the concatenation of both data fragments.
 #[async_test]
 async fn bounce_buffer_tx_fragmented_descriptor(driver: DefaultDriver) {
     let tmp_dir = tempfile::tempdir().unwrap();
@@ -1690,6 +1731,8 @@ async fn bounce_buffer_tx_fragmented_descriptor(driver: DefaultDriver) {
 /// SHUTDOWN packet to the guest. After the graceful shutdown timeout, a RST packet is sent to tear
 /// down the connection.
 /// N.B. This test takes a few seconds because it has to wait for the shutdown timeout twice.
+// Test: Close the host send half, then fully shut down the host connection.
+// Expected: Guest SHUTDOWN precedes the timeout reset with correct addresses.
 #[async_test]
 async fn host_shutdown(driver: DefaultDriver) {
     let tmp_dir = tempfile::tempdir().unwrap();
@@ -1779,6 +1822,10 @@ async fn host_shutdown(driver: DefaultDriver) {
 /// Stress test: spawn multiple host threads that rapidly connect, send data, and disconnect.
 ///
 /// N.B. Temporarily ignore on Windows since it seems to occasionally fail.
+// IGNORED: Windows intermittently fails this existing concurrent echo scenario.
+// Keep its platform-specific ignore until the upstream failure is resolved.
+// Test: Concurrent host clients connect, exchange random bytes and disconnect.
+// Expected: Every client receives its own exact payload before teardown.
 #[async_test]
 #[cfg_attr(windows, ignore)]
 async fn stress_test(driver: DefaultDriver) {

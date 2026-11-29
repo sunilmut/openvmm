@@ -823,6 +823,8 @@ mod tests {
         }
     }
 
+    // Test: Validate the reserved and maximum Linux vhost guest CID boundaries.
+    // Expected: Only CIDs in the supported guest range are accepted.
     #[test]
     fn validates_guest_cids() {
         assert!(validate_guest_cid(2).is_err());
@@ -831,6 +833,8 @@ mod tests {
         assert!(validate_guest_cid(u32::MAX).is_err());
     }
 
+    // Test: Encode and decode split and packed queue restoration indices.
+    // Expected: Split indices stay separate and packed wrap bits survive.
     #[test]
     fn encodes_queue_state() {
         let split = VirtioDeviceFeatures::new();
@@ -858,6 +862,9 @@ mod tests {
         );
     }
 
+    // Test: Map shared guest RAM and translate addresses used by vhost queues.
+    // Expected: Little-endian used indices are visible through the mapping,
+    //       and reads/translations crossing its boundary fail.
     #[async_test]
     async fn maps_shareable_guest_memory() {
         let guest_memory = GuestMemory::new("vhost-vsock-test", ShareableGuestMemory::new(0x2000));
