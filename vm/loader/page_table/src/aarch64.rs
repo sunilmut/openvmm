@@ -730,9 +730,12 @@ mod tests {
 
     use super::*;
     use std::vec;
+    use test_with_tracing::test;
 
     const DUMP_PAGE_TABLES: bool = false;
 
+    // Test: Map nearby 4KB pages, another 2MB region, and high canonical aliases.
+    // Expected: Mappings succeed and reuse directories only within the same region.
     #[test]
     fn test_mmu_small_pages() {
         let mut space = vec![0xaa; 0x100000];
@@ -836,6 +839,8 @@ mod tests {
         }
     }
 
+    // Test: Map 16GB with 2MB blocks, then request nested 4KB mappings.
+    // Expected: Blocks use sixteen leaf tables and reject implicit splitting.
     #[test]
     fn test_mmu_large_pages() {
         let mut space = vec![0xaa; 0x100000];
@@ -884,6 +889,8 @@ mod tests {
         }
     }
 
+    // Test: Map four 1GB blocks, then request 4KB pages inside a block.
+    // Expected: Only a root and level-one table are needed; nested pages are rejected.
     #[test]
     fn test_mmu_huge_pages() {
         let mut space = vec![0xaa; 0x100000];
@@ -932,6 +939,8 @@ mod tests {
         }
     }
 
+    // Test: Map a 3GB range starting one 4KB page before a 1GB boundary.
+    // Expected: Mixed-size mapping succeeds with two level-two and two level-three tables.
     #[test]
     fn test_mmu_page_mix() {
         let mut space = vec![0xaa; 0x100000];

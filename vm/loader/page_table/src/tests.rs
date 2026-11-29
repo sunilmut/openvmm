@@ -477,3 +477,157 @@ fn x64_mixed_leaf_sizes_preserve_exact_range_edges_and_permissions() {
         assert_eq!(x64_mapping(bytes, base, outside, 3), None);
     }
 }
+
+// Test: Select each x64 directory level using distinct address fields and relocate its entry.
+// Expected: Only the indexed descriptor changes, high physical bits survive,
+//       and offset/sign-extension aliases select the same entry.
+#[test]
+fn x64_entry_selection_and_relocation_preserve_all_neighbor_bytes() {
+    let va =
+        (0xffffu64 << 48) | (0x101 << 39) | (0x102 << 30) | (0x103 << 21) | (0x104 << 12) | 0xabc;
+    for (level, index) in [(3, 0x101), (2, 0x102), (1, 0x103), (0, 0x104)] {
+        let mut table = PageTable::new_zeroed();
+        assert_eq!(get_amd64_pte_index(va, u64::from(level)), index as u64);
+        table
+            .entry(va, level)
+            .set_entry(PageTableEntryType::Pde(0x000a_bcde_1234_5000));
+        let mut expected = [0; 4096];
+        expected[index * 8..index * 8 + 8].copy_from_slice(&0x000a_bcde_1234_5023u64.to_le_bytes());
+        assert_eq!(table.as_bytes(), expected);
+
+        table
+            .entry(va ^ (1 << 48) ^ 0xfff, level)
+            .set_addr(0x000f_1234_5678_9000);
+        expected[index * 8..index * 8 + 8].copy_from_slice(&0x000f_1234_5678_9023u64.to_le_bytes());
+        assert_eq!(table.as_bytes(), expected);
+        assert_eq!(table[index].gpa(), Some(0x000f_1234_5678_9000));
+    }
+}
+
+// Test: Reject noncanonical aliases, then map the two edges of the canonical ARM64 halves.
+// Expected: Invalid aliases return NonCanonicalVirtAddress without consuming storage;
+//       valid edges preserve 47-bit physical addresses, attributes, and unmapped neighbors.
+#[test]
+fn arm_canonical_boundaries_do_not_alias_rejected_addresses() {
+    let base = 0x10_0000;
+    let mut output = vec![0xfe; 7 * 4096];
+    let mappings = [
+        (0x0000_7fff_ffff_f000, 0x0000_4000_1234_5000),
+        (0xffff_8000_0000_0000, 0x0000_6000_9876_5000),
+    ];
+    {
+        let mut tables = Arm64PageTableSpace::new(base as usize, &mut output).unwrap();
+        for va in [0xffff_7fff_ffff_f000, 0x0000_8000_0000_0000] {
+            assert_eq!(
+                tables.map_pages(
+                    0,
+                    VirtualAddress::from(va),
+                    1,
+                    Arm64PageSize::Small,
+                    MemoryAttributeIndex::Index0,
+                    Arm64NoExecute::Off,
+                ),
+                Err(Arm64PageMapError::NonCanonicalVirtAddress)
+            );
+            assert_eq!(
+                tables.map_range(
+                    0,
+                    VirtualAddress::from(va),
+                    4096,
+                    MemoryAttributeIndex::Index0,
+                    Arm64NoExecute::Off,
+                ),
+                Err(Arm64PageMapError::NonCanonicalVirtAddress)
+            );
+        }
+        for (va, pa) in mappings {
+            tables
+                .map_pages(
+                    pa,
+                    VirtualAddress::from(va),
+                    1,
+                    Arm64PageSize::Small,
+                    MemoryAttributeIndex::Index7,
+                    Arm64NoExecute::Full,
+                )
+                .unwrap();
+        }
+    }
+    for (va, pa) in mappings {
+        for offset in [0, 4095] {
+            assert_eq!(
+                arm_mapping(&output, base, va + offset),
+                Some((pa + offset, 4096, pa | 0x0060_0000_0000_071f))
+            );
+        }
+    }
+    for hole in [0x0000_7fff_ffff_efff, 0xffff_8000_0000_1000] {
+        assert_eq!(arm_mapping(&output, base, hole), None);
+    }
+}
+
+// Test: Exhaust ARM64 table storage on a nested-page allocation, then map its adjacent block.
+// Expected: OutOfMemory preserves the original block and permits a mapping needing no
+//       new table; every descriptor and both caller-buffer guards match the wire fixture.
+#[test]
+fn arm_allocation_failure_preserves_blocks_and_allows_directory_reuse() {
+    let base = 0x10_0000;
+    let mut output = vec![0xa5; 3 * 4096 + 32];
+    output[16..16 + 3 * 4096].fill(0xfe);
+    {
+        let mut tables =
+            Arm64PageTableSpace::new(base as usize, &mut output[16..16 + 3 * 4096]).unwrap();
+        tables
+            .map_pages(
+                0x40_0000,
+                VirtualAddress::from(0),
+                1,
+                Arm64PageSize::Large,
+                MemoryAttributeIndex::Index2,
+                Arm64NoExecute::UserOnly,
+            )
+            .unwrap();
+        assert_eq!(
+            tables.map_pages(
+                0x80_0000,
+                VirtualAddress::from(0x20_0000),
+                1,
+                Arm64PageSize::Small,
+                MemoryAttributeIndex::Index0,
+                Arm64NoExecute::Off,
+            ),
+            Err(Arm64PageMapError::OutOfMemory)
+        );
+        tables
+            .map_pages(
+                0x80_0000,
+                VirtualAddress::from(0x20_0000),
+                1,
+                Arm64PageSize::Large,
+                MemoryAttributeIndex::Index6,
+                Arm64NoExecute::Full,
+            )
+            .unwrap();
+    }
+    let mut expected = vec![0xa5; 3 * 4096 + 32];
+    expected[16..16 + 3 * 4096].fill(0xfe);
+    // The minimal two-block hierarchy is root -> level one -> level two.
+    for (offset, entry) in [
+        (16, 0x10_1003u64),
+        (16 + 4096, 0x10_2003),
+        (16 + 8192, 0x0040_0000_0040_0709),
+        (16 + 8192 + 8, 0x0060_0000_0080_0719),
+    ] {
+        expected[offset..offset + 8].copy_from_slice(&entry.to_le_bytes());
+    }
+    assert_eq!(output, expected);
+    for (va, pa) in [(0, 0x40_0000), (0x20_0000, 0x80_0000)] {
+        let (actual_pa, size, _) =
+            arm_mapping(&output[16..16 + 3 * 4096], base, va + 0x1f_ffff).unwrap();
+        assert_eq!((actual_pa, size), (pa + 0x1f_ffff, 0x20_0000));
+    }
+    assert_eq!(
+        arm_mapping(&output[16..16 + 3 * 4096], base, 0x40_0000),
+        None
+    );
+}

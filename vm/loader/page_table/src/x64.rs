@@ -780,6 +780,7 @@ fn flatten_page_table<'a>(
 mod tests {
     use std;
     use std::vec;
+    use test_with_tracing::test;
 
     use super::Error;
     use super::IdentityMapBuilder;
@@ -796,6 +797,8 @@ mod tests {
     use super::calculate_pde_table_count;
     use zerocopy::FromZeros;
 
+    // Test: Round 4KB-aligned addresses and their immediate neighbors upward.
+    // Expected: Aligned addresses stay fixed; each neighbor reaches the next boundary.
     #[test]
     fn test_align_up() {
         assert_eq!(align_up_to_page_size(4096), 4096);
@@ -803,6 +806,8 @@ mod tests {
         assert_eq!(align_up_to_page_size(4097), 8192);
     }
 
+    // Test: Round zero, aligned 2MB addresses, and unaligned addresses upward.
+    // Expected: The result is the first large-page boundary at or above the input.
     #[test]
     fn test_large_align_up() {
         assert_eq!(align_up_to_large_page_size(0), 0);
@@ -811,6 +816,8 @@ mod tests {
         assert_eq!(align_up_to_large_page_size(0x200001), 0x400000);
     }
 
+    // Test: Size PDE storage for ranges inside and across 1GB boundaries.
+    // Expected: Exactly one table is counted for each touched 1GB region.
     #[test]
     fn test_pde_size_calc() {
         assert_eq!(calculate_pde_table_count(0, 512), 1);
@@ -861,6 +868,8 @@ mod tests {
         .err()
     }
 
+    // Test: Build aligned and mixed-size ranges with different page-table depths.
+    // Expected: Serialized output occupies exactly the required number of tables.
     #[test]
     fn test_page_table_entry_sizing() {
         const ONE_GIG: u64 = 1024 * 1024 * 1024;
@@ -876,6 +885,8 @@ mod tests {
         check_page_table_count(&[MappedRange::new(TWO_MB, ONE_GIG + TWO_MB)], 4096 * 4);
     }
 
+    // Test: Supply sorted ranges whose mapped extents overlap.
+    // Expected: Initialization rejects them as overlapping mappings.
     #[test]
     fn test_page_table_builder_overlapping_range() {
         const ONE_GIG: u64 = 1024 * 1024 * 1024;
@@ -890,6 +901,8 @@ mod tests {
         assert!(matches!(err, Error::OverlappingMappings));
     }
 
+    // Test: Supply a range whose end precedes its start.
+    // Expected: Initialization returns InvalidRange.
     #[test]
     fn test_page_table_builder_invalid_range() {
         const ONE_GIG: u64 = 1024 * 1024 * 1024;
@@ -900,6 +913,8 @@ mod tests {
         assert!(matches!(err, Error::InvalidRange));
     }
 
+    // Test: Build a 1GB mapping with storage only for the root table.
+    // Expected: Construction returns NotEnoughMemory instead of producing a mapping.
     #[test]
     fn test_page_table_builder_oom() {
         const ONE_GIG: u64 = 1024 * 1024 * 1024;
@@ -920,6 +935,8 @@ mod tests {
         assert!(matches!(err, Error::NotEnoughMemory));
     }
 
+    // Test: Provide output and working buffers with different page counts.
+    // Expected: Initialization rejects the buffer geometry as BadBufferSize.
     #[test]
     fn test_page_table_builder_mismatched_buffers() {
         const ONE_GIG: u64 = 1024 * 1024 * 1024;
@@ -945,6 +962,8 @@ mod tests {
         ));
     }
 
+    // Test: Build an SNP-style identity map with physical-address bit 51 set.
+    // Expected: Every present descriptor retains the C-bit; absent descriptors stay zero.
     #[test]
     fn identity_map_builder_sets_confidential_bit() {
         const C_BIT: u32 = 51;
