@@ -280,6 +280,8 @@ mod tests {
         control.stop().await;
     }
 
+    // Test: Read, write and fill separate normal and encrypted memory services.
+    // Expected: Each operation preserves its bytes without changing the peer space.
     #[async_test]
     async fn memory_spaces_are_independent(driver: DefaultDriver) {
         let guest_memory = GuestMemory::allocate(4096);
@@ -310,6 +312,8 @@ mod tests {
         assert_eq!(data, [5, 6, 7, 8, 0x44, 0x44, 0x44, 0x44]);
     }
 
+    // Test: Send invalid reads, writes and fills, then issue valid operations.
+    // Expected: Both services return errors and remain usable with exact data.
     #[async_test]
     async fn memory_errors_do_not_stop_service(driver: DefaultDriver) {
         run_remote(
@@ -336,6 +340,8 @@ mod tests {
         .await;
     }
 
+    // Test: Disconnect either remote memory client while keeping its peer alive.
+    // Expected: The surviving client continues to read and fill memory correctly.
     #[async_test]
     async fn closing_one_memory_space_keeps_the_other_running(driver: DefaultDriver) {
         for close_normal in [false, true] {
@@ -371,6 +377,9 @@ mod tests {
         }
     }
 
+    // Test: Queue two fills and poll the service with a recording waker.
+    // Expected: Each poll completes one request and reschedules; idle or closed
+    //       channels do not wake, and no queued request is lost.
     #[test]
     fn polling_is_bounded_and_reschedules_pending_requests() {
         let memory = GuestMemory::allocate(4096);
@@ -421,5 +430,62 @@ mod tests {
             assert!(memory.write_at(0, &[1, 2, 3, 4]).is_err());
             assert!(memory.fill_at(0, 0xaa, 4).is_err());
         }
+    }
+
+    // Test: Forward last-byte accesses and out-of-range requests in both spaces.
+    // Expected: Valid writes and fills change only their exact ranges; invalid
+    //       addresses return errors, preserve both memories and allow progress.
+    #[async_test]
+    async fn memory_boundaries_preserve_surrounding_bytes(driver: DefaultDriver) {
+        let normal_backing = GuestMemory::allocate(4096);
+        let encrypted_backing = GuestMemory::allocate(4096);
+        normal_backing.fill_at(0, 0x11, 4096).unwrap();
+        encrypted_backing.fill_at(0, 0x22, 4096).unwrap();
+        run_remote(
+            &driver,
+            normal_backing.clone(),
+            encrypted_backing.clone(),
+            |normal, encrypted| {
+                for (memory, sentinel) in [(&normal, 0x11), (&encrypted, 0x22)] {
+                    let mut last = [0];
+                    memory.read_at(4095, &mut last).unwrap();
+                    assert_eq!(last, [sentinel]);
+                    for address in [4096, u64::MAX] {
+                        assert!(memory.read_at(address, &mut last).is_err());
+                        assert!(memory.write_at(address, &[0xff]).is_err());
+                        assert!(memory.fill_at(address, 0xff, 1).is_err());
+                    }
+                    let mut all = vec![0; 4096];
+                    memory.read_at(0, &mut all).unwrap();
+                    assert_eq!(all, vec![sentinel; 4096]);
+                }
+                normal.write_at(4095, &[0xab]).unwrap();
+                normal.fill_at(4092, 0xcd, 2).unwrap();
+                let mut normal_bytes = vec![0x11; 4096];
+                normal_bytes[4092..4094].fill(0xcd);
+                normal_bytes[4095] = 0xab;
+                let mut all = vec![0; 4096];
+                normal.read_at(0, &mut all).unwrap();
+                assert_eq!(all, normal_bytes);
+                encrypted.read_at(0, &mut all).unwrap();
+                assert_eq!(all, vec![0x22; 4096]);
+                encrypted.write_at(4095, &[0xef]).unwrap();
+                encrypted.fill_at(4092, 0x77, 2).unwrap();
+                normal.read_at(0, &mut all).unwrap();
+                assert_eq!(all, normal_bytes);
+            },
+        )
+        .await;
+        let mut normal_expected = vec![0x11; 4096];
+        normal_expected[4092..4094].fill(0xcd);
+        normal_expected[4095] = 0xab;
+        let mut encrypted_expected = vec![0x22; 4096];
+        encrypted_expected[4092..4094].fill(0x77);
+        encrypted_expected[4095] = 0xef;
+        let mut all = vec![0; 4096];
+        normal_backing.read_at(0, &mut all).unwrap();
+        assert_eq!(all, normal_expected);
+        encrypted_backing.read_at(0, &mut all).unwrap();
+        assert_eq!(all, encrypted_expected);
     }
 }

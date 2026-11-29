@@ -309,7 +309,9 @@ async fn mmio_and_pio_preserve_requests_results_and_errors(driver: DefaultDriver
             address.to_le_bytes()[..size]
         );
         f.event(Event::Read(space, address, size, None)).await;
-        let pending = begin_write(&mut f.proxy, space, address, &[1, 3, 5, 7]);
+        let mut payload = vec![1, 3, 5, 7];
+        let pending = begin_write(&mut f.proxy, space, address, &payload);
+        payload.fill(0xff);
         write(&mut f.proxy, pending).await.unwrap();
         f.event(Event::Write(space, address, vec![1, 3, 5, 7], None))
             .await;
@@ -376,10 +378,14 @@ async fn pci_accesses_preserve_byte_enables(driver: DefaultDriver) {
                 .pci_cfg_read(0x40, ByteEnabledDwordRead::new(&mut initial, mask)),
         );
         let data = read(&mut f.proxy, pending, 4).await.unwrap();
-        assert_eq!(
-            u32::from_ne_bytes(data.try_into().unwrap()),
-            mask.extract(0x4433_2211)
-        );
+        let expected_read: [u8; 4] = std::array::from_fn(|index| {
+            if bits & (1 << index) != 0 {
+                [0x11, 0x22, 0x33, 0x44][index]
+            } else {
+                0
+            }
+        });
+        assert_eq!(data, expected_read);
         f.event(Event::Read(Space::Pci, 0x40, 4, Some(bits))).await;
         let pending = token(
             f.proxy
@@ -388,10 +394,17 @@ async fn pci_accesses_preserve_byte_enables(driver: DefaultDriver) {
                 .pci_cfg_write(0x80, ByteEnabledDwordWrite::new(0x8877_6655, mask)),
         );
         write(&mut f.proxy, pending).await.unwrap();
+        let expected_write: [u8; 4] = std::array::from_fn(|index| {
+            if bits & (1 << index) != 0 {
+                [0x55, 0x66, 0x77, 0x88][index]
+            } else {
+                0
+            }
+        });
         f.event(Event::Write(
             Space::Pci,
             0x80,
-            mask.extract(0x8877_6655).to_ne_bytes().to_vec(),
+            expected_write.to_vec(),
             Some(bits),
         ))
         .await;

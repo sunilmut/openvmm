@@ -530,6 +530,8 @@ mod tests {
         proxy._guest_memory.stop().await;
     }
 
+    // Test: Restore several typed states and save them through the remote worker.
+    // Expected: Every returned blob parses to the exact restored value.
     #[async_test]
     async fn async_typed_device_round_trip_through_worker(driver: DefaultDriver) {
         let vmtime = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
@@ -544,6 +546,9 @@ mod tests {
         stop_worker(&mut proxy).await;
     }
 
+    // Test: Reject invalid state, report device save errors and disconnect transport.
+    // Expected: Invalid restore preserves the prior value; device and transport
+    //       failures reach the caller instead of returning a successful result.
     #[async_test]
     async fn remote_save_restore_errors_are_reported(driver: DefaultDriver) {
         let vmtime = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
@@ -570,6 +575,9 @@ mod tests {
         assert!(proxy.restore(state(0)).await.is_err());
     }
 
+    // Test: Stop and reset the device before restoring and saving state.
+    // Expected: Memory forwarding stays live while device polling is stopped,
+    //       and the saved value matches the restored state.
     #[async_test]
     async fn memory_access_while_device_polling_is_stopped(driver: DefaultDriver) {
         let vmtime = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
@@ -589,6 +597,63 @@ mod tests {
             42
         );
         stop_worker(&mut proxy).await;
+    }
+
+    // Test: Restore a saved worker blob into a fresh destination with other state.
+    // Expected: The destination adopts the source value, leaves the source intact
+    //       and remains writable independently after restoration.
+    #[async_test]
+    async fn saved_blob_restores_into_an_independent_worker(driver: DefaultDriver) {
+        let vmtime = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
+        let mut source = new_proxy(&vmtime, &driver).await;
+        source.restore(state(42)).await.unwrap();
+        let saved = source.save().await.unwrap();
+        let mut destination = new_proxy(&vmtime, &driver).await;
+        destination.restore(state(99)).await.unwrap();
+        assert_eq!(
+            destination
+                .save()
+                .await
+                .unwrap()
+                .parse::<TestSavedState>()
+                .unwrap()
+                .value,
+            99
+        );
+        destination.restore(saved).await.unwrap();
+        assert_eq!(
+            destination
+                .save()
+                .await
+                .unwrap()
+                .parse::<TestSavedState>()
+                .unwrap()
+                .value,
+            42
+        );
+        destination.restore(state(7)).await.unwrap();
+        assert_eq!(
+            destination
+                .save()
+                .await
+                .unwrap()
+                .parse::<TestSavedState>()
+                .unwrap()
+                .value,
+            7
+        );
+        assert_eq!(
+            source
+                .save()
+                .await
+                .unwrap()
+                .parse::<TestSavedState>()
+                .unwrap()
+                .value,
+            42
+        );
+        stop_worker(&mut destination).await;
+        stop_worker(&mut source).await;
     }
 
     mod behavior;
