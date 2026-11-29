@@ -13,6 +13,7 @@ use test_with_tracing::test;
 
 mod action_tests;
 mod deferred_tests;
+mod pio_tests;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Access {
@@ -76,7 +77,9 @@ impl MmioIntercept for RecordingDevice {
         self.accesses
             .lock()
             .push(Access::MmioRead(addr, data.len()));
-        if let Some(token) = self.maybe_defer(Some(vec![0xa0; data.len()])) {
+        if let Some(token) = self.maybe_defer(Some(
+            [0xa0, 0xb1, 0xc2, 0xd3, 0xe4, 0xf5, 0x86, 0x97][..data.len()].to_vec(),
+        )) {
             return IoResult::Defer(token);
         }
         data.copy_from_slice(&[0xa0, 0xb1, 0xc2, 0xd3, 0xe4, 0xf5, 0x86, 0x97][..data.len()]);
@@ -107,7 +110,8 @@ impl MmioIntercept for RecordingDevice {
 impl PortIoIntercept for RecordingDevice {
     fn io_read(&mut self, addr: u16, data: &mut [u8]) -> IoResult {
         self.accesses.lock().push(Access::PioRead(addr, data.len()));
-        if let Some(token) = self.maybe_defer(Some(vec![0x91; data.len()])) {
+        if let Some(token) = self.maybe_defer(Some([0x91, 0x82, 0x73, 0x64][..data.len()].to_vec()))
+        {
             return IoResult::Defer(token);
         }
         data.copy_from_slice(&[0x91, 0x82, 0x73, 0x64][..data.len()]);
@@ -222,8 +226,10 @@ fn chipset(fail: bool) -> (FuzzChipset, Arc<Mutex<Vec<Access>>>) {
     configured_chipset(fail, None, 4)
 }
 
-// Test: Register a recording device, drop the caller's device handle, and dispatch reads/writes at inclusive MMIO/PIO boundaries and adjacent holes.
-// Expected: The chipset retains the device, returns exact read bytes, forwards full addresses and payloads once, and leaves buffers untouched for unclaimed addresses.
+// Test: Drop the caller's device handle and dispatch MMIO/PIO reads/writes at
+//       inclusive boundaries and adjacent holes.
+// Expected: Chipset ownership keeps exact bytes, addresses and payloads alive;
+//       each operation dispatches once, unclaimed reads preserve buffers.
 #[test]
 fn mmio_and_pio_dispatch_preserve_data_boundaries_and_device_lifetime() {
     let (chipset, accesses) = chipset(false);
@@ -269,8 +275,9 @@ fn mmio_and_pio_dispatch_preserve_data_boundaries_and_device_lifetime() {
     );
 }
 
-// Test: Dispatch reads and writes to a device returning errors, plus accesses to an empty chipset.
-// Expected: Claimed failed MMIO/PIO reads become all ones, writes remain claimed without panicking, and missing routes return None without touching caller data.
+// Test: Dispatch reads/writes to a failing device and to an empty chipset.
+// Expected: Failed MMIO/PIO reads become all ones, writes stay claimed, and
+//       missing routes return None without touching caller data.
 #[test]
 fn device_errors_use_open_bus_reads_and_missing_routes_are_unclaimed() {
     let (chipset, accesses) = chipset(true);
