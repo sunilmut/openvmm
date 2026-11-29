@@ -521,6 +521,7 @@ fn key_release_uses_each_requests_transfer_key_without_rotating_the_persistent_k
         if let Some(setting) = setting {
             agent.install_plan_from_setting(&setting);
         }
+
         let mut persistent_key = None;
         for recipient in [0, 1, 0] {
             let transfer = &recipients[recipient];
@@ -542,6 +543,80 @@ fn key_release_uses_each_requests_transfer_key_without_rotating_the_persistent_k
             } else {
                 persistent_key = Some(key);
             }
+        }
+    }
+}
+
+// Test: Install one plan on two agents, mutate the caller's plan, and interleave
+//       malformed and valid requests for different request types.
+// Expected: Each agent owns its queues; invalid framing and other request types
+//       do not consume the certificate sequence, and failure bytes match the ABI.
+#[test]
+fn installed_plans_preserve_peer_queues_and_reject_framing_before_consumption() {
+    let certificate_type = IgvmAttestRequestType::AK_CERT_REQUEST;
+    let wrapped_type = IgvmAttestRequestType::WRAPPED_KEY_REQUEST;
+    let mut setting = IgvmAgentTestSetting::TestPlan(HashMap::from([
+        (
+            certificate_type,
+            VecDeque::from([
+                IgvmAgentAction::RespondFailureSkipHwUnsealing,
+                IgvmAgentAction::NoResponse,
+                IgvmAgentAction::RespondSuccess,
+            ]),
+        ),
+        (
+            wrapped_type,
+            VecDeque::from([IgvmAgentAction::RespondFailure]),
+        ),
+    ]));
+    let mut first = TestIgvmAgent::new("first-plan-owner");
+    let mut peer = TestIgvmAgent::new("peer-plan-owner");
+    first.install_plan_from_setting(&setting);
+    peer.install_plan_from_setting(&setting);
+    let IgvmAgentTestSetting::TestPlan(plan) = &mut setting else {
+        unreachable!();
+    };
+    plan.clear();
+    let certificate_request = request(certificate_type, b"{}", WrapScheme::Default);
+    let wrapped_request = request(wrapped_type, b"{}", WrapScheme::Default);
+    for agent in [&mut first, &mut peer] {
+        assert!(matches!(
+            agent.handle_request(&certificate_request[..certificate_request.len() - 1]),
+            Err(Error::InvalidIgvmAttestRequest)
+        ));
+        // 32-byte V2 header: size, version, error, HTTP status, signal, reserved.
+        assert_eq!(
+            agent.handle_request(&wrapped_request).unwrap(),
+            (
+                vec![
+                    32, 0, 0, 0, 2, 0, 0, 0, 0x34, 0x12, 0, 0, 0x90, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0,
+                ],
+                32,
+            )
+        );
+        assert_eq!(
+            agent.handle_request(&certificate_request).unwrap(),
+            (
+                vec![
+                    32, 0, 0, 0, 2, 0, 0, 0, 0x78, 0x56, 0, 0, 0x90, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0,
+                ],
+                32,
+            )
+        );
+        assert_eq!(
+            agent.handle_request(&certificate_request).unwrap(),
+            (vec![], 0)
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                success(
+                    agent.handle_request(&certificate_request).unwrap(),
+                    WrapScheme::Default,
+                ),
+                [0xab; 2500]
+            );
         }
     }
 }

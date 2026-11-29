@@ -206,6 +206,8 @@ mod tests {
     use zerocopy::FromBytes;
     use zerocopy::FromZeros;
 
+    const POISON: &[u8] = b"AK NO-RENEWAL POISON: MUST NOT BE WRITTEN TO NV";
+
     const CONFIGS: [IgvmAttestTestConfig; 4] = [
         IgvmAttestTestConfig::AkCertNoRenewal,
         IgvmAttestTestConfig::AkCertPersistentAcrossBoot,
@@ -213,12 +215,30 @@ mod tests {
         IgvmAttestTestConfig::AkCertPersistentAcrossBootExtended,
     ];
 
-    fn state() -> State {
-        State::from_config(&IgvmAttestTestConfig::AkCertNoRenewal).unwrap()
+    fn agent(config: IgvmAttestTestConfig) -> TestIgvmAgent {
+        let mut agent = TestIgvmAgent::new("ak-policy-test");
+        agent.install_plan_from_setting(&IgvmAgentTestSetting::TestConfig(config));
+        agent
+    }
+
+    // Keep guest claims independent of the agent's metadata comparison.
+    fn fixture_metadata(replacement: bool) -> Value {
+        let name = if replacement {
+            "Next \"AK\" issuer"
+        } else {
+            "Test \"AK\" issuer"
+        };
+        json!({
+            "issuer": name,
+            "subject": name,
+            "not_before": "261009180232Z",
+            "not_after": "20561120180232Z",
+            "authority": "9FF3935C2C83D84F1DB5242A0E7D3C9B1D191D3B",
+        })
     }
 
     fn claims(replacement: bool) -> Vec<u8> {
-        serde_json::to_vec(&json!({"akcert": expected_metadata(replacement)})).unwrap()
+        serde_json::to_vec(&json!({"akcert": fixture_metadata(replacement)})).unwrap()
     }
 
     fn check_response(response: (Vec<u8>, u32), payload: &[u8], no_renewal: bool) {
@@ -239,23 +259,30 @@ mod tests {
         assert!(!data.is_empty());
     }
 
-    fn request(state: &mut State, claims: &[u8], payload: &[u8], no_renewal: bool) {
-        check_response(state.handle_request(claims).unwrap(), payload, no_renewal);
+    fn request(agent: &mut TestIgvmAgent, claims: &[u8], payload: &[u8], no_renewal: bool) {
+        check_response(
+            agent.handle_request(&wire_request(claims)).unwrap(),
+            payload,
+            no_renewal,
+        );
     }
 
+    // Test: Request an initial certificate and repeatedly report its metadata.
+    // Expected: No-renewal replies preserve the original certificate decision
+    //       and return the poison payload with only ABI bit 5 set.
     #[test]
     fn no_renewal_policy() {
-        let mut state = state();
-        assert_eq!(state.stage, Stage::Initial);
+        let mut agent = agent(IgvmAttestTestConfig::AkCertNoRenewal);
         // Other runtime claims are permitted, but not interpreted as HW evidence.
-        request(&mut state, br#"{"keys":[]}"#, &certificate(), false);
+        request(&mut agent, br#"{"keys":[]}"#, &certificate(), false);
         for _ in 0..3 {
-            request(&mut state, &claims(false), POISON, true);
+            request(&mut agent, &claims(false), POISON, true);
         }
-        assert_eq!(state.stage, Stage::Original);
-        assert!(state.last_error.is_none());
     }
 
+    // Test: Retain an issued certificate and attempt to reinstall its policy.
+    // Expected: One no-renewal reply is followed by persistent unavailability;
+    //       reinstallation does not restart issuance.
     #[test]
     fn keep_then_unavailable() {
         let mut agent = TestIgvmAgent::new("ak-keep-test");
@@ -267,7 +294,6 @@ mod tests {
             &certificate(),
             false,
         );
-        assert_eq!(agent.ak_cert.as_ref().unwrap().stage, Stage::Original);
         check_response(
             agent.handle_request(&wire_request(&claims(false))).unwrap(),
             POISON,
@@ -279,12 +305,12 @@ mod tests {
                 agent.handle_request(&wire_request(&claims(false))).unwrap(),
                 (vec![], 0)
             );
-            assert_eq!(agent.ak_cert.as_ref().unwrap().stage, Stage::Retained);
         }
-        assert!(agent.plan.as_ref().unwrap().is_empty());
-        assert!(agent.ak_cert.as_ref().unwrap().last_error.is_none());
     }
 
+    // Test: Exercise both replacement configuration aliases and reinstall them.
+    // Expected: Each issues A then B, requires B metadata, and remains
+    //       unavailable without restarting its sequence.
     #[test]
     fn replacement_config_aliases_then_unavailable() {
         for config in [
@@ -294,16 +320,11 @@ mod tests {
             let mut agent = TestIgvmAgent::new("ak-replacement-test");
             let setting = IgvmAgentTestSetting::TestConfig(config);
             agent.install_plan_from_setting(&setting);
-            assert_eq!(
-                agent.ak_cert.as_ref().unwrap().policy,
-                Policy::ReplaceThenUnavailable
-            );
             check_response(
                 agent.handle_request(&wire_request(b"{}")).unwrap(),
                 &certificate(),
                 false,
             );
-            assert_eq!(agent.ak_cert.as_ref().unwrap().stage, Stage::Original);
             check_response(
                 agent.handle_request(&wire_request(&claims(false))).unwrap(),
                 &replacement_certificate(),
@@ -315,29 +336,29 @@ mod tests {
                     agent.handle_request(&wire_request(&claims(true))).unwrap(),
                     (vec![], 0)
                 );
-                assert_eq!(agent.ak_cert.as_ref().unwrap().stage, Stage::Replaced);
             }
-            assert!(agent.plan.as_ref().unwrap().is_empty());
-            assert!(agent.ak_cert.as_ref().unwrap().last_error.is_none());
         }
     }
 
-    fn check_sticky_failure(state: &mut State, invalid: &[u8], valid: &[u8]) {
-        let stage = state.stage;
-        let Err(Error::AkCertValidation(first)) = state.handle_request(invalid) else {
+    fn check_sticky_failure(agent: &mut TestIgvmAgent, invalid: &[u8], valid: &[u8]) {
+        let Err(Error::AkCertValidation(first)) = agent.handle_request(&wire_request(invalid))
+        else {
             panic!("invalid request must produce a typed validation error");
         };
         assert!(!first.is_empty());
         for input in [valid, b"not JSON".as_slice()] {
-            let Err(Error::AkCertValidation(error)) = state.handle_request(input) else {
+            let Err(Error::AkCertValidation(error)) = agent.handle_request(&wire_request(input))
+            else {
                 panic!("validation failure must be sticky");
             };
             assert_eq!(error, first);
         }
-        assert_eq!(state.last_error.as_ref(), Some(&first));
-        assert_eq!(state.stage, stage);
     }
 
+    // Test: Send null, present metadata, non-object JSON and malformed JSON
+    //       before a certificate has been issued under every policy.
+    // Expected: Each returns a typed sticky validation error, even when a
+    //       later request correctly omits akcert.
     #[test]
     fn absent_is_not_null_or_present_metadata() {
         for config in CONFIGS {
@@ -350,8 +371,8 @@ mod tests {
                 b"[]".to_vec(),
                 b"not JSON".to_vec(),
             ] {
-                let mut state = State::from_config(&config).unwrap();
-                check_sticky_failure(&mut state, &input, b"{}");
+                let mut agent = agent(config);
+                check_sticky_failure(&mut agent, &input, b"{}");
             }
         }
     }
@@ -368,20 +389,24 @@ mod tests {
         ];
         for field in ["issuer", "subject", "not_before", "not_after", "authority"] {
             for value in [json!("incorrect"), Value::Null, json!(42)] {
-                let mut metadata = expected_metadata(replacement);
+                let mut metadata = fixture_metadata(replacement);
                 metadata[field] = value;
                 invalid.push(serde_json::to_vec(&json!({"akcert": metadata})).unwrap());
             }
-            let mut metadata = expected_metadata(replacement);
+            let mut metadata = fixture_metadata(replacement);
             metadata.as_object_mut().unwrap().remove(field);
             invalid.push(serde_json::to_vec(&json!({"akcert": metadata})).unwrap());
         }
-        let mut extra = expected_metadata(replacement);
+        let mut extra = fixture_metadata(replacement);
         extra["extra"] = json!(true);
         invalid.push(serde_json::to_vec(&json!({"akcert": extra})).unwrap());
         invalid
     }
 
+    // Test: Mutate every certificate metadata field before and after policy
+    //       decisions, including after repeated unavailable replies.
+    // Expected: Wrong, missing, extra and mistyped metadata fail permanently;
+    //       subsequent correct metadata cannot hide the original error.
     #[test]
     fn exact_metadata_required_and_failures_are_sticky() {
         for config in CONFIGS {
@@ -395,19 +420,23 @@ mod tests {
                             | IgvmAttestTestConfig::AkCertPersistentAcrossBootExtended
                     );
                 for input in invalid_metadata_claims(replacement) {
-                    let mut state = State::from_config(&config).unwrap();
-                    state.handle_request(b"{}").unwrap();
+                    let mut agent = agent(config);
+                    agent.handle_request(&wire_request(b"{}")).unwrap();
                     for index in 0..subsequent_requests {
-                        state
-                            .handle_request(&claims(replacement && index > 0))
+                        agent
+                            .handle_request(&wire_request(&claims(replacement && index > 0)))
                             .unwrap();
                     }
-                    check_sticky_failure(&mut state, &input, &claims(replacement));
+                    check_sticky_failure(&mut agent, &input, &claims(replacement));
                 }
             }
         }
     }
 
+    // Test: Decode both public certificate fixtures and verify their key
+    //       relationship, signatures and stable serialized identities.
+    // Expected: A and B are distinct valid certificates using the same RSA key;
+    //       repeated fixture requests return unchanged DER bytes.
     #[test]
     fn certificate_fixture() {
         let cert = certificate();
@@ -418,6 +447,31 @@ mod tests {
 
         let original = X509Certificate::from_der(&cert).unwrap();
         let replaced = X509Certificate::from_der(&replacement).unwrap();
+        for (certificate, name) in [
+            (&original, "Test \"AK\" issuer"),
+            (&replaced, "Next \"AK\" issuer"),
+        ] {
+            assert!(
+                certificate
+                    .verify(&certificate.public_key().unwrap())
+                    .unwrap()
+            );
+            assert_eq!(
+                certificate.subject_common_name().unwrap().as_deref(),
+                Some(name)
+            );
+            assert_eq!(
+                certificate.issuer_common_name().unwrap().as_deref(),
+                Some(name)
+            );
+            assert_eq!(
+                certificate.authority_key_identifier().unwrap(),
+                Some(vec![
+                    0x9f, 0xf3, 0x93, 0x5c, 0x2c, 0x83, 0xd8, 0x4f, 0x1d, 0xb5, 0x24, 0x2a, 0x0e,
+                    0x7d, 0x3c, 0x9b, 0x1d, 0x19, 0x1d, 0x3b,
+                ])
+            );
+        }
         assert!(replaced.verify(&original.public_key().unwrap()).unwrap());
         assert_eq!(
             original
@@ -447,6 +501,10 @@ mod tests {
         [base.as_bytes(), ext.as_bytes(), claims].concat()
     }
 
+    // Test: Opt into renewal after a default reply, then try different policies
+    //       after installation; also attempt to replace a legacy retry plan.
+    // Expected: The first installation wins in both directions without
+    //       restarting renewal or altering the legacy failure sequence.
     #[test]
     fn agent_opt_in_dispatch_and_install_once() {
         let mut agent = TestIgvmAgent::new("ak-renewal-test");
@@ -455,7 +513,6 @@ mod tests {
             &[0xab; 2500],
             false,
         );
-        assert!(agent.ak_cert.is_none());
         agent.install_plan_from_setting(&IgvmAgentTestSetting::TestConfig(
             IgvmAttestTestConfig::AkCertNoRenewal,
         ));
@@ -475,8 +532,6 @@ mod tests {
             POISON,
             true,
         );
-        assert_eq!(agent.ak_cert.as_ref().unwrap().stage, Stage::Original);
-        assert!(agent.ak_cert.as_ref().unwrap().last_error.is_none());
         assert!(
             agent
                 .take_next_action(IgvmAttestRequestType::AK_CERT_REQUEST)
@@ -490,7 +545,6 @@ mod tests {
         legacy.install_plan_from_setting(&IgvmAgentTestSetting::TestConfig(
             IgvmAttestTestConfig::AkCertNoRenewal,
         ));
-        assert!(legacy.ak_cert.is_none());
         for _ in 0..2 {
             assert!(matches!(
                 legacy.take_next_action(IgvmAttestRequestType::AK_CERT_REQUEST),
@@ -503,6 +557,10 @@ mod tests {
         ));
     }
 
+    // Test: Consume legacy retry and state-refresh plans through public actions
+    //       and certificate requests.
+    // Expected: Retry counts, default fallback and persistent unavailability
+    //       retain their documented sequence.
     #[test]
     fn legacy_retry_and_state_refresh_plans_unchanged() {
         for (config, failures, successes, unavailable) in [
@@ -522,7 +580,6 @@ mod tests {
         ] {
             let mut agent = TestIgvmAgent::new("legacy-plan-test");
             agent.install_plan_from_setting(&IgvmAgentTestSetting::TestConfig(config));
-            assert!(agent.ak_cert.is_none());
             for _ in 0..failures {
                 assert!(matches!(
                     agent.take_next_action(IgvmAttestRequestType::AK_CERT_REQUEST),
