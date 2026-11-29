@@ -591,6 +591,7 @@ mod tests {
     use disk_layered::LayerConfiguration;
     use disk_layered::LayeredDisk;
     use pal_async::async_test;
+    use test_with_tracing::test;
 
     const SECTOR_SIZE: u32 = 512;
     const DISK_SIZE: u64 = 1024 * 1024;
@@ -608,6 +609,8 @@ mod tests {
         .unwrap()
     }
 
+    // Test: Read, write and unmap invalid disk sector ranges.
+    // Expected: Invalid ranges return IllegalBlock; valid reads still succeed.
     #[async_test]
     async fn sector_range_conformance() {
         let dir = tempfile::tempdir().unwrap();
@@ -627,8 +630,9 @@ mod tests {
         storage_tests::sector_range::test_disk_sector_range_conformance(&disk).await;
     }
 
-    /// `LayeredDisk` does not reach `write_no_overwrite` or both values of
-    /// `unmap`'s `next_is_zero`, so the layer is also tested directly.
+    // Test: Check layer bounds, including cache fills and both unmap modes
+    //       that the disk-level conformance suite cannot reach.
+    // Expected: Invalid ranges return IllegalBlock; the last sector is writable.
     #[async_test]
     async fn layer_sector_range_conformance() {
         let dir = tempfile::tempdir().unwrap();

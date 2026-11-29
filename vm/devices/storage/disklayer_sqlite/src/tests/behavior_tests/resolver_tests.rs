@@ -26,8 +26,10 @@ async fn read_disk(disk: &Disk) -> Vec<u8> {
     bytes
 }
 
-// Test: Resolve a lazy format resource, attach/write/sync it, then resolve the existing file read-only and attempt to resolve a missing file.
-// Expected: Resolution preserves lazy creation until attachment, persistent data survives the existing-file route, read-only writes fail without corruption, and missing files are not implicitly created.
+// Test: Resolve a lazy format resource, attach/write/sync it, then resolve the
+//       existing file read-only and attempt to resolve a missing file.
+// Expected: Creation is lazy, persistent bytes survive read-only resolution,
+//       writes return ReadOnly without corruption, and missing files stay absent.
 #[async_test]
 async fn resolver_lazy_format_existing_file_and_read_only_io_round_trip(driver: DefaultDriver) {
     let dir = tempfile::tempdir().unwrap();
@@ -101,15 +103,15 @@ async fn resolver_lazy_format_existing_file_and_read_only_io_round_trip(driver: 
     .unwrap();
     assert_eq!(read_disk(&disk).await, vec![0x81; 512]);
     memory.write_at(0, &vec![0xfe; 512]).unwrap();
-    assert!(
+    assert!(matches!(
         disk.write_vectored(
             &OwnedRequestBuffers::linear(0, 512, false).buffer(&memory),
             0,
             false
         )
-        .await
-        .is_err()
-    );
+        .await,
+        Err(DiskError::ReadOnly)
+    ));
     assert_eq!(read_disk(&disk).await, vec![0x81; 512]);
     let missing = dir.path().join("missing.dbhd");
     assert!(
@@ -126,8 +128,10 @@ async fn resolver_lazy_format_existing_file_and_read_only_io_round_trip(driver: 
     assert!(!missing.exists());
 }
 
-// Test: Resolve and attach an automatic read cache over a real lower SQLite disk, read to populate it, change the lower bytes, and read again.
-// Expected: The explicit-key cache route creates a working read cache whose first captured bytes remain authoritative after the lower backing changes.
+// Test: Resolve an automatic cache over a lower SQLite disk, populate it with
+//       a read, change the lower bytes, and read again.
+// Expected: First-captured bytes remain authoritative in the explicit-key cache
+//       while a separate reader sees the changed lower bytes.
 #[async_test]
 async fn resolver_auto_cache_populates_and_reuses_cached_bytes(driver: DefaultDriver) {
     let dir = tempfile::tempdir().unwrap();

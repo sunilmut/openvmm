@@ -4,8 +4,10 @@
 use super::*;
 use test_with_tracing::test;
 
-// Test: Format on attachment with explicit/default geometry, fully inferred geometry, and an explicit length overriding lower-layer length.
-// Expected: Sector size follows lower metadata or defaults to 512, explicit length wins, logical read-only policy is retained, and geometry/data persist after reopening.
+// Test: Format on attachment with default or inferred geometry and an explicit
+//       length overriding lower-layer length; fill the entire disk and reopen.
+// Expected: Geometry and logical read-only policy persist, as do all bytes
+//       written using the inferred sector size, including the last sector.
 #[async_test]
 async fn format_on_attach_infers_and_overrides_geometry_with_persistent_metadata() {
     let dir = tempfile::tempdir().unwrap();
@@ -40,11 +42,42 @@ async fn format_on_attach_infers_and_overrides_geometry_with_persistent_metadata
         assert_eq!(layer.sector_size(), expected_size);
         assert_eq!(layer.sector_count(), expected_count);
         assert_eq!(layer.is_logically_read_only(), read_only);
+        let expected: Vec<u8> = (0..expected_count)
+            .flat_map(|sector| {
+                (0..expected_size).map(move |offset| (sector * 37 + u64::from(offset)) as u8)
+            })
+            .collect();
+        cache_fill(&layer, 0, &expected).await.unwrap();
+        layer.sync_cache().await.unwrap();
         drop(layer);
         let reopened = SqliteDiskLayer::new(&path, true, None).unwrap();
         assert_eq!(reopened.sector_size(), expected_size);
         assert_eq!(reopened.sector_count(), expected_count);
         assert_eq!(reopened.is_logically_read_only(), read_only);
+        let disk = Disk::new(
+            LayeredDisk::new(
+                true,
+                vec![LayerConfiguration {
+                    layer: DiskLayer::new(reopened),
+                    write_through: false,
+                    read_cache: false,
+                }],
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let memory = GuestMemory::allocate(expected.len());
+        memory.write_at(0, &vec![0xcc; expected.len()]).unwrap();
+        disk.read_vectored(
+            &OwnedRequestBuffers::linear(0, expected.len(), true).buffer(&memory),
+            0,
+        )
+        .await
+        .unwrap();
+        let mut actual = vec![0; expected.len()];
+        memory.read_at(0, &mut actual).unwrap();
+        assert_eq!(actual, expected);
     }
     let error = FormatOnAttachSqliteDiskLayer::new(
         dir.path().join("missing.dbhd"),

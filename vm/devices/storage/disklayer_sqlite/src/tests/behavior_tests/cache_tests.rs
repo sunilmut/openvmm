@@ -5,8 +5,10 @@ use super::*;
 use crate::auto_cache::AutoCacheSqliteDiskLayer;
 use test_with_tracing::test;
 
-// Test: Create identity-keyed and explicit-key caches, populate data/zero sectors without overwriting existing cache entries, and reopen them read-only.
-// Expected: Cache geometry matches the source, first-written bytes including explicit zero sectors survive replacement attempts and reopen, and a read-only cache rejects further writes.
+// Test: Create identity-keyed and explicit-key caches, fill data and zero
+//       sectors without overwriting existing entries, and reopen read-only.
+// Expected: Geometry and first-written bytes persist, including explicit zero
+//       sectors; a read-only cache rejects further writes.
 #[async_test]
 async fn automatic_cache_creation_reopen_and_no_overwrite_preserve_first_data() {
     let dir = tempfile::tempdir().unwrap();
@@ -46,8 +48,10 @@ async fn automatic_cache_creation_reopen_and_no_overwrite_preserve_first_data() 
     }
 }
 
-// Test: Attach caches without lower metadata or identity, with an empty key, in missing read-only storage, and against an existing cache of the wrong size.
-// Expected: Each unsupported configuration reports its specific error rather than creating or silently reformatting a cache, and wrong-size rejection preserves the original cached bytes.
+// Test: Attach caches without metadata or identity, with an empty key, in
+//       missing read-only storage, and against a cache of the wrong size.
+// Expected: Each configuration reports its specific error without creating
+//       or reformatting a cache; wrong-size rejection preserves cached bytes.
 #[async_test]
 async fn invalid_cache_configuration_is_rejected_without_destroying_existing_data() {
     let dir = tempfile::tempdir().unwrap();
