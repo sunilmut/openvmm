@@ -55,8 +55,17 @@ fn client_error(manager: &OpenhclDmaManager, params: DmaClientParameters) -> any
     }
 }
 
-// Test: Request shared DMA for all persistence/lower-VTL policies while both shared and private pools exist.
-// Expected: Shared visibility always selects the shared PFNs, does not require a hypercall service, enforces unique live device names, and releases pages and names for reuse.
+fn assert_bytes(block: &user_driver::memory::MemoryBlock, expected: &[u8]) {
+    assert_eq!(block.len(), expected.len());
+    let mut actual = vec![0xff; expected.len()];
+    block.read_at(0, &mut actual);
+    assert_eq!(actual, expected);
+}
+
+// Test: Request shared DMA for all persistence/lower-VTL policies while both
+//       shared and private pools exist.
+// Expected: Shared visibility selects shared PFNs without a hypercall service,
+//       enforces unique live names, and releases pages and names for reuse.
 #[test]
 fn shared_visibility_uses_shared_pool_for_every_permission_and_persistence_policy() {
     let manager = manager(true, true);
@@ -73,9 +82,7 @@ fn shared_visibility_uses_shared_pool_for_every_permission_and_persistence_polic
             let block = client.allocate_dma_buffer(4 * PAGE_SIZE).unwrap();
             assert_eq!(block.pfns(), &[2, 3, 4, 5]);
             assert_eq!(block.len(), 4 * PAGE_SIZE);
-            let mut bytes = [0xff; 8];
-            block.read_at(0, &mut bytes);
-            assert_eq!(bytes, [0; 8]);
+            assert_bytes(&block, &vec![0; 4 * PAGE_SIZE]);
             block.write_at(PAGE_SIZE - 2, &[1, 0x80, 0, 0xff]);
             let mut cross_page = [0; 4];
             block.read_at(PAGE_SIZE - 2, &mut cross_page);
@@ -102,8 +109,10 @@ fn shared_visibility_uses_shared_pool_for_every_permission_and_persistence_polic
     );
 }
 
-// Test: Request unavailable shared/private-persistent pools and VTL0 access to private memory without a lower-VTL service.
-// Expected: Each unsupported policy reports its specific error rather than falling back to memory with the wrong visibility, and failed creation releases any reserved device name.
+// Test: Request unavailable shared/private-persistent pools and VTL0 access
+//       to private memory without a lower-VTL service.
+// Expected: Each unsupported policy reports its specific error without falling
+//       back to the wrong visibility; failed creation releases reserved names.
 #[test]
 fn unavailable_visibility_and_lower_vtl_policies_fail_without_fallback() {
     for available_private in [false, true] {
@@ -157,8 +166,10 @@ fn unavailable_visibility_and_lower_vtl_policies_fail_without_fallback() {
     );
 }
 
-// Test: Construct an empty manager through the public constructor for each hardware-isolation policy, then save/restore and create clients through its spawner.
-// Expected: Empty hardware-isolated configurations require no device access, accept an empty restore, reject missing persistent/shared sources and lower-VTL requests, and retain nonpersistent private client semantics.
+// Test: Construct empty managers for every hardware-isolation policy, then
+//       save/restore and create clients through the public spawner.
+// Expected: No device access is required; empty restore succeeds, missing
+//       sources/lower-VTL requests fail, and transient private semantics remain.
 #[test]
 fn empty_hardware_isolation_configurations_need_no_hypervisor_device() {
     use vmcore::save_restore::SaveRestore;
@@ -216,8 +227,10 @@ fn empty_hardware_isolation_configurations_need_no_hypervisor_device() {
     }
 }
 
-// Test: Create transient private clients even when a private persistent pool exists, including duplicate device names.
-// Expected: They use non-restorable locked-memory semantics without consuming pool capacity or names, reject invalid buffer lengths, and leave the full persistent pool available.
+// Test: Create transient private clients with duplicate device names while
+//       a private persistent pool exists.
+// Expected: Non-restorable semantics consume no pool capacity or names, invalid
+//       lengths fail before locked-memory access, and persistent capacity remains.
 #[test]
 fn transient_private_clients_do_not_consume_persistent_pool_capacity_or_identity() {
     let manager = manager(true, true);
@@ -266,8 +279,10 @@ fn transient_private_clients_do_not_consume_persistent_pool_capacity_or_identity
     assert!(error.root_cause().to_string().contains("already in use"));
 }
 
-// Test: Clone a client spawner, drop its manager, then allocate through one clone and try the same device name through another.
-// Expected: Spawners retain the actual pools and common identity registry, allocations remain functional without the manager, and a released name can be reused without freeing outstanding buffers early.
+// Test: Clone a spawner, drop its manager, allocate through one clone, and
+//       try the same device name through another.
+// Expected: Spawners retain pools and shared identity without the manager;
+//       released names are reusable without freeing outstanding buffers early.
 #[test]
 fn cloned_spawners_keep_pools_and_device_identity_alive_after_manager_drop() {
     let manager = manager(true, true);
@@ -318,8 +333,10 @@ fn cloned_spawners_keep_pools_and_device_identity_alive_after_manager_drop() {
     );
 }
 
-// Test: Exhaust shared DMA while private capacity remains, then exhaust private DMA after freeing shared capacity.
-// Expected: Neither client falls back across visibility pools, and failed allocations preserve live private bytes and reusable shared capacity.
+// Test: Exhaust shared DMA while private capacity remains, then exhaust private
+//       DMA after freeing shared capacity.
+// Expected: Neither client falls back across pools; failed allocations preserve
+//       live private bytes and reusable shared capacity.
 #[test]
 fn exhausted_dma_clients_never_borrow_capacity_from_other_visibility_pool() {
     let manager = manager(true, true);
@@ -366,4 +383,54 @@ fn exhausted_dma_clients_never_borrow_capacity_from_other_visibility_pool() {
     let mut private_bytes = [0; 7];
     private_block.read_at(0, &mut private_bytes);
     assert_eq!(&private_bytes, b"private");
+}
+
+// Test: Reject zero, non-page and oversized allocations in each visibility pool
+//       while another device owns a patterned buffer.
+// Expected: Errors leave every peer byte intact, released pages are fully
+//       zeroed on reuse, and no invalid request consumes remaining capacity.
+#[test]
+fn invalid_allocations_preserve_peer_bytes_and_reusable_capacity() {
+    for (visibility, expected_pfns) in [
+        (AllocationVisibility::Shared, &[2, 3, 4, 5]),
+        (AllocationVisibility::Private, &[20, 21, 22, 23]),
+    ] {
+        let manager = manager(true, true);
+        let peer = manager
+            .new_client(parameters("peer", visibility, true, false))
+            .unwrap();
+        let client = manager
+            .new_client(parameters("requester", visibility, true, false))
+            .unwrap();
+        let block = peer.allocate_dma_buffer(2 * PAGE_SIZE).unwrap();
+        assert_eq!(block.pfns(), &expected_pfns[..2]);
+        let pattern: Vec<_> = (0..2 * PAGE_SIZE).map(|i| (i % 251) as u8).collect();
+        block.write_at(0, &pattern);
+        for (size, expected_error) in [
+            (0, "allocation of size 0 not supported"),
+            (1, "not a page-size multiple"),
+            (PAGE_SIZE - 1, "not a page-size multiple"),
+            (PAGE_SIZE + 1, "not a page-size multiple"),
+        ] {
+            assert_eq!(
+                client.allocate_dma_buffer(size).unwrap_err().to_string(),
+                expected_error
+            );
+            assert_bytes(&block, &pattern);
+        }
+        let error = client.allocate_dma_buffer(5 * PAGE_SIZE).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<page_pool_alloc::Error>(),
+            Some(page_pool_alloc::Error::PagePoolOutOfMemory { size: 5, .. })
+        ));
+        assert_bytes(&block, &pattern);
+        let remaining = client.allocate_dma_buffer(2 * PAGE_SIZE).unwrap();
+        assert_eq!(remaining.pfns(), &expected_pfns[2..]);
+        assert_bytes(&remaining, &vec![0; 2 * PAGE_SIZE]);
+        drop(block);
+        let reused = client.allocate_dma_buffer(2 * PAGE_SIZE).unwrap();
+        assert_eq!(reused.pfns(), &expected_pfns[..2]);
+        assert_bytes(&reused, &vec![0; 2 * PAGE_SIZE]);
+        assert_bytes(&remaining, &vec![0; 2 * PAGE_SIZE]);
+    }
 }

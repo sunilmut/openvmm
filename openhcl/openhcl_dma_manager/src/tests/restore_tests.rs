@@ -23,8 +23,9 @@ fn snapshot(shared: bool, private: bool) -> save_restore::OpenhclDmaManagerState
     manager.save().unwrap()
 }
 
-// Test: Restore both pools and reattach shared and private allocations in sequence.
-// Expected: Pending allocations reserve their exact original PFNs, each pool independently blocks restore validation until attached, repeated attachment is empty, and remaining free capacity is still usable.
+// Test: Restore both pools and reattach their allocations in sequence.
+// Expected: Original PFNs are reserved; each pool independently blocks validation
+//       until attached, repeated attachment is empty, and free capacity is usable.
 #[test]
 fn both_pools_require_their_own_pending_allocations_to_be_attached() {
     let mut manager = manager(true, true);
@@ -78,8 +79,10 @@ fn both_pools_require_their_own_pending_allocations_to_be_attached() {
     );
 }
 
-// Test: Restore snapshots requiring absent pools and restore into a pool with an existing allocator.
-// Expected: Missing pools produce typed invalid-state errors, occupied pools retain their child error context, and rejected restores do not consume their existing free capacity.
+// Test: Restore snapshots requiring absent pools and restore into a pool with
+//       an existing allocator.
+// Expected: Missing pools produce typed invalid-state errors, occupied pools
+//       retain child error context, and rejected restores consume no capacity.
 #[test]
 fn invalid_pool_configuration_and_occupied_pool_restore_have_typed_context() {
     let mut absent = manager(false, false);
@@ -123,8 +126,10 @@ fn invalid_pool_configuration_and_occupied_pool_restore_have_typed_context() {
     }
 }
 
-// Test: Restore an empty snapshot into each combination of newly available pools, including no pools.
-// Expected: Adding pools after the snapshot is permitted, validation succeeds, and every new pool exposes its full original capacity without pending allocations.
+// Test: Restore an empty snapshot into every combination of newly available
+//       pools, including no pools.
+// Expected: Adding pools is permitted; validation succeeds and each new pool
+//       exposes its full original capacity without pending allocations.
 #[test]
 fn absent_snapshot_pools_can_be_added_without_pending_allocations() {
     for shared in [false, true] {
@@ -147,6 +152,88 @@ fn absent_snapshot_pools_can_be_added_without_pending_allocations() {
                     );
                 }
             }
+        }
+    }
+}
+
+// Test: Serialize and restore two devices with multiple allocations in both
+//       pools, then discard one device's restored buffers as consumers do.
+// Expected: Attachment returns only that device's original PFNs, validation
+//       cannot leak pending peers, and cleanup preserves all live peer bytes
+//       while making discarded pages available as fully zeroed allocations.
+#[test]
+fn restored_buffers_keep_device_ownership_when_peer_buffers_are_discarded() {
+    let state = {
+        let mut source = manager(true, true);
+        let mut buffers = Vec::new();
+        let mut clients = Vec::new();
+        for visibility in [AllocationVisibility::Shared, AllocationVisibility::Private] {
+            for name in ["discard", "keep"] {
+                let client = source
+                    .new_client(parameters(name, visibility, true, false))
+                    .unwrap();
+                for _ in 0..2 {
+                    buffers.push(client.allocate_dma_buffer(PAGE_SIZE).unwrap());
+                }
+                clients.push(client);
+            }
+        }
+        mesh::payload::encode(source.save().unwrap())
+    };
+    let mut restored = manager(true, true);
+    restored
+        .restore(mesh::payload::decode(&state).unwrap())
+        .unwrap();
+    let mut retained = Vec::new();
+    for (visibility, base) in [
+        (AllocationVisibility::Shared, 2),
+        (AllocationVisibility::Private, 20),
+    ] {
+        let stranger = restored
+            .new_client(parameters("stranger", visibility, true, false))
+            .unwrap();
+        assert!(stranger.attach_pending_buffers().unwrap().is_empty());
+        assert!(stranger.allocate_dma_buffer(PAGE_SIZE).is_err());
+        assert!(restored.validate_restore().is_err());
+        let discard = restored
+            .new_client(parameters("discard", visibility, true, false))
+            .unwrap();
+        let mut discarded = discard.attach_pending_buffers().unwrap();
+        discarded.sort_by_key(|block| block.pfns()[0]);
+        assert_eq!(discarded.len(), 2);
+        for (index, block) in discarded.iter().enumerate() {
+            assert_eq!(block.pfns(), &[base + index as u64]);
+            block.write_at(0, &vec![0x81; PAGE_SIZE]);
+        }
+        assert!(discard.attach_pending_buffers().unwrap().is_empty());
+        assert!(restored.validate_restore().is_err());
+        let keep = restored
+            .new_client(parameters("keep", visibility, true, false))
+            .unwrap();
+        let mut kept = keep.attach_pending_buffers().unwrap();
+        kept.sort_by_key(|block| block.pfns()[0]);
+        assert_eq!(kept.len(), 2);
+        for (index, block) in kept.iter().enumerate() {
+            assert_eq!(block.pfns(), &[base + 2 + index as u64]);
+            block.write_at(0, &vec![0x42 + index as u8; PAGE_SIZE]);
+        }
+        drop(discarded);
+        let mut reused = [
+            stranger.allocate_dma_buffer(PAGE_SIZE).unwrap(),
+            stranger.allocate_dma_buffer(PAGE_SIZE).unwrap(),
+        ];
+        reused.sort_by_key(|block| block.pfns()[0]);
+        for (index, block) in reused.iter().enumerate() {
+            assert_eq!(block.pfns(), &[base + index as u64]);
+            assert_bytes(block, &vec![0; PAGE_SIZE]);
+        }
+        assert!(keep.attach_pending_buffers().unwrap().is_empty());
+        retained.push((keep, kept));
+    }
+    restored.validate_restore().unwrap();
+    for (_, kept) in &retained {
+        for (index, block) in kept.iter().enumerate() {
+            assert_bytes(block, &vec![0x42 + index as u8; PAGE_SIZE]);
         }
     }
 }
