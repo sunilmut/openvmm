@@ -48,13 +48,14 @@ impl guestmem::MappedMemoryRegion for Region {
     }
 }
 
-// Test: Map a short PMEM file into a real sparse region in writable and read-only modes, then access both the file-backed prefix and aligned tail.
-// Expected: Mapping ranges/permissions match the advertised extent, file bytes and zero padding are readable, writable memory updates backing bytes, and read-only file/padding mappings reject writes without changing the source.
+// Test: Map short files and access their file-backed prefixes and aligned tails.
+// Expected: Extents, permissions, data and zero padding match the public contract.
+//       Writes reach writable backing; read-only mappings reject both writes.
 #[async_test]
 async fn shared_memory_maps_real_file_bytes_padding_and_permissions(driver: DefaultDriver) {
     let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
     for writable in [false, true] {
-        let mut file = tempfile::tempfile().unwrap();
+        let mut file = tempfile::tempfile_in(".").unwrap();
         file.set_len(4096).unwrap();
         file.write_all(&[0x91; 64]).unwrap();
         let mut device = Device::new(&driver_source, file.try_clone().unwrap(), writable).unwrap();
@@ -82,6 +83,15 @@ async fn shared_memory_maps_real_file_bytes_padding_and_permissions(driver: Defa
         file.seek(SeekFrom::Start(0)).unwrap();
         file.read_exact(&mut bytes).unwrap();
         assert_eq!(bytes, [if writable { 0x27 } else { 0x91 }; 64]);
+        if writable {
+            file.seek(SeekFrom::Start(4096)).unwrap();
+            file.read_exact(&mut bytes).unwrap();
+            assert_eq!(bytes, [0x72; 64]);
+        } else {
+            let mut padding = vec![0xff; 0x20_0000 - 4096];
+            region.mapping.read_at(4096, &mut padding).unwrap();
+            assert_eq!(padding, vec![0; padding.len()]);
+        }
         assert_eq!(
             file.metadata().unwrap().len(),
             if writable { 0x20_0000 } else { 4096 }
@@ -89,8 +99,9 @@ async fn shared_memory_maps_real_file_bytes_padding_and_permissions(driver: Defa
     }
 }
 
-// Test: Fail mapping the file or the separate read-only padding, then retry mapping the same device into a fresh functioning region.
-// Expected: The correct mapping stage is reported with its source error; retry maps the full region successfully with readable zero padding and no backing-file extension.
+// Test: Fail mapping the file or read-only padding, then retry in a fresh region.
+// Expected: Errors identify their stage and cause; retry maps readable zero
+//       padding without extending the backing file.
 #[async_test]
 async fn shared_memory_mapping_errors_identify_stage_and_allow_retry(driver: DefaultDriver) {
     let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
@@ -98,7 +109,7 @@ async fn shared_memory_mapping_errors_identify_stage_and_allow_retry(driver: Def
         (0, "failed to map persistent memory file"),
         (1, "failed to map persistent memory padding"),
     ] {
-        let file = tempfile::tempfile().unwrap();
+        let file = tempfile::tempfile_in(".").unwrap();
         file.set_len(4096).unwrap();
         let mut device = Device::new(&driver_source, file.try_clone().unwrap(), false).unwrap();
         let failed = Region::new(Some(index));
@@ -116,8 +127,9 @@ async fn shared_memory_mapping_errors_identify_stage_and_allow_retry(driver: Def
     }
 }
 
-// Test: Resolve PMEM resources by path under read-only/writable policy and access the resolved device through its dynamic shared-memory interface; also resolve missing and empty files.
-// Expected: Resolution preserves file bytes and read-only length/permissions, writable resolution extends and maps a usable aligned range, and missing/empty sources fail without implicit creation.
+// Test: Resolve read-only/writable, missing and empty PMEM backing paths.
+// Expected: Dynamic mappings preserve data and policy, writable extents align,
+//       and invalid sources fail without implicit creation.
 #[async_test]
 async fn resolver_backing_path_policy_reaches_a_working_mapped_device(driver: DefaultDriver) {
     use crate::resolver::VirtioPmemResolver;
@@ -127,7 +139,7 @@ async fn resolver_backing_path_policy_reaches_a_working_mapped_device(driver: De
 
     let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
     for read_only in [true, false] {
-        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let mut file = tempfile::NamedTempFile::new_in(".").unwrap();
         file.as_file().set_len(4096).unwrap();
         file.write_all(&[0x91; 64]).unwrap();
         let mut device = VirtioPmemResolver
@@ -158,7 +170,7 @@ async fn resolver_backing_path_policy_reaches_a_working_mapped_device(driver: De
         file.read_exact(&mut bytes).unwrap();
         assert_eq!(bytes, [if read_only { 0x91 } else { 0x27 }; 64]);
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(".").unwrap();
     let missing = dir.path().join("missing.pmem");
     for read_only in [true, false] {
         assert!(
@@ -176,7 +188,7 @@ async fn resolver_backing_path_policy_reaches_a_working_mapped_device(driver: De
         );
         assert!(!missing.exists());
     }
-    let empty = tempfile::NamedTempFile::new().unwrap();
+    let empty = tempfile::NamedTempFile::new_in(".").unwrap();
     let error = VirtioPmemResolver
         .resolve(
             VirtioPmemHandle {
@@ -193,4 +205,52 @@ async fn resolver_backing_path_policy_reaches_a_working_mapped_device(driver: De
         error.to_string(),
         "persistent memory file must not be empty"
     );
+}
+
+// Test: Map independent full-size files, overwrite one full extent and drop
+//       their original handles and devices while retaining the mapped regions.
+// Expected: Every mapped/backing byte matches its own model, the peer is
+//       unchanged, out-of-range accesses fail, and mappings retain ownership.
+#[async_test]
+async fn full_extent_mapping_preserves_peer_bytes_bounds_and_ownership(driver: DefaultDriver) {
+    let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
+    let len = 0x20_0000;
+    let original: Vec<u8> = (0..len).map(|offset| (offset % 251) as u8).collect();
+    let replacement: Vec<u8> = original.iter().map(|byte| byte ^ 0xa5).collect();
+    let peer = vec![0x6d; len];
+    let mut backing = tempfile::tempfile_in(".").unwrap();
+    let mut peer_backing = tempfile::tempfile_in(".").unwrap();
+    backing.write_all(&original).unwrap();
+    peer_backing.write_all(&peer).unwrap();
+    let mut device = Device::new(&driver_source, backing.try_clone().unwrap(), true).unwrap();
+    let mut peer_device =
+        Device::new(&driver_source, peer_backing.try_clone().unwrap(), false).unwrap();
+    let region = Region::new(None);
+    let peer_region = Region::new(None);
+    let interface: Arc<dyn guestmem::MappedMemoryRegion> = region.clone();
+    let peer_interface: Arc<dyn guestmem::MappedMemoryRegion> = peer_region.clone();
+    device.set_shared_memory_region(&interface).unwrap();
+    peer_device
+        .set_shared_memory_region(&peer_interface)
+        .unwrap();
+    let mut bytes = vec![0; len];
+    region.mapping.read_at(0, &mut bytes).unwrap();
+    assert_eq!(bytes, original);
+    region.mapping.write_at(0, &replacement).unwrap();
+    assert!(region.mapping.write_at(len, &[0xff]).is_err());
+    assert!(region.mapping.read_at(len, &mut [0]).is_err());
+    assert!(peer_region.mapping.write_at(len - 1, &[0xff]).is_err());
+    backing.seek(SeekFrom::Start(0)).unwrap();
+    backing.read_exact(&mut bytes).unwrap();
+    assert_eq!(bytes, replacement);
+    peer_backing.seek(SeekFrom::Start(0)).unwrap();
+    peer_backing.read_exact(&mut bytes).unwrap();
+    assert_eq!(bytes, peer);
+    assert_eq!(backing.metadata().unwrap().len(), len as u64);
+    assert_eq!(peer_backing.metadata().unwrap().len(), len as u64);
+    drop((device, peer_device, backing, peer_backing));
+    region.mapping.read_at(0, &mut bytes).unwrap();
+    assert_eq!(bytes, replacement);
+    peer_region.mapping.read_at(0, &mut bytes).unwrap();
+    assert_eq!(bytes, peer);
 }

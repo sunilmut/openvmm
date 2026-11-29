@@ -14,8 +14,9 @@ use vmcore::vm_task::SingleDriverBackend;
 mod mapping_tests;
 mod queue_tests;
 
-// Test: Attach empty, non-page-aligned, already-aligned, writable-short and genuinely read-only-short files, then read their advertised shared-memory geometry.
-// Expected: Invalid files are rejected with specific errors, valid ranges are 2 MiB aligned, writable files extend with zero padding, and read-only files retain original length and data.
+// Test: Attach invalid, aligned, writable-short and read-only-short files.
+// Expected: Invalid files fail specifically; valid extents are 2 MiB aligned.
+//       Writable files gain zero padding; read-only files retain data and length.
 #[async_test]
 async fn backing_file_validation_alignment_and_read_only_preservation(driver: DefaultDriver) {
     let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
@@ -26,7 +27,7 @@ async fn backing_file_validation_alignment_and_read_only_preservation(driver: De
             "persistent memory file size must be a multiple of 4 KiB",
         ),
     ] {
-        let file = tempfile::tempfile().unwrap();
+        let file = tempfile::tempfile_in(".").unwrap();
         file.set_len(len).unwrap();
         let error = Device::new(&driver_source, file, true).err().unwrap();
         assert_eq!(error.to_string(), expected);
@@ -36,7 +37,7 @@ async fn backing_file_validation_alignment_and_read_only_preservation(driver: De
         (4096, true, 0x20_0000),
         (0x20_0000, true, 0x20_0000),
     ] {
-        let mut backing = tempfile::NamedTempFile::new().unwrap();
+        let mut backing = tempfile::NamedTempFile::new_in(".").unwrap();
         backing.as_file().set_len(len).unwrap();
         backing.write_all(&[0x91; 64]).unwrap();
         let file = fs::OpenOptions::new()
