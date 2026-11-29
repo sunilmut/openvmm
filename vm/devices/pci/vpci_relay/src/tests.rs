@@ -1,10 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Unit tests which exercise TDISP functionality of a relayed VPCI device.
-//! These tests ensure at least basic smoke test of TDISP machinery driven by
-//! the guest with VPCI. This ensures that a TDISP device behaves correctly in a
-//! relayed VPCI environment.
+//! Protocol-backed tests of relayed PCI writes, TDISP transitions and progress.
 
 #![cfg(test)]
 
@@ -67,6 +64,8 @@ struct HostConfigSpace {
     writes: Vec<(u16, u32)>,
     /// The registers written so far, keyed by DWORD-aligned offset.
     registers: HashMap<u16, u32>,
+    /// Commands received through the host's public TDISP interface.
+    tdisp_commands: Vec<tdisp::GuestToHostCommand>,
 }
 
 /// The device on the far side of the relayed VPCI bus. It answers config space
@@ -85,9 +84,24 @@ impl ChipsetDevice for TestHostDevice {
     }
 
     fn supports_tdisp_host(&mut self) -> Option<&mut dyn tdisp::TdispHostDeviceTarget> {
+        if self.tdisp_interface.is_some() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+}
+
+impl tdisp::TdispHostDeviceTarget for TestHostDevice {
+    fn tdisp_handle_guest_command(
+        &mut self,
+        command: tdisp::GuestToHostCommand,
+    ) -> anyhow::Result<tdisp::GuestToHostResponse> {
+        self.cfg.lock().tdisp_commands.push(command.clone());
         self.tdisp_interface
             .as_mut()
-            .map(|t| t as &mut dyn tdisp::TdispHostDeviceTarget)
+            .unwrap()
+            .tdisp_handle_guest_command(command)
     }
 }
 
@@ -343,9 +357,8 @@ fn command(mmio_enabled: bool) -> u32 {
     Command::new().with_mmio_enabled(mmio_enabled).into_bits() as u32
 }
 
-/// Enabling MMIO starts an attestation that takes several round trips, so a
-/// write arriving in the meantime has to wait rather than trample the operation
-/// already in flight.
+// Test: Queue an unrelated config write behind MMIO activation.
+// Expected: Attestation and command programming precede the queued write.
 #[async_test]
 async fn write_during_tdisp_operation_waits_its_turn(driver: DefaultDriver) {
     let relay = connect_relay(&driver, true).await;
@@ -383,8 +396,8 @@ async fn write_during_tdisp_operation_waits_its_turn(driver: DefaultDriver) {
     assert_eq!(relay.read(SCRATCH_OFFSET), 0xabcd_0000);
 }
 
-/// Writes that pile up behind an operation are applied in the order they
-/// arrived, and each caller sees its own write complete.
+// Test: Queue three writes behind an activation.
+// Expected: Every caller completes and the host receives writes in arrival order.
 #[async_test]
 async fn queued_writes_are_applied_in_arrival_order(driver: DefaultDriver) {
     let relay = connect_relay(&driver, true).await;
@@ -414,9 +427,8 @@ async fn queued_writes_are_applied_in_arrival_order(driver: DefaultDriver) {
     assert_eq!(scratch_writes, vec![0x1111_0000, 0x2222_0000, 0x3333_0000]);
 }
 
-/// A queued write can itself cross an MMIO-enable edge. It has to start a fresh
-/// operation when its turn comes rather than be applied on top of the one that
-/// was already running.
+// Test: Queue MMIO deactivation while activation is pending.
+// Expected: The second transition completes and leaves MMIO off and TDI unlocked.
 #[async_test]
 async fn queued_write_starts_the_next_tdisp_operation(driver: DefaultDriver) {
     let relay = connect_relay(&driver, true).await;
@@ -447,7 +459,8 @@ async fn queued_write_starts_the_next_tdisp_operation(driver: DefaultDriver) {
     );
 }
 
-/// Reads are not part of the TDISP flow and keep being answered on the spot.
+// Test: Read the command register during activation.
+// Expected: The read completes synchronously with the pre-activation value.
 #[async_test]
 async fn reads_are_not_held_off(driver: DefaultDriver) {
     let relay = connect_relay(&driver, true).await;
@@ -467,8 +480,8 @@ async fn reads_are_not_held_off(driver: DefaultDriver) {
     relay.drive(activate.write_future()).await.unwrap();
 }
 
-/// With nothing in flight, a write that needs no TDISP work is passed straight
-/// through, as it was before writes could queue.
+// Test: Write ordinary config space and enable MMIO on a non-TDISP device.
+// Expected: Both writes complete synchronously and preserve their complete data.
 #[async_test]
 async fn writes_pass_through_when_nothing_is_in_flight(driver: DefaultDriver) {
     let relay = connect_relay(&driver, true).await;
@@ -487,10 +500,18 @@ async fn writes_pass_through_when_nothing_is_in_flight(driver: DefaultDriver) {
             PciConfigByteEnable::LOW_WORD,
         )
         .unwrap();
+    assert_eq!(
+        plain.read(HeaderType00::STATUS_COMMAND.0) & 0xffff,
+        command(true)
+    );
+    assert_eq!(
+        plain.device.tdisp().tdi_state().await,
+        TdispTdiState::Unlocked
+    );
 }
 
-/// Ensures that a host that returns NOT_SUPPORTED for TdispCommand is handled
-/// gracefully by turning off TDISP support for this device.
+// Test: Probe a host that returns NOT_SUPPORTED for TDISP.
+// Expected: MMIO enabling succeeds synchronously without binding a TDI.
 #[async_test]
 async fn not_supported_initial_probe_is_non_tdisp(driver: DefaultDriver) {
     let t = connect_relay_with(
@@ -503,7 +524,6 @@ async fn not_supported_initial_probe_is_non_tdisp(driver: DefaultDriver) {
     )
     .await;
 
-    assert!(!t.relay.lock().tdisp_capable);
     assert_eq!(t.device.tdisp().tdi_state().await, TdispTdiState::Unlocked);
 
     // With no TDISP operation to run, the write completes immediately and
@@ -517,9 +537,8 @@ async fn not_supported_initial_probe_is_non_tdisp(driver: DefaultDriver) {
     assert_eq!(t.read(offset) & 0xffff, command(true));
 }
 
-/// Ensures that when the host only negotiates VPCI protocol `VB`, the relay
-/// never sends the device a TDISP command: probing does not reach the host, and
-/// enabling MMIO completes without any TDISP work.
+// Test: Probe and enable MMIO on a host that only negotiates protocol VB.
+// Expected: Writes complete synchronously and the host receives no TDISP commands.
 #[async_test]
 async fn downlevel_host_never_sees_tdisp_commands(driver: DefaultDriver) {
     // The host device implements TDISP, so only the protocol version keeps the
@@ -538,8 +557,7 @@ async fn downlevel_host_never_sees_tdisp_commands(driver: DefaultDriver) {
         t.client.protocol_version(),
         vpci_protocol::ProtocolVersion::VB
     );
-    assert!(!t.relay.lock().tdisp_capable);
-    assert_eq!(t.relay.lock().tdisp_operations.get(), 0);
+    assert!(t.cfg.lock().tdisp_commands.is_empty());
 
     // With no TDISP operation to run, the write completes immediately and
     // reaches the device.
@@ -551,7 +569,7 @@ async fn downlevel_host_never_sees_tdisp_commands(driver: DefaultDriver) {
     assert_eq!(t.written_offsets().last(), Some(&offset));
     assert_eq!(t.read(offset) & 0xffff, command(true));
 
-    assert_eq!(t.relay.lock().tdisp_operations.get(), 0);
+    assert!(t.cfg.lock().tdisp_commands.is_empty());
     assert_eq!(t.device.tdisp().tdi_state().await, TdispTdiState::Unlocked);
 }
 

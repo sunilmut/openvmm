@@ -20,6 +20,7 @@ use pal_async::async_test;
 use pci_core::spec::cfg_space::HeaderType00;
 use pci_core::spec::hwid::HardwareIds;
 use tdisp::TdispIsolationReport;
+use tdisp::TdispResourceIsolation;
 use tdisp::TdispTdiState;
 use test_with_tracing::test;
 use vmcore::device_state::ChangeDeviceState;
@@ -96,7 +97,7 @@ fn each_hardware_id_constraint_is_independent() {
 }
 
 // Test: Request isolation information from a probed TDISP-capable device twice.
-// Expected: Each request yields a ready report and releases the TDI for programming.
+// Expected: The no-BAR host reports six invalid BARs and shared DMA, then unlocks.
 #[async_test]
 async fn isolation_reports_attest_then_release_the_device(driver: DefaultDriver) {
     let relay = connect_relay_with(
@@ -115,10 +116,11 @@ async fn isolation_reports_attest_then_release_the_device(driver: DefaultDriver)
             .supports_tdisp_relay()
             .unwrap()
             .tdisp_isolation_report();
-        assert!(
-            matches!(report.await, TdispIsolationReport::Ready { .. }),
-            "a capable device must provide an attested isolation report"
-        );
+        let TdispIsolationReport::Ready { bars, dma } = report.await else {
+            panic!("a capable device must provide an attested isolation report");
+        };
+        assert_eq!(bars, [TdispResourceIsolation::Invalid; 6]);
+        assert_eq!(dma, TdispResourceIsolation::Shared);
         assert_eq!(
             relay.device.tdisp().tdi_state().await,
             TdispTdiState::Unlocked
@@ -318,4 +320,95 @@ async fn queued_partial_writes_merge_against_the_current_register(driver: Defaul
     }
     assert_eq!(relay.read(SCRATCH_OFFSET), 0x77bb_8855);
     assert_eq!(relay.device.tdisp().tdi_state().await, TdispTdiState::Run);
+}
+
+// Test: Abandon activation and one queued caller, then await the last caller.
+// Expected: Accepted writes still finish in order, the relay remains usable,
+//       and a separate device's configuration and TDI are untouched.
+#[async_test]
+async fn abandoned_callers_do_not_cancel_accepted_writes_or_change_peers(driver: DefaultDriver) {
+    let relay = connect_relay(&driver, true).await;
+    let peer = connect_relay(&driver, true).await;
+    peer.write(SCRATCH_OFFSET, 0x8877_6655, PciConfigByteEnable::FULL)
+        .unwrap();
+    let peer_writes = peer.cfg.lock().writes.clone();
+    drop(relay.deferred_write(
+        HeaderType00::STATUS_COMMAND.0,
+        command(true),
+        PciConfigByteEnable::LOW_WORD,
+    ));
+    drop(relay.deferred_write(SCRATCH_OFFSET, 0x1234_5678, PciConfigByteEnable::FULL));
+    let last = relay.deferred_write(SCRATCH_OFFSET + 4, 0xabcd_ef01, PciConfigByteEnable::FULL);
+    assert!(!relay.written_offsets().contains(&SCRATCH_OFFSET));
+    assert!(!relay.written_offsets().contains(&(SCRATCH_OFFSET + 4)));
+
+    relay.drive(last.write_future()).await.unwrap();
+    assert_eq!(relay.read(SCRATCH_OFFSET), 0x1234_5678);
+    assert_eq!(relay.read(SCRATCH_OFFSET + 4), 0xabcd_ef01);
+    let writes: Vec<_> = relay
+        .cfg
+        .lock()
+        .writes
+        .iter()
+        .copied()
+        .filter(|(offset, _)| *offset == SCRATCH_OFFSET || *offset == SCRATCH_OFFSET + 4)
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            (SCRATCH_OFFSET, 0x1234_5678),
+            (SCRATCH_OFFSET + 4, 0xabcd_ef01)
+        ]
+    );
+    let deactivate = relay.deferred_write(
+        HeaderType00::STATUS_COMMAND.0,
+        command(false),
+        PciConfigByteEnable::LOW_WORD,
+    );
+    relay.drive(deactivate.write_future()).await.unwrap();
+    assert_eq!(
+        relay.device.tdisp().tdi_state().await,
+        TdispTdiState::Unlocked
+    );
+    relay
+        .write(SCRATCH_OFFSET, 0x1020_3040, PciConfigByteEnable::FULL)
+        .unwrap();
+    assert_eq!(relay.read(SCRATCH_OFFSET), 0x1020_3040);
+    assert_eq!(peer.read(SCRATCH_OFFSET), 0x8877_6655);
+    assert_eq!(peer.cfg.lock().writes, peer_writes);
+    assert!(peer.cfg.lock().tdisp_commands.is_empty());
+    assert_eq!(
+        peer.device.tdisp().tdi_state().await,
+        TdispTdiState::Unlocked
+    );
+}
+
+// Test: Read each supported aligned byte/word/DWORD into a poisoned destination.
+// Expected: Selected bytes come from the host and every disabled byte survives.
+#[async_test]
+async fn partial_config_reads_preserve_disabled_destination_bytes(driver: DefaultDriver) {
+    let relay = connect_relay(&driver, false).await;
+    relay
+        .write(SCRATCH_OFFSET, 0x4433_2211, PciConfigByteEnable::FULL)
+        .unwrap();
+    for (mask, expected) in [
+        (PciConfigByteEnable::BYTE0, 0xddcc_bb11),
+        (PciConfigByteEnable::BYTE1, 0xddcc_22aa),
+        (PciConfigByteEnable::BYTE2, 0xdd33_bbaa),
+        (PciConfigByteEnable::BYTE3, 0x44cc_bbaa),
+        (PciConfigByteEnable::LOW_WORD, 0xddcc_2211),
+        (PciConfigByteEnable::HIGH_WORD, 0x4433_bbaa),
+        (PciConfigByteEnable::FULL, 0x4433_2211),
+    ] {
+        let mut value = 0xddcc_bbaa;
+        relay
+            .relay
+            .lock()
+            .supports_pci()
+            .unwrap()
+            .pci_cfg_read(SCRATCH_OFFSET, ByteEnabledDwordRead::new(&mut value, mask))
+            .unwrap();
+        assert_eq!(value, expected, "mask {mask:?}");
+    }
+    assert_eq!(relay.read(SCRATCH_OFFSET), 0x4433_2211);
 }

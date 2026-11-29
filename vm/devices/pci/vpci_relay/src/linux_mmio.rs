@@ -161,22 +161,38 @@ mod tests {
     use test_with_tracing::test;
     use vpci_client::MemoryAccess;
 
+    // Test: Read and write each MMIO width against independently seeded RAM.
+    // Expected: Reads match the seed; writes change only the addressed bytes.
     #[test]
     fn direct_mmio_write_widths() {
         let mapping = SparseMapping::new(0x2000).unwrap();
         mapping.alloc(0, 0x2000).unwrap();
         let mut mmio = DirectMmioInstance(0x1000, mapping);
 
-        for value in [
-            &[0x5a][..],
-            &[0x12, 0x34][..],
-            &[0x12, 0x34, 0x56, 0x78][..],
+        for (value, expected) in [
+            (
+                &[0x5a][..],
+                [0x81, 0x92, 0x5a, 0xb4, 0xc5, 0xd6, 0xe7, 0xf8],
+            ),
+            (
+                &[0x12, 0x34][..],
+                [0x81, 0x92, 0x12, 0x34, 0xc5, 0xd6, 0xe7, 0xf8],
+            ),
+            (
+                &[0x12, 0x34, 0x56, 0x78][..],
+                [0x12, 0x34, 0x56, 0x78, 0xc5, 0xd6, 0xe7, 0xf8],
+            ),
         ] {
-            mmio.write(0x1100, value);
-
-            let mut readback = vec![0; value.len()];
-            mmio.read(0x1100, &mut readback);
-            assert_eq!(readback, value);
+            let seed = [0x81, 0x92, 0xa3, 0xb4, 0xc5, 0xd6, 0xe7, 0xf8];
+            mmio.1.write_at(0x100, &seed).unwrap();
+            let offset = if value.len() == 4 { 0 } else { 2 };
+            let mut readback = vec![0xff; value.len()];
+            mmio.read(0x1100 + offset as u64, &mut readback);
+            assert_eq!(readback, seed[offset..offset + value.len()]);
+            mmio.write(0x1100 + offset as u64, value);
+            let mut actual = [0; 8];
+            mmio.1.read_at(0x100, &mut actual).unwrap();
+            assert_eq!(actual, expected);
         }
     }
 
@@ -207,10 +223,11 @@ mod tests {
     }
 
     // Test: Map a file-backed MMIO factory at two GPAs and alias one mapping.
-    // Expected: Aliases share writes, distinct windows do not, and bad alignment fails.
+    // Expected: Aliases share writes, distinct windows do not, bad alignment fails,
+    //       and mappings remain usable after dropping their factory and an alias.
     #[test]
     fn file_backed_mmio_instances_preserve_gpa_and_mapping_boundaries() {
-        let path = std::env::temp_dir().join(format!(
+        let path = std::env::current_dir().unwrap().join(format!(
             "vpci-relay-mmio-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -234,6 +251,12 @@ mod tests {
         assert_eq!(first.gpa(), 0x4000);
         assert_eq!(alias.gpa(), 0x4000);
         assert_eq!(second.gpa(), 0x6000);
+        let err = factory.create_memory_access(1).err().unwrap();
+        assert!(
+            format!("{err:#}").contains("failed to map /dev/mem for vpci mmio"),
+            "{err:#}"
+        );
+        drop(factory);
         first.write(0x4100, &[0x12, 0x34, 0x56, 0x78]);
         second.write(0x6100, &[0xab, 0xcd, 0xef, 0x01]);
         let mut data = [0; 4];
@@ -241,11 +264,11 @@ mod tests {
         assert_eq!(data, [0x12, 0x34, 0x56, 0x78]);
         second.read(0x6100, &mut data);
         assert_eq!(data, [0xab, 0xcd, 0xef, 0x01]);
-
-        let err = factory.create_memory_access(1).err().unwrap();
-        assert!(
-            format!("{err:#}").contains("failed to map /dev/mem for vpci mmio"),
-            "{err:#}"
-        );
+        drop(first);
+        alias.write(0x4100, &[0x99]);
+        alias.read(0x4100, &mut data);
+        assert_eq!(data, [0x99, 0x34, 0x56, 0x78]);
+        second.read(0x6100, &mut data);
+        assert_eq!(data, [0xab, 0xcd, 0xef, 0x01]);
     }
 }
