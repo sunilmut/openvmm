@@ -207,6 +207,7 @@ fn open_raw_disk(
 mod tests {
     use super::*;
     use pal_async::async_test;
+    use test_with_tracing::test;
 
     // Creates a minimal flat VMDK descriptor and source file for routing tests.
     fn create_test_vmdk() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -226,10 +227,13 @@ mod tests {
         (directory, descriptor)
     }
 
+    // Test: Open a flat VMDK descriptor for read-only guest use.
+    // Expected: Dispatch selects the flat VMDK resource and preserves both files.
     #[async_test]
     async fn opens_flat_vmdk_read_only() {
-        let (_directory, descriptor) = create_test_vmdk();
-        open_disk_type(
+        let (directory, descriptor) = create_test_vmdk();
+        let original_descriptor = std::fs::read(&descriptor).unwrap();
+        let resource = open_disk_type(
             &descriptor,
             OpenDiskOptions {
                 read_only: true,
@@ -238,46 +242,60 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(resource.id(), "vmdk_flat");
+        assert_eq!(std::fs::read(&descriptor).unwrap(), original_descriptor);
+        assert_eq!(
+            std::fs::read(directory.path().join("source.bin")).unwrap(),
+            vec![0; 512]
+        );
     }
 
+    // Test: Request a writable VMDK, direct VMDK I/O, or VMDK creation.
+    // Expected: Specific errors reject each mode without changing either input file.
     #[async_test]
     async fn rejects_vmdk_write_direct_io_and_creation() {
-        let (_directory, descriptor) = create_test_vmdk();
-        // Writable VMDK opens are not supported.
-        assert!(
-            open_disk_type(
-                &descriptor,
-                OpenDiskOptions {
-                    read_only: false,
-                    direct: false,
-                },
-            )
-            .await
-            .is_err()
+        let (directory, descriptor) = create_test_vmdk();
+        let original_descriptor = std::fs::read(&descriptor).unwrap();
+        let error = open_disk_type(
+            &descriptor,
+            OpenDiskOptions {
+                read_only: false,
+                direct: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<disk_vmdk::OpenError>(),
+            Some(disk_vmdk::OpenError::ReadWriteUnsupported)
+        ));
+        let error = open_disk_type(
+            &descriptor,
+            OpenDiskOptions {
+                read_only: true,
+                direct: true,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "direct I/O is not supported for .vmdk files"
         );
-        // VMDK sources cannot use direct I/O.
-        assert!(
-            open_disk_type(
-                &descriptor,
-                OpenDiskOptions {
-                    read_only: true,
-                    direct: true,
-                },
-            )
-            .await
-            .is_err()
-        );
-        // The generic disk creator must not treat VMDK as a raw file.
-        assert!(
-            create_disk_type(
-                &descriptor,
-                512,
-                OpenDiskOptions {
-                    read_only: false,
-                    direct: false,
-                },
-            )
-            .is_err()
+        let error = create_disk_type(
+            &descriptor,
+            512,
+            OpenDiskOptions {
+                read_only: false,
+                direct: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "creating vmdk not supported");
+        assert_eq!(std::fs::read(&descriptor).unwrap(), original_descriptor);
+        assert_eq!(
+            std::fs::read(directory.path().join("source.bin")).unwrap(),
+            vec![0; 512]
         );
     }
 }

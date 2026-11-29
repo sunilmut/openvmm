@@ -129,6 +129,7 @@ pub fn validate_expectations(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     const TEST_ID: guid::Guid = guid::guid!("3099921d-f0e6-48aa-9d58-8fd4811ce4d2");
     const OTHER_ID: guid::Guid = guid::guid!("7b2a8c1e-5f4d-4e3a-9b6c-0d1e2f3a4b5c");
@@ -139,7 +140,7 @@ mod tests {
             version: MANIFEST_VERSION,
             created_at: Timestamp {
                 seconds: 1234567890,
-                nanos: 0,
+                nanos: 987654321,
             },
             openvmm_version: "test-0.1.0".to_string(),
             memory_size_bytes: 1024,
@@ -150,6 +151,8 @@ mod tests {
         }
     }
 
+    // Test: Publish and read a snapshot containing RAM, device state and metadata.
+    // Expected: Every manifest field and all device-state and RAM bytes survive.
     #[test]
     fn write_read_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
@@ -166,16 +169,24 @@ mod tests {
 
         let (read_manifest, read_state) = read_snapshot(&snap_dir).unwrap();
         assert_eq!(read_manifest.version, manifest.version);
+        assert_eq!(read_manifest.created_at.seconds, 1234567890);
+        assert_eq!(read_manifest.created_at.nanos, 987654321);
+        assert_eq!(read_manifest.openvmm_version, "test-0.1.0");
         assert_eq!(read_manifest.memory_size_bytes, manifest.memory_size_bytes);
         assert_eq!(read_manifest.vp_count, manifest.vp_count);
+        assert_eq!(read_manifest.page_size, 4096);
         assert_eq!(read_manifest.architecture, manifest.architecture);
         assert_eq!(read_manifest.snapshot_id, manifest.snapshot_id);
         assert_eq!(read_state, state);
 
-        // memory.bin should exist in the snapshot directory.
-        assert!(snap_dir.join("memory.bin").exists());
+        assert_eq!(
+            std::fs::read(snap_dir.join("memory.bin")).unwrap(),
+            b"FAKEMEM"
+        );
     }
 
+    // Test: Decode a legacy manifest whose field 8 is an integer, not a snapshot ID.
+    // Expected: The ID defaults to zero and the unsupported version is diagnosed.
     #[test]
     fn decode_manifest_without_snapshot_id() {
         // Older manifests have no snapshot ID, and NVX v6 manifests use field 8
@@ -197,12 +208,14 @@ mod tests {
         let manifest: SnapshotManifest = mesh::payload::decode(&bytes).unwrap();
         assert!(manifest.snapshot_id.is_zero());
         let err = validate_manifest(&manifest, "x86_64", 1024, 2, 4096).unwrap_err();
-        assert!(
-            err.to_string().contains("version 6 is not supported"),
-            "unexpected error: {err}"
+        assert_eq!(
+            err.to_string(),
+            "snapshot manifest version 6 is not supported (expected 1)"
         );
     }
 
+    // Test: Publish into a nested destination whose parent directories do not exist.
+    // Expected: The complete snapshot is readable with the original state and RAM.
     #[test]
     fn write_snapshot_creates_dir() {
         let dir = tempfile::tempdir().unwrap();
@@ -213,11 +226,15 @@ mod tests {
 
         write_snapshot(&snap_dir, &test_manifest(), b"state", &mem_path).unwrap();
 
-        assert!(snap_dir.join("manifest.bin").exists());
-        assert!(snap_dir.join("state.bin").exists());
-        assert!(snap_dir.join("memory.bin").exists());
+        let (manifest, state) = read_snapshot(&snap_dir).unwrap();
+        validate_manifest(&manifest, "x86_64", 1024, 2, 4096).unwrap();
+        assert_eq!(manifest.snapshot_id, TEST_ID);
+        assert_eq!(state, b"state");
+        assert_eq!(std::fs::read(snap_dir.join("memory.bin")).unwrap(), b"MEM");
     }
 
+    // Test: Publish into an existing directory containing the VM's memory backing.
+    // Expected: Publication is rejected without writing metadata or changing RAM.
     #[test]
     fn write_snapshot_rejects_existing_directory() {
         // An existing destination is rejected even if it is empty or holds the
@@ -230,15 +247,17 @@ mod tests {
         std::fs::write(&mem_path, b"MEM").unwrap();
 
         let err = write_snapshot(&snap_dir, &test_manifest(), b"state", &mem_path).unwrap_err();
-        assert!(
-            err.to_string().contains("already exists"),
-            "unexpected error: {err}"
+        assert_eq!(
+            err.to_string(),
+            format!("snapshot destination {} already exists", snap_dir.display())
         );
         assert_eq!(std::fs::read(&mem_path).unwrap(), b"MEM");
         assert!(!snap_dir.join("state.bin").exists());
         assert!(!snap_dir.join("manifest.bin").exists());
     }
 
+    // Test: Publish a second snapshot into the first snapshot's destination.
+    // Expected: Rejection preserves the first snapshot's identity, state and RAM.
     #[test]
     fn write_snapshot_rejects_existing_snapshot() {
         let dir = tempfile::tempdir().unwrap();
@@ -252,18 +271,20 @@ mod tests {
 
         let second = test_manifest();
         let err = write_snapshot(&snap_dir, &second, b"second", &mem_path).unwrap_err();
-        assert!(
-            err.to_string().contains("already exists"),
-            "unexpected error: {err}"
+        assert_eq!(
+            err.to_string(),
+            format!("snapshot destination {} already exists", snap_dir.display())
         );
 
         // The existing snapshot is untouched.
         let (manifest, state) = read_snapshot(&snap_dir).unwrap();
         assert_eq!(manifest.snapshot_id, OTHER_ID);
         assert_eq!(state, b"first");
-        assert!(snap_dir.join("memory.bin").exists());
+        assert_eq!(std::fs::read(snap_dir.join("memory.bin")).unwrap(), b"MEM");
     }
 
+    // Test: Publish with a nonexistent memory backing file after writing state.
+    // Expected: Failure removes all files and the destination created by this call.
     #[test]
     fn write_snapshot_cleans_up_on_failure() {
         let dir = tempfile::tempdir().unwrap();
@@ -272,75 +293,109 @@ mod tests {
         // state.bin has been written.
         let mem_path = dir.path().join("missing.bin");
 
-        write_snapshot(&snap_dir, &test_manifest(), b"state", &mem_path).unwrap_err();
+        let error = write_snapshot(&snap_dir, &test_manifest(), b"state", &mem_path).unwrap_err();
+        assert_eq!(
+            error
+                .root_cause()
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
 
         // Everything this call created, including the directory, is removed.
         assert!(!snap_dir.exists());
     }
 
+    // Test: Check a destination that is an existing regular file.
+    // Expected: The existing-destination error is returned and its bytes are preserved.
     #[test]
     fn check_snapshot_destination_rejects_file() {
         let dir = tempfile::tempdir().unwrap();
         let not_a_dir = dir.path().join("file");
         std::fs::write(&not_a_dir, b"x").unwrap();
         let err = check_snapshot_destination(&not_a_dir).unwrap_err();
-        assert!(
-            err.to_string().contains("already exists"),
-            "unexpected error: {err}"
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "snapshot destination {} already exists",
+                not_a_dir.display()
+            )
         );
+        assert_eq!(std::fs::read(&not_a_dir).unwrap(), b"x");
     }
 
+    // Test: Read a snapshot from an empty directory.
+    // Expected: The missing-manifest error retains its original NotFound cause.
     #[test]
     fn read_snapshot_missing_file() {
         let dir = tempfile::tempdir().unwrap();
         // No files written — read should fail.
-        let result = read_snapshot(dir.path());
-        assert!(result.is_err());
+        let error = read_snapshot(dir.path()).err().unwrap();
+        assert_eq!(error.to_string(), "failed to read manifest.bin");
+        assert_eq!(
+            error
+                .root_cause()
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
     }
 
+    // Test: Validate a manifest against the matching VM configuration.
+    // Expected: All compatibility checks accept it.
     #[test]
     fn validate_manifest_ok() {
         let manifest = test_manifest();
         validate_manifest(&manifest, "x86_64", 1024, 2, 4096).unwrap();
     }
 
+    // Test: Restore an x86_64 manifest with an aarch64 VM configuration.
+    // Expected: The error identifies both architectures.
     #[test]
     fn validate_manifest_wrong_arch() {
         let manifest = test_manifest();
         let err = validate_manifest(&manifest, "aarch64", 1024, 2, 4096).unwrap_err();
-        assert!(
-            err.to_string().contains("architecture"),
-            "unexpected error: {err}"
+        assert_eq!(
+            err.to_string(),
+            "snapshot architecture 'x86_64' doesn't match expected 'aarch64'"
         );
     }
 
+    // Test: Restore with a memory size different from the snapshot.
+    // Expected: The error identifies both byte sizes.
     #[test]
     fn validate_manifest_wrong_memory_size() {
         let manifest = test_manifest();
         let err = validate_manifest(&manifest, "x86_64", 9999, 2, 4096).unwrap_err();
-        assert!(
-            err.to_string().contains("memory size"),
-            "unexpected error: {err}"
+        assert_eq!(
+            err.to_string(),
+            "snapshot memory size (1024 bytes) doesn't match expected (9999 bytes)"
         );
     }
 
+    // Test: Restore with a processor count different from the snapshot.
+    // Expected: The error identifies both processor counts.
     #[test]
     fn validate_manifest_wrong_vp_count() {
         let manifest = test_manifest();
         let err = validate_manifest(&manifest, "x86_64", 1024, 99, 4096).unwrap_err();
-        assert!(
-            err.to_string().contains("VP count"),
-            "unexpected error: {err}"
+        assert_eq!(
+            err.to_string(),
+            "snapshot VP count (2) doesn't match expected (99)"
         );
     }
 
+    // Test: Restore with a page size different from the snapshot.
+    // Expected: The error identifies both page sizes.
     #[test]
     fn validate_manifest_wrong_page_size() {
         let manifest = test_manifest();
         let err = validate_manifest(&manifest, "x86_64", 1024, 2, 65536).unwrap_err();
-        assert!(
-            err.to_string().contains("page size"),
-            "unexpected error: {err}"
+        assert_eq!(
+            err.to_string(),
+            "snapshot page size (4096) doesn't match expected (65536)"
         );
     }
 
@@ -350,48 +405,87 @@ mod tests {
         }
     }
 
+    // Test: Require the snapshot ID that is present in the manifest.
+    // Expected: The caller's identity expectation is accepted.
     #[test]
     fn validate_expectations_snapshot_id_matches() {
         let manifest = test_manifest();
         validate_expectations(&manifest, &expect_id(TEST_ID)).unwrap();
     }
 
+    // Test: Restore without specifying a snapshot ID expectation.
+    // Expected: The snapshot is accepted without an identity check.
     #[test]
     fn validate_expectations_skipped_when_not_provided() {
         let manifest = test_manifest();
         validate_expectations(&manifest, &SnapshotExpectations::default()).unwrap();
     }
 
+    // Test: Require a snapshot ID different from the manifest's ID.
+    // Expected: The caller receives the identity-mismatch error.
     #[test]
     fn validate_expectations_snapshot_id_mismatch() {
         let manifest = test_manifest();
         let err = validate_expectations(&manifest, &expect_id(OTHER_ID)).unwrap_err();
-        assert!(
-            err.to_string().contains("snapshot ID"),
-            "unexpected error: {err}"
+        assert_eq!(
+            err.to_string(),
+            "snapshot ID doesn't match the expected snapshot ID"
         );
     }
 
+    // Test: Require an ID when the manifest has no snapshot ID.
+    // Expected: A missing legacy ID does not satisfy the required identity.
     #[test]
     fn validate_expectations_snapshot_id_missing_from_manifest() {
         let mut manifest = test_manifest();
         manifest.snapshot_id = guid::Guid::ZERO;
         let err = validate_expectations(&manifest, &expect_id(TEST_ID)).unwrap_err();
-        assert!(
-            err.to_string().contains("snapshot ID"),
-            "unexpected error: {err}"
+        assert_eq!(
+            err.to_string(),
+            "snapshot ID doesn't match the expected snapshot ID"
         );
     }
 
+    // Test: Validate an unsupported snapshot manifest version.
+    // Expected: The error identifies the unsupported and supported versions.
     #[test]
     fn validate_manifest_wrong_version() {
         let mut manifest = test_manifest();
         manifest.version = 999;
         let err = validate_manifest(&manifest, "x86_64", 1024, 2, 4096).unwrap_err();
-        assert!(
-            err.to_string().contains("version"),
-            "unexpected error: {err}"
+        assert_eq!(
+            err.to_string(),
+            "snapshot manifest version 999 is not supported (expected 1)"
         );
+    }
+
+    // Test: Read a malformed manifest, then a valid manifest with missing state.
+    // Expected: Decode and state-read failures stay distinct and preserve input bytes.
+    #[test]
+    fn read_snapshot_distinguishes_corrupt_manifest_and_missing_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let manifest_path = directory.path().join("manifest.bin");
+        // A length-delimited field declares five bytes but contains only one.
+        let truncated = [0x1a, 5, b'x'];
+        std::fs::write(&manifest_path, truncated).unwrap();
+        let error = read_snapshot(directory.path()).err().unwrap();
+        assert_eq!(error.to_string(), "failed to decode snapshot manifest");
+        assert_eq!(std::fs::read(&manifest_path).unwrap(), truncated);
+
+        let bytes = mesh::payload::encode(test_manifest());
+        std::fs::write(&manifest_path, &bytes).unwrap();
+        let error = read_snapshot(directory.path()).err().unwrap();
+        assert_eq!(error.to_string(), "failed to read state.bin");
+        assert_eq!(
+            error
+                .root_cause()
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(std::fs::read(&manifest_path).unwrap(), bytes);
+        assert!(!directory.path().join("state.bin").exists());
     }
 
     #[cfg(unix)]
