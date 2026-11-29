@@ -898,6 +898,7 @@ mod test {
     use memory_range::MemoryRange;
     use safeatomic::AtomicSliceOps;
     use sparse_mmap::MappableRef;
+    use test_with_tracing::test;
     use vmcore::save_restore::SaveRestore;
 
     #[derive(Inspect)]
@@ -928,9 +929,12 @@ mod test {
     }
 
     fn big_test_mapper() -> TestMapper {
-        TestMapper::new(1024 * 1024).unwrap()
+        TestMapper::new(40).unwrap()
     }
 
+    // Test: Allocate a biased pool to capacity, then release both allocations.
+    // Expected: PFNs and sizes are exact, exhaustion preserves its error
+    //       details, and both released extents become available again.
     #[test]
     fn test_basic_alloc() {
         let pfn_bias = 15;
@@ -942,28 +946,39 @@ mod test {
         let alloc = pool.allocator("test".into()).unwrap();
 
         let a1 = alloc.alloc(5.try_into().unwrap(), "alloc1".into()).unwrap();
-        assert_eq!(a1.base_pfn, 10);
-        assert_eq!(a1.base_pfn(), a1.base_pfn + pfn_bias);
-        assert_eq!(a1.base_pfn_without_bias(), a1.base_pfn);
-        assert_eq!(a1.size_pages, 5);
+        assert_eq!(a1.base_pfn(), 10 + pfn_bias);
+        assert_eq!(a1.base_pfn_without_bias(), 10);
+        assert_eq!(a1.size_pages(), 5);
 
         let a2 = alloc
             .alloc(15.try_into().unwrap(), "alloc2".into())
             .unwrap();
-        assert_eq!(a2.base_pfn, 15);
-        assert_eq!(a2.base_pfn(), a2.base_pfn + pfn_bias);
-        assert_eq!(a2.base_pfn_without_bias(), a2.base_pfn);
-        assert_eq!(a2.size_pages, 15);
+        assert_eq!(a2.base_pfn(), 15 + pfn_bias);
+        assert_eq!(a2.base_pfn_without_bias(), 15);
+        assert_eq!(a2.size_pages(), 15);
 
-        assert!(alloc.alloc(1.try_into().unwrap(), "failed".into()).is_err());
+        assert!(matches!(
+            alloc.alloc(1.try_into().unwrap(), "failed".into()),
+            Err(crate::Error::PagePoolOutOfMemory { size: 1, tag })
+                if tag == "failed"
+        ));
 
         drop(a1);
         drop(a2);
 
-        let inner = alloc.inner.state.lock();
-        assert_eq!(inner.slots.len(), 2);
+        let first = alloc.alloc(5.try_into().unwrap(), "first".into()).unwrap();
+        let second = alloc
+            .alloc(15.try_into().unwrap(), "second".into())
+            .unwrap();
+        assert_eq!((first.base_pfn_without_bias(), first.size_pages()), (10, 5));
+        assert_eq!(
+            (second.base_pfn_without_bias(), second.size_pages()),
+            (15, 15)
+        );
     }
 
+    // Test: Create two allocators with the same live device name.
+    // Expected: The duplicate is rejected without disturbing the first owner.
     #[test]
     fn test_duplicate_device_name() {
         let pool =
@@ -971,26 +986,55 @@ mod test {
         let _alloc = pool.allocator("test".into()).unwrap();
 
         assert!(pool.allocator("test".into()).is_err());
+        let allocation = _alloc
+            .alloc(20.try_into().unwrap(), "owner".into())
+            .unwrap();
+        assert_eq!(allocation.base_pfn_without_bias(), 10);
+        assert_eq!(allocation.size_pages(), 20);
     }
 
+    // Test: Drop and recreate a device allocator while its allocations and a
+    //       peer allocation remain live.
+    // Expected: Original bytes and ownership survive; only the remaining
+    //       capacity is available, and released pages can subsequently be reused.
     #[test]
     fn test_dropping_allocator() {
         let pool =
             PagePool::new(&[MemoryRange::from_4k_gpn_range(10..40)], big_test_mapper()).unwrap();
         let alloc = pool.allocator("test".into()).unwrap();
-        let _alloc2 = pool.allocator("test2".into()).unwrap();
+        let alloc2 = pool.allocator("test2".into()).unwrap();
 
-        let _a1 = alloc.alloc(5.try_into().unwrap(), "alloc1".into()).unwrap();
-        let _a2 = alloc
+        let a1 = alloc.alloc(5.try_into().unwrap(), "alloc1".into()).unwrap();
+        let a2 = alloc
             .alloc(15.try_into().unwrap(), "alloc2".into())
             .unwrap();
+        let peer = alloc2.alloc(5.try_into().unwrap(), "peer".into()).unwrap();
+        a1.mapping().atomic_fill(0xa1);
+        a2.mapping().atomic_fill(0xa2);
+        peer.mapping().atomic_fill(0x55);
 
         drop(alloc);
 
         let alloc = pool.allocator("test".into()).unwrap();
-        let _a3 = alloc.alloc(5.try_into().unwrap(), "alloc3".into()).unwrap();
+        let a3 = alloc.alloc(5.try_into().unwrap(), "alloc3".into()).unwrap();
+        assert_eq!((a3.base_pfn_without_bias(), a3.size_pages()), (35, 5));
+        assert!(matches!(
+            alloc.alloc(1.try_into().unwrap(), "full".into()),
+            Err(crate::Error::PagePoolOutOfMemory { size: 1, .. })
+        ));
+        for (handle, expected) in [(&a1, 0xa1), (&a2, 0xa2), (&peer, 0x55)] {
+            let mut bytes = vec![0; handle.mapping().len()];
+            handle.mapping().atomic_read(&mut bytes);
+            assert!(bytes.iter().all(|byte| *byte == expected));
+        }
+        drop(a1);
+        let reused = alloc.alloc(5.try_into().unwrap(), "reused".into()).unwrap();
+        assert_eq!(reused.base_pfn_without_bias(), 10);
+        assert_eq!(reused.size_pages(), 5);
     }
 
+    // Test: Save and individually restore two allocations to an equivalent pool.
+    // Expected: Each original PFN and size is restored and no pending owner remains.
     #[test]
     fn test_save_restore() {
         let mut pool =
@@ -999,13 +1043,13 @@ mod test {
 
         let a1 = alloc.alloc(5.try_into().unwrap(), "alloc1".into()).unwrap();
         let a1_pfn = a1.base_pfn();
-        let a1_size = a1.size_pages;
+        let a1_size = a1.size_pages();
 
         let a2 = alloc
             .alloc(15.try_into().unwrap(), "alloc2".into())
             .unwrap();
         let a2_pfn = a2.base_pfn();
-        let a2_size = a2.size_pages;
+        let a2_size = a2.size_pages();
 
         let state = pool.save().unwrap();
 
@@ -1022,14 +1066,16 @@ mod test {
             .unwrap();
 
         assert_eq!(restored_a1.base_pfn(), a1_pfn);
-        assert_eq!(restored_a1.size_pages, a1_size);
+        assert_eq!(restored_a1.size_pages(), a1_size);
 
         assert_eq!(restored_a2.base_pfn(), a2_pfn);
-        assert_eq!(restored_a2.size_pages, a2_size);
+        assert_eq!(restored_a2.size_pages(), a2_size);
 
         pool.validate_restore(false).unwrap();
     }
 
+    // Test: Restore all pending allocations for their original device.
+    // Expected: Exactly the two saved extents are returned and validation succeeds.
     #[test]
     fn test_save_restore_all_pending() {
         let mut pool =
@@ -1038,13 +1084,13 @@ mod test {
 
         let a1 = alloc.alloc(5.try_into().unwrap(), "alloc1".into()).unwrap();
         let a1_pfn = a1.base_pfn();
-        let a1_size = a1.size_pages;
+        let a1_size = a1.size_pages();
 
         let a2 = alloc
             .alloc(15.try_into().unwrap(), "alloc2".into())
             .unwrap();
         let a2_pfn = a2.base_pfn();
-        let a2_size = a2.size_pages;
+        let a2_size = a2.size_pages();
 
         let state = pool.save().unwrap();
 
@@ -1054,23 +1100,26 @@ mod test {
         let alloc = pool.allocator("test".into()).unwrap();
 
         let restored = alloc.restore_pending_allocs();
+        assert_eq!(restored.len(), 2);
         assert!(
             restored
                 .iter()
-                .any(|a| a.base_pfn == a1_pfn && a.size_pages == a1_size),
+                .any(|a| a.base_pfn() == a1_pfn && a.size_pages() == a1_size),
             "matching allocation not found for a1"
         );
 
         assert!(
             restored
                 .iter()
-                .any(|a| a.base_pfn == a2_pfn && a.size_pages == a2_size),
+                .any(|a| a.base_pfn() == a2_pfn && a.size_pages() == a2_size),
             "matching allocation not found for a2"
         );
 
         pool.validate_restore(false).unwrap();
     }
 
+    // Test: Ask a different device to restore all pending allocations.
+    // Expected: Neither saved extent is returned, and validation still fails.
     #[test]
     fn test_save_restore_all_pending_other_allocator() {
         let mut pool =
@@ -1079,13 +1128,13 @@ mod test {
 
         let a1 = alloc.alloc(5.try_into().unwrap(), "alloc1".into()).unwrap();
         let a1_pfn = a1.base_pfn();
-        let a1_size = a1.size_pages;
+        let a1_size = a1.size_pages();
 
         let a2 = alloc
             .alloc(15.try_into().unwrap(), "alloc2".into())
             .unwrap();
         let a2_pfn = a2.base_pfn();
-        let a2_size = a2.size_pages;
+        let a2_size = a2.size_pages();
 
         let state = pool.save().unwrap();
 
@@ -1095,10 +1144,11 @@ mod test {
         let alloc = pool.allocator("test2".into()).unwrap();
 
         let restored = alloc.restore_pending_allocs();
+        assert!(restored.is_empty());
         assert_eq!(
             restored
                 .iter()
-                .any(|a| a.base_pfn == a1_pfn && a.size_pages == a1_size),
+                .any(|a| a.base_pfn() == a1_pfn && a.size_pages() == a1_size),
             false,
             "matching allocation found for a1 for wrong allocator"
         );
@@ -1106,7 +1156,7 @@ mod test {
         assert_eq!(
             restored
                 .iter()
-                .any(|a| a.base_pfn == a2_pfn && a.size_pages == a2_size),
+                .any(|a| a.base_pfn() == a2_pfn && a.size_pages() == a2_size),
             false,
             "matching allocation found for a2 for wrong allocator"
         );
@@ -1114,6 +1164,8 @@ mod test {
         assert!(pool.validate_restore(false).is_err());
     }
 
+    // Test: Restore a pool without reattaching its saved allocation.
+    // Expected: Validation reports the unmatched allocation.
     #[test]
     fn test_save_restore_unmatched_allocations() {
         let mut pool =
@@ -1132,6 +1184,8 @@ mod test {
         assert!(pool.validate_restore(false).is_err());
     }
 
+    // Test: Ask a different device to restore a saved allocation individually.
+    // Expected: The ownership mismatch returns NoMatchingAllocation.
     #[test]
     fn test_restore_other_allocator() {
         let mut pool =
@@ -1148,13 +1202,17 @@ mod test {
         pool.restore(state).unwrap();
 
         let alloc = pool.allocator("test2".into()).unwrap();
-        assert!(
-            alloc
-                .restore_alloc(a1.base_pfn, a1.size_pages.try_into().unwrap())
-                .is_err()
-        );
+        assert!(matches!(
+            alloc.restore_alloc(
+                a1.base_pfn_without_bias(),
+                a1.size_pages().try_into().unwrap()
+            ),
+            Err(crate::Error::NoMatchingAllocation)
+        ));
     }
 
+    // Test: Write and read overlapping slices of a mapped allocation.
+    // Expected: The full slice and its tail preserve their exact bytes.
     #[test]
     fn test_mapping() {
         let pool = PagePool::new(

@@ -18,8 +18,30 @@ impl PoolSource for Arc<TestMapper> {
     }
 }
 
-// Test: Save two devices' DMA allocations, restore the pool over the same backing, and attach pending buffers one device at a time.
-// Expected: Each device receives only its own original PFNs and bytes without zeroing, repeated attachment is empty, and restore validation succeeds only after every device reattaches.
+#[derive(Inspect)]
+struct OffsetMapper {
+    mapper: TestMapper,
+    origin: u64,
+}
+
+impl PoolSource for OffsetMapper {
+    fn address_bias(&self) -> u64 {
+        0
+    }
+
+    fn file_offset(&self, address: u64) -> u64 {
+        address - self.origin
+    }
+
+    fn mappable(&self) -> MappableRef<'_> {
+        self.mapper.mappable()
+    }
+}
+
+// Test: Save two devices' DMA allocations, restore over the same backing, and
+//       attach pending buffers one device at a time.
+// Expected: Each device receives only its original PFNs and complete bytes,
+//       repeated attachment is empty, and validation waits for every device.
 #[test]
 fn attaching_pending_dma_buffers_preserves_contents_and_device_ownership() {
     let mapper = Arc::new(TestMapper::new(10).unwrap());
@@ -31,9 +53,10 @@ fn attaching_pending_dma_buffers_preserves_contents_and_device_ownership() {
         let first_block = first.allocate_dma_buffer(2 * PAGE_SIZE as usize).unwrap();
         let second_block = second.allocate_dma_buffer(PAGE_SIZE as usize).unwrap();
         let first_tail = first.allocate_dma_buffer(PAGE_SIZE as usize).unwrap();
+        first_block.as_slice().atomic_fill(0xa1);
+        second_block.as_slice().atomic_fill(0xb2);
+        first_tail.as_slice().atomic_fill(0xc3);
         first_block.write_at(PAGE_SIZE as usize - 2, &[1, 0x81, 0xfe, 0xff]);
-        second_block.write_at(0, b"second");
-        first_tail.write_at(0, b"tail");
         pool.save().unwrap()
     };
     let mut pool = PagePool::new(&ranges, mapper).unwrap();
@@ -45,26 +68,32 @@ fn attaching_pending_dma_buffers_preserves_contents_and_device_ownership() {
         .iter()
         .find(|block| block.pfns() == [2, 3])
         .unwrap();
-    let mut bytes = [0; 4];
-    first_block.read_at(PAGE_SIZE as usize - 2, &mut bytes);
-    assert_eq!(bytes, [1, 0x81, 0xfe, 0xff]);
+    let mut bytes = vec![0; 2 * PAGE_SIZE as usize];
+    first_block.read_at(0, &mut bytes);
+    let mut expected = vec![0xa1; bytes.len()];
+    expected[PAGE_SIZE as usize - 2..PAGE_SIZE as usize + 2]
+        .copy_from_slice(&[1, 0x81, 0xfe, 0xff]);
+    assert_eq!(bytes, expected);
     let first_tail = attached.iter().find(|block| block.pfns() == [5]).unwrap();
-    first_tail.read_at(0, &mut bytes);
-    assert_eq!(&bytes, b"tail");
+    let mut tail_bytes = vec![0; PAGE_SIZE as usize];
+    first_tail.read_at(0, &mut tail_bytes);
+    assert_eq!(tail_bytes, vec![0xc3; PAGE_SIZE as usize]);
     assert!(first.attach_pending_buffers().unwrap().is_empty());
     assert!(pool.validate_restore(false).is_err());
     let second = pool.allocator("second-device".into()).unwrap();
     let second_attached = second.attach_pending_buffers().unwrap();
     assert_eq!(second_attached.len(), 1);
     assert_eq!(second_attached[0].pfns(), &[4]);
-    let mut second_bytes = [0; 6];
+    let mut second_bytes = vec![0; PAGE_SIZE as usize];
     second_attached[0].read_at(0, &mut second_bytes);
-    assert_eq!(&second_bytes, b"second");
+    assert_eq!(second_bytes, vec![0xb2; PAGE_SIZE as usize]);
     pool.validate_restore(false).unwrap();
 }
 
-// Test: Allocate DMA memory from pre-dirtied biased backing, modify bytes across a page boundary, then free and allocate again.
-// Expected: Only allocated pages are zeroed, PFNs/size/bias describe the correct mapping, cross-page writes reach the backing exactly, and reused memory is sanitized again.
+// Test: Allocate from pre-dirtied biased backing, modify bytes across a page
+//       boundary, then free and allocate again.
+// Expected: Only allocated pages are zeroed, PFNs/size/bias are exact,
+//       cross-page writes reach the backing, and reused memory is sanitized.
 #[test]
 fn dma_allocations_zero_reused_memory_and_preserve_biased_mapping() {
     let mapper = TestMapper::new(12).unwrap();
@@ -87,15 +116,16 @@ fn dma_allocations_zero_reused_memory_and_preserve_biased_mapping() {
     let mut bytes = vec![0xa5; len];
     block.read_at(0, &mut bytes);
     assert_eq!(bytes, vec![0; len]);
-    let mut untouched = [0; 8];
+    let mut untouched = vec![0; 2 * PAGE_SIZE as usize];
     alias
-        .atomic_slice(PAGE_SIZE as usize, 8)
+        .atomic_slice(0, untouched.len())
         .atomic_read(&mut untouched);
-    assert_eq!(untouched, [0xcc; 8]);
+    assert_eq!(untouched, vec![0xcc; untouched.len()]);
+    untouched.resize(8 * PAGE_SIZE as usize, 0);
     alias
-        .atomic_slice(4 * PAGE_SIZE as usize, 8)
+        .atomic_slice(4 * PAGE_SIZE as usize, untouched.len())
         .atomic_read(&mut untouched);
-    assert_eq!(untouched, [0xcc; 8]);
+    assert_eq!(untouched, vec![0xcc; untouched.len()]);
     block.write_at(PAGE_SIZE as usize - 2, &[0x80, 0, 0xfe, 0xff]);
     let mut changed = [0; 4];
     alias
@@ -109,8 +139,10 @@ fn dma_allocations_zero_reused_memory_and_preserve_biased_mapping() {
     assert_eq!(bytes, vec![0; len]);
 }
 
-// Test: Keep an allocator spawner after dropping its pool, allocate DMA memory, and retain only a small MemoryBlock view.
-// Expected: The spawner remains usable, the view retains the full allocation and its contents, capacity cannot be reused until the final view drops, and then all pages become available again.
+// Test: Keep a spawner after dropping its pool, allocate DMA memory, and retain
+//       only a small MemoryBlock view.
+// Expected: The spawner remains usable; the view retains bytes and capacity
+//       until its final owner drops, after which all pages are reusable.
 #[test]
 fn spawner_and_dma_subviews_retain_mapping_and_capacity_until_last_owner_drops() {
     let pool = PagePool::new(
@@ -148,8 +180,9 @@ fn spawner_and_dma_subviews_retain_mapping_and_capacity_until_last_owner_drops()
     assert_eq!(bytes, [0; 4]);
 }
 
-// Test: Request zero and non-page-multiple DMA lengths before a whole-pool allocation.
-// Expected: Invalid lengths return their specific errors without consuming pages, and the next valid allocation still owns the entire pool.
+// Test: Request zero and non-page-multiple DMA lengths before filling the pool.
+// Expected: Specific errors do not consume pages; the valid allocation still
+//       owns the entire pool.
 #[test]
 fn invalid_dma_lengths_do_not_consume_capacity() {
     let pool = PagePool::new(
@@ -175,8 +208,10 @@ fn invalid_dma_lengths_do_not_consume_capacity() {
     assert_eq!(entire_pool.pfns(), &[1, 2]);
 }
 
-// Test: Request DMA memory larger than either of two disjoint ranges, then allocate both ranges and write independent cross-page data.
-// Expected: Aggregate free capacity cannot bridge a physical hole; failed allocation preserves capacity, buffers do not alias, and hole bytes remain untouched.
+// Test: Request memory larger than either disjoint range, then allocate both
+//       ranges and write independent cross-page data.
+// Expected: Allocation cannot bridge a physical hole; failure preserves
+//       capacity, buffers do not alias, and all hole bytes remain untouched.
 #[test]
 fn disjoint_dma_ranges_reject_cross_hole_allocations_without_consuming_capacity() {
     let mapper = TestMapper::new(8).unwrap();
@@ -222,4 +257,45 @@ fn disjoint_dma_ranges_reject_cross_hole_allocations_without_consuming_capacity(
         .atomic_slice(3 * PAGE_SIZE as usize, hole.len())
         .atomic_read(&mut hole);
     assert!(hole.iter().all(|byte| *byte == 0xcc));
+}
+
+// Test: Allocate biased guest PFNs through a source with a distinct file offset.
+// Expected: PFNs retain guest identity while writes and zeroing affect only
+//       the translated backing pages, not neighboring pages.
+#[test]
+fn translated_pool_source_preserves_guest_pfns_and_exact_backing_bytes() {
+    let mapper = TestMapper::new(6).unwrap();
+    let alias = mapper.sparse_mapping();
+    alias
+        .atomic_slice(0, 6 * PAGE_SIZE as usize)
+        .atomic_fill(0xcc);
+    let pool = PagePool::new(
+        &[MemoryRange::from_4k_gpn_range(16..18)],
+        BiasedMapper::new(
+            OffsetMapper {
+                mapper,
+                origin: 14 * PAGE_SIZE,
+            },
+            32 * PAGE_SIZE,
+        ),
+    )
+    .unwrap();
+    let allocator = pool.allocator("translated".into()).unwrap();
+    let block = allocator
+        .allocate_dma_buffer(2 * PAGE_SIZE as usize)
+        .unwrap();
+    assert_eq!(block.pfns(), &[48, 49]);
+    assert_eq!(block.pfn_bias(), 32);
+    let mut zeroed = vec![0xa5; block.len()];
+    block.read_at(0, &mut zeroed);
+    assert_eq!(zeroed, vec![0; block.len()]);
+    let pattern: Vec<_> = (0..block.len()).map(|index| (index % 251) as u8).collect();
+    block.write_at(0, &pattern);
+    let mut backing = vec![0; 6 * PAGE_SIZE as usize];
+    alias
+        .atomic_slice(0, backing.len())
+        .atomic_read(&mut backing);
+    let mut expected = vec![0xcc; backing.len()];
+    expected[2 * PAGE_SIZE as usize..4 * PAGE_SIZE as usize].copy_from_slice(&pattern);
+    assert_eq!(backing, expected);
 }
