@@ -23,8 +23,10 @@ fn channel() -> (VmbfsChannel<FlatRingMem>, MessagePipe<FlatRingMem>) {
     )
 }
 
-// Test: Decode all truncated headers/version/read bodies, unsupported message types, odd-length/NUL/invalid-surrogate paths, and a valid backslash/supplementary-Unicode path.
-// Expected: Invalid wire input returns its specific typed error without panicking, while a valid path preserves Unicode and normalizes separators.
+// Test: Decode truncated headers/version/read bodies, unsupported message types,
+//       odd-length/NUL/invalid-surrogate paths, and a valid Unicode path.
+// Expected: Invalid input returns its specific typed error without panicking;
+//       valid paths preserve supplementary Unicode and normalize separators.
 #[async_test]
 async fn malformed_wire_messages_are_rejected_and_unicode_paths_normalize(driver: DefaultDriver) {
     let mut cases = Vec::new();
@@ -113,8 +115,10 @@ impl VmbfsIo for FaultBacking {
     }
 }
 
-// Test: Query directory/denied metadata, let a failed backing read dirty its scratch buffer, then request one byte above the protocol read limit.
-// Expected: Directory/error flags and sizes are exact, failed reads return no scratch data, and oversized reads fail before any backing call or response publication.
+// Test: Query directory/denied metadata, let a failed read dirty its buffer,
+//       then request one byte above the protocol read limit.
+// Expected: Metadata is exact, failed reads return no scratch data, and
+//       oversized reads fail before any backing call or response publication.
 #[async_test]
 async fn backing_errors_do_not_leak_data_and_oversized_reads_never_reach_backing(
     driver: DefaultDriver,
@@ -164,8 +168,10 @@ async fn backing_errors_do_not_leak_data_and_oversized_reads_never_reach_backing
     assert!(guest.recv(&mut reply).now_or_never().is_none());
 }
 
-// Test: Read alternating sparse-file offsets above and below 4 GiB with identical low 32 bits through real message rings.
-// Expected: Each response contains the exact bytes at its full-width absolute offset, never the low-offset alias or bytes from the preceding read position.
+// Test: Read alternating sparse-file offsets above and below 4 GiB with
+//       identical low 32 bits through real message rings.
+// Expected: Replies contain exact bytes at each full-width absolute offset,
+//       never the low-offset alias or bytes from the preceding read position.
 #[async_test]
 async fn sparse_file_wire_reads_preserve_full_width_absolute_offsets(driver: DefaultDriver) {
     use std::io::Seek;
@@ -220,5 +226,46 @@ async fn sparse_file_wire_reads_preserve_full_width_absolute_offsets(driver: Def
                 .concat(),
             )
         );
+    }
+}
+
+// Test: Request file information before negotiation, or negotiate twice.
+// Expected: The protocol rejects out-of-order requests without publishing a
+//       file response; an accepted first negotiation still has its exact reply.
+#[async_test]
+async fn negotiation_rejects_out_of_order_requests(driver: DefaultDriver) {
+    for negotiate_first in [false, true] {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut device = VmbfsDevice::new(Box::new(FaultBacking { reads }));
+        let (mut host, mut guest) = channel();
+        let version = packet(
+            protocol::MessageType::VERSION_REQUEST,
+            &0x0001_0000u32.to_le_bytes(),
+        );
+        if negotiate_first {
+            guest.try_send(&version).unwrap();
+            guest.try_send(&version).unwrap();
+        } else {
+            guest
+                .try_send(&packet(
+                    protocol::MessageType::GET_FILE_INFO_REQUEST,
+                    &path_bytes("/dir"),
+                ))
+                .unwrap();
+        }
+        let result = StopTask::run_unstoppable(async |stop| {
+            let check = stop.check_handle().unwrap();
+            with_timeout(&driver, host.process_inner(&mut device, &check)).await
+        })
+        .await;
+        assert!(matches!(result, Err(DeviceError::UnexpectedMessage)));
+        if negotiate_first {
+            assert_eq!(
+                receive(&driver, &mut guest).await,
+                vec![2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            );
+        }
+        let mut reply = [0; 32];
+        assert!(guest.recv(&mut reply).now_or_never().is_none());
     }
 }

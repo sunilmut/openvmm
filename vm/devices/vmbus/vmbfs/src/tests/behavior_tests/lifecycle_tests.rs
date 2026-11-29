@@ -55,8 +55,10 @@ impl AsyncRun<()> for SavedWorker {
     }
 }
 
-// Test: Open/save an unnegotiated device on real guest-memory GPADL rings, restore and negotiate it, then save/restore again and read without renegotiation.
-// Expected: The advertised IMC channel is a message pipe, both negotiation states survive save/restore, the real device runner is stoppable, and restored Ready state serves exact file information immediately.
+// Test: Open/save an unnegotiated device on guest-memory GPADL rings, restore
+//       and negotiate it, then save/restore again without renegotiation.
+// Expected: The IMC offer is a message pipe, both negotiation states survive,
+//       the runner is stoppable, and restored Ready state serves file metadata.
 #[async_test]
 async fn gpadl_open_and_restore_preserve_both_negotiation_states(driver: DefaultDriver) {
     let mut file = tempfile::tempfile().unwrap();

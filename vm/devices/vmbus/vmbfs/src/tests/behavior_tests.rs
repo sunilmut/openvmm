@@ -6,6 +6,7 @@ use std::io::Write;
 use test_with_tracing::test;
 use vmbus_ring::FlatRingMem;
 
+mod backing_tests;
 mod error_tests;
 mod lifecycle_tests;
 
@@ -67,6 +68,16 @@ async fn start(driver: &DefaultDriver) -> (TaskControl<FileWorker, ()>, MessageP
     guest
         .try_send(&packet(
             protocol::MessageType::VERSION_REQUEST,
+            &u32::MAX.to_le_bytes(),
+        ))
+        .unwrap();
+    assert_eq!(
+        receive(driver, &mut guest).await,
+        vec![2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]
+    );
+    guest
+        .try_send(&packet(
+            protocol::MessageType::VERSION_REQUEST,
             protocol::VersionRequest {
                 requested_version: protocol::Version::WIN10,
             }
@@ -78,8 +89,11 @@ async fn start(driver: &DefaultDriver) -> (TaskControl<FileWorker, ()>, MessageP
     (task, guest)
 }
 
-// Test: Negotiate WIN10 over real message rings, query present/missing files, and read offset data through the maximum protocol payload and end of file.
-// Expected: Replies have exact headers/status/lengths, file information matches the real backing, successful reads return only the requested bytes, and EOF/missing reads return no stale payload.
+// Test: Retry an unsupported version with WIN10, query present/missing files,
+//       and read offset data,
+//       including maximum payloads, zero bytes, exact EOF and partial EOF.
+// Expected: Complete replies contain exact metadata or requested bytes;
+//       failures expose no partial payload and do not poison subsequent reads.
 #[async_test]
 async fn negotiated_file_info_and_reads_return_exact_wire_data(driver: DefaultDriver) {
     let (mut task, mut guest) = start(&driver).await;
@@ -113,6 +127,7 @@ async fn negotiated_file_info_and_reads_return_exact_wire_data(driver: DefaultDr
     }
     for (path, offset, count, status) in [
         ("/hello.bin", 7, 31, protocol::Status::SUCCESS),
+        ("/hello.bin", 7, 0, protocol::Status::SUCCESS),
         (
             "/hello.bin",
             64,
@@ -122,10 +137,23 @@ async fn negotiated_file_info_and_reads_return_exact_wire_data(driver: DefaultDr
         (
             "/hello.bin",
             (protocol::MAX_READ_SIZE + 64) as u64,
+            0,
+            protocol::Status::SUCCESS,
+        ),
+        (
+            "/hello.bin",
+            (protocol::MAX_READ_SIZE + 63) as u64,
+            2,
+            protocol::Status::END_OF_FILE,
+        ),
+        (
+            "/hello.bin",
+            (protocol::MAX_READ_SIZE + 64) as u64,
             1,
             protocol::Status::END_OF_FILE,
         ),
         ("/missing", 0, 1, protocol::Status::NOT_FOUND),
+        ("/hello.bin", 3, 11, protocol::Status::SUCCESS),
     ] {
         let request = protocol::ReadFileRequest {
             byte_count: count,

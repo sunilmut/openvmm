@@ -29,6 +29,9 @@ impl AsyncRun<()> for Worker {
     }
 }
 
+// Test: Stop with two queued version requests and restart the same worker.
+// Expected: Stop preserves the second request without publishing it early;
+//       restart returns the same unsupported-version reply.
 #[async_test]
 async fn stop_bounds_ready_requests_and_restart_keeps_negotiation(driver: DefaultDriver) {
     let (_thread, worker_driver) = pal_async::DefaultPool::spawn_on_thread("vmbfs-stop");
@@ -67,11 +70,12 @@ async fn stop_bounds_ready_requests_and_restart_keeps_negotiation(driver: Defaul
     let (response, _) = protocol::VersionResponse::read_from_prefix(body).unwrap();
     assert_eq!(response.status, protocol::VersionStatus::UNSUPPORTED);
     assert!(guest.recv(&mut buffer).now_or_never().is_none());
-    assert!(matches!(&task.task().channel.state, State::VersionRequest));
+    let first_reply = buffer[..n].to_vec();
     assert!(task.start());
-    with_timeout(&driver, guest.recv(&mut buffer))
+    let n = with_timeout(&driver, guest.recv(&mut buffer))
         .await
         .unwrap();
+    assert_eq!(&buffer[..n], first_reply);
     stop_with_timeout(&mut task, &driver).await;
     assert!(guest.recv(&mut buffer).now_or_never().is_none());
 }
