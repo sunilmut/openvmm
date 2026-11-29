@@ -431,6 +431,8 @@ mod tests {
     use super::*;
     use test_with_tracing::test;
 
+    // Test: Construct response writers below the minimum envelope capacity.
+    // Expected: EINVAL leaves all supplied bytes unchanged.
     #[test]
     fn slice_writer_rejects_short_buffers() {
         for capacity in 0..MINIMUM_RESPONSE_BUFFER_SIZE {
@@ -440,6 +442,8 @@ mod tests {
         }
     }
 
+    // Test: Peek valid, oversized and exhausted payload ranges.
+    // Expected: Bounds are enforced and peeking does not advance the write position.
     #[test]
     fn slice_writer_peek_checks_range() {
         let mut buf = [0; HEADER_SIZE + 4];
@@ -453,6 +457,8 @@ mod tests {
         assert_eq!(&buf[HEADER_SIZE..], b"data");
     }
 
+    // Test: Advance a writer successfully, then exceed its remaining capacity.
+    // Expected: The failed advance returns an error and preserves the position.
     #[test]
     fn slice_writer_next_doesnt_advance_on_error() {
         let mut buf = vec![0u8; HEADER_SIZE + 4];
@@ -462,11 +468,9 @@ mod tests {
         w.next(2).unwrap();
         assert_eq!(w.size(), HEADER_SIZE + 2);
 
-        // This request exceeds remaining capacity by 1, so it returns Err.
-        // However, next() still advances the internal offset, which is a bug.
+        // This request exceeds the remaining capacity.
         assert!(w.next(HEADER_SIZE).is_err());
 
-        // The offset should not have changed on error. If it did, this assert will panic.
         assert_eq!(w.size(), HEADER_SIZE + 2);
     }
 }

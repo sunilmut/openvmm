@@ -289,8 +289,8 @@ fn symbolic_and_hard_links_preserve_targets_and_file_identity() {
     );
 }
 
-// Test: Create and enumerate a directory, including an insufficient buffer and an EOF cookie.
-// Expected: Entries have independently decoded names/types; tiny buffers fail and EOF is empty.
+// Test: Enumerate a directory with tiny buffers, an intermediate cookie and an EOF cookie.
+// Expected: Names/types are exact, resumption returns the remaining entries and EOF is empty.
 #[test]
 fn directory_entries_preserve_names_types_and_resume_cookies() {
     let (root, fs) = filesystem();
@@ -330,6 +330,7 @@ fn directory_entries_preserve_names_types_and_resume_cookies() {
     let mut entries = std::collections::BTreeMap::new();
     let mut data = &bytes[4..];
     let mut cookie = 0;
+    let mut first_entry = None;
     while !data.is_empty() {
         assert!(data.len() >= 24);
         assert_eq!(&data[1..5], &[0; 4]);
@@ -337,6 +338,7 @@ fn directory_entries_preserve_names_types_and_resume_cookies() {
         let name_len = u16::from_le_bytes(data[22..24].try_into().unwrap()) as usize;
         let name = str::from_utf8(&data[24..24 + name_len]).unwrap();
         entries.insert(name.to_owned(), (data[0], data[21]));
+        first_entry.get_or_insert((cookie, 24 + name_len));
         data = &data[24 + name_len..];
     }
     assert_eq!(entries["alpha"], (0, lx::DT_REG));
@@ -344,6 +346,18 @@ fn directory_entries_preserve_names_types_and_resume_cookies() {
     assert_eq!(entries["."], (0x80, lx::DT_DIR));
     assert_eq!(entries[".."], (0x80, lx::DT_DIR));
     assert_eq!(entries.len(), 4);
+    let (resume_cookie, first_size) = first_entry.unwrap();
+    let resumed = reply(&fs, 40, |w| {
+        w.u32(2).unwrap();
+        w.u64(resume_cookie).unwrap();
+        w.u32(4096).unwrap();
+    });
+    let remainder = &bytes[4 + first_size..];
+    assert_eq!(
+        u32::from_le_bytes(resumed[..4].try_into().unwrap()) as usize,
+        remainder.len()
+    );
+    assert_eq!(&resumed[4..], remainder);
     assert_eq!(
         reply(&fs, 40, |w| {
             w.u32(2).unwrap();
@@ -464,4 +478,128 @@ fn in_place_walk_replaces_only_the_requested_fid() {
         b"\x06\0\0\0walked"
     );
     assert_eq!(walk(&fs, 1, 3, &["dir"])[0].path, qids[0].path);
+}
+
+// Test: Reject truncated writes and oversized reads on a real open file.
+// Expected: Exact errno envelopes preserve guards, file bytes and a peer's open fid;
+//       a subsequent exact-capacity binary read still succeeds.
+#[test]
+fn wire_io_bounds_preserve_file_bytes_and_peer_access() {
+    let (root, fs) = filesystem();
+    let contents = b"\0\xfforiginal\x80";
+    std::fs::write(root.path().join("file"), contents).unwrap();
+    attach(&fs, 1);
+    walk(&fs, 1, 2, &["file"]);
+    walk(&fs, 1, 3, &["file"]);
+    for (fid, flags) in [(2, OPEN_FLAG_RDWR), (3, OPEN_FLAG_RDONLY)] {
+        reply(&fs, 12, |w| {
+            w.u32(fid).unwrap();
+            w.u32(flags).unwrap();
+        });
+    }
+    let mut write = request(118, |w| {
+        w.u32(2).unwrap();
+        w.u64(1).unwrap();
+        w.u32(4).unwrap();
+        w.write(b"evil").unwrap();
+    });
+    let complete = write.len();
+    write[..4].copy_from_slice(&((complete - 1) as u32).to_le_bytes());
+    assert_error_reply(&fs, &write, Error::EINVAL);
+    let read = request(116, |w| {
+        w.u32(2).unwrap();
+        w.u64(0).unwrap();
+        w.u32(5).unwrap();
+    });
+    let mut guarded = [0xcc; 17];
+    assert_eq!(fs.process_message(&read, &mut guarded[1..16]), Ok(11));
+    assert_eq!(&guarded[1..12], b"\x0b\0\0\0\x07\x34\x12\x16\0\0\0");
+    assert_eq!(guarded[0], 0xcc);
+    assert_eq!(&guarded[12..], &[0xcc; 5]);
+    assert_eq!(std::fs::read(root.path().join("file")).unwrap(), contents);
+    reply(&fs, 120, |w| w.u32(2).unwrap());
+    let read = request(116, |w| {
+        w.u32(3).unwrap();
+        w.u64(0).unwrap();
+        w.u32(contents.len() as u32).unwrap();
+    });
+    let mut response = vec![0xcc; 11 + contents.len() + 2];
+    let capacity = response.len() - 1;
+    let size = fs
+        .process_message(&read, &mut response[1..capacity])
+        .unwrap();
+    let mut expected = (11u32 + contents.len() as u32).to_le_bytes().to_vec();
+    expected.extend_from_slice(b"\x75\x34\x12");
+    expected.extend_from_slice(&(contents.len() as u32).to_le_bytes());
+    expected.extend_from_slice(contents);
+    assert_eq!(&response[1..1 + size], expected);
+    assert_eq!(response[0], 0xcc);
+    assert_eq!(response[capacity], 0xcc);
+}
+
+// Test: Walk into an occupied peer fid, then clunk and reset independent fids.
+// Expected: Rejected replacement preserves the peer's bytes and root identity;
+//       reset invalidates every old fid and a fresh filesystem can reuse the IDs.
+#[test]
+fn occupied_walk_and_reset_preserve_independent_ownership() {
+    let (root, fs) = filesystem();
+    std::fs::write(root.path().join("peer"), b"peer\0\xff").unwrap();
+    std::fs::write(root.path().join("other"), b"other").unwrap();
+    let root_qid = attach(&fs, 1);
+    walk(&fs, 1, 2, &["peer"]);
+    reply(&fs, 12, |w| {
+        w.u32(2).unwrap();
+        w.u32(OPEN_FLAG_RDONLY).unwrap();
+    });
+    assert_error_reply(
+        &fs,
+        &request(110, |w| {
+            w.u32(1).unwrap();
+            w.u32(2).unwrap();
+            w.u16(1).unwrap();
+            w.string("other".as_ref()).unwrap();
+        }),
+        Error::EINVAL,
+    );
+    assert_eq!(
+        reply(&fs, 116, |w| {
+            w.u32(2).unwrap();
+            w.u64(0).unwrap();
+            w.u32(16).unwrap();
+        }),
+        b"\x06\0\0\0peer\0\xff"
+    );
+    assert_eq!(
+        &reply(&fs, 24, |w| {
+            w.u32(1).unwrap();
+            w.u64(u64::MAX).unwrap();
+        })[8..21],
+        root_qid
+    );
+    reply(&fs, 120, |w| w.u32(1).unwrap());
+    assert_eq!(
+        reply(&fs, 116, |w| {
+            w.u32(2).unwrap();
+            w.u64(4).unwrap();
+            w.u32(2).unwrap();
+        }),
+        b"\x02\0\0\0\0\xff"
+    );
+    fs.reset();
+    assert_error_reply(&fs, &request(120, |w| w.u32(2).unwrap()), Error::EINVAL);
+    let fresh = Plan9FileSystem::new(root.path(), false).unwrap();
+    assert_eq!(attach(&fresh, 1), root_qid);
+    walk(&fresh, 1, 2, &["other"]);
+    reply(&fresh, 12, |w| {
+        w.u32(2).unwrap();
+        w.u32(OPEN_FLAG_RDONLY).unwrap();
+    });
+    assert_eq!(
+        reply(&fresh, 116, |w| {
+            w.u32(2).unwrap();
+            w.u64(0).unwrap();
+            w.u32(16).unwrap();
+        }),
+        b"\x05\0\0\0other"
+    );
 }

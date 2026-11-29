@@ -473,6 +473,8 @@ mod tests {
         assert_eq!(reader.u32().unwrap(), error.value() as u32);
     }
 
+    // Test: Dispatch fsync messages with invalid declared envelope sizes.
+    // Expected: Every malformed envelope fails before invoking the fid.
     #[test]
     fn invalid_declared_sizes_do_not_dispatch() {
         let root = tempfile::tempdir().unwrap();
@@ -494,6 +496,8 @@ mod tests {
         }
     }
 
+    // Test: Truncate a write at each declared boundary and append descriptor padding.
+    // Expected: Truncation never dispatches; a complete write excludes padding.
     #[test]
     fn write_respects_declared_boundary() {
         let root = tempfile::tempdir().unwrap();
@@ -528,6 +532,8 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
+    // Test: Dispatch read, readdir and fsync with undersized and minimum responses.
+    // Expected: Short buffers remain untouched; minimum replies dispatch exactly once.
     #[test]
     fn short_response_buffers_do_not_dispatch() {
         let root = tempfile::tempdir().unwrap();
@@ -570,6 +576,8 @@ mod tests {
         }
     }
 
+    // Test: Request capability and ordinary extended attributes.
+    // Expected: Each request returns ENOTSUP without publishing any fids.
     #[test]
     fn unsupported_xattrs_return_enotsup() {
         let root = tempfile::tempdir().unwrap();
@@ -580,6 +588,8 @@ mod tests {
         assert!(fs.fids.read().is_empty());
     }
 
+    // Test: Truncate each extended-attribute request at every payload boundary.
+    // Expected: Malformed requests return EINVAL rather than ENOTSUP.
     #[test]
     fn malformed_xattrs_still_return_einval() {
         let root = tempfile::tempdir().unwrap();
@@ -593,6 +603,8 @@ mod tests {
         }
     }
 
+    // Test: Forward fsync flags to a failing fid, an unopened file and a missing fid.
+    // Expected: Flags are preserved and EIO, EBADF and EINVAL remain distinct.
     #[test]
     fn fsync_flags_and_errors() {
         struct SyncFid(Arc<AtomicU32>);
@@ -628,6 +640,8 @@ mod tests {
         }
     }
 
+    // Test: Link a source fid belonging to a different export volume.
+    // Expected: EXDEV is returned and no destination link is created.
     #[test]
     fn hard_link_rejects_cross_volume_fids() {
         let root = tempfile::tempdir().unwrap();

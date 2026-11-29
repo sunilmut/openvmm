@@ -448,6 +448,8 @@ mod tests {
     use super::*;
     use test_with_tracing::test;
 
+    // Test: Unlink an open file and query filesystem geometry and retained bytes.
+    // Expected: The open handle preserves its filesystem identity and file data.
     #[test]
     fn stat_fs_after_unlink() {
         let tmp = tempfile::tempdir().unwrap();
@@ -470,6 +472,8 @@ mod tests {
         assert_eq!(&buffer, b"retained");
     }
 
+    // Test: Translate independent numeric 9P open-flag vectors.
+    // Expected: Host flags preserve each wire mapping, including ignored flags.
     #[test]
     fn open_flags_use_the_9p_wire_values() {
         for (wire, expected) in [
@@ -487,6 +491,8 @@ mod tests {
         }
     }
 
+    // Test: Open and create with unsupported flags combined with truncation.
+    // Expected: EINVAL preserves existing contents, absent names and unopened fids.
     #[test]
     fn unsupported_open_flags_do_not_change_files_or_fids() {
         let tmp = tempfile::tempdir().unwrap();
@@ -517,6 +523,8 @@ mod tests {
         assert!(!tmp.path().join("new").exists());
     }
 
+    // Test: Sync a task-owned open directory with both data-only flags.
+    // Expected: Both directory sync operations succeed.
     #[test]
     fn fsync_directory() {
         let tmp = tempfile::tempdir().unwrap();
@@ -529,6 +537,8 @@ mod tests {
         dir.fsync(true).unwrap();
     }
 
+    // Test: Use regular-file and symlink fids for child operations.
+    // Expected: ENOTDIR prevents traversal, creation and removal of children.
     #[test]
     fn non_directory_fids_reject_children() {
         let tmp = tempfile::tempdir().unwrap();
@@ -562,6 +572,8 @@ mod tests {
         assert!(!tmp.path().join("dir/child").exists());
     }
 
+    // Test: Open or create final symlinks, including a replaced file path.
+    // Expected: ELOOP preserves targets and fid state; ordinary file I/O still works.
     #[test]
     fn final_symlinks_are_not_opened_or_created() {
         let tmp = tempfile::tempdir().unwrap();
@@ -631,6 +643,8 @@ mod tests {
         );
     }
 
+    // Test: Replace a walked directory with a symlink to another task-owned export.
+    // Expected: Traversal and creation fail without modifying the other export.
     #[cfg(unix)]
     #[test]
     fn stale_directory_fid_rejects_replacement_symlink() {
