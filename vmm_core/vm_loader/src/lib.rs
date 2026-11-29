@@ -502,6 +502,8 @@ mod tests {
         MemoryLayout::new(0x10000, &[], &[], &[], None).unwrap()
     }
 
+    // Test: Collect a loaded image region and its imported instruction pointer.
+    // Expected: The register, page extent, acceptance type and tag are retained.
     #[test]
     fn initial_regs_and_page_imports_preserve_import_metadata() {
         let gm = GuestMemory::allocate(0x10000);
@@ -537,6 +539,8 @@ mod tests {
         );
     }
 
+    // Test: Import two distinct registers, then attempt to replace one.
+    // Expected: The duplicate is rejected and both original values are retained.
     #[test]
     fn duplicate_register_import_returns_error() {
         let gm = GuestMemory::allocate(0x10000);
@@ -546,19 +550,31 @@ mod tests {
         loader
             .import_vp_register(X86Register::Rip(0x100000))
             .unwrap();
+        loader.import_vp_register(X86Register::Rsp(0x8000)).unwrap();
         let err = loader
             .import_vp_register(X86Register::Rip(0x200000))
             .unwrap_err();
 
         assert!(err.to_string().contains("duplicate register import"));
+        let regs = loader.initial_regs();
+        assert_eq!(regs.len(), 2);
+        assert!(regs.contains(&X86Register::Rip(0x100000)));
+        assert!(regs.contains(&X86Register::Rsp(0x8000)));
     }
 
+    // Test: Finalize a configured SNP VMSA, then attempt a register import.
+    // Expected: The import is rejected without changing serialized launch state.
     #[test]
     fn register_import_after_snp_vmsa_finalization_returns_error() {
         let gm = GuestMemory::allocate(0x10000);
         let mem_layout = test_memory_layout();
-        let mut loader = Loader::<X86Register>::new(gm, &mem_layout, Vtl::Vtl0);
-        loader.snp_vmsa_finalized = true;
+        let mut loader = Loader::<X86Register>::new(gm.clone(), &mem_layout, Vtl::Vtl0);
+        let (caps, bsp) = behavior::x86_caps();
+        loader.set_vp_context_page(1).unwrap();
+        loader
+            .finalize_snp_vmsa(&caps, &bsp, virt::x86::snp::SnpVmsaConfig::default())
+            .unwrap();
+        let saved = gm.read_plain::<[u8; 4096]>(0x1000).unwrap();
 
         let err = loader
             .import_vp_register(X86Register::Rip(0x100000))
@@ -568,8 +584,12 @@ mod tests {
             err.to_string()
                 .contains("register imported after SNP VMSA was finalized")
         );
+        assert_eq!(gm.read_plain::<[u8; 4096]>(0x1000).unwrap(), saved);
+        assert!(loader.initial_regs().is_empty());
     }
 
+    // Test: Submit empty and overflowing accepted page ranges.
+    // Expected: Both return descriptive errors and record no page imports.
     #[test]
     fn invalid_page_import_ranges_return_errors() {
         let gm = GuestMemory::allocate(0x10000);
@@ -585,8 +605,16 @@ mod tests {
             .accept_new_range(u64::MAX, 2, "overflow", BootPageAcceptance::Exclusive)
             .unwrap_err();
         assert!(err.to_string().contains("page range overflows"));
+        assert!(
+            loader
+                .initial_regs_and_page_imports()
+                .page_imports
+                .is_empty()
+        );
     }
 
+    // Test: Collect out-of-GPA-order and adjacent imports with repeated VMSA GPAs.
+    // Expected: Every full directive remains distinct and in import-call order.
     #[test]
     fn ordered_page_imports_preserve_call_order() {
         let gm = GuestMemory::allocate(0x10000);
@@ -600,6 +628,9 @@ mod tests {
             .accept_new_range(0, 1, "second", BootPageAcceptance::Exclusive)
             .unwrap();
         loader
+            .accept_new_range(1, 1, "second", BootPageAcceptance::Exclusive)
+            .unwrap();
+        loader
             .record_vp_context_import(0x000f_ffff_ffff, "vmsa-0")
             .unwrap();
         loader
@@ -607,19 +638,33 @@ mod tests {
             .unwrap();
 
         let page_imports = loader.initial_regs_and_ordered_page_imports().page_imports;
-        assert_eq!(
-            page_imports.iter().map(|page| page.tag).collect::<Vec<_>>(),
-            ["first", "second", "vmsa-0", "vmsa-1"]
-        );
-        assert_eq!(page_imports[0].range.start(), 0x2000);
-        assert_eq!(page_imports[1].range.start(), 0);
-        assert_eq!(
-            page_imports[2].import_type,
-            InitialPageImportType::VpContext
-        );
-        assert_eq!(page_imports[2].range, page_imports[3].range);
+        let expected = [
+            (0x2000, 0x3000, InitialPageImportType::Normal, "first"),
+            (0, 0x1000, InitialPageImportType::Normal, "second"),
+            (0x1000, 0x2000, InitialPageImportType::Normal, "second"),
+            (
+                0x0000_ffff_ffff_f000,
+                0x0001_0000_0000_0000,
+                InitialPageImportType::VpContext,
+                "vmsa-0",
+            ),
+            (
+                0x0000_ffff_ffff_f000,
+                0x0001_0000_0000_0000,
+                InitialPageImportType::VpContext,
+                "vmsa-1",
+            ),
+        ]
+        .map(|(start, end, import_type, tag)| InitialPageImport {
+            range: MemoryRange::new(start..end),
+            import_type,
+            tag,
+        });
+        assert_eq!(page_imports, expected);
     }
 
+    // Test: Use the GPA-sorted collector after recording a VP-context directive.
+    // Expected: It rejects collection that would lose launch-directive ordering.
     #[test]
     #[should_panic(expected = "VP context imports require ordered page import collection")]
     fn unordered_page_imports_reject_vp_contexts() {

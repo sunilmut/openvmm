@@ -9,7 +9,7 @@ use vm_topology::processor::x86::X86VpInfo;
 mod register_tests;
 
 // Use a deterministic CPUID model, not the host CPU or a hypervisor partition.
-fn x86_caps() -> (virt::x86::X86PartitionCapabilities, X86VpInfo) {
+pub(super) fn x86_caps() -> (virt::x86::X86PartitionCapabilities, X86VpInfo) {
     let topology = TopologyBuilder::new_x86().build(1).unwrap();
     let caps =
         virt::x86::X86PartitionCapabilities::from_cpuid(&topology, &mut |leaf, _| match leaf {
@@ -26,14 +26,17 @@ fn layout() -> MemoryLayout {
 }
 
 // Test: Import data spanning two pages into prefilled memory.
-// Expected: Data is copied exactly, the entire unused tail is zeroed and neighboring pages remain untouched.
+// Expected: Data is copied exactly, the entire unused tail is zeroed and
+//       neighboring pages remain untouched.
 #[test]
 fn import_pages_writes_data_zeroes_tail_and_preserves_neighbors() {
     let memory = GuestMemory::allocate(0x10000);
     memory.fill_at(0, 0xa5, 0x10000).unwrap();
     let layout = layout();
     let mut loader = Loader::<X86Register>::new(memory.clone(), &layout, Vtl::Vtl0);
-    let data = vec![0x73; HV_PAGE_SIZE as usize + 3];
+    let data = (0..HV_PAGE_SIZE as usize + 3)
+        .map(|i| (i.wrapping_mul(37) ^ (i >> 8)) as u8)
+        .collect::<Vec<_>>();
     loader
         .import_pages(1, 2, "payload", BootPageAcceptance::Exclusive, &data)
         .unwrap();
@@ -55,7 +58,8 @@ fn import_pages_writes_data_zeroes_tail_and_preserves_neighbors() {
 }
 
 // Test: Request overlapping imports after valid data has already been accepted.
-// Expected: Both partial overlaps are refused and neither overwrites the accepted data or import metadata.
+// Expected: Both partial overlaps are refused and neither overwrites the
+//       accepted data or import metadata.
 #[test]
 fn overlapping_page_imports_leave_accepted_bytes_and_metadata_intact() {
     let memory = GuestMemory::allocate(0x10000);
@@ -97,8 +101,10 @@ fn overlapping_page_imports_leave_accepted_bytes_and_metadata_intact() {
     );
 }
 
-// Test: Import oversized data, overflowing byte addresses/counts and inaccessible guest memory.
-// Expected: Every invalid transfer returns an error rather than accepting a truncated or wrapped request.
+// Test: Import oversized data, overflowing byte addresses/counts and
+//       inaccessible guest memory.
+// Expected: Every invalid transfer returns an error without changing backed
+//       memory or accepting a truncated or wrapped request.
 #[test]
 fn invalid_transfer_lengths_addresses_and_guest_memory_return_errors() {
     let layout = layout();
@@ -111,18 +117,27 @@ fn invalid_transfer_lengths_addresses_and_guest_memory_return_errors() {
         (16, 1, vec![1]),
         (16, 1, vec![]),
     ] {
-        let mut loader =
-            Loader::<X86Register>::new(GuestMemory::allocate(0x10000), &layout, Vtl::Vtl0);
+        let memory = GuestMemory::allocate(0x10000);
+        memory.fill_at(0, 0xa5, 0x10000).unwrap();
+        let mut loader = Loader::<X86Register>::new(memory.clone(), &layout, Vtl::Vtl0);
         assert!(
             loader
                 .import_pages(base, count, "invalid", BootPageAcceptance::Exclusive, &data)
                 .is_err()
         );
+        let mut bytes = vec![0; 0x10000];
+        memory.read_at(0, &mut bytes).unwrap();
+        assert!(
+            bytes.iter().all(|&b| b == 0xa5),
+            "base={base}, count={count}"
+        );
     }
 }
 
-// Test: Collect adjacent imports with matching metadata and with different tags/acceptance.
-// Expected: Only equal metadata coalesces and every acceptance mode maps to the correct import type.
+// Test: Collect adjacent imports with matching metadata and with different
+//       tags/acceptance.
+// Expected: Only equal metadata coalesces and every acceptance mode maps to
+//       the correct import type.
 #[test]
 fn coalescing_preserves_tag_acceptance_boundaries_and_all_import_types() {
     let layout = layout();
@@ -167,8 +182,10 @@ fn coalescing_preserves_tag_acceptance_boundaries_and_all_import_types() {
     assert_eq!(initial.page_imports, expected);
 }
 
-// Test: Verify startup RAM across normal RAM, MMIO holes, a separate VTL2 range and arithmetic limits.
-// Expected: Requests fit wholly in one eligible range; protected RAM additionally requires VTL2.
+// Test: Verify startup RAM across normal RAM, MMIO holes, a separate VTL2
+//       range and arithmetic limits.
+// Expected: Requests fit wholly in one eligible range; protected RAM
+//       additionally requires VTL2.
 #[test]
 fn startup_memory_checks_ram_holes_vtl_and_exact_boundaries() {
     let layout = MemoryLayout::new(
@@ -240,7 +257,8 @@ fn startup_memory_checks_ram_holes_vtl_and_exact_boundaries() {
     }
 }
 
-// Test: Reject VP-context GPAs that overflow either the page index or converted byte range.
+// Test: Reject VP-context GPAs that overflow either the page index or
+//       converted byte range.
 // Expected: Failed directives do not appear in the ordered import collection.
 #[test]
 fn overflowing_vp_context_directives_are_rejected_without_recording_them() {
@@ -261,8 +279,10 @@ fn overflowing_vp_context_directives_are_rejected_without_recording_them() {
     );
 }
 
-// Test: Build an SNP VMSA from imported registers after reserving and zeroing its context page.
-// Expected: Serialized guest memory decodes to the requested state; duplicate finalization/configuration is refused.
+// Test: Build an SNP VMSA from imported registers after reserving and
+//       zeroing its context page.
+// Expected: Serialized guest memory decodes to the requested state;
+//       duplicate finalization/configuration is refused.
 #[test]
 fn snp_vmsa_serializes_imported_state_and_enforces_one_time_finalization() {
     let memory = GuestMemory::allocate(0x10000);
@@ -309,7 +329,8 @@ fn snp_vmsa_serializes_imported_state_and_enforces_one_time_finalization() {
 }
 
 // Test: Configure a VP-context page outside the guest-memory backing.
-// Expected: The zeroing failure is returned as an error instead of reporting a usable context page.
+// Expected: The zeroing failure is returned as an error instead of reporting
+//       a usable context page.
 #[test]
 fn inaccessible_vp_context_memory_returns_a_zeroing_error() {
     let layout = layout();
