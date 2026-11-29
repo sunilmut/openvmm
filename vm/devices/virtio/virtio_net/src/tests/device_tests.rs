@@ -27,8 +27,10 @@ fn queue_resources(harness: &TestHarness, rx: bool) -> QueueResources {
     }
 }
 
-// Test: Read the guest configuration words for a distinct MAC address and endpoint speed, attempt writes to each word, and probe unsupported offsets.
-// Expected: Configuration follows the virtio-net little-endian wire layout, advertises one queue pair and 1500-byte MTU with link-up/unknown-duplex state, ignores writes, and returns zero for unsupported offsets.
+// Test: Read configuration for a distinct MAC and speed, attempt writes to each
+//       word and probe unsupported offsets.
+// Expected: Exact little-endian ABI, one queue pair, 1500-byte MTU, link up and
+//       unknown duplex; writes are ignored and unsupported reads return zero.
 #[async_test]
 async fn configuration_register_abi_is_exact_and_read_only(driver: DefaultDriver) {
     let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
@@ -56,8 +58,10 @@ async fn configuration_register_abi_is_exact_and_read_only(driver: DefaultDriver
     }
 }
 
-// Test: Start TX before RX, reject duplicate half-open/active queues, stop the unopened RX half, then complete the pair and receive a packet before restarting it.
-// Expected: Invalid lifecycle operations report specific errors without discarding the accepted TX half, RX still completes correctly, and stopping/restarting the active pair creates another functional backend queue.
+// Test: Start TX first, reject duplicate half-open/active queues, stop the
+//       unopened RX half, then receive a packet before restarting the pair.
+// Expected: Specific errors preserve the accepted TX half, RX completes, and
+//       stopping/restarting creates another functional backend queue.
 #[async_test]
 async fn tx_first_queue_pair_survives_duplicate_and_unopened_stop(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);

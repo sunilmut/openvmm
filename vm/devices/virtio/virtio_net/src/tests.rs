@@ -5,6 +5,7 @@ use async_trait::async_trait;
 
 mod buffer_tests;
 mod device_tests;
+mod tx_tests;
 use guestmem::GuestMemory;
 use inspect::InspectMut;
 use net_backend::ETHERNET_HEADER_LEN;
@@ -92,9 +93,9 @@ const NET_HEADER_SIZE: u32 = header_size() as u32;
 struct TxSegmentInfo {
     is_head: bool,
     tx_id: Option<u32>,
-    #[expect(dead_code)]
     gpa: u64,
     len: u32,
+    bytes: Vec<u8>,
     metadata: Option<net_backend::TxMetadata>,
 }
 
@@ -233,7 +234,7 @@ impl net_backend::Queue for MockQueue {
 
     fn tx_avail(
         &mut self,
-        _pool: &mut dyn net_backend::BufferAccess,
+        pool: &mut dyn net_backend::BufferAccess,
         segments: &[TxSegment],
     ) -> anyhow::Result<(bool, usize)> {
         // Log the segments
@@ -244,11 +245,14 @@ impl net_backend::Queue for MockQueue {
                     TxSegmentType::Head(meta) => (true, Some(meta.id.0), Some(meta.clone())),
                     TxSegmentType::Tail => (false, None, None),
                 };
+                let mut bytes = vec![0; seg.len as usize];
+                pool.guest_memory().read_at(seg.gpa, &mut bytes).unwrap();
                 TxSegmentInfo {
                     is_head,
                     tx_id,
                     gpa: seg.gpa,
                     len: seg.len,
+                    bytes,
                     metadata,
                 }
             })
@@ -824,13 +828,23 @@ impl TestHarness {
         read_used(&self.mem, TX_USED_ADDR, QUEUE_SIZE, &mut self.tx_used_idx)
     }
 
-    /// Sleep for a bounded duration to let the worker make progress. Used by
-    /// tests that assert a completion has *not* been published yet.
-    async fn settle(&self) {
-        let _ = mesh::CancelContext::new()
-            .with_timeout(Duration::from_millis(250))
-            .until_cancelled(pending::<()>())
-            .await;
+    /// Synchronize with the worker on this harness's single-threaded driver.
+    ///
+    /// TaskControl runs the callback and then polls the worker before yielding
+    /// to the receiver on the same executor. Thus queued guest/backend work has
+    /// reached the traffic wait (or a terminal error) before this returns.
+    /// A finished worker accepts callbacks but is not restarted.
+    async fn settle(&mut self) {
+        let (tx, mut rx) = mesh::channel();
+        self.device.coordinator.update_with(move |_, coordinator| {
+            coordinator.unwrap().workers[0].update_with(move |_, _| tx.send(()));
+        });
+        mesh::CancelContext::new()
+            .with_timeout(Duration::from_secs(5))
+            .until_cancelled(rx.next())
+            .await
+            .expect("timed out synchronizing with worker")
+            .expect("worker synchronization channel closed");
     }
 
     /// Disable the device (stops all queues).
@@ -860,6 +874,8 @@ use futures::StreamExt;
 
 /// Post 1 TX packet. tx_avail returns (sync: true, all segments consumed).
 /// Verify segments logged and used ring updated.
+// Test: Submit a packet to a synchronously completing backend.
+// Expected: The backend receives its payload and the guest gets one completion.
 #[async_test]
 async fn sync_single_packet(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -884,10 +900,13 @@ async fn sync_single_packet(driver: DefaultDriver) {
     assert!(segments[0].is_head, "first segment should be Head");
     assert_eq!(segments[0].tx_id, Some(desc_index as u32));
     assert_eq!(segments[0].len, data_len);
+    assert_eq!(segments[0].bytes, vec![0xab; data_len as usize]);
 }
 
 /// Post 1 TX packet. tx_avail returns (sync: false, all segments consumed).
 /// Then inject completion via handle.complete_tx(). Verify used ring updated.
+// Test: Submit a packet and withhold its asynchronous backend completion.
+// Expected: The used ring stays empty until that packet's completion arrives.
 #[async_test]
 async fn async_completion_single_packet(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -939,6 +958,8 @@ async fn async_completion_single_packet(driver: DefaultDriver) {
 /// pending). A duplicate descriptor index cannot be tracked (the pending slot
 /// is already taken), so the device treats it as a fatal protocol violation:
 /// the queue worker stops and no further completions are published.
+// Test: Repost an in-flight TX descriptor, then complete the original packet.
+// Expected: The duplicate never reaches the backend and the worker stays stopped.
 #[async_test]
 async fn duplicate_descriptor_index_is_fatal(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -993,6 +1014,8 @@ async fn duplicate_descriptor_index_is_fatal(driver: DefaultDriver) {
 /// An unordered network backend is rejected at device creation with a clear
 /// error, rather than the device coming up and wedging when the guest activates
 /// it.
+// Test: Build a device with an unordered endpoint.
+// Expected: Creation fails with an ordered-backend diagnostic.
 #[async_test]
 async fn unordered_backend_rejected(driver: DefaultDriver) {
     let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
@@ -1019,6 +1042,8 @@ async fn unordered_backend_rejected(driver: DefaultDriver) {
 
 /// A backend that completes RX buffers out of order must still result in the
 /// used ring being published strictly in avail (consumption) order.
+// Test: Complete RX buffers in a different order from guest submission.
+// Expected: Used entries remain in submission order with each exact payload.
 #[async_test]
 async fn rx_out_of_order_completion_published_in_order(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -1080,6 +1105,8 @@ async fn rx_out_of_order_completion_published_in_order(driver: DefaultDriver) {
 /// RX buffers without room for an Ethernet header are dropped, but their
 /// completions are published in their avail-order positions — never ahead of
 /// an earlier still-outstanding buffer.
+// Test: Queue minimum-capacity and malformed RX buffers behind outstanding work.
+// Expected: Drops and valid packets publish only in their original avail order.
 #[async_test]
 async fn rx_malformed_completed_in_order(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -1155,6 +1182,8 @@ async fn rx_malformed_completed_in_order(driver: DefaultDriver) {
 /// A malformed descriptor completed behind earlier work remains owned until
 /// its used entry is published, so reusing its head stops the queue without
 /// reaching a duplicate-completion assertion.
+// Test: Repost a malformed RX head whose completion awaits earlier work.
+// Expected: The worker terminates without duplicate or later used entries.
 #[async_test]
 async fn duplicate_malformed_rx_descriptor_is_fatal(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -1186,6 +1215,8 @@ async fn duplicate_malformed_rx_descriptor_is_fatal(driver: DefaultDriver) {
 
 /// Backend completion does not release a descriptor head while its used entry
 /// is still waiting behind earlier work.
+// Test: Repost a backend-completed RX head before its used entry is published.
+// Expected: The worker terminates and never publishes the duplicate or peer.
 #[async_test]
 async fn duplicate_backend_completed_rx_descriptor_is_fatal(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -1219,6 +1250,8 @@ async fn duplicate_backend_completed_rx_descriptor_is_fatal(driver: DefaultDrive
 
 /// Publishing the used entry releases ownership and permits normal descriptor
 /// head reuse.
+// Test: Reuse an RX descriptor after each successful publication.
+// Expected: Both submissions complete with their own packet lengths.
 #[async_test]
 async fn rx_descriptor_can_be_reused_after_publication(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -1237,6 +1270,8 @@ async fn rx_descriptor_can_be_reused_after_publication(driver: DefaultDriver) {
 
 /// Queue teardown discards buffered completions and outstanding ownership; a
 /// recreated queue accepts the same head without publishing stale work.
+// Test: Tear down a queue with outstanding and buffered RX completions.
+// Expected: Recreated queues accept the same head without publishing stale work.
 #[async_test]
 async fn rx_reset_discards_buffered_completion_ownership(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -1269,6 +1304,8 @@ async fn rx_reset_discards_buffered_completion_ownership(driver: DefaultDriver) 
 
 /// A backend packet larger than the posted receive buffer is dropped without
 /// publishing a partially written packet to the guest.
+// Test: Receive a packet larger than the posted guest buffer.
+// Expected: Its used entry reports zero bytes instead of a partial packet.
 #[async_test]
 async fn rx_oversized_packet_is_dropped(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -1285,6 +1322,8 @@ async fn rx_oversized_packet_is_dropped(driver: DefaultDriver) {
 
 /// A backend that writes the header before a failing payload write must not
 /// publish the header's packet length as a successful receive.
+// Test: Write a valid RX header before a payload write faults.
+// Expected: The header is written but the packet completes with zero used length.
 #[async_test]
 async fn rx_header_first_payload_failure_is_dropped(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -1338,6 +1377,8 @@ async fn rx_header_first_payload_failure_is_dropped(driver: DefaultDriver) {
 
 /// Post 3 TX packets one at a time, each completing synchronously.
 /// Verify all 3 appear in used ring in order.
+// Test: Submit three distinct TX packets with synchronous completion.
+// Expected: All descriptor IDs publish in order and reach the backend once.
 #[async_test]
 async fn three_sequential_sync_packets(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -1370,6 +1411,11 @@ async fn three_sequential_sync_packets(driver: DefaultDriver) {
 }
 
 /// Partial submit with multiple packets — Phase 2 contract test.
+// Test: Submit three packets to a backend accepting one segment per call.
+// Expected: Partial submission preserves packet ownership and resumes on wake.
+// IGNORED: The existing partial-consume scenario still fails when enabled:
+//         it times out waiting for a used entry on Linux x64. Keep the original
+//         assertions until the retry/completion contract is resolved.
 #[ignore = "requires partial-consume backend support not yet implemented"]
 #[async_test]
 async fn partial_submit_multi_packet(driver: DefaultDriver) {
@@ -1453,6 +1499,8 @@ async fn partial_submit_multi_packet(driver: DefaultDriver) {
 
 /// Post 1 RX buffer, inject 1 packet, verify the used ring entry and that
 /// the packet data was written to guest memory.
+// Test: Receive a packet into a guest-posted RX buffer.
+// Expected: Its descriptor and used length match the exact guest payload.
 #[async_test]
 async fn rx_single_packet(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -1487,6 +1535,8 @@ async fn rx_single_packet(driver: DefaultDriver) {
 
 /// Post 3 RX buffers, inject 3 packets sequentially, verify each completes in
 /// order and the correct data is written.
+// Test: Receive three distinct packets into three guest buffers.
+// Expected: Each used entry and exact payload matches its submitted buffer.
 #[async_test]
 async fn rx_multiple_sequential_packets(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -1534,6 +1584,8 @@ async fn rx_multiple_sequential_packets(driver: DefaultDriver) {
 
 /// Post an RX buffer, inject a large packet that fills most of the buffer.
 /// Verify header and data integrity.
+// Test: Fill an RX buffer with a large patterned payload.
+// Expected: All payload bytes survive and the used length includes the header.
 #[async_test]
 async fn rx_large_payload(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -1566,6 +1618,8 @@ async fn rx_large_payload(driver: DefaultDriver) {
 /// Disable and re-enable the device, then send a packet.
 /// This tests that poll_disable properly cleans up coordinator state so that
 /// a subsequent enable() can re-insert it without panicking.
+// Test: Transmit before and after disabling and re-enabling the device.
+// Expected: Both queue lifecycles complete the submitted packet successfully.
 #[async_test]
 async fn disable_and_reenable(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -1594,6 +1648,8 @@ async fn disable_and_reenable(driver: DefaultDriver) {
 
 /// Queue recreation must reuse the receive-offload policy negotiated when the
 /// virtio queues were activated rather than falling back to the default.
+// Test: Restart endpoint queues after negotiating asymmetric RX offloads.
+// Expected: The replacement backend receives the same negotiated RX policy.
 #[async_test]
 async fn rx_offload_policy_survives_queue_recreation(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -1686,6 +1742,8 @@ fn make_virtio_header(
 }
 
 /// No offloads: zero header → default TxMetadata (no flags set).
+// Test: Decode an empty offload header despite checksum negotiation.
+// Expected: No checksum or segmentation flags or header lengths are invented.
 #[test]
 fn tx_offload_no_offloads() {
     let header = VirtioNetHeader::new_zeroed();
@@ -1701,6 +1759,8 @@ fn tx_offload_no_offloads() {
 }
 
 /// No header at all → default TxMetadata.
+// Test: Decode TX metadata without a virtio-net header.
+// Expected: No offload flags are enabled.
 #[test]
 fn tx_offload_none_header() {
     let meta = Worker::parse_tx_offloads(None, &[], 500, features_csum(), no_bank1());
@@ -1708,6 +1768,8 @@ fn tx_offload_none_header() {
 }
 
 /// TCP checksum offload: needs_csum + csum_offset=16 (TCP).
+// Test: Decode a TCP partial-checksum request in an IPv4 Ethernet frame.
+// Expected: Only TCP checksum offload is requested with correct IP/header lengths.
 #[test]
 fn tx_offload_tcp_checksum() {
     // IPv4 (20-byte header) + TCP. L2=14, L3=20, so csum_start=34.
@@ -1742,6 +1804,8 @@ fn tx_offload_tcp_checksum() {
 }
 
 /// UDP checksum offload: needs_csum + csum_offset=6 (UDP).
+// Test: Decode a UDP partial-checksum request in an IPv4 Ethernet frame.
+// Expected: UDP rather than TCP checksum offload uses the correct header lengths.
 #[test]
 fn tx_offload_udp_checksum() {
     // IPv4 (20-byte header) + UDP. csum_start=34.
@@ -1768,6 +1832,8 @@ fn tx_offload_udp_checksum() {
 }
 
 /// IPv6 TCP checksum: needs_csum with IPv6-sized L3 header (40 bytes).
+// Test: Decode a TCP checksum request in an IPv6 Ethernet frame.
+// Expected: Metadata selects IPv6 and its 40-byte network header.
 #[test]
 fn tx_offload_ipv6_tcp_checksum() {
     // IPv6 (40-byte header) + TCP. csum_start=54.
@@ -1794,6 +1860,8 @@ fn tx_offload_ipv6_tcp_checksum() {
 }
 
 /// TSO4: gso_type=TCPV4 with needs_csum.
+// Test: Decode an IPv4 TCP segmentation request with TCP options.
+// Expected: TCP and IP checksums, all header lengths and MSS match the request.
 #[test]
 fn tx_offload_tso4() {
     // IPv4 TSO: 14 (L2) + 20 (L3) + 32 (TCP w/ options) = 66 byte header
@@ -1830,6 +1898,8 @@ fn tx_offload_tso4() {
 }
 
 /// TSO6: gso_type=TCPV6 with needs_csum.
+// Test: Decode an IPv6 TCP segmentation request.
+// Expected: TCP segmentation uses the requested MSS without IPv4 header checksum.
 #[test]
 fn tx_offload_tso6() {
     // IPv6 TSO: 14 (L2) + 40 (L3) + 20 (TCP) = 74 byte header
@@ -1865,6 +1935,8 @@ fn tx_offload_tso6() {
 /// TSO without needs_csum: per the virtio spec, all GSO features require
 /// VIRTIO_NET_F_CSUM and packets must set NEEDS_CSUM. When needs_csum is
 /// false, segmentation offload must not be enabled.
+// Test: Decode a negotiated TSO request without the per-packet checksum flag.
+// Expected: Segmentation remains disabled and no MSS is propagated.
 #[test]
 fn tx_offload_tso_without_needs_csum_ignored() {
     let header = make_virtio_header(
@@ -1893,6 +1965,8 @@ fn tx_offload_tso_without_needs_csum_ignored() {
 }
 
 /// USO4: gso_type=UDP_L4 with IPv4 EtherType.
+// Test: Decode modern UDP segmentation for an IPv4 frame.
+// Expected: UDP segmentation and per-segment IP checksums use the requested MSS.
 #[test]
 fn tx_offload_uso4() {
     // IPv4 USO: 14 (L2) + 20 (L3) + 8 (UDP) = 42 byte header
@@ -1929,6 +2003,8 @@ fn tx_offload_uso4() {
 }
 
 /// USO6: gso_type=UDP_L4 with IPv6 EtherType.
+// Test: Decode modern UDP segmentation for an IPv6 frame.
+// Expected: UDP segmentation uses the requested MSS without IPv4 checksum flags.
 #[test]
 fn tx_offload_uso6() {
     // IPv6 USO: 14 (L2) + 40 (L3) + 8 (UDP) = 62 byte header
@@ -1962,6 +2038,8 @@ fn tx_offload_uso6() {
 }
 
 /// VLAN-tagged frame: 802.1Q tag (EtherType 0x8100) wrapping IPv4.
+// Test: Decode TCP checksum offload through an IPv4 VLAN header.
+// Expected: Metadata retains the 18-byte link header and selects IPv4.
 #[test]
 fn tx_offload_vlan_ipv4() {
     // Build a VLAN-tagged Ethernet header: dst(6) + src(6) + 0x8100(2) + TCI(2) + 0x0800(2) = 18 bytes
@@ -1994,6 +2072,8 @@ fn tx_offload_vlan_ipv4() {
 }
 
 /// VLAN-tagged frame wrapping IPv6.
+// Test: Decode UDP checksum offload through an IPv6 VLAN header.
+// Expected: Metadata retains the 18-byte link header and selects IPv6.
 #[test]
 fn tx_offload_vlan_ipv6() {
     let mut vlan_header = [0u8; 18];
@@ -2028,6 +2108,8 @@ fn tx_offload_vlan_ipv6() {
 
 /// Post a TX packet with a virtio-net header containing TCP checksum offload
 /// flags. Verify the packet is processed and completed successfully.
+// Test: Transmit a guest checksum request through the real virtio queue.
+// Expected: The backend receives correct offload metadata and exact packet bytes.
 #[async_test]
 async fn tx_offload_end_to_end_tcp_csum(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -2095,6 +2177,7 @@ async fn tx_offload_end_to_end_tcp_csum(driver: DefaultDriver) {
     assert_eq!(meta.l2_len, 14);
     assert_eq!(meta.l3_len, 20);
     assert_eq!(meta.len, data_len);
+    assert_eq!(seg.bytes, data_bytes);
 }
 
 // --- RX Offload Tests ---
@@ -2114,6 +2197,14 @@ fn assert_rx_payload(mem: &GuestMemory, gpa: u64, expected: &[u8]) {
     assert_eq!(payload, expected);
 }
 
+fn assert_rx_header_wire(mem: &GuestMemory, gpa: u64, expected: [u8; 12]) {
+    let mut bytes = [0; 12];
+    mem.read_at(gpa, &mut bytes).unwrap();
+    assert_eq!(bytes, expected);
+}
+
+// Test: Receive a partial-checksum packet whose backend also validated checksums.
+// Expected: NEEDS_CSUM takes precedence and checksum offsets and payload survive.
 #[async_test]
 async fn rx_offload_checksum_header(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -2150,9 +2241,12 @@ async fn rx_offload_checksum_header(driver: DefaultDriver) {
     assert_eq!(hdr.gso_size, 0);
     assert_eq!(hdr.csum_start, 34);
     assert_eq!(hdr.csum_offset, 16);
+    assert_rx_header_wire(&harness.mem, gpa, [1, 0, 0, 0, 0, 0, 34, 0, 16, 0, 1, 0]);
     assert_rx_payload(&harness.mem, gpa, payload);
 }
 
+// Test: Receive TCPv4 GSO metadata with a partial checksum.
+// Expected: Guest header GSO/checksum fields and payload match the backend packet.
 #[async_test]
 async fn rx_offload_tcpv4_gso_header(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -2187,9 +2281,12 @@ async fn rx_offload_tcpv4_gso_header(driver: DefaultDriver) {
     assert_eq!(hdr.gso_size, 1460);
     assert_eq!(hdr.csum_start, 34);
     assert_eq!(hdr.csum_offset, 16);
+    assert_rx_header_wire(&harness.mem, gpa, [1, 1, 54, 0, 180, 5, 34, 0, 16, 0, 1, 0]);
     assert_rx_payload(&harness.mem, gpa, payload);
 }
 
+// Test: Receive a validated TCPv6 GSO packet without a partial-checksum request.
+// Expected: DATA_VALID is set, checksum offsets stay zero and GSO fields survive.
 #[async_test]
 async fn rx_offload_tcpv6_data_valid_gso_header(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -2226,10 +2323,13 @@ async fn rx_offload_tcpv6_data_valid_gso_header(driver: DefaultDriver) {
     assert_eq!(hdr.gso_size, 1440);
     assert_eq!(hdr.csum_start, 0);
     assert_eq!(hdr.csum_offset, 0);
+    assert_rx_header_wire(&harness.mem, gpa, [2, 4, 74, 0, 160, 5, 0, 0, 0, 0, 1, 0]);
     assert_rx_payload(&harness.mem, gpa, payload);
 }
 
 /// RX packet with both IP and L4 checksums Good → data_valid should be set.
+// Test: Receive a packet with both checksums validated.
+// Expected: The guest header advertises DATA_VALID.
 #[async_test]
 async fn rx_offload_data_valid_set(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -2260,9 +2360,13 @@ async fn rx_offload_data_valid_set(driver: DefaultDriver) {
         flags.data_valid(),
         "data_valid should be set when both checksums are good"
     );
+    assert_rx_header_wire(&harness.mem, gpa, [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
+    assert_rx_payload(&harness.mem, gpa, payload);
 }
 
 /// RX packet with unknown checksum → data_valid should NOT be set.
+// Test: Receive a packet with unknown checksum validation.
+// Expected: The guest must not be told its data has been validated.
 #[async_test]
 async fn rx_offload_data_valid_not_set_unknown(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -2283,8 +2387,9 @@ async fn rx_offload_data_valid_not_set_unknown(driver: DefaultDriver) {
     };
     handle.inject_rx_packet_with_metadata(payload, &metadata);
 
-    let (used_id, _) = harness.wait_for_rx_used().await;
+    let (used_id, used_len) = harness.wait_for_rx_used().await;
     assert_eq!(used_id, desc_index);
+    assert_eq!(used_len, NET_HEADER_SIZE + payload.len() as u32);
 
     let hdr = read_virtio_header(&harness.mem, gpa);
     let flags = VirtioNetHeaderFlags::from(hdr.flags);
@@ -2292,9 +2397,13 @@ async fn rx_offload_data_valid_not_set_unknown(driver: DefaultDriver) {
         !flags.data_valid(),
         "data_valid should not be set for unknown checksums"
     );
+    assert_rx_header_wire(&harness.mem, gpa, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
+    assert_rx_payload(&harness.mem, gpa, payload);
 }
 
 /// RX packet with bad L4 checksum → data_valid should NOT be set.
+// Test: Receive a packet whose transport checksum is bad.
+// Expected: The guest must not be told its data has been validated.
 #[async_test]
 async fn rx_offload_data_valid_not_set_bad(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -2315,8 +2424,9 @@ async fn rx_offload_data_valid_not_set_bad(driver: DefaultDriver) {
     };
     handle.inject_rx_packet_with_metadata(payload, &metadata);
 
-    let (used_id, _) = harness.wait_for_rx_used().await;
+    let (used_id, used_len) = harness.wait_for_rx_used().await;
     assert_eq!(used_id, desc_index);
+    assert_eq!(used_len, NET_HEADER_SIZE + payload.len() as u32);
 
     let hdr = read_virtio_header(&harness.mem, gpa);
     let flags = VirtioNetHeaderFlags::from(hdr.flags);
@@ -2324,10 +2434,14 @@ async fn rx_offload_data_valid_not_set_bad(driver: DefaultDriver) {
         !flags.data_valid(),
         "data_valid should not be set when L4 checksum is bad"
     );
+    assert_rx_header_wire(&harness.mem, gpa, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
+    assert_rx_payload(&harness.mem, gpa, payload);
 }
 
 /// RX packet with ValidatedButWrong (RSC/LRO) → data_valid should be set
 /// since is_valid() returns true for ValidatedButWrong.
+// Test: Receive a coalesced packet marked ValidatedButWrong by the backend.
+// Expected: The guest header retains DATA_VALID for the validated original data.
 #[async_test]
 async fn rx_offload_data_valid_validated_but_wrong(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -2348,8 +2462,9 @@ async fn rx_offload_data_valid_validated_but_wrong(driver: DefaultDriver) {
     };
     handle.inject_rx_packet_with_metadata(payload, &metadata);
 
-    let (used_id, _) = harness.wait_for_rx_used().await;
+    let (used_id, used_len) = harness.wait_for_rx_used().await;
     assert_eq!(used_id, desc_index);
+    assert_eq!(used_len, NET_HEADER_SIZE + payload.len() as u32);
 
     let hdr = read_virtio_header(&harness.mem, gpa);
     let flags = VirtioNetHeaderFlags::from(hdr.flags);
@@ -2357,10 +2472,14 @@ async fn rx_offload_data_valid_validated_but_wrong(driver: DefaultDriver) {
         flags.data_valid(),
         "data_valid should be set for ValidatedButWrong (RSC)"
     );
+    assert_rx_header_wire(&harness.mem, gpa, [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
+    assert_rx_payload(&harness.mem, gpa, payload);
 }
 
 // --- Feature Negotiation Tests ---
 
+// Test: Negotiate guest TSO with and without its checksum prerequisite.
+// Expected: RX GSO is enabled only when guest checksum support is negotiated.
 #[test]
 fn guest_tso_requires_guest_csum() {
     let without_checksum = negotiated_rx_offload_support(
@@ -2385,6 +2504,8 @@ fn guest_tso_requires_guest_csum() {
 
 /// Verify that the device advertises CSUM, HOST_TSO, and HOST_USO features
 /// when the endpoint supports TCP/UDP/TSO/USO offloads.
+// Test: Opt into RX GSO with a backend supporting all transmit offloads.
+// Expected: Device traits advertise supported features and the configuration ABI.
 #[async_test]
 async fn feature_negotiation_with_offloads_and_rx_gso(driver: DefaultDriver) {
     let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
@@ -2401,7 +2522,7 @@ async fn feature_negotiation_with_offloads_and_rx_gso(driver: DefaultDriver) {
         link_speed: 10_000 * BITS_PER_MEGABIT,
     };
 
-    let device = Device::builder()
+    let mut device = Device::builder()
         .enable_rx_gso(true)
         .build(&driver_source, Box::new(endpoint), mac)
         .unwrap();
@@ -2439,12 +2560,14 @@ async fn feature_negotiation_with_offloads_and_rx_gso(driver: DefaultDriver) {
         bank1.host_uso(),
         "HOST_USO should be set when uso+udp offloads supported"
     );
-    assert_eq!(device.registers.mtu, 1500);
-    assert_eq!(device.registers.speed, 10_000);
-    assert_eq!(device.registers.duplex, 0xff);
+    assert_eq!(device.read_registers_u32(8).await, (1500 << 16) | 1);
+    assert_eq!(device.read_registers_u32(12).await, 10_000);
+    assert_eq!(device.read_registers_u32(16).await, 0xff);
 }
 
 /// Receive GSO is opt-in until virtio-net supports mergeable receive buffers.
+// Test: Build a device without explicitly enabling RX GSO.
+// Expected: Guest checksums remain supported but guest TSO is not advertised.
 #[async_test]
 async fn receive_gso_is_disabled_by_default(driver: DefaultDriver) {
     let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
@@ -2470,6 +2593,8 @@ async fn receive_gso_is_disabled_by_default(driver: DefaultDriver) {
 
 /// The device advertises VIRTIO_F_IN_ORDER, since it guarantees in-order
 /// descriptor completion per queue.
+// Test: Read the traits of an ordered virtio-net device.
+// Expected: The transport advertises its in-order completion guarantee.
 #[async_test]
 async fn advertises_in_order(driver: DefaultDriver) {
     let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
@@ -2489,6 +2614,8 @@ async fn advertises_in_order(driver: DefaultDriver) {
 
 /// With VIRTIO_F_IN_ORDER negotiated, the RX path still round-trips a packet
 /// (negotiating the feature must not break queue setup or completion).
+// Test: Receive a packet with VIRTIO_F_IN_ORDER negotiated.
+// Expected: The packet completes with the correct used length and exact bytes.
 #[async_test]
 async fn in_order_negotiated_rx_roundtrip(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -2496,7 +2623,7 @@ async fn in_order_negotiated_rx_roundtrip(driver: DefaultDriver) {
         .enable_and_get_handle_with_features(VirtioDeviceFeatures::new().with_in_order(true))
         .await;
 
-    let _gpa = harness.post_rx_buffer_and_signal(0, 1500);
+    let gpa = harness.post_rx_buffer_and_signal(0, 1500);
     handle.wait_for_rx_pending().await;
     let payload = b"in-order rx";
     handle.inject_rx_packet(payload);
@@ -2504,10 +2631,13 @@ async fn in_order_negotiated_rx_roundtrip(driver: DefaultDriver) {
     let (used_id, used_len) = harness.wait_for_rx_used().await;
     assert_eq!(used_id, 0);
     assert_eq!(used_len, NET_HEADER_SIZE + payload.len() as u32);
+    assert_rx_payload(&harness.mem, gpa, payload);
 }
 
 /// Verify that the device does not advertise transmit offloads without
 /// backend support, while receive GSO remains disabled by default.
+// Test: Build a device with no backend transmit-offload support.
+// Expected: No unsupported TX or opt-in RX GSO feature is advertised.
 #[async_test]
 async fn feature_negotiation_no_offloads(driver: DefaultDriver) {
     let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
@@ -2554,6 +2684,8 @@ async fn feature_negotiation_no_offloads(driver: DefaultDriver) {
     );
 }
 
+// Test: Read link speeds at and just beyond the maximum representable value.
+// Expected: The ABI preserves the valid speed and reports unknown for overflow.
 #[async_test]
 async fn link_speed_boundaries(driver: DefaultDriver) {
     let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
@@ -2572,18 +2704,10 @@ async fn link_speed_boundaries(driver: DefaultDriver) {
     };
 
     let max_valid_speed = i32::MAX as u64;
-    assert_eq!(
-        build_device(max_valid_speed * BITS_PER_MEGABIT)
-            .registers
-            .speed,
-        max_valid_speed as u32
-    );
-    assert_eq!(
-        build_device((max_valid_speed + 1) * BITS_PER_MEGABIT)
-            .registers
-            .speed,
-        u32::MAX
-    );
+    let mut valid = build_device(max_valid_speed * BITS_PER_MEGABIT);
+    let mut overflow = build_device((max_valid_speed + 1) * BITS_PER_MEGABIT);
+    assert_eq!(valid.read_registers_u32(12).await, max_valid_speed as u32);
+    assert_eq!(overflow.read_registers_u32(12).await, u32::MAX);
 }
 
 // Mock endpoint that reports specific transmit offload support.

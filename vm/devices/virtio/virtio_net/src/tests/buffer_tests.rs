@@ -4,8 +4,10 @@
 use super::*;
 use test_with_tracing::test;
 
-// Test: Deliver binary RX payloads as multiple backend segments including an empty middle segment into a real virtio receive queue.
-// Expected: The guest receives exactly the concatenated bytes, a correct header and used length, unchanged trailing capacity, and can reuse the descriptor for subsequent packets.
+// Test: Deliver binary RX payloads as multiple backend segments including an
+//       empty middle segment into a real virtio receive queue.
+// Expected: Exact bytes, header and used length, unchanged trailing capacity,
+//       and successful descriptor reuse.
 #[async_test]
 async fn segmented_rx_preserves_exact_payload_and_used_length(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -36,16 +38,18 @@ async fn segmented_rx_preserves_exact_payload_and_used_length(driver: DefaultDri
         harness.mem.read_at(address, &mut bytes).unwrap();
         assert_eq!(&bytes[header_size()..header_size() + len], data);
         assert_eq!(&bytes[header_size() + len..], &[0xcc; 32]);
-        let header = VirtioNetHeader::read_from_prefix(&bytes).unwrap().0;
-        assert_eq!(header.flags, 0);
-        assert_eq!(header.gso_type, 0);
-        assert_eq!(header.num_buffers, 1);
+        assert_eq!(
+            &bytes[..header_size()],
+            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]
+        );
     }
     harness.disable().await;
 }
 
-// Test: Receive segmented packets with inconsistent metadata lengths or payloads exceeding guest capacity, followed by a valid packet on the same descriptor.
-// Expected: Invalid packets publish a zero-length completion without changing guest bytes; a subsequent valid packet succeeds without inheriting the prior drop state.
+// Test: Receive inconsistent metadata lengths or payloads exceeding guest
+//       capacity, followed by a valid packet on the same descriptor.
+// Expected: Invalid packets publish zero length without changing guest bytes;
+//       a subsequent valid packet succeeds without inheriting the drop state.
 #[async_test]
 async fn segmented_rx_rejects_bad_lengths_without_writes_and_recovers(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -91,8 +95,10 @@ async fn segmented_rx_rejects_bad_lengths_without_writes_and_recovers(driver: De
     harness.disable().await;
 }
 
-// Test: Provide RX descriptor chains whose header or payload points immediately beyond guest memory, using both contiguous and segmented backend writes.
-// Expected: Neither fault is reported as a successful receive; payload failure leaves the valid header untouched, and header failure does not invalidate safely written payload bytes.
+// Test: Provide RX chains whose header or payload points beyond guest memory,
+//       using both contiguous and segmented backend writes.
+// Expected: Neither fault publishes success; payload failure leaves the header
+//       untouched and header failure preserves safely written payload bytes.
 #[async_test]
 async fn rx_memory_faults_never_publish_successful_packets(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -145,8 +151,9 @@ async fn rx_memory_faults_never_publish_successful_packets(driver: DefaultDriver
     harness.disable().await;
 }
 
-// Test: Report an RX descriptor complete without writing a packet, then reuse it with a normal backend write.
-// Expected: Incomplete work returns zero used length and unchanged bytes, while the replacement packet receives a normal length and exact payload.
+// Test: Report an RX descriptor complete without writing a packet, then reuse it.
+// Expected: Incomplete work returns zero length and unchanged bytes; the
+//       replacement packet receives a normal length and exact payload.
 #[async_test]
 async fn incomplete_rx_is_dropped_and_descriptor_can_be_reused(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver);
@@ -186,21 +193,16 @@ async fn incomplete_rx_is_dropped_and_descriptor_can_be_reused(driver: DefaultDr
     harness.disable().await;
 }
 
-// Test: Receive into three guarded, discontiguous guest descriptors with the virtio header and payload crossing different descriptor boundaries.
-// Expected: Contiguous and segmented backend writes produce one exact logical packet, correct used length, unchanged unused capacity, and intact guards around every guest region.
+// Test: Receive into three guarded, discontiguous guest descriptors with header
+//       and payload crossing different descriptor boundaries.
+// Expected: Both backend write modes produce exact bytes and used length,
+//       unchanged unused capacity and intact guards around every region.
 #[async_test]
 async fn rx_scattered_descriptors_preserve_split_header_payload_and_guards(driver: DefaultDriver) {
-    use zerocopy::FromZeros;
-
     let mut harness = TestHarness::new(&driver);
     let mut backend = harness.enable_and_get_handle().await;
     let data: Vec<u8> = (0..64).map(|index| (index * 37) as u8).collect();
-    let mut expected = VirtioNetHeader {
-        num_buffers: 1,
-        ..FromZeros::new_zeroed()
-    }
-    .as_bytes()[..header_size()]
-        .to_vec();
+    let mut expected = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0];
     expected.extend_from_slice(&data);
     for mode in [RxWriteMode::Packet, RxWriteMode::Segments] {
         *backend.rx_write_mode.lock() = mode;
