@@ -311,6 +311,7 @@ mod tests {
     use openhcl_attestation_protocol::vmgs::KeyProtectorById;
     use openhcl_attestation_protocol::vmgs::NUMBER_KP;
     use pal_async::async_test;
+    use test_with_tracing::test;
 
     const ONE_MEGA_BYTE: u64 = 1024 * 1024;
 
@@ -364,6 +365,9 @@ mod tests {
         }
     }
 
+    // Test: Persist distinct protector entries and read size-boundary variants.
+    // Expected: Every field survives, undersize/oversize errors are precise,
+    //       and accepted short entries retain their prefix with zero padding.
     #[async_test]
     async fn write_read_vmgs_key_protector() {
         let mut vmgs = new_formatted_vmgs().await;
@@ -435,6 +439,9 @@ mod tests {
         );
     }
 
+    // Test: Read missing/legacy IDs and persist forced, equal and changed GUIDs.
+    // Expected: Missing IDs fail, new IDs persist, and legacy suffix fields
+    //       initialize to zero without changing the saved GUID.
     #[async_test]
     async fn write_vmgs_key_protector_by_id() {
         let kp_guid = Guid::new_random();
@@ -494,6 +501,9 @@ mod tests {
         assert_eq!(found_key_protector_by_id.pad, [0, 0, 0]);
     }
 
+    // Test: Read missing, full-sized, oversized and short security profiles.
+    // Expected: Missing/short profiles zero-fill, full bytes survive, and
+    //       oversized profiles are rejected with the correct limit.
     #[async_test]
     async fn read_security_profile_from_vmgs() {
         let mut vmgs = new_formatted_vmgs().await;
@@ -546,6 +556,9 @@ mod tests {
         );
     }
 
+    // Test: Persist and read a v3 protector, then an oversized protector blob.
+    // Expected: Header, IV, ciphertext and HMAC survive exactly; extra bytes
+    //       yield the expected-size error instead of a truncated protector.
     #[async_test]
     async fn write_read_hardware_key_protector() {
         let mut vmgs = new_formatted_vmgs().await;
@@ -590,6 +603,9 @@ mod tests {
         );
     }
 
+    // Test: Read missing, full-sized, oversized and short guest secret entries.
+    // Expected: Missing/oversized entries fail, valid bytes survive, and
+    //       accepted short entries have an exactly zero-filled suffix.
     #[async_test]
     async fn read_guest_secret_key_from_vmgs() {
         let mut vmgs = new_formatted_vmgs().await;

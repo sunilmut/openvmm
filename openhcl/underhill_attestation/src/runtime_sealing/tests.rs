@@ -178,21 +178,30 @@ fn migration_reseals_unchanged_dek(svn: KeyDerivationSvn, policy: HardwareSealin
     assert!(protector_matches(&tee, &config, &source, &DEK).unwrap());
 }
 
+// Test: Model SNP migration with unchanged SVN and DEK under hash policy.
+// Expected: Only the destination's freshly sealed protector matches there.
 #[test]
 fn snp_hash_migration_reseals_unchanged_dek() {
     migration_reseals_unchanged_dek(SNP_SVN, HardwareSealingPolicy::Hash);
 }
 
+// Test: Model SNP migration with unchanged SVN and DEK under signer policy.
+// Expected: Changing the hardware secret still requires a new protector.
 #[test]
 fn snp_signer_migration_reseals_unchanged_dek() {
     migration_reseals_unchanged_dek(SNP_SVN, HardwareSealingPolicy::Signer);
 }
 
+// Test: Model TDX migration with unchanged SVNs and DEK under hash policy.
+// Expected: The old protector fails and destination resealing preserves the DEK.
 #[test]
 fn tdx_hash_migration_reseals_unchanged_dek() {
     migration_reseals_unchanged_dek(TDX_SVN, HardwareSealingPolicy::Hash);
 }
 
+// Test: Advance report SVNs and fail reports while verifying an old protector.
+// Expected: Verification rederives stored SVNs without reports; creation
+//       fetches a report and records its current SVN.
 #[test]
 fn verification_rederives_stored_svn_and_creation_fetches_current_svn() {
     for (source_svn, destination_svn) in [
@@ -240,6 +249,9 @@ fn verification_rederives_stored_svn_and_creation_fetches_current_svn() {
     }
 }
 
+// Test: Make the stored source SVN unavailable on the destination.
+// Expected: Verification returns a derivation error, while creation can
+//       reseal the same DEK at the current destination SVN.
 #[test]
 fn unavailable_source_svn_is_error_but_current_svn_can_reseal() {
     for (source_svn, destination_svn) in [
@@ -272,6 +284,8 @@ fn unavailable_source_svn_is_error_but_current_svn_can_reseal() {
     }
 }
 
+// Test: Create protectors with missing or cross-TEE report SVNs.
+// Expected: Each report error prevents any key derivation.
 #[test]
 fn missing_or_incompatible_report_svn_is_error() {
     for svn in [SNP_SVN, TDX_SVN] {
@@ -294,6 +308,8 @@ fn missing_or_incompatible_report_svn_is_error() {
     }
 }
 
+// Test: Fail mock derivation during both creation and verification, then retry.
+// Expected: Failures remain operational errors and recovery verifies normally.
 #[test]
 fn transient_derivation_failure_is_error_on_both_paths() {
     let tee = MutableTee::new(SNP_SVN);
@@ -312,6 +328,8 @@ fn transient_derivation_failure_is_error_on_both_paths() {
     assert!(protector_matches(&tee, &config, &protector, &DEK).unwrap());
 }
 
+// Test: Use disabled policies, unavailable derivation and unsupported TEEs.
+// Expected: Both operations reject the context without reports or derivations.
 #[test]
 fn unsupported_policy_and_tee_are_rejected_without_hardware_calls() {
     let mut cases = Vec::new();
@@ -347,6 +365,8 @@ fn unsupported_policy_and_tee_are_rejected_without_hardware_calls() {
     }
 }
 
+// Test: Verify truncated, oversized and noncanonical v3 protector encodings.
+// Expected: Malformed protectors return mismatch without deriving keys.
 #[test]
 fn malformed_and_unknown_v3_formats_do_not_reach_hardware() {
     for svn in [SNP_SVN, TDX_SVN] {
@@ -391,6 +411,8 @@ fn malformed_and_unknown_v3_formats_do_not_reach_hardware() {
     }
 }
 
+// Test: Corrupt SVN, IV, ciphertext and HMAC bytes in valid protectors.
+// Expected: Every authenticated-byte change prevents a successful match.
 #[test]
 fn corrupted_authenticated_bytes_are_mismatches() {
     for svn in [SNP_SVN, TDX_SVN] {
@@ -411,6 +433,8 @@ fn corrupted_authenticated_bytes_are_mismatches() {
     }
 }
 
+// Test: Cross SNP/TDX protectors and hash/signer policy configurations.
+// Expected: Incompatible stored contexts mismatch before derivation.
 #[test]
 fn stored_tee_or_policy_mismatch_does_not_derive() {
     let snp = MutableTee::new(SNP_SVN);
@@ -428,6 +452,8 @@ fn stored_tee_or_policy_mismatch_does_not_derive() {
     assert_eq!(tdx.state.lock().derivations.len(), 1);
 }
 
+// Test: Change the VM's secure-boot configuration after sealing.
+// Expected: Configuration-bound keys no longer authenticate the protector.
 #[test]
 fn changed_vm_configuration_is_mismatch() {
     let tee = MutableTee::new(SNP_SVN);
@@ -478,6 +504,9 @@ fn legacy_protector(tee: &MutableTee, config: &AttestationVmConfig) -> vmgs::Har
     legacy
 }
 
+// Test: Verify legacy SNP v2 protectors and reseal after hardware changes.
+// Expected: Legacy authentication preserves the DEK, corruption fails, and
+//       replacement protectors use v3 and match the new hardware.
 #[test]
 fn legacy_v2_snp_verifies_and_recreates_as_v3() {
     for policy in [HardwareSealingPolicy::Hash, HardwareSealingPolicy::Signer] {
@@ -500,6 +529,8 @@ fn legacy_v2_snp_verifies_and_recreates_as_v3() {
     }
 }
 
+// Test: Verify unsupported, malformed and cross-TEE legacy protectors.
+// Expected: Invalid formats mismatch without reaching key derivation.
 #[test]
 fn legacy_v1_unknown_malformed_or_cross_tee_protectors_do_not_derive() {
     let tee = MutableTee::new(SNP_SVN);
@@ -525,6 +556,8 @@ fn legacy_v1_unknown_malformed_or_cross_tee_protectors_do_not_derive() {
     assert_eq!(tee.state.lock().derivations.len(), calls);
 }
 
+// Test: Format derived keys and an operational derivation error.
+// Expected: Debug redacts both keys and errors expose no key material.
 #[test]
 fn key_debug_is_redacted_and_errors_have_no_key_material() {
     let tee = MutableTee::new(SNP_SVN);

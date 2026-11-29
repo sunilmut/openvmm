@@ -106,6 +106,8 @@ async fn provisioned_vmgs() -> (Vmgs, Disk, Arc<Mutex<FlushState>>) {
     (vmgs, disk, state)
 }
 
+// Test: Fail optional enrollment's final flush, then retry and reopen VMGS.
+// Expected: The active key, payload and protector survive without rekeying.
 #[async_test]
 async fn final_enrollment_flush_failure_preserves_store_and_can_retry() {
     let (mut vmgs, disk, state) = provisioned_vmgs().await;
@@ -153,6 +155,8 @@ async fn final_enrollment_flush_failure_preserves_store_and_can_retry() {
     );
 }
 
+// Test: Finalize optional enrollment with absent and first/last-byte-wrong DEKs.
+// Expected: Invalid candidates do not flush or consume the armed flush fault.
 #[async_test]
 async fn absent_or_mismatched_sealed_key_does_not_flush() {
     let (mut vmgs, _disk, state) = provisioned_vmgs().await;
@@ -193,6 +197,9 @@ async fn absent_or_mismatched_sealed_key_does_not_flush() {
     assert_eq!(vmgs.active_encryption_key().unwrap(), &ACTIVE_DEK);
 }
 
+// Test: Finalize required enrollment with absent or mismatching sealed DEKs.
+// Expected: Specific precondition errors occur without I/O, leaving the
+//       final-flush fault armed for a valid candidate.
 #[async_test]
 async fn required_absent_or_mismatched_sealed_key_fails_without_io() {
     let (mut vmgs, _disk, state) = provisioned_vmgs().await;
@@ -224,6 +231,8 @@ async fn required_absent_or_mismatched_sealed_key_fails_without_io() {
     assert_eq!(state.lock().write_count, 0);
 }
 
+// Test: Finalize optional/required enrollment on plaintext or locked VMGS.
+// Expected: Neither store flushes; required mode identifies the active-key error.
 #[async_test]
 async fn locked_and_plaintext_stores_cannot_finalize_hardware_sealing() {
     for encrypted in [false, true] {
@@ -267,6 +276,9 @@ async fn locked_and_plaintext_stores_cannot_finalize_hardware_sealing() {
     }
 }
 
+// Test: Fail required enrollment's final flush and retry only finalization.
+// Expected: The failure is fatal but key/payload/protector survive retry and
+//       reopen without another write or rekey.
 #[async_test]
 async fn required_final_flush_failure_preserves_store_and_can_retry_without_rekey() {
     let (mut vmgs, disk, state) = provisioned_vmgs().await;
@@ -557,16 +569,24 @@ fn check_init_final_flush_failure(scenario: InitScenario) {
     get_thread.join().unwrap();
 }
 
+// Test: Fail the measured final enrollment flush during required first boot.
+// Expected: Initialization fails without exporting a floor; persisted key
+//       and protector remain usable after a finalization-only retry.
 #[test]
 fn init_sec_required_stateless_first_boot_final_flush_failure_is_fatal() {
     check_init_final_flush_failure(InitScenario::RequiredFirstBoot);
 }
 
+// Test: Fail required enrollment's final flush on a provisioned subsequent boot.
+// Expected: Initialization fails but the encrypted payload survives retry
+//       and reopen under the selected key.
 #[test]
 fn init_sec_required_stateless_subsequent_boot_final_flush_failure_is_fatal() {
     check_init_final_flush_failure(InitScenario::RequiredSubsequentBoot);
 }
 
+// Test: Fail the final backup-enrollment flush on optional first/subsequent boots.
+// Expected: Boot succeeds without a floor and preserves usable encrypted state.
 #[test]
 fn init_sec_optional_backup_final_flush_failure_succeeds_without_floor() {
     for scenario in [
@@ -577,6 +597,9 @@ fn init_sec_optional_backup_final_flush_failure_succeeds_without_floor() {
     }
 }
 
+// Test: Fail finalization after a retryable SKR error uses hardware fallback.
+// Expected: The flush failure is fatal without retrying SKR or exporting a
+//       floor, while the recovered DEK and payload remain intact.
 #[test]
 fn init_sec_retryable_skr_failure_hardware_fallback_final_flush_failure_is_fatal() {
     check_init_final_flush_failure(InitScenario::SkrFailureHardwareFallback);

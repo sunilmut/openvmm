@@ -271,6 +271,7 @@ impl KeyProtectorExt for KeyProtector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
     use zerocopy::FromBytes;
 
     /// Generate an RSA-2k key
@@ -285,6 +286,9 @@ mod tests {
         buf
     }
 
+    // Test: Rotate an RSA-wrapped DEK on first boot and the following boot.
+    // Expected: The previous egress becomes ingress and the new blob decrypts
+    //       to the newly generated egress key on each rotation.
     #[test]
     fn key_protector() {
         // Test KEK (RSA-2K)
@@ -385,6 +389,9 @@ mod tests {
         assert_eq!(plaintext, keys.encrypt_egress);
     }
 
+    // Test: Rotate AES-wrapped DEKs using an RSA-wrapped DES key.
+    // Expected: Both boots recover the prior DEK and wrap the new egress key
+    //       with the DES key rather than treating the DEK as RSA ciphertext.
     #[test]
     fn key_protector_with_wrapped_key() {
         // Test KEK (RSA-2K)
@@ -510,6 +517,8 @@ mod tests {
         assert_eq!(unwrapped_key, keys.encrypt_egress);
     }
 
+    // Test: Supply nonzero bytes past the permitted AES-wrapped ingress size.
+    // Expected: Rotation rejects the DEK format before attempting unwrap.
     #[test]
     fn key_protector_with_wrapped_key_invalid_format() {
         // Test KEK (RSA-2K)

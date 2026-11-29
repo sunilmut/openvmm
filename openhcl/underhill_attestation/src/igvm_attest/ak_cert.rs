@@ -143,6 +143,9 @@ mod tests {
     use test_with_tracing::test;
     use zerocopy::IntoBytes;
 
+    // Test: Extract metadata from the DER fixture and padded/stale storage.
+    // Expected: Names, validity and uppercase authority ID match the fixture;
+    //       bytes following the certificate do not change the metadata.
     #[test]
     fn test_certificate_metadata() {
         let cert = certificate();
@@ -163,6 +166,8 @@ mod tests {
         assert_eq!(parse_metadata(&padded).unwrap(), metadata);
     }
 
+    // Test: Parse a generated certificate without an authority key identifier.
+    // Expected: The optional authority metadata is empty.
     #[test]
     fn test_certificate_without_authority_key_identifier() {
         let key = RsaKeyPair::generate(2048).unwrap();
@@ -173,6 +178,8 @@ mod tests {
         assert_eq!(parse_metadata(&cert).unwrap().authority, "");
     }
 
+    // Test: Extract metadata with an unbounded-expiration certificate.
+    // Expected: Year 9999 and the exact uppercase authority bytes survive.
     #[test]
     fn test_certificate_no_expiration_metadata() {
         let key = RsaKeyPair::generate(2048).unwrap();
@@ -197,6 +204,8 @@ mod tests {
         assert_eq!(metadata.authority, "01AB00FF");
     }
 
+    // Test: Parse a certificate missing its common name.
+    // Expected: Metadata extraction identifies the missing issuer name.
     #[test]
     fn test_certificate_missing_common_name() {
         let key = RsaKeyPair::generate(2048).unwrap();
@@ -216,6 +225,8 @@ mod tests {
         ));
     }
 
+    // Test: Extract metadata from empty, truncated and zero-filled DER buffers.
+    // Expected: None is accepted as a certificate.
     #[test]
     fn test_metadata_invalid_storage_buffer() {
         let cert = certificate();
@@ -224,6 +235,8 @@ mod tests {
         assert!(parse_metadata(&[0; 4096]).is_err());
     }
 
+    // Test: Format validity timestamps around X.509 year boundaries and leap day.
+    // Expected: 1950-2049 use two-digit years; other years retain four digits.
     #[test]
     fn test_metadata_time_formatting() {
         for (time, expected) in [
@@ -255,6 +268,8 @@ mod tests {
         response
     }
 
+    // Test: Parse v2 certificates with and without each renewal-related signal.
+    // Expected: Only bit 5 selects NoRenewal, which takes precedence over payload.
     #[test]
     fn test_v2_certificate_and_no_renewal() {
         for payload in [b"".as_slice(), b"certificate"] {
@@ -279,6 +294,8 @@ mod tests {
         }
     }
 
+    // Test: Set no-renewal on truncated, misdeclared, rejected or unknown responses.
+    // Expected: The signal cannot override size, version or agent errors.
     #[test]
     fn test_no_renewal_does_not_override_errors_or_bad_sizes() {
         let response = v2_response(IgvmSignal::new().with_no_renew_cert(true), &[]);
@@ -306,6 +323,9 @@ mod tests {
         }
     }
 
+    // Test: Parse empty and short responses, then a full but invalid header.
+    // Expected: Short inputs report size errors; header-sized invalid bytes
+    //       are not accepted as a certificate.
     #[test]
     fn test_undersized_response() {
         const HEADER_SIZE: usize = size_of::<IgvmAttestAkCertResponseHeader>();
@@ -351,6 +371,8 @@ mod tests {
         response
     }
 
+    // Test: Parse a v1 response declaring the exact DER certificate length.
+    // Expected: The returned certificate contains exactly the original bytes.
     #[test]
     fn test_valid_response_size_match() {
         let cert = certificate();
@@ -360,6 +382,8 @@ mod tests {
         );
     }
 
+    // Test: Declare a v1 response size smaller than the common header.
+    // Expected: Parsing rejects the undersized declaration.
     #[test]
     fn test_parse_response_small_size() {
         let mut response = [0u8; 8];
@@ -371,6 +395,8 @@ mod tests {
         assert!(parse_response(&response).is_err());
     }
 
+    // Test: Append bytes outside a valid v1 response's declared size.
+    // Expected: Trailing bytes do not become part of the certificate.
     #[test]
     fn test_valid_response_size_smaller_than_specified() {
         let cert = certificate();

@@ -165,7 +165,10 @@ mod tests {
 
     use crate::test_helpers::CIPHERTEXT;
     use crypto::rsa::RsaKeyPair;
+    use test_with_tracing::test;
 
+    // Test: Extract the nested wrapped-key blob from a parsed JWT.
+    // Expected: The exact fixture ciphertext bytes survive extraction.
     #[test]
     fn get_wrapped_key_from_jwt() {
         let rsa_key = RsaKeyPair::generate(2048).unwrap();
@@ -180,6 +183,8 @@ mod tests {
         assert_eq!(wrapped_key, CIPHERTEXT.as_bytes());
     }
 
+    // Test: Parse an empty key-release response.
+    // Expected: The outer error retains the common-header size failure.
     #[test]
     fn fail_to_parse_empty_response() {
         let response = parse_response(&[], 256);

@@ -438,6 +438,9 @@ mod tests {
     use super::*;
     use test_with_tracing::test;
 
+    // Test: Convert both key-request rejections with every retry/skip flag pair.
+    // Expected: Request identity, status codes, signals and error sources
+    //       survive conversion into the caller-facing error.
     #[test]
     fn agent_rejections_preserve_status_signals_and_error_sources() {
         use openhcl_attestation_protocol::igvm_attest::get::{
@@ -508,6 +511,8 @@ mod tests {
         }
     }
 
+    // Test: Convert key-release and wrapped-key errors from short headers.
+    // Expected: They remain size-specific parse errors, not agent rejections.
     #[test]
     fn malformed_headers_remain_parse_errors() {
         let key_error = igvm_attest::key_release::parse_response(&[0; 7], 256).unwrap_err();
@@ -532,6 +537,8 @@ mod tests {
         ));
     }
 
+    // Test: Unwrap composite blobs lacking a full AES or any RSA ciphertext.
+    // Expected: Each missing component reports its own precise size error.
     #[test]
     fn fail_to_unwrap_pkcs11_rsa_aes_with_undersized_wrapped_key_blob() {
         let rsa = RsaKeyPair::generate(2048).unwrap();
@@ -555,6 +562,8 @@ mod tests {
         ));
     }
 
+    // Test: Unwrap RSA-AES composite blobs using SHA-1 and SHA-384 OAEP.
+    // Expected: Both schemes recover the complete original PKCS8 private key.
     #[test]
     fn pkcs11_rsa_aes_key_unwrap_roundtrip() {
         // Exercise both the default (SHA-1) and SHA-384 key-wrap schemes.

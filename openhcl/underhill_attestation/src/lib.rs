@@ -2487,6 +2487,8 @@ mod tests {
         }
     }
 
+    // Test: Unlock with no derived keys in both encrypted-state modes.
+    // Expected: Neither key protector is persisted or populated.
     #[async_test]
     async fn do_nothing_without_derived_keys() {
         let mut vmgs = new_formatted_vmgs().await;
@@ -2547,6 +2549,9 @@ mod tests {
         assert!(key_protector_by_id_is_empty(&mut vmgs).await);
     }
 
+    // Test: Provision plaintext VMGS and rotate keys on a following boot.
+    // Expected: Only each new egress key unlocks the store after rotation,
+    //       and both persisted protector blobs match the supplied state.
     #[async_test]
     async fn provision_vmgs_and_rotate_keys() {
         let mut vmgs = new_formatted_vmgs().await;
@@ -2666,6 +2671,9 @@ mod tests {
         );
     }
 
+    // Test: Unlock encrypted VMGS using its valid ingress DEK.
+    // Expected: Rotation retires ingress, activates egress and persists
+    //       both protector blobs exactly.
     #[async_test]
     async fn unlock_previously_encrypted_vmgs_with_ingress_key() {
         let mut vmgs = new_formatted_vmgs().await;
@@ -2732,6 +2740,9 @@ mod tests {
         );
     }
 
+    // Test: Recover interrupted rotation from the previously saved egress key.
+    // Expected: Recovery activates a fresh egress key, retires both old keys
+    //       and persists the new protector state.
     #[async_test]
     async fn failed_to_persist_ingress_key_so_use_egress_key_to_unlock_vmgs() {
         let mut vmgs = new_formatted_vmgs().await;
@@ -2815,6 +2826,8 @@ mod tests {
         );
     }
 
+    // Test: Unlock a store containing unrelated keys with equal ingress/egress.
+    // Expected: The supplied key cannot unlock and the ingress error is returned.
     #[async_test]
     async fn fail_to_unlock_vmgs_with_existing_ingress_key() {
         let mut vmgs = new_formatted_vmgs().await;
@@ -2873,6 +2886,8 @@ mod tests {
         );
     }
 
+    // Test: Unlock a store containing unrelated keys with distinct ingress/egress.
+    // Expected: Invalid ingress is rejected rather than installing new egress.
     #[async_test]
     async fn fail_to_unlock_vmgs_with_new_ingress_key() {
         let mut vmgs = new_formatted_vmgs().await;
@@ -2928,6 +2943,9 @@ mod tests {
         );
     }
 
+    // Test: Derive GUID-bound keys with absent/present old IDs and an empty seed.
+    // Expected: No old ID shares the egress key, distinct IDs separate keys,
+    //       and an empty seed reports the egress derivation error.
     #[async_test]
     async fn get_derived_keys_using_id() {
         let bios_guid = Guid::new_random();
@@ -2980,6 +2998,8 @@ mod tests {
         );
     }
 
+    // Test: Persist protectors while the hardware-unlock pass-through path applies.
+    // Expected: VMGS protector entries stay empty and the input KP is unchanged.
     #[async_test]
     async fn pass_through_persist_all_key_protectors() {
         let mut vmgs = new_formatted_vmgs().await;
@@ -3018,6 +3038,9 @@ mod tests {
         assert_eq!(kp_copy.as_slice(), key_protector.as_bytes());
     }
 
+    // Test: Provision a new VMGS using required mock hardware sealing.
+    // Expected: A protector and egress key are produced; only the egress key,
+    //       not the zero ingress key, unlocks the encrypted store.
     #[async_test]
     async fn hardware_sealing_first_boot_creates_hwkp_and_encrypts_vmgs(driver: DefaultDriver) {
         let mut vmgs = new_formatted_vmgs().await;
@@ -3108,6 +3131,9 @@ mod tests {
             .unwrap_err();
     }
 
+    // Test: Recover encrypted VMGS from its stored hardware protector.
+    // Expected: The recovered ingress is the original DEK and egress is fresh.
+    //       The current seal helper emits v3 despite the historical test name.
     #[async_test]
     async fn hardware_sealing_recovery_uses_hwkp_v2_when_encrypted(driver: DefaultDriver) {
         let mut vmgs = new_formatted_vmgs().await;
@@ -3218,6 +3244,8 @@ mod tests {
     ///
     /// See `non_sealing_propagates_gsp_state_refresh` for the contrasting case
     /// that proves a host-provided `state_refresh` is otherwise honored.
+    // Test: Derive keys through stateless hardware sealing without GSP callouts.
+    // Expected: No host-requested TPM seed refresh is propagated.
     #[async_test]
     async fn hardware_sealing_skips_gsp_state_refresh(driver: DefaultDriver) {
         let mut vmgs = new_formatted_vmgs().await;
@@ -3286,6 +3314,8 @@ mod tests {
     /// (non-sealing) flow the GSP callout IS made, so a host-provided
     /// `state_refresh` is propagated. This proves the host actually injects the
     /// flag, making the sealing-mode assertion meaningful.
+    // Test: Inject a GSP state-refresh flag in the non-sealing path.
+    // Expected: The caller receives that flag, unlike the sealing path.
     #[async_test]
     async fn non_sealing_propagates_gsp_state_refresh(driver: DefaultDriver) {
         let mut vmgs = new_formatted_vmgs().await;
@@ -3356,6 +3386,9 @@ mod tests {
         assert!(derived.gsp_extended_status_flags.state_refresh_request());
     }
 
+    // Test: Persist only the by-ID protector when KP writes are disabled.
+    // Expected: Its exact bytes persist while the input KP and KP entry
+    //       remain unchanged.
     #[async_test]
     async fn persist_all_key_protectors_write_key_protector_by_id() {
         let mut vmgs = new_formatted_vmgs().await;
@@ -3401,6 +3434,8 @@ mod tests {
         assert_eq!(active_kp_copy, key_protector.active_kp);
     }
 
+    // Test: Persist a rotated KP without by-ID or hardware-unlock protection.
+    // Expected: The old ingress DEK/seed length clear and active KP advances.
     #[async_test]
     async fn persist_all_key_protectors_remove_ingress_kp() {
         let mut vmgs = new_formatted_vmgs().await;
@@ -3452,6 +3487,9 @@ mod tests {
         assert_eq!(found_key_protector.active_kp, active_kp_copy + 1);
     }
 
+    // Test: Use hardware unlock with a found, unported by-ID protector.
+    // Expected: The persisted by-ID protector is marked ported and retains
+    //       its GUID while the ordinary KP remains absent.
     #[async_test]
     async fn persist_all_key_protectors_mark_key_protector_by_id_as_not_in_use() {
         let mut vmgs = new_formatted_vmgs().await;
@@ -3494,6 +3532,9 @@ mod tests {
 
     // --- initialize_platform_security tests ---
 
+    // Test: Run required stateless hardware enrollment on two boots.
+    // Expected: Each boot exports a floor, rotates/persists the matching DEK,
+    //       suppresses seed refresh and reopens without a test-side flush.
     #[async_test]
     async fn init_sec_required_stateless_sealing_enrolls_and_rotates(driver: DefaultDriver) {
         let get_pair = new_test_get(driver, false, None).await;
@@ -3548,6 +3589,9 @@ mod tests {
         }
     }
 
+    // Test: Model migration before the first report or derivation.
+    // Expected: Enrollment uses only destination keys; the durable protector
+    //       unseals there but not on the source, without extra reports.
     #[async_test]
     async fn init_sec_required_stateless_lm_before_first_derivation_seals_on_destination(
         driver: DefaultDriver,
@@ -3668,6 +3712,9 @@ mod tests {
         }
     }
 
+    // Test: Model a destination unable to derive at the source report's SVN.
+    // Expected: Required boot fails without encryption, protector persistence,
+    //       a replacement report or an implicit enrollment retry.
     #[async_test]
     async fn init_sec_required_stateless_lm_rejects_source_svn_without_enrollment(
         driver: DefaultDriver,
@@ -3733,6 +3780,8 @@ mod tests {
         assert!(key_protector_by_id_is_empty(&mut reopened).await);
     }
 
+    // Test: Fail required hardware derivation on plaintext and provisioned VMGS.
+    // Expected: Both boots fail with one report and no usable active key.
     #[async_test]
     async fn init_sec_required_stateless_derivation_failure_cannot_boot(driver: DefaultDriver) {
         let get_pair = new_test_get(driver, false, None).await;
@@ -3787,6 +3836,9 @@ mod tests {
         }
     }
 
+    // Test: Fail optional backup derivation on a later successful tenant-key boot.
+    // Expected: Rotation succeeds but an old protector cannot enroll the
+    //       new active DEK or export a runtime floor.
     #[async_test]
     async fn init_sec_optional_sealing_requires_this_boot_write(driver: DefaultDriver) {
         let get_pair = new_test_get(driver, true, None).await;
@@ -3859,6 +3911,9 @@ mod tests {
         }
     }
 
+    // Test: Contrast derived-GSP and by-ID protection with/without derivation failure.
+    // Expected: Only a successfully written derived-GSP hardware protector
+    //       makes finalization eligible.
     #[async_test]
     async fn derived_gsp_tracks_writes_but_gsp_by_id_does_not(driver: DefaultDriver) {
         for use_gsp_by_id in [false, true] {
@@ -3957,6 +4012,8 @@ mod tests {
         }
     }
 
+    // Test: Recover using old egress while the candidate seals a different DEK.
+    // Expected: The original disk DEK stays active and enrollment is refused.
     #[async_test]
     async fn old_egress_unlock_does_not_enroll_different_sealed_key() {
         let mut vmgs = new_formatted_vmgs().await;
@@ -4137,6 +4194,8 @@ mod tests {
         result
     }
 
+    // Test: Retry SKR with a higher first report followed by a lower successful SVN.
+    // Expected: Boot succeeds but the invalidated collector exports no floor.
     #[test]
     fn init_sec_retry_high_then_lower_svn_succeeds_without_runtime_floor() {
         let (floor, _) = init_sec_with_retry_reports([0x1235, 0x1234]);
@@ -4145,6 +4204,9 @@ mod tests {
         assert!(floor.is_none());
     }
 
+    // Test: Retry SKR with a lower first report and a higher successful SVN.
+    // Expected: The exported floor rejects the old SVN and permits resealing
+    //       the active DEK at the retained high-water mark.
     #[test]
     fn init_sec_retry_low_then_higher_svn_exports_highest_runtime_floor() {
         let (floor, active_dek) = init_sec_with_retry_reports([0x1234, 0x1235]);
@@ -4170,6 +4232,9 @@ mod tests {
         assert_eq!(&*tee.report_data.lock(), &[[0; REPORT_DATA_SIZE]; 2]);
     }
 
+    // Test: Boot using a cached lower-SVN protector after the mock TCB advances.
+    // Expected: Cached boot policy still unlocks; only valid current reports
+    //       export the newer runtime floor.
     #[async_test]
     async fn init_sec_hardware_cached_lower_svn_preserves_boot_policy(driver: DefaultDriver) {
         let get_pair = new_test_get(driver, false, None).await;
@@ -4246,6 +4311,9 @@ mod tests {
         }
     }
 
+    // Test: Fail SKR after obtaining a higher-SVN report with a hardware backup.
+    // Expected: Fallback unlocks and exports the existing report's floor,
+    //       retains its claims hash and rejects subsequent lower runtime TCB.
     #[async_test]
     async fn init_sec_skr_failure_hardware_fallback_exports_existing_report(driver: DefaultDriver) {
         let mut vmgs = new_formatted_vmgs().await;
@@ -4313,6 +4381,8 @@ mod tests {
         );
     }
 
+    // Test: Suppress attestation with an otherwise eligible sealing TEE.
+    // Expected: No floor, encryption, report or derivation is invented.
     #[async_test]
     async fn init_sec_suppressed_eligible_tee_does_not_bootstrap_floor(driver: DefaultDriver) {
         let mut vmgs = new_formatted_vmgs().await;
@@ -4340,6 +4410,9 @@ mod tests {
         assert!(!vmgs.encrypted());
     }
 
+    // Test: Suppress attestation with saved nonzero agent data.
+    // Expected: Agent bytes pass through; VMGS stays plaintext without new
+    //       protectors or a fabricated guest secret.
     #[async_test]
     async fn init_sec_suppress_attestation(driver: DefaultDriver) {
         let mut vmgs = new_formatted_vmgs().await;
@@ -4387,6 +4460,9 @@ mod tests {
         assert!(res.guest_secret_key.is_none());
     }
 
+    // Test: Initialize and unlock through mock SKR with a wrapped-key request.
+    // Expected: VMGS stays encrypted, a backup exists and the exact padded
+    //       key-reference bytes reach the caller without a guest secret.
     #[async_test]
     async fn init_sec_secure_key_release_with_wrapped_key_request(driver: DefaultDriver) {
         let mut vmgs = new_formatted_vmgs().await;
@@ -4458,6 +4534,8 @@ mod tests {
         assert!(vmgs.encrypted());
     }
 
+    // Test: Perform two SKR boots with saved agent data and no wrapped-key response.
+    // Expected: Both boots retain encryption and the exact saved agent bytes.
     #[async_test]
     async fn init_sec_secure_key_release_without_wrapped_key_request(driver: DefaultDriver) {
         let mut vmgs = new_formatted_vmgs().await;
@@ -4534,6 +4612,8 @@ mod tests {
         assert!(res.guest_secret_key.is_none());
     }
 
+    // Test: Provision through SKR, then reject SKR with hardware backup available.
+    // Expected: Fallback boot succeeds and the store remains encrypted.
     #[async_test]
     async fn init_sec_secure_key_release_hw_sealing_backup(driver: DefaultDriver) {
         let mut vmgs = new_formatted_vmgs().await;
@@ -4627,6 +4707,8 @@ mod tests {
         assert!(vmgs.encrypted());
     }
 
+    // Test: Reject a second SKR boot with the skip-hardware-unsealing signal.
+    // Expected: Initialization fails despite an existing hardware backup.
     #[async_test]
     async fn init_sec_secure_key_release_skip_hw_unsealing(driver: DefaultDriver) {
         let mut vmgs = new_formatted_vmgs().await;
@@ -4711,6 +4793,8 @@ mod tests {
         assert!(result.is_err());
     }
 
+    // Test: Reject SKR after provisioning on a TEE without key derivation.
+    // Expected: No backup is created and the subsequent unlock fails.
     #[async_test]
     async fn init_sec_secure_key_release_no_hw_sealing_backup(driver: DefaultDriver) {
         let mut vmgs = new_formatted_vmgs().await;
@@ -4799,6 +4883,8 @@ mod tests {
         assert!(result.is_err());
     }
 
+    // Test: Parse the synthetic provenance JWT fixture.
+    // Expected: The VMGS identity and signer string match the independent fixture.
     #[test]
     fn test_get_provenance_claims() {
         // Test JWT: not a valid credential or secret for anything.
@@ -4815,6 +4901,8 @@ mod tests {
         );
     }
 
+    // Test: Derive VMGS IDs from seed documents with optional/trailing fields.
+    // Expected: All accepted forms yield the independently specified GUID.
     #[test]
     fn test_derive_vmgsid() {
         const SEED_DOC_1: &str = "000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F,4C6162656C5F435053,436F6E746578745F564D4753,32";

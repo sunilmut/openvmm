@@ -356,6 +356,7 @@ mod tests {
     use igvm_attest::get::runtime_claims::AttestationTpmVersion;
     use igvm_attest::get::runtime_claims::AttestationVmConfig;
     use igvm_attest::get::runtime_claims::HardwareSealingPolicy;
+    use test_with_tracing::test;
     use zerocopy::FromBytes;
 
     const PLAINTEXT: [u8; 32] = [0xAB; 32];
@@ -380,6 +381,8 @@ mod tests {
         }
     }
 
+    // Test: Seal and unseal a DEK using mock SNP hash-policy derivation.
+    // Expected: Authenticated decryption recovers every plaintext byte.
     #[test]
     fn hardware_derived_keys_hash_policy() {
         let vm_config = create_test_vm_config(HardwareSealingPolicy::Hash);
@@ -407,6 +410,8 @@ mod tests {
         assert_eq!(plaintext, PLAINTEXT);
     }
 
+    // Test: Change the mock measurement under SNP signer policy.
+    // Expected: Measurement-independent derivation still unseals the same DEK.
     #[test]
     fn hardware_derived_keys_signer_policy() {
         let vm_config = create_test_vm_config(HardwareSealingPolicy::Signer);
@@ -446,6 +451,8 @@ mod tests {
         assert_eq!(plaintext, PLAINTEXT);
     }
 
+    // Test: Request measurement mixing inconsistent with each sealing policy.
+    // Expected: Both hash and signer configurations reject the mismatch.
     #[test]
     fn hardware_derived_keys_policy_mismatch() {
         {
@@ -497,6 +504,9 @@ mod tests {
         }
     }
 
+    // Test: Seal a DEK with a distinctive SNP SVN and signer policy.
+    // Expected: The v3 header stores the little-endian SVN, zero padding,
+    //       policy and declared format size without consulting its encoder.
     #[test]
     fn hardware_key_protector_header_fields_set() {
         let vm_config = create_test_vm_config(HardwareSealingPolicy::Signer);
@@ -504,7 +514,7 @@ mod tests {
         let mock_get_derived_key_call = mock_tee_call.supports_get_derived_key().unwrap();
         let policy = tee_call::KeyDerivationPolicy {
             svn: tee_call::KeyDerivationSvn::Snp {
-                tcb_version: 0xDEAD_BEEF,
+                tcb_version: 0x0123_4567_89ab_cdef,
             },
             mix_measurement: false,
         };
@@ -512,14 +522,63 @@ mod tests {
             HardwareDerivedKeys::derive_key(mock_get_derived_key_call, &vm_config, policy).unwrap();
         let hwkp = seal_key(&k, &PLAINTEXT).unwrap();
 
-        let (tee_type, svn) = key_derivation_svn_to_header(policy.svn);
-        assert_eq!(hwkp.header.tee_type, tee_type);
-        assert_eq!(hwkp.header.svn, svn);
+        let mut expected_svn = [0; 32];
+        expected_svn[..8].copy_from_slice(&[0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01]);
+        assert_eq!(hwkp.header.tee_type, vmgs::HW_KEY_PROTECTOR_TEE_TYPE_SNP);
+        assert_eq!(hwkp.header.svn, expected_svn);
         assert_eq!(hwkp.header.mix_measurement, policy.mix_measurement as u8);
         assert_eq!(hwkp.header.length as usize, vmgs::HW_KEY_PROTECTOR_V3_SIZE);
         assert_eq!(hwkp.header.version, vmgs::HW_KEY_PROTECTOR_CURRENT_VERSION);
     }
 
+    // Test: Seal a DEK with distinct TDX TEE and CPU SVN bytes.
+    // Expected: The complete v3 header matches the independent disk ABI,
+    //       and decoding keeps both full vectors without swapping or aliasing.
+    #[test]
+    fn tdx_protector_header_preserves_both_svn_vectors() {
+        let tee_tcb_svn = [
+            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+            0x1e, 0x1f,
+        ];
+        let cpu_svn = [
+            0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad,
+            0xae, 0xaf,
+        ];
+        // Supply local crypto keys, not a real TEE or a derivation service.
+        let keys = HardwareDerivedKeys {
+            policy: tee_call::KeyDerivationPolicy {
+                svn: tee_call::KeyDerivationSvn::Tdx {
+                    tee_tcb_svn,
+                    cpu_svn,
+                },
+                mix_measurement: true,
+            },
+            aes_key: [0x21; 32],
+            hmac_key: [0x43; 32],
+        };
+        let protector = seal_key(&keys, &PLAINTEXT).unwrap();
+        let expected_header = [
+            3, 0, 0, 0, 128, 0, 0, 0, 1, 0, 0, 0, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+            0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5,
+            0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf, 1, 0, 0, 0,
+        ];
+        assert_eq!(protector.header.as_bytes(), &expected_header);
+        assert_eq!(protector.unseal_key(&keys).unwrap(), PLAINTEXT);
+        let policy = HwKeyProtector::V3(protector)
+            .key_derivation_policy()
+            .unwrap();
+        assert!(policy.mix_measurement);
+        assert!(matches!(
+            policy.svn,
+            tee_call::KeyDerivationSvn::Tdx {
+                tee_tcb_svn: actual_tee,
+                cpu_svn: actual_cpu,
+            } if actual_tee == tee_tcb_svn && actual_cpu == cpu_svn
+        ));
+    }
+
+    // Test: Seal a plaintext whose length is not a CBC block multiple.
+    // Expected: Encryption reports an error instead of padding the DEK.
     #[test]
     fn seal_key_fails_when_plaintext_not_block_aligned() {
         // With CBC and no padding enabled, sealing must fail for non-16-aligned sizes.
@@ -542,6 +601,8 @@ mod tests {
         assert!(matches!(err, HardwareKeySealingError::EncryptEgressKey(_)));
     }
 
+    // Test: Alter a stored protector's HMAC before unsealing.
+    // Expected: Authentication fails before any plaintext is returned.
     #[test]
     fn hardware_key_protector_hmac_mismatch_detected() {
         let vm_config = create_test_vm_config(HardwareSealingPolicy::Hash);
@@ -574,6 +635,8 @@ mod tests {
         ));
     }
 
+    // Test: Unseal hash-policy ciphertext using signer-policy derived keys.
+    // Expected: The policy change produces an authentication failure.
     #[test]
     fn unseal_fails_with_different_policy_mix_measurement() {
         let vm_config = create_test_vm_config(HardwareSealingPolicy::Hash);
@@ -611,6 +674,8 @@ mod tests {
         ));
     }
 
+    // Test: Unseal a protector using keys derived at a different mock SNP SVN.
+    // Expected: The changed SVN cannot authenticate the stored ciphertext.
     #[test]
     fn unseal_fails_with_different_tcb_version() {
         let vm_config = create_test_vm_config(HardwareSealingPolicy::Hash);
@@ -651,6 +716,8 @@ mod tests {
         ));
     }
 
+    // Test: Change the mock measurement while retaining hash policy and SVN.
+    // Expected: The changed measurement cannot authenticate the protector.
     #[test]
     fn unseal_fails_with_different_measurements() {
         let vm_config = create_test_vm_config(HardwareSealingPolicy::Hash);

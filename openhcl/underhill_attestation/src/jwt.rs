@@ -279,11 +279,14 @@ mod tests {
     use crypto::rsa::RsaKeyPair;
     use crypto::x509::X509SelfSignedOptions;
     use openhcl_attestation_protocol::igvm_attest::akv;
+    use test_with_tracing::test;
 
     /// Empty JWT body type to use for parsing invalid JWTs.
     #[derive(Debug, Serialize, Deserialize)]
     struct JwtTestBody {}
 
+    // Test: Format valid UTF-8 mixed with invalid bytes for diagnostics.
+    // Expected: Valid text survives and every invalid byte is escaped exactly.
     #[test]
     fn generate_string_from_non_utf8_bytes() {
         // valid UTF-8 strings
@@ -346,6 +349,8 @@ mod tests {
         assert_eq!(result, "U\0T\0F\0-\x001\x006\0 \0e\0n\0c\0o\0d\0e\0d\0");
     }
 
+    // Test: Parse the header and nested key blob of a signed JWT.
+    // Expected: The algorithm and decoded body retain their original values.
     #[test]
     fn jwt_from_bytes() {
         let rsa_key = RsaKeyPair::generate(2048).unwrap();
@@ -368,6 +373,8 @@ mod tests {
         );
     }
 
+    // Test: Parse an otherwise valid JWT with an empty signature segment.
+    // Expected: The parsed signature is empty rather than fabricated.
     #[test]
     fn jwt_from_bytes_with_empty_signature() {
         let rsa_key = RsaKeyPair::generate(2048).unwrap();
@@ -381,6 +388,8 @@ mod tests {
         assert_eq!(jwt.jwt.signature, Vec::<u8>::from([]));
     }
 
+    // Test: Verify a JWT signed by the key in its certificate chain.
+    // Expected: Verification accepts the original signed payload.
     #[test]
     fn successfully_verify_jwt_signature() {
         let rsa_key = RsaKeyPair::generate(2048).unwrap();
@@ -395,6 +404,8 @@ mod tests {
         assert!(verification_succeeded);
     }
 
+    // Test: Verify an RSA signature over a known message through the adapter.
+    // Expected: RS256 accepts the matching message, signature and public key.
     #[test]
     fn successfully_verify_jwt_signature_helper_function() {
         let rsa_key = RsaKeyPair::generate(2048).unwrap();
@@ -417,6 +428,8 @@ mod tests {
         assert!(verification_succeeded);
     }
 
+    // Test: Validate an empty certificate chain.
+    // Expected: Validation returns the specific empty-chain error.
     #[test]
     fn fail_to_verify_empty_certificate_chain() {
         let outcome = validate_cert_chain(&[]);
@@ -428,6 +441,8 @@ mod tests {
         ));
     }
 
+    // Test: Validate a chain whose certificates use different signing keys.
+    // Expected: The child-signature mismatch prevents chain acceptance.
     #[test]
     fn fail_to_verify_certificate_chain_with_various_signers() {
         let cert_rsa_key = RsaKeyPair::generate(2048).unwrap();
@@ -449,6 +464,8 @@ mod tests {
         ));
     }
 
+    // Test: Validate same-key certificates with mismatched issuer names.
+    // Expected: Matching signatures do not bypass the issuer-name check.
     #[test]
     fn fail_to_verify_certificate_chain_with_mismatched_subject_and_issuer() {
         let rsa_key = RsaKeyPair::generate(2048).unwrap();
@@ -477,6 +494,8 @@ mod tests {
         ));
     }
 
+    // Test: Parse non-UTF-8 JWT input and decoded header/body segments.
+    // Expected: Each diagnostic identifies its segment and preserves bad bytes.
     #[test]
     fn fail_to_parse_non_utf8_jwt_segments() {
         // entire data is not valid UTF-8

@@ -461,6 +461,9 @@ mod tests {
     use openhcl_attestation_protocol::igvm_attest::get::runtime_claims::RuntimeClaims;
     use test_with_tracing::test;
 
+    // Test: Serialize both key-request types at v1/v2 with a TDX report.
+    // Expected: Request identity, claims and version survive and v2 advertises
+    //       the exact independent capability bitmap.
     #[test]
     fn key_request_diagnostics_preserve_wire_capabilities() {
         for request_type in [
@@ -649,6 +652,9 @@ mod tests {
         }
     }
 
+    // Test: Include AK metadata at the GET limit and one byte beyond it.
+    // Expected: Exact-fit metadata is measured and oversized metadata is
+    //       omitted before hashing, including v2 extension size accounting.
     #[test]
     fn test_ak_cert_metadata_size_boundary() {
         let input = AkCertTestInput::new();
@@ -690,6 +696,8 @@ mod tests {
         }
     }
 
+    // Test: Include an unusually large uppercase authority identifier.
+    // Expected: Oversized metadata is omitted and metadata-free claims are hashed.
     #[test]
     fn test_ak_cert_metadata_large_hex_authority_fallback() {
         let input = AkCertTestInput::new();
@@ -699,6 +707,8 @@ mod tests {
         input.assert_fallback(metadata);
     }
 
+    // Test: Expand issuer/subject JSON escapes at the GET request-size boundary.
+    // Expected: Escaped serialized size triggers metadata-free fallback.
     #[test]
     fn test_ak_cert_metadata_escaped_common_names_fallback() {
         let input = AkCertTestInput::new();
@@ -719,6 +729,9 @@ mod tests {
         }
     }
 
+    // Test: Prepare oversized metadata-free guest claims and key-release claims.
+    // Expected: Guest data is not truncated and unrelated key-release wire
+    //       behavior remains metadata-free with correct sizes and hashes.
     #[test]
     fn test_metadata_free_guest_v1_and_key_release_unchanged() {
         let mut input = AkCertTestInput::new();
@@ -751,6 +764,9 @@ mod tests {
         }
     }
 
+    // Test: Include escaped AK metadata in claims for each report context.
+    // Expected: Exact metadata is measured in SHA-256 with zero hash padding;
+    //       metadata-free and key-release claims retain their prior schemas.
     #[test]
     fn test_ak_cert_metadata_claims_are_measured() {
         use openhcl_attestation_protocol::igvm_attest::get::runtime_claims::RuntimeClaims;
@@ -839,19 +855,38 @@ mod tests {
         assert!(claims.get("akcert").is_none());
     }
 
+    // Test: Serialize a correctly sized nonzero SNP report and an oversized one.
+    // Expected: The complete report survives with zero unused report padding;
+    //       the oversized report returns the precise size mismatch.
     #[test]
     fn test_create_request() {
         use openhcl_attestation_protocol::igvm_attest::get::IGVM_ATTEST_REQUEST_CURRENT_VERSION;
 
+        let report = [0x6d; openhcl_attestation_protocol::igvm_attest::get::SNP_VM_REPORT_SIZE];
         let result = create_request(
             IGVM_ATTEST_REQUEST_CURRENT_VERSION,
             IgvmAttestRequestType::AK_CERT_REQUEST,
             &[],
-            &[0u8; openhcl_attestation_protocol::igvm_attest::get::SNP_VM_REPORT_SIZE],
+            &report,
             &ReportType::Snp,
             IgvmAttestHashType::SHA_256,
         );
-        assert!(result.is_ok());
+        let request = result.unwrap();
+        let (base, remaining) = IgvmAttestRequestBase::read_from_prefix(&request).unwrap();
+        assert_eq!(&base.attestation_report[..report.len()], &report);
+        assert!(
+            base.attestation_report[report.len()..]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        assert_eq!(
+            base.header.request_type,
+            IgvmAttestRequestType::AK_CERT_REQUEST
+        );
+        assert_eq!(base.header.report_size as usize, request.len());
+        let (extension, claims) = IgvmAttestRequestDataExt::read_from_prefix(remaining).unwrap();
+        assert_eq!(u32::from(extension.capability_bitmap), 0x0f);
+        assert!(claims.is_empty());
 
         let result = create_request(
             IGVM_ATTEST_REQUEST_CURRENT_VERSION,
@@ -861,9 +896,17 @@ mod tests {
             &ReportType::Snp,
             IgvmAttestHashType::SHA_256,
         );
-        assert!(result.is_err());
+        assert!(matches!(
+            result,
+            Err(Error::InvalidAttestationReportSize {
+                report_size,
+                expected_size,
+            }) if report_size == report.len() + 1 && expected_size == report.len()
+        ));
     }
 
+    // Test: Serialize a v1 request with nonempty runtime claims.
+    // Expected: Data size and claims offset exclude the v2 extension.
     #[test]
     fn test_create_request_version1_no_extension() {
         use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestRequestBase;
@@ -904,6 +947,9 @@ mod tests {
         assert_eq!(&buffer[header_size..], runtime_claims.as_slice());
     }
 
+    // Test: Serialize a v2 SNP request with nonempty runtime claims.
+    // Expected: Extension capabilities and data size are correct; CoRIM is
+    //       absent and claims follow the complete extension.
     #[test]
     fn test_create_request_version2_with_extension() {
         use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestRequestBase;
@@ -960,6 +1006,8 @@ mod tests {
         );
     }
 
+    // Test: Serialize a v2 TDX key-release request.
+    // Expected: The extension requests the CoRIM launch endorsement.
     #[test]
     fn test_create_request_version2_tdx_requests_corim() {
         use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestRequestBase;
@@ -987,6 +1035,9 @@ mod tests {
         assert!(ext.capability_bitmap.corim_endorsement());
     }
 
+    // Test: Serialize transfer-key exponent/modulus bytes to JWK JSON.
+    // Expected: The entire schema and base64url values match the independent
+    //       expected wire string.
     #[test]
     fn test_transfer_key_jwk() {
         const EXPECTED_JWK: &str = r#"[{"kid":"HCLTransferKey","key_ops":["encrypt"],"kty":"RSA","e":"RVhQT05FTlQ","n":"TU9EVUxVUw"}]"#;
@@ -1003,6 +1054,8 @@ mod tests {
         assert_eq!(transfer_key_jwk, EXPECTED_JWK);
     }
 
+    // Test: Serialize VM configuration with no host time.
+    // Expected: Exact wire field names, values and omitted time match the contract.
     #[test]
     fn test_vm_configuration_no_time() {
         const EXPECTED_JWK: &str = r#"{"root-cert-thumbprint":"","console-enabled":false,"interactive-console-enabled":false,"ipmi-enabled":true,"secure-boot":false,"tpm-enabled":false,"tpm-version":"1.38","tpm-persisted":false,"filtered-vpci-devices-allowed":true,"vmUniqueId":"","hardware-sealing-policy":"signer"}"#;
@@ -1029,6 +1082,8 @@ mod tests {
         assert_eq!(vm_config, EXPECTED_JWK);
     }
 
+    // Test: Apply host time and serialize the VM configuration.
+    // Expected: Exact wire values include the supplied epoch and hash policy.
     #[test]
     fn test_vm_configuration_with_time() {
         const EXPECTED_JWK: &str = r#"{"current-time":1691103220,"root-cert-thumbprint":"","console-enabled":false,"interactive-console-enabled":false,"ipmi-enabled":false,"secure-boot":false,"tpm-enabled":false,"tpm-version":"185","tpm-persisted":false,"filtered-vpci-devices-allowed":true,"vmUniqueId":"","hardware-sealing-policy":"hash"}"#;
@@ -1057,6 +1112,8 @@ mod tests {
         assert_eq!(vm_config, EXPECTED_JWK);
     }
 
+    // Test: Parse an empty common response.
+    // Expected: The size error reports zero bytes.
     #[test]
     fn test_empty_response() {
         let result = parse_response_header(&[]);
@@ -1067,6 +1124,8 @@ mod tests {
         );
     }
 
+    // Test: Parse a response with only its four-byte size field.
+    // Expected: The common-header size error reports the actual four bytes.
     #[test]
     fn test_invalid_response_size_smaller_than_header_size() {
         const INVALID_RESPONSE: [u8; 4] = [0x04, 0x00, 0x00, 0x00];
@@ -1078,6 +1137,8 @@ mod tests {
         );
     }
 
+    // Test: Parse a v1 response whose declared size equals the buffer length.
+    // Expected: The parsed version and size match the independent wire fixture.
     #[test]
     fn test_valid_v1_response_size_match() {
         const VALID_RESPONSE: [u8; 42] = [
@@ -1093,6 +1154,8 @@ mod tests {
         assert_eq!(IgvmAttestResponseVersion::VERSION_1, header.version);
     }
 
+    // Test: Parse a successful v2 response with a complete extended header.
+    // Expected: The parsed version and declared size match the wire fixture.
     #[test]
     fn test_valid_v2_response_size_match() {
         const VALID_RESPONSE: [u8; 42] = [
@@ -1108,6 +1171,8 @@ mod tests {
         assert_eq!(IgvmAttestResponseVersion::VERSION_2, header.version);
     }
 
+    // Test: Parse a v1 response with one byte outside its declared size.
+    // Expected: The returned size remains the declared 41 bytes.
     #[test]
     fn test_valid_v1_response_size_smaller_than_specified() {
         const VALID_RESPONSE: [u8; 42] = [
@@ -1121,6 +1186,8 @@ mod tests {
         assert_eq!(0x29, header.unwrap().data_size as usize);
     }
 
+    // Test: Parse a v2 response with one byte outside its declared size.
+    // Expected: The returned size remains the declared 41 bytes.
     #[test]
     fn test_valid_v2_response_size_smaller_than_specified() {
         const VALID_RESPONSE: [u8; 42] = [
@@ -1134,6 +1201,8 @@ mod tests {
         assert_eq!(0x29, header.unwrap().data_size as usize);
     }
 
+    // Test: Declare a v1 response one byte larger than the available buffer.
+    // Expected: The size mismatch preserves actual and declared sizes.
     #[test]
     fn test_invalid_v1_response_size() {
         const INVALID_RESPONSE: [u8; 42] = [
@@ -1154,10 +1223,12 @@ mod tests {
         );
     }
 
+    // Test: Declare a v2 response one byte larger than the available buffer.
+    // Expected: The size mismatch is rejected before interpreting error info.
     #[test]
     fn test_invalid_v2_response_size() {
         const INVALID_RESPONSE: [u8; 42] = [
-            0x2b, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x30, 0x82, 0x03, 0xeb, 0x30, 0x82,
+            0x2b, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x30, 0x82, 0x03, 0xeb, 0x30, 0x82,
             0x02, 0xd3, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x10, 0x3b, 0xa3, 0x33, 0x97, 0xef,
             0x2f, 0x9e, 0xef, 0xbd, 0x35, 0x5e, 0xda, 0xdd, 0x27, 0x38, 0x42, 0x30, 0x0d, 0x06,
         ];
@@ -1174,6 +1245,8 @@ mod tests {
         );
     }
 
+    // Test: Parse a response with an unsupported newer header version.
+    // Expected: The version error retains the supplied and supported versions.
     #[test]
     fn test_invalid_header_version() {
         const INVALID_RESPONSE: [u8; 42] = [
@@ -1194,6 +1267,8 @@ mod tests {
         );
     }
 
+    // Test: Parse a v2 response lacking the final extended-header bytes.
+    // Expected: Parsing reports invalid header format and the actual size.
     #[test]
     fn test_invalid_v2_response_size_smaller_than_specified_header_size() {
         const INVALID_RESPONSE: [u8; 28] = [
@@ -1212,6 +1287,8 @@ mod tests {
         );
     }
 
+    // Test: Decode a v2 agent rejection with retry set.
+    // Expected: Error code, HTTP status and retry/skip flags match wire values.
     #[test]
     fn test_failed_response_with_retryable_error() {
         // error_code: 1103 (0x44f), http_status_code: 403 (0x193), retryable
@@ -1235,6 +1312,8 @@ mod tests {
         );
     }
 
+    // Test: Decode a v2 agent rejection without retry.
+    // Expected: Status 503 and both unset action flags survive parsing.
     #[test]
     fn test_failed_response_with_non_retryable_error() {
         // error_code: 1103 (0x44f), http_status_code: 503 (0x1f7), not retryable
@@ -1258,6 +1337,8 @@ mod tests {
         );
     }
 
+    // Test: Decode a v2 rejection with retry and skip-hardware-unsealing set.
+    // Expected: Both independent signal bits survive alongside status 400.
     #[test]
     fn test_failed_response_with_skip_hw_unsealing_signal() {
         // error_code: 1103 (0x44f), http_status_code: 400 (0x190),
@@ -1282,6 +1363,8 @@ mod tests {
         );
     }
 
+    // Test: Decode a v2 rejection with only skip-hardware-unsealing set.
+    // Expected: Skip remains true without incorrectly enabling retry.
     #[test]
     fn test_failed_response_with_skip_hw_unsealing_only() {
         // error_code: 1103 (0x44f), http_status_code: 400 (0x190),

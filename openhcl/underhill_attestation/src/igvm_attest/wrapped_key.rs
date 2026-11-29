@@ -97,6 +97,7 @@ pub fn parse_response(response: &[u8]) -> Result<IgvmWrappedKeyParsedResponse, W
 mod tests {
     use super::*;
     use openhcl_attestation_protocol::igvm_attest::get::IgvmErrorInfo;
+    use test_with_tracing::test;
     use zerocopy::IntoBytes;
 
     const KEY_REFERENCE: &str = r#"{
@@ -108,6 +109,8 @@ mod tests {
     }
 }"#;
 
+    // Test: Deserialize the CPS DiskEncryptionSettings JSON shape.
+    // Expected: Its base64 ciphertext decodes to the exact original bytes.
     #[test]
     fn test_response() {
         const JSON_DATA: &str = r#"
@@ -157,6 +160,8 @@ mod tests {
         );
     }
 
+    // Test: Deserialize a CPS payload lacking the required key reference.
+    // Expected: The incomplete schema is rejected.
     #[test]
     fn test_response_without_key_reference() {
         const JSON_DATA: &str = r#"
@@ -231,6 +236,9 @@ mod tests {
         [header.as_bytes(), payload.as_bytes()].concat()
     }
 
+    // Test: Parse a complete mock wrapped-key response.
+    // Expected: The wrapped key is present and its key reference survives
+    //       serialization exactly.
     #[test]
     fn test_mock_response() {
         let response = mock_response();
@@ -246,5 +254,34 @@ mod tests {
             igvm_wrapped_key.key_reference,
             expected_key_reference.to_string().as_bytes()
         );
+    }
+
+    // Test: Parse independently framed v1/v2 CPS payloads with every byte value
+    //       in the ciphertext and padding beyond the declared response size.
+    // Expected: All key/reference bytes survive, trailing bytes are excluded,
+    //       and the owned result survives overwriting the input buffer.
+    #[test]
+    fn response_versions_preserve_complete_keys_and_owned_references() {
+        use base64::Engine;
+
+        let expected_key: Vec<u8> = (0..=255).collect();
+        let ciphertext = base64::engine::general_purpose::STANDARD.encode(&expected_key);
+        let payload = format!(
+            r#"{{"DiskEncryptionSettings":{{"encryption_info":{{"aes_info":{{"ciphertext":"{ciphertext}"}},"key_reference":{{"key_info":{{"host":"key-host"}},"attestation_info":{{"host":"report-host"}}}}}}}}}}"#
+        );
+        let expected_reference =
+            br#"{"attestation_info":{"host":"report-host"},"key_info":{"host":"key-host"}}"#;
+        for (version, header_size) in [(1u32, 8usize), (2, 32)] {
+            let declared_size = header_size + payload.len();
+            let mut response = (declared_size as u32).to_le_bytes().to_vec();
+            response.extend_from_slice(&version.to_le_bytes());
+            response.resize(header_size, 0);
+            response.extend_from_slice(payload.as_bytes());
+            response.extend_from_slice(b"not part of the JSON payload");
+            let parsed = parse_response(&response).unwrap();
+            response.fill(0xa5);
+            assert_eq!(parsed.wrapped_key, expected_key);
+            assert_eq!(parsed.key_reference, expected_reference);
+        }
     }
 }

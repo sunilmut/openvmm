@@ -201,6 +201,9 @@ fn protobuf_roundtrip(state: SavedRuntimeTcbFloor) -> SavedRuntimeTcbFloor {
     decoded
 }
 
+// Test: Save, protobuf-roundtrip and restore SNP/TDX floors across known
+//       and unknown comparison domains.
+// Expected: Exact SVN/domain metadata survives without restore-time I/O.
 #[test]
 fn saved_floor_roundtrip_preserves_exact_metadata_without_hardware_calls() {
     // Known layouts, v2 without CPUID, and unknown versions/models must all
@@ -265,6 +268,8 @@ fn saved_floor_roundtrip_preserves_exact_metadata_without_hardware_calls() {
     assert!(tee.state.lock().derivations.is_empty());
 }
 
+// Test: Restore malformed versions, variants, CPUIDs and SVN vector lengths.
+// Expected: Invalid or cross-TEE state is rejected without hardware I/O.
 #[test]
 fn saved_floor_rejects_invalid_shapes_and_tee_mismatch_without_io() {
     let snp = MutableTee::snp(3, 0x19, 0, BASE_TCB);
@@ -359,6 +364,9 @@ fn saved_floor_rejects_invalid_shapes_and_tee_mismatch_without_io() {
     }
 }
 
+// Test: Restore saved floors with changed policies or unavailable derivation.
+// Expected: Disabled/unsupported contexts fail without new hardware calls,
+//       while SNP signer policy remains supported.
 #[test]
 fn restore_checks_policy_and_capabilities_without_io() {
     for mut tee in [MutableTee::snp(3, 0x19, 0, BASE_TCB), MutableTee::tdx()] {
@@ -391,6 +399,9 @@ fn restore_checks_policy_and_capabilities_without_io() {
     }
 }
 
+// Test: Save and restore a ratchet after derivation and report failures.
+// Expected: Higher floors survive, old restores/reports cannot lower them,
+//       and malformed candidates do not reset them.
 #[test]
 fn restored_floor_preserves_ratchet_after_failures_and_rejects_older_restore() {
     for tee in [MutableTee::snp(3, 0x19, 0, BASE_TCB), MutableTee::tdx()] {
@@ -456,6 +467,8 @@ fn restored_floor_preserves_ratchet_after_failures_and_rejects_older_restore() {
     }
 }
 
+// Test: Restore floors from legacy or unknown SNP comparison domains.
+// Expected: Exact observations remain valid but changed TCBs are incompatible.
 #[test]
 fn restored_unknown_snp_domains_remain_equality_only() {
     for (version, family, model) in [(2, 0x19, 0), (3, 0x19, 0x20), (6, 0x1a, 0x90)] {
@@ -481,6 +494,9 @@ fn restored_unknown_snp_domains_remain_equality_only() {
     }
 }
 
+// Test: Change a restored SNP report domain or TDX module identity.
+// Expected: Successor checks and creation reject domain changes without
+//       modifying the saved floor or deriving keys.
 #[test]
 fn restored_floor_rejects_changed_comparison_domains() {
     let tees = [
@@ -531,6 +547,8 @@ fn restored_floor_rejects_changed_comparison_domains() {
     }
 }
 
+// Test: Change reserved SNP/TDX SVN bytes after restoring a floor.
+// Expected: Reserved bytes remain comparison constraints, not ordered upgrades.
 #[test]
 fn restored_floor_keeps_reserved_bytes_in_comparisons() {
     for tee in [
@@ -568,6 +586,8 @@ fn restored_floor_keeps_reserved_bytes_in_comparisons() {
     }
 }
 
+// Test: Feed the already acquired first boot report to the floor collector.
+// Expected: It exports that SVN without fetching another report or key.
 #[test]
 fn boot_collection_reuses_first_report_without_hardware_calls() {
     for tee in [MutableTee::snp(3, 0x19, 0, BASE_TCB), MutableTee::tdx()] {
@@ -587,6 +607,8 @@ fn boot_collection_reuses_first_report_without_hardware_calls() {
     }
 }
 
+// Test: Collect repeated and component-wise increasing boot observations.
+// Expected: The exported floor retains the highest accepted SVN.
 #[test]
 fn boot_collection_ratchets_across_attempts_and_equal_reports() {
     for tee in [MutableTee::snp(3, 0x19, 0, BASE_TCB), MutableTee::tdx()] {
@@ -615,6 +637,8 @@ fn boot_collection_ratchets_across_attempts_and_equal_reports() {
     }
 }
 
+// Test: Feed malformed, mismatched, incompatible or lowered boot observations.
+// Expected: Export stays disabled even after a later valid observation.
 #[test]
 fn boot_bad_observation_permanently_disables_export() {
     for first_good in [false, true] {
@@ -662,6 +686,8 @@ fn boot_bad_observation_permanently_disables_export() {
     }
 }
 
+// Test: Collect boot observations in disabled or unsupported sealing contexts.
+// Expected: No floor is exported and no report or derivation is requested.
 #[test]
 fn boot_unsupported_or_disabled_context_never_collects() {
     struct VbsTee;
@@ -720,6 +746,8 @@ fn boot_unsupported_or_disabled_context_never_collects() {
     }
 }
 
+// Test: Initialize SNP and TDX floors from a trusted mock report.
+// Expected: Initialization records its SVN using one report and no derivation.
 #[test]
 fn initialization_fetches_one_report_without_deriving() {
     for tee in [MutableTee::snp(3, 0x19, 0, BASE_TCB), MutableTee::tdx()] {
@@ -731,6 +759,8 @@ fn initialization_fetches_one_report_without_deriving() {
     }
 }
 
+// Test: Enumerate report versions and CPU model boundaries for SNP layouts.
+// Expected: Only independently specified legacy/Turin ranges use ordered TCBs.
 #[test]
 fn snp_layout_selection_separates_report_support_from_cpu_encoding() {
     // Independent numeric expectations: catch gaps, endpoints, and accidental
@@ -761,6 +791,9 @@ fn snp_layout_selection_separates_report_support_from_cpu_encoding() {
     }
 }
 
+// Test: Create/verify protectors at equal and individually raised SNP components.
+// Expected: Legacy and Turin layouts accept compatible upgrades and retain
+//       the exact upgraded SVN in the protector and floor.
 #[test]
 fn legacy_and_turin_equal_and_each_component_upgrade() {
     // Explicit ABI byte offsets, independent of the production layout types.
@@ -799,6 +832,8 @@ fn legacy_and_turin_equal_and_each_component_upgrade() {
     }
 }
 
+// Test: Lower each SNP component while raising a more significant packed byte.
+// Expected: Component-wise rollback fails despite a larger packed integer.
 #[test]
 fn component_downgrades_rejected_even_with_larger_packed_number() {
     let layouts: &[(u8, u8, &[usize])] = &[
@@ -838,6 +873,8 @@ fn component_downgrades_rejected_even_with_larger_packed_number() {
     }
 }
 
+// Test: Change each reserved SNP TCB byte while raising an ordered component.
+// Expected: Incompatible reserved changes cannot ratchet or derive new keys.
 #[test]
 fn reserved_tcb_bytes_must_remain_equal() {
     let layouts: &[(u8, u8, &[usize])] = &[
@@ -871,6 +908,8 @@ fn reserved_tcb_bytes_must_remain_equal() {
     }
 }
 
+// Test: Raise bytes whose SNP component/reserved meaning differs by CPU.
+// Expected: CPU-specific ABI meaning, not byte position alone, controls upgrades.
 #[test]
 fn same_raw_tcb_byte_is_snp_component_or_reserved_depending_on_cpu() {
     // Explicit ABI expectations: byte 6 is legacy SNP but Turin reserved;
@@ -917,6 +956,8 @@ fn same_raw_tcb_byte_is_snp_component_or_reserved_depending_on_cpu() {
     }
 }
 
+// Test: Cross report-version, family and model domains at equal raw SNP TCB.
+// Expected: Domain changes fail before derivation and retain the source domain.
 #[test]
 fn version_family_and_model_domains_cannot_switch_even_at_equal_svn() {
     let domains = [
@@ -968,6 +1009,8 @@ fn version_family_and_model_domains_cannot_switch_even_at_equal_svn() {
     }
 }
 
+// Test: Alter every TCB byte in legacy/unknown SNP report or CPU domains.
+// Expected: Equal observations work but all changes are incompatible.
 #[test]
 fn v2_and_unknown_versions_or_cpus_are_exact_only() {
     for (version, family, model) in [
@@ -1010,6 +1053,8 @@ fn v2_and_unknown_versions_or_cpus_are_exact_only() {
     }
 }
 
+// Test: Feed typed SNP reports with extensions, supported versions and truncation.
+// Expected: Full prefixes preserve TCB/domain metadata; short reports fail.
 #[test]
 fn typed_snp_report_preserves_prefix_and_version_handling() {
     use zerocopy::FromZeros;
@@ -1042,6 +1087,8 @@ fn typed_snp_report_preserves_prefix_and_version_handling() {
     }
 }
 
+// Test: Change reserved CPUID-position bytes in a v2 SNP report.
+// Expected: No CPU domain is inferred and a changed TCB remains incompatible.
 #[test]
 fn v2_does_not_infer_cpuid_from_reserved_report_bytes() {
     let tee = MutableTee::snp(2, 0x19, 0, BASE_TCB);
@@ -1059,6 +1106,8 @@ fn v2_does_not_infer_cpuid_from_reserved_report_bytes() {
     ));
 }
 
+// Test: Create and verify equal-SVN TDX protectors for both module identities.
+// Expected: Matching contexts retain the SVN and authenticate normally.
 #[test]
 fn tdx_equal_svns_are_accepted_for_both_module_modes() {
     for module_id in [0, 1] {
@@ -1084,6 +1133,9 @@ fn tdx_equal_svns_are_accepted_for_both_module_modes() {
     }
 }
 
+// Test: Raise each ordered TDX TEE/CPU component and then restore its old value.
+// Expected: Upgrades ratchet and authenticate; subsequent rollback fails
+//       without deriving at the lower SVN.
 #[test]
 fn tdx_each_component_upgrade_ratchets_and_subsequent_downgrade_is_rejected() {
     for module_id in [0, 1] {
@@ -1144,6 +1196,9 @@ fn tdx_each_component_upgrade_ratchets_and_subsequent_downgrade_is_rejected() {
     }
 }
 
+// Test: Change TDX reserved bytes with or without simultaneous component growth.
+// Expected: Incompatible observations leave the floor intact and recovery
+//       succeeds when the original reserved bytes return.
 #[test]
 fn tdx_reserved_changes_are_incompatible_without_ratcheting_or_derivation() {
     for module_id in [0, 1] {
@@ -1202,6 +1257,8 @@ fn tdx_reserved_changes_are_incompatible_without_ratcheting_or_derivation() {
     }
 }
 
+// Test: Lower a TDX component while an earlier byte increases.
+// Expected: Lexicographic growth cannot bypass component-wise rollback checks.
 #[test]
 fn tdx_incomparable_components_rejected_despite_lexicographically_greater_svn() {
     for module_id in [0, 1] {
@@ -1250,6 +1307,8 @@ fn tdx_incomparable_components_rejected_despite_lexicographically_greater_svn() 
     }
 }
 
+// Test: Change TDX module identity while raising TEE and CPU components.
+// Expected: Different module domains are incompatible without derivation.
 #[test]
 fn tdx_module_identity_changes_rejected_even_with_higher_components() {
     for (source_id, destination_id) in [(0, 1), (1, 0), (1, 2)] {
@@ -1283,6 +1342,8 @@ fn tdx_module_identity_changes_rejected_even_with_higher_components() {
     }
 }
 
+// Test: Lower TDX module ISVSVN while raising platform and CPU SVNs.
+// Expected: Other upgrades cannot compensate for the module rollback.
 #[test]
 fn tdx_lower_module_isvsvn_rejected_even_with_higher_platform_and_cpu_svns() {
     for module_id in [0, 1] {
@@ -1315,6 +1376,9 @@ fn tdx_lower_module_isvsvn_rejected_even_with_higher_platform_and_cpu_svns() {
     }
 }
 
+// Test: Fail TDX creation/verification derivation after a compatible upgrade.
+// Expected: The ratchet survives failure, rejects old observations and allows
+//       a retry at the retained higher SVN.
 #[test]
 fn tdx_derivation_failure_retains_ratchet_and_old_reports_cannot_reset_it() {
     for module_id in [0, 1] {
@@ -1377,6 +1441,9 @@ fn tdx_derivation_failure_retains_ratchet_and_old_reports_cannot_reset_it() {
     }
 }
 
+// Test: Advance each TDX component after candidate creation's observation.
+// Expected: Verification ratchets but rejects the stale candidate before
+//       derivation; a freshly created replacement authenticates.
 #[test]
 fn tdx_candidate_requires_exact_svn_despite_compatible_newer_report() {
     for module_id in [0, 1] {
@@ -1449,6 +1516,8 @@ fn tdx_candidate_requires_exact_svn_despite_compatible_newer_report() {
     }
 }
 
+// Test: Cross TEE types and supply report SVNs inconsistent with the local TEE.
+// Expected: Incompatible or mismatched reports fail without lowering the floor.
 #[test]
 fn mixed_tees_and_mismatched_report_svn_are_rejected() {
     for (source, destination) in [
@@ -1480,6 +1549,9 @@ fn mixed_tees_and_mismatched_report_svn_are_rejected() {
     }
 }
 
+// Test: Truncate every SNP report prefix or corrupt each raw reported-TCB byte.
+// Expected: All operations reject malformed/mismatched reports before
+//       derivation, while extensions after a full report remain accepted.
 #[test]
 fn reports_must_be_full_sized_and_raw_tcb_must_match_returned_svn() {
     let tee = MutableTee::snp(3, 0x19, 0, BASE_TCB);
@@ -1525,6 +1597,8 @@ fn reports_must_be_full_sized_and_raw_tcb_must_match_returned_svn() {
     floor.create_protector(&tee, &config, &DEK).unwrap();
 }
 
+// Test: Fail report acquisition or remove its SVN after floor initialization.
+// Expected: Errors preserve the floor and recovery at the original SVN works.
 #[test]
 fn report_failure_and_missing_svn_never_reset_floor() {
     for tee in [MutableTee::snp(3, 0x19, 0, BASE_TCB), MutableTee::tdx()] {
@@ -1559,6 +1633,9 @@ fn report_failure_and_missing_svn_never_reset_floor() {
     }
 }
 
+// Test: Change sealing policy or remove derivation capability.
+// Expected: Invalid contexts fail before report acquisition; SNP signer
+//       creation and verification remain supported.
 #[test]
 fn policy_is_validated_before_reports_and_floor_changes() {
     let tee = MutableTee::snp(3, 0x19, 0, BASE_TCB);
@@ -1603,6 +1680,9 @@ fn policy_is_validated_before_reports_and_floor_changes() {
     assert_eq!(unavailable.state.lock().report_calls, 0);
 }
 
+// Test: Fail derivation after raising SNP TCB, then migrate after a later report.
+// Expected: Creation retains its observed ratchet/SVN and later verification
+//       notices the newer hardware without accepting the stale candidate.
 #[test]
 fn create_uses_one_report_and_retains_ratchet_after_derivation_error() {
     let tee = MutableTee::snp(3, 0x19, 0, BASE_TCB);
@@ -1648,6 +1728,9 @@ fn create_uses_one_report_and_retains_ratchet_after_derivation_error() {
     assert_eq!(tee.state.lock().derivations.len(), 2);
 }
 
+// Test: Verify stale and malformed candidates while reports advance the SNP TCB.
+// Expected: Observation ratchets before candidate checks; old reports cannot
+//       reset it or cause stale-key derivation.
 #[test]
 fn verify_changed_report_returns_false_and_ratchets_before_header_check() {
     let tee = MutableTee::snp(3, 0x19, 0, BASE_TCB);
@@ -1672,6 +1755,8 @@ fn verify_changed_report_returns_false_and_ratchets_before_header_check() {
     assert_eq!(tee.state.lock().derivations.len(), 1);
 }
 
+// Test: Fail verification derivation at an upgraded SNP TCB and then retry.
+// Expected: The higher floor survives failure and rejects rollback.
 #[test]
 fn verify_derivation_failure_keeps_new_floor_and_can_retry() {
     let tee = MutableTee::snp(3, 0x19, 0, BASE_TCB);
@@ -1703,6 +1788,8 @@ fn verify_derivation_failure_keeps_new_floor_and_can_retry() {
     );
 }
 
+// Test: Forge an old protector's SVN to match or exceed the current observation.
+// Expected: Header tampering cannot authenticate or alter the observed floor.
 #[test]
 fn tampered_old_header_cannot_lower_floor_or_bypass_authentication() {
     let tee = MutableTee::snp(3, 0x19, 0, BASE_TCB);
@@ -1744,6 +1831,9 @@ fn tampered_old_header_cannot_lower_floor_or_bypass_authentication() {
     ));
 }
 
+// Test: Keep SVNs equal while changing the supplied DEK or mock hardware secret.
+// Expected: Fresh derivation detects both mismatches and resealing restores
+//       authentication without changing the DEK.
 #[test]
 fn unchanged_svn_still_rederives_and_checks_dek_and_hardware_identity() {
     for tee in [MutableTee::snp(3, 0x19, 0, BASE_TCB), MutableTee::tdx()] {
