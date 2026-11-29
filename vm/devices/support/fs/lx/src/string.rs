@@ -266,7 +266,10 @@ impl fmt::Debug for LxStr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
+    // Test: Construct an empty filename.
+    // Expected: It has no bytes and differs from a nonempty name.
     #[test]
     fn lx_string_new() {
         let s = LxString::new();
@@ -277,6 +280,8 @@ mod tests {
         assert_ne!(s, "something");
     }
 
+    // Test: Preallocate filename storage without inserting bytes.
+    // Expected: The filename remains empty with the requested capacity.
     #[test]
     fn lx_string_capacity() {
         let s = LxString::with_capacity(100);
@@ -287,6 +292,8 @@ mod tests {
         assert_ne!(s, "something");
     }
 
+    // Test: Convert borrowed and owned text into filenames.
+    // Expected: Both conversions retain the complete name and reject unequal names.
     #[test]
     fn lx_string_from() {
         let s = LxString::from("foo");
@@ -306,6 +313,8 @@ mod tests {
         assert_ne!(s, "");
     }
 
+    // Test: Transfer a byte vector into filename storage and back.
+    // Expected: The complete original bytes survive both ownership transfers.
     #[test]
     fn lx_string_from_vec() {
         let s = LxString::from_vec(b"foo".to_vec());
@@ -319,6 +328,8 @@ mod tests {
         assert_eq!(vec, b"foo");
     }
 
+    // Test: Convert valid and invalid UTF8 filenames into owned text.
+    // Expected: Valid text succeeds; failure returns the original invalid bytes.
     #[test]
     fn lx_string_into_string() {
         let s = LxString::from("foo");
@@ -330,6 +341,8 @@ mod tests {
         assert_eq!(e, LxString::from_vec(vec![b'a', 0xfe, 0xfe]));
     }
 
+    // Test: Format an owned filename containing a backslash.
+    // Expected: Debug output quotes the name and escapes the backslash.
     #[test]
     fn lx_string_debug() {
         let s = LxString::from("foo\\bar");
@@ -337,6 +350,8 @@ mod tests {
         assert_eq!(debug, r#""foo\\bar""#)
     }
 
+    // Test: Borrow empty and nonempty text as filenames.
+    // Expected: Byte lengths and equality distinguish the complete names.
     #[test]
     fn lx_str_new() {
         let s = LxStr::new("");
@@ -354,6 +369,8 @@ mod tests {
         assert_ne!(s, "");
     }
 
+    // Test: View a byte slice as a filename.
+    // Expected: Its complete content and nonempty length are retained.
     #[test]
     fn lx_str_from_bytes() {
         let s = LxStr::from_bytes(b"foo");
@@ -364,6 +381,8 @@ mod tests {
         assert_ne!(s, "");
     }
 
+    // Test: Borrow an owned filename.
+    // Expected: The view retains the name and distinguishes unequal names.
     #[test]
     fn lx_str_from_lx_string() {
         let s = LxString::from("foo");
@@ -375,6 +394,8 @@ mod tests {
         assert_ne!(s, "");
     }
 
+    // Test: Request a Unicode view of valid and invalid UTF8 bytes.
+    // Expected: Only valid text produces a borrowed string.
     #[test]
     fn lx_str_to_str() {
         let s = LxStr::new("foo");
@@ -385,6 +406,8 @@ mod tests {
         assert!(s.to_str().is_none());
     }
 
+    // Test: Render valid and invalid UTF8 filenames lossily.
+    // Expected: Valid text is borrowed; each invalid byte becomes a replacement.
     #[test]
     fn lx_str_to_string_lossy() {
         let s = LxStr::new("foo");
@@ -398,10 +421,47 @@ mod tests {
         assert_eq!(s, "a\u{fffd}\u{fffd}b");
     }
 
+    // Test: Format a borrowed filename containing a backslash.
+    // Expected: Debug output quotes the name and escapes the backslash.
     #[test]
     fn lx_str_debug() {
         let s = LxStr::new("foo\\bar");
         let debug = format!("{:?}", s);
         assert_eq!(debug, r#""foo\\bar""#)
+    }
+
+    // Test: Render invalid filename bytes mixed with controls and quoting.
+    // Expected: Debug escapes controls and quotes, while lossy rendering never
+    //       changes the raw filename or an independently owned copy.
+    #[test]
+    fn invalid_filename_rendering_preserves_raw_bytes_and_owned_copy() {
+        let bytes = b"a\xff\n\"\\\0";
+        let borrowed = LxStr::from_bytes(bytes);
+        let mut owned = borrowed.to_owned();
+        assert_eq!(borrowed.to_string_lossy(), "a\u{fffd}\n\"\\\0");
+        let expected = "\"a\u{fffd}\\n\\\"\\\\\\0\"";
+        assert_eq!(format!("{borrowed:?}"), expected);
+        assert_eq!(format!("{owned:?}"), expected);
+        assert_eq!(borrowed.as_bytes(), bytes);
+        assert_eq!(owned.as_bytes(), bytes);
+        owned.clear();
+        owned.push("replacement");
+        assert_eq!(owned.as_bytes(), b"replacement");
+        assert_eq!(borrowed.as_bytes(), bytes);
+    }
+
+    // Test: Recover an invalid filename from a failed owned Unicode conversion.
+    // Expected: The complete byte sequence, including NUL and a truncated UTF8
+    //       sequence, survives failure and subsequent append without changing a peer.
+    #[test]
+    fn failed_unicode_conversion_retains_reusable_filename_and_peer() {
+        let bytes = b"dir/\0\xff\xe2\x82";
+        let name = LxString::from_vec(bytes.to_vec());
+        let peer = name.clone();
+        let mut recovered = name.into_string().unwrap_err();
+        assert_eq!(recovered.as_bytes(), bytes);
+        recovered.push("/child");
+        assert_eq!(recovered.into_vec(), b"dir/\0\xff\xe2\x82/child");
+        assert_eq!(peer.into_vec(), bytes);
     }
 }
