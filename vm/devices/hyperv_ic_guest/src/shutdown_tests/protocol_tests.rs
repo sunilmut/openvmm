@@ -6,10 +6,6 @@ use test_with_tracing::test;
 use vmbus_channel::connected_async_channels;
 use vmbus_ring::FlatRingMem;
 
-#[cfg(target_os = "linux")]
-#[path = "lifecycle_tests.rs"]
-mod lifecycle_tests;
-
 fn pair() -> (ShutdownGuestChannel<FlatRingMem>, MessagePipe<FlatRingMem>) {
     let (guest, host) = connected_async_channels(16384);
     (
@@ -66,6 +62,13 @@ async fn negotiate(
     channel
         .handle_host_message(&negotiation(framework, message, transaction), ic)
         .await;
+    assert_eq!(
+        receive(driver, host).await,
+        negotiation_response(expected, transaction)
+    );
+}
+
+fn negotiation_response(expected: [hyperv_ic_protocol::Version; 2], transaction: bool) -> Vec<u8> {
     let body = hyperv_ic_protocol::NegotiateMessage {
         framework_version_count: 1,
         message_version_count: 1,
@@ -81,14 +84,14 @@ async fn negotiate(
             .with_response(true),
         ..FromZeros::new_zeroed()
     };
-    assert_eq!(
-        receive(driver, host).await,
-        [header.as_bytes(), body.as_bytes(), expected.as_bytes()].concat()
-    );
+    [header.as_bytes(), body.as_bytes(), expected.as_bytes()].concat()
 }
 
-// Test: Negotiate shuffled/duplicate supported versions, then renegotiate an older version on the same live channel.
-// Expected: The exact response selects the newest offered supported versions independently, preserves transaction ID/transaction flag, marks response rather than request, and subsequent negotiation replaces the selected versions.
+// Test: Negotiate shuffled/duplicate supported versions, then renegotiate an
+//       older version on the same live channel.
+// Expected: Exact replies select the newest offered supported versions
+//       independently, preserve transaction ID/flag, mark response rather than
+//       request, and subsequent negotiation replaces the selected versions.
 #[async_test]
 async fn version_negotiation_selects_latest_and_supports_renegotiation(driver: DefaultDriver) {
     let (mut channel, mut host) = pair();
@@ -165,8 +168,11 @@ fn shutdown_response(status: Status) -> Vec<u8> {
     .to_vec()
 }
 
-// Test: Forward shutdown flags/results, drop an individual notifier RPC and recover on the same connection, then close the listener.
-// Expected: Flags, statuses and negotiated response headers remain exact; no reply precedes RPC resolution, dropping a request yields FAIL without hanging, and a live listener can subsequently return SUCCESS.
+// Test: Forward shutdown flags/results, drop an individual notifier RPC and
+//       recover on the same connection, then close the listener.
+// Expected: Flags, statuses and negotiated reply headers remain exact. No reply
+//       precedes RPC resolution; a dropped request yields FAIL without hanging,
+//       and a live listener can subsequently return SUCCESS.
 #[async_test]
 async fn shutdown_rpc_flags_results_and_disconnection_map_to_exact_replies(driver: DefaultDriver) {
     let (mut channel, mut host) = pair();
@@ -258,6 +264,7 @@ async fn shutdown_rpc_flags_results_and_disconnection_map_to_exact_replies(drive
         );
         assert_no_output(&mut host, &mut notifier);
     }
+
     drop(notifier);
     with_timeout(
         &driver,
@@ -278,8 +285,12 @@ fn assert_no_output(
     assert!(notifier.recv().now_or_never().is_none());
 }
 
-// Test: Send shutdown before negotiation, every truncated IC header/negotiation prefix, an unknown message type, and truncated shutdown bodies; follow them with valid negotiation and shutdown.
-// Expected: Invalid/unnegotiated traffic produces no reply or notification and never panics; a later valid request still delivers exactly one shutdown and its successful negotiated response.
+// Test: Send shutdown before negotiation, every truncated IC header/negotiation
+//       prefix, an unknown message type, and truncated shutdown bodies; follow
+//       them with valid negotiation and shutdown.
+// Expected: Invalid/unnegotiated traffic produces no reply or notification and
+//       never panics. A later valid request still delivers exactly one shutdown
+//       and its successful negotiated response.
 #[async_test]
 async fn malformed_and_unnegotiated_packets_do_not_notify_and_recover(driver: DefaultDriver) {
     let (mut channel, mut host) = pair();
@@ -350,3 +361,7 @@ async fn malformed_and_unnegotiated_packets_do_not_notify_and_recover(driver: De
     );
     assert_no_output(&mut host, &mut notifier);
 }
+
+#[cfg(target_os = "linux")]
+#[path = "lifecycle_tests.rs"]
+mod lifecycle_tests;

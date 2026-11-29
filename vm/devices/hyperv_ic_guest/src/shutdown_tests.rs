@@ -13,9 +13,6 @@ use vmbus_channel::test_helpers::gated_channels;
 use vmbus_channel::test_helpers::stop_with_timeout;
 use vmbus_channel::test_helpers::with_timeout;
 
-#[path = "shutdown_tests/protocol_tests.rs"]
-mod protocol_tests;
-
 struct Worker {
     ic: ShutdownGuestIc,
     channel: ShutdownGuestChannel<GatedRingMem>,
@@ -34,6 +31,9 @@ impl AsyncRun<()> for Worker {
     }
 }
 
+// Test: Request stop while a first negotiation is ready and a second is queued.
+// Expected: Stop completes promptly after one reply; restart handles the queued
+//       negotiation without losing versions or producing additional responses.
 #[async_test]
 async fn stop_bounds_ready_negotiation_and_resume_preserves_versions(driver: DefaultDriver) {
     let (_thread, worker_driver) = pal_async::DefaultPool::spawn_on_thread("shutdown-guest-stop");
@@ -69,10 +69,29 @@ async fn stop_bounds_ready_negotiation_and_resume_preserves_versions(driver: Def
         if *framework_version == FRAMEWORK_VERSION_3 && *message_version == SHUTDOWN_VERSION_3
     ));
     let mut buffer = [0; 256];
-    with_timeout(&driver, host.recv(&mut buffer)).await.unwrap();
+    let response_header = hyperv_ic_protocol::Header {
+        message_type: hyperv_ic_protocol::MessageType::VERSION_NEGOTIATION,
+        message_size: (size_of_val(&message) + size_of_val(&versions)) as u16,
+        flags: hyperv_ic_protocol::HeaderFlags::new()
+            .with_response(true)
+            .with_transaction(true),
+        ..FromZeros::new_zeroed()
+    };
+    let expected = [
+        response_header.as_bytes(),
+        message.as_bytes(),
+        versions.as_bytes(),
+    ]
+    .concat();
+    let len = with_timeout(&driver, host.recv(&mut buffer)).await.unwrap();
+    assert_eq!(&buffer[..len], expected);
     assert!(host.recv(&mut buffer).now_or_never().is_none());
     assert!(task.start());
-    with_timeout(&driver, host.recv(&mut buffer)).await.unwrap();
+    let len = with_timeout(&driver, host.recv(&mut buffer)).await.unwrap();
     stop_with_timeout(&mut task, &driver).await;
+    assert_eq!(&buffer[..len], expected);
     assert!(host.recv(&mut buffer).now_or_never().is_none());
 }
+
+#[path = "shutdown_tests/protocol_tests.rs"]
+mod protocol_tests;

@@ -8,10 +8,6 @@
 pub use hyperv_ic_protocol::shutdown::INSTANCE_ID;
 pub use hyperv_ic_protocol::shutdown::INTERFACE_ID;
 
-#[cfg(test)]
-#[path = "shutdown_tests.rs"]
-mod tests;
-
 use guid::Guid;
 use hyperv_ic_protocol::FRAMEWORK_VERSION_1;
 use hyperv_ic_protocol::FRAMEWORK_VERSION_3;
@@ -25,6 +21,7 @@ use hyperv_ic_resources::shutdown::ShutdownResult;
 use hyperv_ic_resources::shutdown::ShutdownType;
 use inspect::Inspect;
 use inspect::InspectMut;
+use mesh::rpc::PendingRpc;
 use mesh::rpc::Rpc;
 use mesh::rpc::RpcSend;
 use std::io::IoSlice;
@@ -77,6 +74,13 @@ pub struct ShutdownGuestChannel<M: RingMem = MemoryBlockRingBuffer> {
     /// Vmbus pipe to the host.
     #[inspect(mut)]
     pipe: MessagePipe<M>,
+    #[inspect(skip)]
+    pending_shutdown: Option<PendingShutdown>,
+}
+
+struct PendingShutdown {
+    response: hyperv_ic_protocol::Header,
+    result: Option<PendingRpc<ShutdownResult>>,
 }
 
 #[derive(Debug, Error)]
@@ -118,6 +122,7 @@ impl<M: RingMem + Unpin> ShutdownGuestChannel<M> {
         Self {
             state: ShutdownGuestChannelState::NegotiateVersion,
             pipe,
+            pending_shutdown: None,
         }
     }
 
@@ -128,6 +133,15 @@ impl<M: RingMem + Unpin> ShutdownGuestChannel<M> {
     ) -> Result<(), Error> {
         loop {
             check.check()?;
+            if self.pending_shutdown.is_some() {
+                if let Err(err) = self.complete_pending_shutdown().await {
+                    tracelimit::error_ratelimited!(
+                        err = &err as &dyn std::error::Error,
+                        "Failed processing shutdown message"
+                    );
+                }
+                continue;
+            }
             match read_from_pipe(&mut self.pipe).await {
                 Ok(buf) => {
                     self.handle_host_message(&buf, ic).await;
@@ -320,32 +334,46 @@ impl<M: RingMem + Unpin> ShutdownGuestChannel<M> {
             force: message.flags.force(),
         };
 
-        // Notify the internal listener and wait for a response.
-        let status = match ic.send_shutdown_notification.call(|x| x, params).await {
-            Ok(ShutdownResult::Ok) => Status::SUCCESS,
-            Ok(ShutdownResult::Failed(x)) => Status(x),
-            Ok(ShutdownResult::NotReady) | Ok(ShutdownResult::AlreadyInProgress) | Err(_) => {
-                Status::FAIL
-            }
-        };
-
-        // Respond to the request.
         let response = hyperv_ic_protocol::Header {
             framework_version: *framework_version,
             message_version: *message_version,
             message_type: hyperv_ic_protocol::MessageType::SHUTDOWN,
             message_size: 0,
-            status,
+            status: Status::SUCCESS,
             transaction_id: header.transaction_id,
             flags: hyperv_ic_protocol::HeaderFlags::new()
                 .with_transaction(header.flags.transaction())
                 .with_response(true),
             ..FromZeros::new_zeroed()
         };
+        self.pending_shutdown = Some(PendingShutdown {
+            response,
+            result: Some(ic.send_shutdown_notification.call(|x| x, params)),
+        });
+        self.complete_pending_shutdown().await
+    }
+
+    async fn complete_pending_shutdown(&mut self) -> Result<(), Error> {
+        let pending = self.pending_shutdown.as_mut().expect("pending shutdown");
+        if let Some(result) = &mut pending.result {
+            pending.response.status = match result.await {
+                Ok(ShutdownResult::Ok) => Status::SUCCESS,
+                Ok(ShutdownResult::Failed(x)) => Status(x),
+                Ok(ShutdownResult::NotReady) | Ok(ShutdownResult::AlreadyInProgress) | Err(_) => {
+                    Status::FAIL
+                }
+            };
+            pending.result = None;
+        }
+
+        // MessagePipe sends atomically. Retain the completed reply across
+        // cancellation while waiting for space; clear it only after publication.
         self.pipe
-            .send(response.as_bytes())
+            .send(pending.response.as_bytes())
             .await
-            .map_err(Error::Ring)
+            .map_err(Error::Ring)?;
+        self.pending_shutdown = None;
+        Ok(())
     }
 }
 
@@ -413,8 +441,13 @@ impl SimpleVmbusClientDeviceAsync for ShutdownGuestIc {
                     )
                 }
             }
+
             Ok(())
         })
         .await?
     }
 }
+
+#[cfg(test)]
+#[path = "shutdown_tests.rs"]
+mod tests;
