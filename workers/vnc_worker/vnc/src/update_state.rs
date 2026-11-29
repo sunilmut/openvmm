@@ -158,6 +158,8 @@ impl UpdateState {
         } else if self.device_dirty_seen {
             // Device supports dirty rects but sent nothing this cycle --
             // nothing changed. Skip the 8MB VRAM read entirely.
+            // Prepare the unchanged snapshot for the caller's commit swap.
+            std::mem::swap(&mut self.cur_fb, &mut self.prev_fb);
             self.merged_rects.clear();
             DirtySource::Device
         } else {
@@ -237,6 +239,7 @@ impl UpdateState {
 mod tests {
     use super::*;
     use crate::traits::Framebuffer;
+    use test_with_tracing::test;
 
     struct MockFramebuffer {
         pixels: Vec<u32>,
@@ -271,6 +274,8 @@ mod tests {
         }
     }
 
+    // Test: Collect the first framebuffer snapshot.
+    // Expected: A full update covers every pixel.
     #[test]
     fn update_state_first_frame_is_full() {
         let mut fb = MockFramebuffer::new(32, 32, 0);
@@ -287,6 +292,8 @@ mod tests {
         state.commit();
     }
 
+    // Test: Compare two unchanged framebuffer snapshots.
+    // Expected: Tile comparison emits no dirty rectangles.
     #[test]
     fn update_state_no_change_produces_no_rects() {
         let mut fb = MockFramebuffer::new(32, 32, 0xAABBCCDD);
@@ -304,6 +311,8 @@ mod tests {
         state.commit();
     }
 
+    // Test: Change one pixel after committing the initial frame.
+    // Expected: Exactly its tile is emitted as a diff update.
     #[test]
     fn update_state_detects_single_pixel_change() {
         let mut fb = MockFramebuffer::new(32, 32, 0);
@@ -327,6 +336,8 @@ mod tests {
         state.commit();
     }
 
+    // Test: Report a device dirty tile containing a changed pixel.
+    // Expected: The exact tile and updated pixel data are collected.
     #[test]
     fn update_state_device_dirty_uses_partial_read() {
         let mut fb = MockFramebuffer::new(32, 32, 0);
@@ -339,12 +350,13 @@ mod tests {
 
         // Simulate device dirty rect via async-channel.
         let (tx, rx) = async_channel::bounded(4);
-        let _ = tx.try_send(Arc::new(vec![video_core::DirtyRect {
+        tx.try_send(Arc::new(vec![video_core::DirtyRect {
             left: 0,
             top: 0,
             right: 16,
             bottom: 16,
-        }]));
+        }]))
+        .unwrap();
 
         let mut dirty_recv: Option<DirtyRectReceiver> = Some(rx);
         // Change the pixel so there's actually something different in VRAM.
@@ -352,10 +364,23 @@ mod tests {
 
         let result = state.collect_dirty(&mut fb, &mut dirty_recv, false, &None);
         assert_eq!(result.source, DirtySource::Device);
-        assert!(!result.rects.is_empty());
+        assert_eq!(
+            result.rects,
+            [Rect {
+                x: 0,
+                y: 0,
+                w: 16,
+                h: 16
+            }]
+        );
+        assert_eq!(state.cur_fb[5 * 32 + 5], 0x12345678);
         state.commit();
     }
 
+    // Test: Commit a device update, idle repeatedly, update another tile,
+    //       then close the dirty channel and fall back to tile comparison.
+    // Expected: Idle commits preserve the complete latest snapshot; later
+    //       device and legacy updates emit only the newly changed tile.
     #[test]
     fn update_state_prev_fb_valid_after_device_dirty() {
         // Verify that after a device-dirty cycle, prev_fb is complete
@@ -370,24 +395,73 @@ mod tests {
 
         // Device-dirty cycle: only tile (0,0) reported dirty.
         let (tx, rx) = async_channel::bounded(4);
-        let _ = tx.try_send(Arc::new(vec![video_core::DirtyRect {
+        tx.try_send(Arc::new(vec![video_core::DirtyRect {
             left: 0,
             top: 0,
             right: 16,
             bottom: 16,
-        }]));
+        }]))
+        .unwrap();
         let mut dirty_recv: Option<DirtyRectReceiver> = Some(rx);
+        fb.set(5, 5, 0x12345678);
         let _ = state.collect_dirty(&mut fb, &mut dirty_recv, false, &None);
         state.commit();
 
-        // Third cycle: device dirty was seen, so empty channel means
-        // "nothing changed" — skips the 8MB VRAM read entirely.
+        assert_eq!(state.prev_fb[5 * 32 + 5], 0x12345678);
+        assert_eq!(state.prev_fb[20 * 32 + 20], 0xAAAAAAAA);
+
+        let mut expected = vec![0xAAAAAAAA; 32 * 32];
+        expected[5 * 32 + 5] = 0x12345678;
+        for _ in 0..3 {
+            let result = state.collect_dirty(&mut fb, &mut dirty_recv, false, &None);
+            assert_eq!(result.source, DirtySource::Device);
+            assert!(
+                result.rects.is_empty(),
+                "idle cycle should produce no dirty rects"
+            );
+            state.commit();
+            assert_eq!(state.prev_fb, expected);
+        }
+
+        fb.set(20, 20, 0x87654321);
+        tx.try_send(Arc::new(vec![video_core::DirtyRect {
+            left: 20,
+            top: 20,
+            right: 21,
+            bottom: 21,
+        }]))
+        .unwrap();
         let result = state.collect_dirty(&mut fb, &mut dirty_recv, false, &None);
         assert_eq!(result.source, DirtySource::Device);
-        assert!(
-            result.rects.is_empty(),
-            "idle cycle should produce no dirty rects"
+        assert_eq!(
+            result.rects,
+            [Rect {
+                x: 16,
+                y: 16,
+                w: 16,
+                h: 16
+            }]
         );
+        expected[20 * 32 + 20] = 0x87654321;
         state.commit();
+        assert_eq!(state.prev_fb, expected);
+
+        drop(tx);
+        fb.set(0, 0, 0x11223344);
+        let result = state.collect_dirty(&mut fb, &mut dirty_recv, false, &None);
+        assert_eq!(result.source, DirtySource::Diff);
+        assert_eq!(
+            result.rects,
+            [Rect {
+                x: 0,
+                y: 0,
+                w: 16,
+                h: 16
+            }]
+        );
+        assert!(dirty_recv.is_none());
+        expected[0] = 0x11223344;
+        state.commit();
+        assert_eq!(state.prev_fb, expected);
     }
 }

@@ -123,6 +123,8 @@ mod tests {
         }
     }
 
+    // Test: Convert native 32-bit red, green and blue pixels.
+    // Expected: All bytes are preserved in the identity format.
     #[test]
     fn convert_pixels_identity_32bpp() {
         // Default format matches internal layout -- should be a direct copy.
@@ -133,6 +135,8 @@ mod tests {
         assert_eq!(out, src.as_bytes());
     }
 
+    // Test: Convert a red pixel to little-endian RGB565.
+    // Expected: Only the negotiated five red bits are set.
     #[test]
     fn convert_pixels_16bpp_rgb565() {
         let pc = PixelConversion::from_format(&rfb::PixelFormat {
@@ -155,6 +159,8 @@ mod tests {
         assert_eq!(out, 0xF800u16.to_le_bytes());
     }
 
+    // Test: Convert an empty native pixel slice.
+    // Expected: No output bytes are appended.
     #[test]
     fn convert_pixels_empty_input() {
         let pc = default_pc();
@@ -163,6 +169,8 @@ mod tests {
         assert!(out.is_empty());
     }
 
+    // Test: Convert blue independently of the red channel in RGB565.
+    // Expected: The five blue bits occupy the low field, not the red field.
     #[test]
     fn convert_pixels_blue_channel_correct() {
         // Regression: shift_b previously used red_max instead of blue_max.
@@ -186,6 +194,8 @@ mod tests {
         assert_eq!(out, 0x001Fu16.to_le_bytes());
     }
 
+    // Test: Convert white, blue and red to asymmetric RGB332.
+    // Expected: Each channel uses its own negotiated width and bit position.
     #[test]
     fn convert_pixels_rgb332_asymmetric() {
         // RGB332: red=3 bits (max=7), green=3 bits (max=7), blue=2 bits (max=3).
@@ -221,6 +231,8 @@ mod tests {
         assert_eq!(out, [0xE0u8]);
     }
 
+    // Test: Convert a native-layout pixel with a zero blue maximum.
+    // Expected: The defensive eight-bit fallback preserves the complete pixel.
     #[test]
     fn convert_pixels_zero_max_handled() {
         // A buggy client sends blue_max=0. Should not panic.
@@ -245,6 +257,8 @@ mod tests {
         assert_eq!(out, src.as_bytes());
     }
 
+    // Test: Convert channels with a noncontiguous maximum value of five.
+    // Expected: Bit width, not population count, determines shifts and output.
     #[test]
     fn convert_pixels_nonconforming_max_uses_bit_width() {
         let pc = PixelConversion::from_format(&rfb::PixelFormat {
@@ -260,8 +274,10 @@ mod tests {
         assert_eq!(out, 0x00070707u32.to_le_bytes());
     }
 
-    // Test: Convert intermediate colors to RGB555 and reversed-channel BGR565 in both byte orders.
-    // Expected: Low channel bits are truncated, channels occupy their negotiated fields, and output appends without changing its prefix.
+    // Test: Convert intermediate colors to RGB555 and reversed-channel BGR565
+    //       in both byte orders, appending in two batches.
+    // Expected: Low bits truncate, fields and byte order match negotiation,
+    //       and the existing output prefix remains unchanged.
     #[test]
     fn intermediate_colors_quantize_exactly_in_rgb555_and_bgr565() {
         let source = [0x00123456, 0x00abcdef, 0x00070f07];

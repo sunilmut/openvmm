@@ -237,7 +237,10 @@ impl DirtyBitmap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
+    // Test: Create a bitmap for an exactly tile-aligned framebuffer.
+    // Expected: Every tile starts dirty for the initial full refresh.
     #[test]
     fn test_new_marks_all_dirty() {
         let bm = DirtyBitmap::new(320, 240);
@@ -247,6 +250,8 @@ mod tests {
         assert_eq!(count, 20 * 15);
     }
 
+    // Test: Clear the initial dirty tiles.
+    // Expected: The bitmap and tile iterator both become empty.
     #[test]
     fn test_clear_makes_empty() {
         let mut bm = DirtyBitmap::new(320, 240);
@@ -255,6 +260,8 @@ mod tests {
         assert_eq!(bm.iter_dirty_tiles().count(), 0);
     }
 
+    // Test: Mark one pixel within a tile.
+    // Expected: Exactly that tile is dirty with correct pixel coordinates.
     #[test]
     fn test_mark_single_pixel_dirties_one_tile() {
         let mut bm = DirtyBitmap::new(320, 240);
@@ -270,6 +277,8 @@ mod tests {
         assert_eq!(r.h, 16);
     }
 
+    // Test: Mark a rectangle crossing two boundaries on each axis.
+    // Expected: All nine overlapping tiles, and no others, are dirty.
     #[test]
     fn test_mark_rect_spanning_multiple_tiles() {
         let mut bm = DirtyBitmap::new(320, 240);
@@ -283,6 +292,8 @@ mod tests {
         assert_eq!(tiles.len(), 9);
     }
 
+    // Test: Mark a rectangle extending beyond every framebuffer edge.
+    // Expected: Coordinates clamp and all in-bounds tiles become dirty.
     #[test]
     fn test_mark_rect_clamps_to_bounds() {
         let mut bm = DirtyBitmap::new(320, 240);
@@ -294,6 +305,8 @@ mod tests {
         assert_eq!(bm.iter_dirty_tiles().count(), all_count);
     }
 
+    // Test: Mark three neighboring tiles in one row.
+    // Expected: One rectangle covers exactly their combined horizontal extent.
     #[test]
     fn test_merge_adjacent_tiles_horizontally() {
         let mut bm = DirtyBitmap::new(320, 240);
@@ -316,6 +329,8 @@ mod tests {
         );
     }
 
+    // Test: Resize a cleared bitmap to a larger framebuffer.
+    // Expected: All tiles at the new resolution are dirty.
     #[test]
     fn test_resize_marks_all_dirty() {
         let mut bm = DirtyBitmap::new(320, 240);
@@ -327,6 +342,8 @@ mod tests {
         assert_eq!(bm.iter_dirty_tiles().count(), 40 * 30);
     }
 
+    // Test: Transfer a dirty tile into a destination with its own dirty tile.
+    // Expected: The source clears and the destination preserves both regions.
     #[test]
     fn test_take_from_clears_source() {
         let mut src = DirtyBitmap::new(320, 240);
@@ -335,15 +352,33 @@ mod tests {
 
         let mut dst = DirtyBitmap::new(320, 240);
         dst.clear();
+        dst.mark_rect(32, 16, 48, 32);
 
         dst.take_from(&mut src);
 
         // Source should now be empty.
         assert!(src.is_empty());
-        // Destination should have the tile from the source.
-        assert_eq!(dst.iter_dirty_tiles().count(), 1);
+        assert_eq!(
+            dst.iter_dirty_tiles().collect::<Vec<_>>(),
+            [
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 16,
+                    h: 16
+                },
+                Rect {
+                    x: 32,
+                    y: 16,
+                    w: 16,
+                    h: 16
+                },
+            ]
+        );
     }
 
+    // Test: Accumulate two disjoint dirty bitmaps without transferring ownership.
+    // Expected: The destination contains both exact tiles; the peer is unchanged.
     #[test]
     fn test_or_from_accumulates() {
         let mut a = DirtyBitmap::new(320, 240);
@@ -357,11 +392,37 @@ mod tests {
         a.or_from(&b);
 
         // `a` should now have both tiles dirty.
-        assert_eq!(a.iter_dirty_tiles().count(), 2);
+        assert_eq!(
+            a.iter_dirty_tiles().collect::<Vec<_>>(),
+            [
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 16,
+                    h: 16
+                },
+                Rect {
+                    x: 16,
+                    y: 0,
+                    w: 16,
+                    h: 16
+                },
+            ]
+        );
         // `b` should be unchanged.
-        assert_eq!(b.iter_dirty_tiles().count(), 1);
+        assert_eq!(
+            b.iter_dirty_tiles().collect::<Vec<_>>(),
+            [Rect {
+                x: 16,
+                y: 0,
+                w: 16,
+                h: 16
+            }]
+        );
     }
 
+    // Test: Mark a contiguous two-column, three-row block.
+    // Expected: One rectangle covers the exact combined vertical extent.
     #[test]
     fn test_merge_adjacent_tiles_vertically() {
         let mut bm = DirtyBitmap::new(320, 240);
@@ -383,6 +444,8 @@ mod tests {
         );
     }
 
+    // Test: Merge adjacent rows having different dirty widths.
+    // Expected: The excess width remains a separate rectangle.
     #[test]
     fn test_merge_does_not_merge_different_widths() {
         let mut bm = DirtyBitmap::new(320, 240);
@@ -395,6 +458,8 @@ mod tests {
         assert_eq!(rects.len(), 2);
     }
 
+    // Test: Merge a bitmap after all dirty bits are cleared.
+    // Expected: No rectangles are emitted.
     #[test]
     fn test_merge_empty_bitmap() {
         let mut bm = DirtyBitmap::new(320, 240);
@@ -403,6 +468,8 @@ mod tests {
         assert!(rects.is_empty());
     }
 
+    // Test: Mark zero-width and zero-height rectangles.
+    // Expected: Neither request dirties a tile.
     #[test]
     fn test_mark_zero_area_rect_is_noop() {
         let mut bm = DirtyBitmap::new(320, 240);
@@ -415,6 +482,8 @@ mod tests {
         assert!(bm.is_empty());
     }
 
+    // Test: Merge dirty stacks separated by a clean row in the same column.
+    // Expected: Two exact rectangles preserve the gap.
     #[test]
     fn test_merge_same_column_with_vertical_gap() {
         // Two dirty tile stacks at the same (x, w) separated by a clean row
@@ -452,6 +521,8 @@ mod tests {
         );
     }
 
+    // Test: Merge a vertical stack with a one-tile horizontal bump.
+    // Expected: The stack and bump form two exact, nonoverlapping rectangles.
     #[test]
     fn test_merge_bump_shape_greedy_vertical_absorb() {
         // Shape (first 3 tile columns, 3 tile rows):
@@ -493,6 +564,8 @@ mod tests {
         );
     }
 
+    // Test: Merge a checkerboard of isolated dirty tiles.
+    // Expected: Each tile remains a separate rectangle with no clean neighbors.
     #[test]
     fn test_merge_checkerboard_produces_one_rect_per_tile() {
         // Checkerboard of single dirty tiles — the pathological input for
@@ -521,6 +594,8 @@ mod tests {
         }
     }
 
+    // Test: Iterate tiles of a framebuffer one pixel beyond a tile boundary.
+    // Expected: Right and bottom edge tiles truncate to the framebuffer bounds.
     #[test]
     fn test_edge_tiles_have_correct_size() {
         // 17x17 framebuffer: 2x2 tiles, but the rightmost column and bottom

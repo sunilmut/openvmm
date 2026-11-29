@@ -820,7 +820,6 @@ mod tests {
     use crate::rfb;
     use pal_async::local::block_with_io;
     use pal_async::socket::PolledSocket;
-    use pal_async::timer::PolledTimer;
     use parking_lot::Mutex;
     use std::io::Read;
     use std::io::Write;
@@ -828,6 +827,7 @@ mod tests {
     use std::net::TcpStream;
     use std::thread;
     use std::time::Duration;
+    use test_with_tracing::test;
     use zerocopy::FromBytes;
     use zerocopy::FromZeros;
     use zerocopy::Immutable;
@@ -898,13 +898,17 @@ mod tests {
     }
 
     #[derive(Clone)]
-    struct SharedFramebuffer(Arc<Mutex<MockFramebuffer>>);
+    struct SharedFramebuffer(
+        Arc<Mutex<MockFramebuffer>>,
+        Option<std::sync::mpsc::Sender<()>>,
+    );
 
     impl SharedFramebuffer {
         fn new(width: u16, height: u16, fill: u32) -> Self {
-            Self(Arc::new(Mutex::new(MockFramebuffer::new(
-                width, height, fill,
-            ))))
+            Self(
+                Arc::new(Mutex::new(MockFramebuffer::new(width, height, fill))),
+                None,
+            )
         }
 
         fn set(&self, x: u16, y: u16, color: u32) {
@@ -918,7 +922,11 @@ mod tests {
 
     impl Framebuffer for SharedFramebuffer {
         fn resolution(&mut self) -> (u16, u16) {
-            self.0.lock().resolution()
+            let resolution = self.0.lock().resolution();
+            if let Some(signal) = &self.1 {
+                signal.send(()).unwrap();
+            }
+            resolution
         }
 
         fn read_line(&mut self, line: u16, data: &mut [u8]) {
@@ -976,6 +984,7 @@ mod tests {
 
     fn send_framebuffer_update_request(
         stream: &mut TcpStream,
+        updater: &mut Updater,
         incremental: bool,
         width: u16,
         height: u16,
@@ -991,6 +1000,7 @@ mod tests {
                 height: height.into(),
             },
         );
+        updater.update();
     }
 
     fn send_pointer_event(stream: &mut TcpStream, button_mask: u8, x: u16, y: u16) {
@@ -1112,13 +1122,15 @@ mod tests {
         client: F,
     ) -> (Result<(), Error>, Vec<InputEvent>)
     where
-        F: FnOnce(TcpStream, SharedFramebuffer) + Send + 'static,
+        F: FnOnce(TcpStream, SharedFramebuffer, Updater) + Send + 'static,
     {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let events = Arc::new(Mutex::new(Vec::new()));
         let input = RecordingInput::new(events.clone());
         let client_fb = fb.clone();
+        let client_fb_identity = fb.0.clone();
+        let (updater_send, updater_recv) = std::sync::mpsc::channel();
 
         let client = thread::spawn(move || {
             let stream = TcpStream::connect(addr).unwrap();
@@ -1129,7 +1141,7 @@ mod tests {
             stream
                 .set_write_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            client(stream, client_fb);
+            client(stream, client_fb, updater_recv.recv().unwrap());
         });
 
         let result = block_with_io(async |driver| -> Result<(), Error> {
@@ -1145,19 +1157,12 @@ mod tests {
                 dirty_recv,
                 missed_dirty,
             );
-            let mut updater = server.updater();
-            let mut timer = PolledTimer::new(&driver);
-            let update_task = async move {
-                loop {
-                    timer.sleep(Duration::from_millis(5)).await;
-                    updater.update();
-                }
-            };
-
-            futures::select! {
-                result = server.run().fuse() => result,
-                _ = update_task.fuse() => unreachable!(),
-            }
+            updater_send.send(server.updater()).unwrap();
+            let result = server.run().await;
+            let (framebuffer, input) = server.done();
+            assert!(Arc::ptr_eq(&framebuffer.0, &client_fb_identity));
+            assert!(Arc::ptr_eq(&input.events, &events));
+            result
         });
 
         client.join().unwrap();
@@ -1165,6 +1170,9 @@ mod tests {
         (result, events)
     }
 
+    // Test: Complete each supported RFB version handshake and disconnect.
+    // Expected: Version-specific security succeeds, dimensions and format
+    //       match the framebuffer, and no input is delivered.
     #[test]
     fn e2e_handshake_supports_rfb_33_37_and_38() {
         for version in [
@@ -1173,7 +1181,7 @@ mod tests {
             rfb::PROTOCOL_VERSION_38,
         ] {
             let fb = SharedFramebuffer::new(2, 1, pixel(0x11, 0x22, 0x33));
-            let (result, events) = run_server_test(fb, None, None, move |mut stream, _| {
+            let (result, events) = run_server_test(fb, None, None, move |mut stream, _, _| {
                 let init = handshake(&mut stream, version);
                 assert_eq!(init.framebuffer_width.get(), 2);
                 assert_eq!(init.framebuffer_height.get(), 1);
@@ -1185,16 +1193,19 @@ mod tests {
         }
     }
 
+    // Test: Request the first frame containing two distinct colors.
+    // Expected: One full raw rectangle contains every pixel in scanline order.
     #[test]
     fn e2e_first_update_request_returns_full_raw_framebuffer() {
         let fb = SharedFramebuffer::new(2, 1, 0);
         fb.set(0, 0, pixel(0x12, 0x34, 0x56));
         fb.set(1, 0, pixel(0xab, 0xcd, 0xef));
 
-        let (result, events) = run_server_test(fb, None, None, |mut stream, _| {
+        let (result, events) = run_server_test(fb, None, None, |mut stream, _, mut updater| {
             let init = handshake(&mut stream, rfb::PROTOCOL_VERSION_38);
             send_framebuffer_update_request(
                 &mut stream,
+                &mut updater,
                 false,
                 init.framebuffer_width.get(),
                 init.framebuffer_height.get(),
@@ -1218,10 +1229,12 @@ mod tests {
         assert!(events.is_empty());
     }
 
+    // Test: Advertise more encodings than the allocation cap, then send input.
+    // Expected: All excess bytes are drained and following input stays aligned.
     #[test]
     fn e2e_set_encodings_drains_oversized_list_and_keeps_stream_in_sync() {
         let fb = SharedFramebuffer::new(64, 32, 0);
-        let (result, events) = run_server_test(fb, None, None, |mut stream, _| {
+        let (result, events) = run_server_test(fb, None, None, |mut stream, _, _| {
             let init = handshake(&mut stream, rfb::PROTOCOL_VERSION_38);
             assert_eq!(init.framebuffer_width.get(), 64);
             assert_eq!(init.framebuffer_height.get(), 32);
@@ -1235,10 +1248,12 @@ mod tests {
         assert_eq!(events, vec![InputEvent::Mouse(3, 0x7fff, 0x7fff)]);
     }
 
+    // Test: Paste ASCII and Latin-1 using right-side keysym modifiers.
+    // Expected: Both modifier sides release and the exact paste sequence follows.
     #[test]
     fn e2e_keysym_paste_releases_both_modifier_sides() {
         let fb = SharedFramebuffer::new(4, 4, 0);
-        let (result, events) = run_server_test(fb, None, None, |mut stream, _| {
+        let (result, events) = run_server_test(fb, None, None, |mut stream, _, _| {
             let _ = handshake(&mut stream, rfb::PROTOCOL_VERSION_38);
             send_client_cut_text(&mut stream, &[b'A', 246]);
             send_key_event(&mut stream, true, 0xffe4u32);
@@ -1274,10 +1289,12 @@ mod tests {
         );
     }
 
+    // Test: Paste ASCII using right-side raw QEMU modifier scancodes.
+    // Expected: Both modifier sides release before the exact ASCII make/break.
     #[test]
     fn e2e_qemu_paste_releases_both_modifier_sides() {
         let fb = SharedFramebuffer::new(4, 4, 0);
-        let (result, events) = run_server_test(fb, None, None, |mut stream, _| {
+        let (result, events) = run_server_test(fb, None, None, |mut stream, _, _| {
             let _ = handshake(&mut stream, rfb::PROTOCOL_VERSION_38);
             send_client_cut_text(&mut stream, b"A");
             send_qemu_key_event(&mut stream, true, 0xe01d);
@@ -1303,6 +1320,9 @@ mod tests {
         );
     }
 
+    // Test: Close device dirty notifications after a partial update.
+    // Expected: Tile comparison resumes and delivers the subsequently changed
+    //       region without losing its pixel content.
     #[test]
     fn e2e_dirty_channel_close_falls_back_to_tile_diff() {
         let (tx, rx) = async_channel::bounded(4);
@@ -1311,12 +1331,12 @@ mod tests {
 
         let (result, events) = run_server_test(fb, Some(rx), None, {
             let tx = tx.clone();
-            move |mut stream, fb| {
+            move |mut stream, fb, mut updater| {
                 let init = handshake(&mut stream, rfb::PROTOCOL_VERSION_38);
                 let width = init.framebuffer_width.get();
                 let height = init.framebuffer_height.get();
 
-                send_framebuffer_update_request(&mut stream, false, width, height);
+                send_framebuffer_update_request(&mut stream, &mut updater, false, width, height);
                 let initial = read_framebuffer_update(&mut stream);
                 assert_eq!(initial.len(), 1);
 
@@ -1331,7 +1351,7 @@ mod tests {
                         bottom: 16,
                     }]))
                     .unwrap();
-                send_framebuffer_update_request(&mut stream, true, width, height);
+                send_framebuffer_update_request(&mut stream, &mut updater, true, width, height);
                 let device_dirty = read_framebuffer_update(&mut stream);
                 assert_eq!(device_dirty.len(), 1);
                 assert_eq!(
@@ -1341,7 +1361,7 @@ mod tests {
 
                 tx.lock().take();
                 fb.set(20, 20, pixel(0x11, 0x22, 0x33));
-                send_framebuffer_update_request(&mut stream, true, width, height);
+                send_framebuffer_update_request(&mut stream, &mut updater, true, width, height);
                 let fallback = read_framebuffer_update(&mut stream);
                 assert_eq!(fallback.len(), 1);
                 assert_eq!(
@@ -1352,6 +1372,15 @@ mod tests {
                 assert!(fallback[0].header.x.get() + fallback[0].header.width.get() > 20);
                 assert!(fallback[0].header.y.get() <= 20);
                 assert!(fallback[0].header.y.get() + fallback[0].header.height.get() > 20);
+                let rectangle = &fallback[0];
+                let offset = ((20 - rectangle.header.y.get()) as usize
+                    * rectangle.header.width.get() as usize
+                    + (20 - rectangle.header.x.get()) as usize)
+                    * 4;
+                assert_eq!(
+                    &rectangle.payload[offset..offset + 4],
+                    &pixel(0x11, 0x22, 0x33).to_le_bytes()
+                );
             }
         });
 
@@ -1359,14 +1388,17 @@ mod tests {
         assert!(events.is_empty());
     }
 
+    // Test: Resize a framebuffer after negotiating DesktopSize.
+    // Expected: The empty resize rectangle precedes an exact full new frame.
     #[test]
     fn e2e_desktop_resize_sends_pseudo_rect_before_full_refresh() {
         let fb = SharedFramebuffer::new(4, 2, pixel(0x10, 0x20, 0x30));
-        let (result, events) = run_server_test(fb, None, None, |mut stream, fb| {
+        let (result, events) = run_server_test(fb, None, None, |mut stream, fb, mut updater| {
             let init = handshake(&mut stream, rfb::PROTOCOL_VERSION_38);
             send_set_encodings(&mut stream, &[rfb::ENCODING_TYPE_DESKTOP_SIZE]);
             send_framebuffer_update_request(
                 &mut stream,
+                &mut updater,
                 false,
                 init.framebuffer_width.get(),
                 init.framebuffer_height.get(),
@@ -1375,7 +1407,7 @@ mod tests {
             assert_eq!(initial.len(), 1);
 
             fb.resize(6, 3, pixel(0xaa, 0xbb, 0xcc));
-            send_framebuffer_update_request(&mut stream, true, 6, 3);
+            send_framebuffer_update_request(&mut stream, &mut updater, true, 6, 3);
 
             let resize = read_framebuffer_update(&mut stream);
             assert_eq!(resize.len(), 1);
@@ -1385,22 +1417,28 @@ mod tests {
             );
             assert_eq!(resize[0].header.width.get(), 6);
             assert_eq!(resize[0].header.height.get(), 3);
+            assert_eq!((resize[0].header.x.get(), resize[0].header.y.get()), (0, 0));
+            assert!(resize[0].payload.is_empty());
 
             let refresh = read_framebuffer_update(&mut stream);
             assert_eq!(refresh.len(), 1);
             assert_eq!(refresh[0].header.width.get(), 6);
             assert_eq!(refresh[0].header.height.get(), 3);
             assert_eq!(refresh[0].payload.len(), 6 * 3 * 4);
+            assert_eq!(refresh[0].payload, [pixel(0xaa, 0xbb, 0xcc); 18].as_bytes());
         });
 
         assert!(matches!(result, Ok(())), "{result:?}");
         assert!(events.is_empty());
     }
 
+    // Test: Negotiate a software cursor and two successive zlib updates.
+    // Expected: Cursor pixels and mask form an 18x18 arrow, and one continuous
+    //       decoder yields both complete frames without resending the cursor.
     #[test]
     fn e2e_cursor_and_zlib_updates_are_parsed_by_test_helper() {
         let fb = SharedFramebuffer::new(4, 2, pixel(0x10, 0x20, 0x30));
-        let (result, events) = run_server_test(fb, None, None, |mut stream, _| {
+        let (result, events) = run_server_test(fb, None, None, |mut stream, fb, mut updater| {
             let init = handshake(&mut stream, rfb::PROTOCOL_VERSION_38);
             send_set_encodings(
                 &mut stream,
@@ -1408,6 +1446,7 @@ mod tests {
             );
             send_framebuffer_update_request(
                 &mut stream,
+                &mut updater,
                 false,
                 init.framebuffer_width.get(),
                 init.framebuffer_height.get(),
@@ -1427,9 +1466,88 @@ mod tests {
                 rfb::ENCODING_TYPE_ZLIB
             );
             assert!(!update[1].payload.is_empty());
+            let cursor = &update[0];
+            assert_eq!((cursor.header.x.get(), cursor.header.y.get()), (0, 0));
+            assert_eq!(cursor.payload.len(), 18 * 18 * 4 + 18 * 3);
+            // Model the arrow as opaque and white horizontal spans, rather
+            // than using the encoder's packed mask or conversion helper.
+            let spans = [
+                ([0..2, 0..0], [0..0, 0..0]),
+                ([0..3, 0..0], [0..0, 0..0]),
+                ([0..4, 0..0], [1..3, 0..0]),
+                ([0..5, 0..0], [1..4, 0..0]),
+                ([0..6, 0..0], [1..5, 0..0]),
+                ([0..7, 0..0], [1..6, 0..0]),
+                ([0..8, 0..0], [1..7, 0..0]),
+                ([0..9, 0..0], [1..8, 0..0]),
+                ([0..10, 0..0], [1..9, 0..0]),
+                ([0..11, 0..0], [1..10, 0..0]),
+                ([0..12, 0..0], [1..6, 0..0]),
+                ([0..8, 0..0], [1..6, 0..0]),
+                ([0..8, 0..0], [1..3, 5..7]),
+                ([0..3, 5..9], [6..8, 0..0]),
+                ([0..2, 5..9], [6..8, 0..0]),
+                ([0..1, 6..10], [7..9, 0..0]),
+                ([6..10, 0..0], [7..9, 0..0]),
+                ([7..9, 0..0], [0..0, 0..0]),
+            ];
+            let mut expected_cursor = Vec::new();
+            let mut expected_mask = vec![0; 18 * 3];
+            for (y, (opaque, white)) in spans.iter().enumerate() {
+                for x in 0..18 {
+                    let color: u32 = if white.iter().any(|span| span.contains(&x)) {
+                        0x00ff_ffff
+                    } else {
+                        0
+                    };
+                    expected_cursor.extend_from_slice(&color.to_le_bytes());
+                    if opaque.iter().any(|span| span.contains(&x)) {
+                        expected_mask[y * 3 + x / 8] |= 0x80 >> (x % 8);
+                    }
+                }
+            }
+            expected_cursor.extend_from_slice(&expected_mask);
+            assert_eq!(cursor.payload, expected_cursor);
+            let mut decoder = flate2::Decompress::new(true);
+            assert_zlib_frame(&mut decoder, &update[1], pixel(0x10, 0x20, 0x30));
+            fb.resize(4, 2, pixel(0xaa, 0xbb, 0xcc));
+            send_framebuffer_update_request(&mut stream, &mut updater, false, 4, 2);
+            let second = read_framebuffer_update(&mut stream);
+            assert_eq!(second.len(), 1);
+            assert_zlib_frame(&mut decoder, &second[0], pixel(0xaa, 0xbb, 0xcc));
         });
 
         assert!(matches!(result, Ok(())), "{result:?}");
         assert!(events.is_empty());
+    }
+
+    fn assert_zlib_frame(decoder: &mut flate2::Decompress, rectangle: &ReceivedRect, color: u32) {
+        assert_eq!(
+            (
+                rectangle.header.x.get(),
+                rectangle.header.y.get(),
+                rectangle.header.width.get(),
+                rectangle.header.height.get(),
+                rectangle.header.encoding_type.get(),
+            ),
+            (0, 0, 4, 2, rfb::ENCODING_TYPE_ZLIB)
+        );
+        let declared = u32::from_be_bytes(rectangle.payload[..4].try_into().unwrap()) as usize;
+        assert_eq!(declared, rectangle.payload.len() - 4);
+        let before_in = decoder.total_in();
+        let before_out = decoder.total_out();
+        let mut decoded = [0xa5; 4 * 2 * 4 + 1];
+        let status = decoder
+            .decompress(
+                &rectangle.payload[4..],
+                &mut decoded,
+                flate2::FlushDecompress::Sync,
+            )
+            .unwrap();
+        assert_eq!(status, flate2::Status::Ok);
+        assert_eq!(decoder.total_in() - before_in, declared as u64);
+        assert_eq!(decoder.total_out() - before_out, 32);
+        assert_eq!(&decoded[..32], [color; 8].as_bytes());
+        assert_eq!(decoded[32], 0xa5);
     }
 }
