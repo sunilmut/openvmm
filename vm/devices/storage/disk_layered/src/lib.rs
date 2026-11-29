@@ -989,6 +989,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
+    use test_with_tracing::test;
 
     #[derive(Inspect)]
     #[inspect(skip)]
@@ -997,6 +998,9 @@ mod tests {
         sector_count: u64,
         sector_size: u32,
         flushes: AtomicUsize,
+        read_gate: Mutex<Option<async_channel::Receiver<()>>>,
+        read_error: bool,
+        cache_write_error: bool,
     }
 
     impl TestLayer {
@@ -1006,6 +1010,9 @@ mod tests {
                 sector_count,
                 sector_size: 512,
                 flushes: AtomicUsize::new(0),
+                read_gate: Mutex::new(None),
+                read_error: false,
+                cache_write_error: false,
             }
         }
     }
@@ -1053,17 +1060,35 @@ mod tests {
             mut marker: SectorMarker<'_>,
         ) -> Result<(), disk_backend::DiskError> {
             let sector_count = buffers.len() / self.sector_size() as usize;
-            let sectors = self.sectors.lock();
-            for i in sector..sector + sector_count as u64 {
-                let Some(data) = sectors.get(&i) else {
-                    continue;
-                };
-                let offset = ((i - sector) * self.sector_size() as u64) as usize;
-                buffers
-                    .subrange(offset, self.sector_size() as usize)
-                    .writer()
-                    .write(&data.0)?;
-                marker.set(i);
+            if sector
+                .checked_add(sector_count as u64)
+                .is_none_or(|end| end > self.sector_count)
+            {
+                return Err(disk_backend::DiskError::IllegalBlock);
+            }
+            if self.read_error {
+                return Err(disk_backend::DiskError::Io(std::io::Error::other(
+                    "read failure",
+                )));
+            }
+            {
+                let sectors = self.sectors.lock();
+                for i in sector..sector + sector_count as u64 {
+                    let Some(data) = sectors.get(&i) else {
+                        continue;
+                    };
+                    let offset = ((i - sector) * self.sector_size() as u64) as usize;
+                    buffers
+                        .subrange(offset, self.sector_size() as usize)
+                        .writer()
+                        .write(&data.0)?;
+                    marker.set(i);
+                }
+            }
+            // Pause after the snapshot is copied, without holding the sector lock.
+            let gate = self.read_gate.lock().take();
+            if let Some(gate) = gate {
+                gate.recv().await.expect("test releases the pending read");
             }
             Ok(())
         }
@@ -1075,6 +1100,12 @@ mod tests {
             _fua: bool,
         ) -> Result<(), disk_backend::DiskError> {
             let sector_count = buffers.len() / self.sector_size() as usize;
+            if sector
+                .checked_add(sector_count as u64)
+                .is_none_or(|end| end > self.sector_count)
+            {
+                return Err(disk_backend::DiskError::IllegalBlock);
+            }
             let mut sectors = self.sectors.lock();
             for i in sector..sector + sector_count as u64 {
                 let offset = ((i - sector) * self.sector_size() as u64) as usize;
@@ -1095,6 +1126,12 @@ mod tests {
             _block_level_only: bool,
             next_is_zero: bool,
         ) -> Result<(), disk_backend::DiskError> {
+            if sector
+                .checked_add(count)
+                .is_none_or(|end| end > self.sector_count)
+            {
+                return Err(disk_backend::DiskError::IllegalBlock);
+            }
             if !next_is_zero {
                 return Ok(());
             }
@@ -1130,6 +1167,17 @@ mod tests {
             sector: u64,
         ) -> Result<(), disk_backend::DiskError> {
             let sector_count = buffers.len() / self.sector_size() as usize;
+            if sector
+                .checked_add(sector_count as u64)
+                .is_none_or(|end| end > self.sector_count)
+            {
+                return Err(disk_backend::DiskError::IllegalBlock);
+            }
+            if self.cache_write_error {
+                return Err(disk_backend::DiskError::Io(std::io::Error::other(
+                    "cache write failure",
+                )));
+            }
             let mut sectors = self.sectors.lock();
             for i in sector..sector + sector_count as u64 {
                 let Entry::Vacant(entry) = sectors.entry(i) else {
@@ -1147,6 +1195,29 @@ mod tests {
         }
     }
 
+    async fn read_layer(layer: Arc<TestLayer>, sector: u64, count: usize) -> Vec<u8> {
+        let disk = LayeredDisk::new(
+            false,
+            vec![LayerConfiguration {
+                layer: DiskLayer::new(layer),
+                read_cache: false,
+                write_through: false,
+            }],
+        )
+        .await
+        .unwrap();
+        let mut mem = GuestMemory::allocate(count * 512);
+        mem.inner_buf_mut().unwrap().fill(0xee);
+        let buffers = OwnedRequestBuffers::linear(0, count * 512, true);
+        disk.read_vectored(&buffers.buffer(&mem), sector)
+            .await
+            .unwrap();
+        mem.inner_buf_mut().unwrap()[..count * 512].to_vec()
+    }
+
+    // Test: Unmap sparse ranges first above a parent and then with no parent.
+    // Expected: A visible parent preserves data; a zero lower layer permits
+    //       discard only within the requested range, including empty ranges.
     #[async_test]
     async fn test_unmap_sparse_range() {
         for (offset, count, expected) in [
@@ -1164,22 +1235,35 @@ mod tests {
                     .map(|sector| (sector, Data(vec![0x5a; 512].into()))),
             );
 
-            layer.unmap(offset, count, false, false).await.unwrap();
-            assert_eq!(
-                layer.sectors.lock().keys().copied().collect::<Vec<_>>(),
-                [0, 2, 4, 7],
-            );
-
-            layer.unmap(offset, count, false, true).await.unwrap();
-            assert_eq!(
-                layer.sectors.lock().keys().copied().collect::<Vec<_>>(),
-                expected,
-                "unmap {offset}..{}",
-                offset + count,
-            );
+            for (with_parent, present) in [(true, &[0, 2, 4, 7][..]), (false, expected)] {
+                let mut layers = vec![LayerConfiguration {
+                    layer: DiskLayer::new(layer.clone()),
+                    read_cache: false,
+                    write_through: false,
+                }];
+                if with_parent {
+                    layers.push(LayerConfiguration {
+                        layer: DiskLayer::new(Arc::new(TestLayer::new(8))),
+                        read_cache: false,
+                        write_through: false,
+                    });
+                }
+                let disk = LayeredDisk::new(false, layers).await.unwrap();
+                disk.unmap(offset, count, false).await.unwrap();
+                let expected = (0..8)
+                    .flat_map(|s| vec![if present.contains(&s) { 0x5a } else { 0 }; 512])
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    read_layer(layer.clone(), 0, 8).await,
+                    expected,
+                    "unmap {offset} count {count}"
+                );
+            }
         }
     }
 
+    // Test: Read across and beyond a smaller parent's last sector.
+    // Expected: Full parent and child payloads win where present; holes are zero.
     #[async_test]
     async fn test_read_beyond_parent_size() {
         let parent = Arc::new(TestLayer::new(100));
@@ -1215,6 +1299,9 @@ mod tests {
         }
     }
 
+    // Test: Warm a read-only disk's cache, then request valid and invalid writes.
+    // Expected: Reads succeed; writes and unmaps fail with range-first errors
+    //       and leave the original payload intact.
     #[async_test]
     async fn test_read_only_refuses_writes() {
         let bottom = Arc::new(TestLayer::new(8));
@@ -1241,7 +1328,7 @@ mod tests {
 
         // Reads still populate the read cache.
         disk.read_vectored(&buffers.buffer(&mem), 0).await.unwrap();
-        assert_eq!(&cache.sectors.lock()[&0].0[..], &[0x5a; 512]);
+        assert_eq!(read_layer(cache.clone(), 0, 1).await, &[0x5a; 512]);
 
         mem.inner_buf_mut().unwrap().fill(0xa5);
         assert!(matches!(
@@ -1261,9 +1348,12 @@ mod tests {
             disk.unmap(8, 1, false).await,
             Err(disk_backend::DiskError::IllegalBlock)
         ));
-        assert_eq!(&cache.sectors.lock()[&0].0[..], &[0x5a; 512]);
+        assert_eq!(read_layer(cache, 0, 1).await, &[0x5a; 512]);
     }
 
+    // Test: Unmap a read-only write-through disk whose discard is ignored.
+    // Expected: Both layered and full-disk entry points refuse valid unmaps
+    //       and report IllegalBlock for ranges beyond capacity.
     #[async_test]
     async fn test_read_only_refuses_ignored_unmap() {
         // A write-through layer whose unmap does not zero makes the disk
@@ -1304,6 +1394,9 @@ mod tests {
         ));
     }
 
+    // Test: Read disjoint sectors repeatedly, then a range spanning cache hits.
+    // Expected: Every byte matches its source and a fresh cache-only stack
+    //       returns warmed payloads, with unwarmed sectors still zero.
     #[async_test]
     async fn test_read_cache() {
         const SIZE: u64 = 2048;
@@ -1351,7 +1444,16 @@ mod tests {
             assert_eq!(mem.inner_buf_mut().unwrap()[..512], pattern(i).0[..]);
         }
 
-        assert_eq!(cache.sectors.lock().len(), 5);
+        let expected = (0..10)
+            .flat_map(|i| {
+                if i % 2 == 0 {
+                    pattern(i).0.to_vec()
+                } else {
+                    vec![0; 512]
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(read_layer(cache.clone(), 0, 10).await, expected);
 
         mem.inner_buf_mut().unwrap().fill(0);
 
@@ -1359,7 +1461,16 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(cache.sectors.lock().len(), 16);
+        let expected = (0..18)
+            .flat_map(|i| {
+                if i < 16 {
+                    pattern(i).0.to_vec()
+                } else {
+                    vec![0; 512]
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(read_layer(cache, 0, 18).await, expected);
 
         for i in 0..15 {
             assert_eq!(

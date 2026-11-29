@@ -135,7 +135,10 @@ impl SectorMarker<'_> {
 #[cfg(test)]
 mod tests {
     use super::Bitmap;
+    use test_with_tracing::test;
 
+    // Test: Mark a prefix and an interior sector in a bitmap with a nonzero base.
+    // Expected: Unread ranges retain exact absolute bounds and relative offsets.
     #[test]
     fn test_bitmap() {
         let base = 0x492893;

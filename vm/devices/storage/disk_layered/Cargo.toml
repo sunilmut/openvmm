@@ -23,6 +23,7 @@ futures.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+async-channel.workspace = true
 pal_async.workspace = true
 test_with_tracing.workspace = true
 

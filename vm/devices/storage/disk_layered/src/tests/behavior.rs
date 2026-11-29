@@ -93,10 +93,10 @@ async fn write_through_and_flush_stop_at_the_first_non_through_layer() {
     disk.sync_cache().await.unwrap();
     disk.unmap(1, 1, false).await.unwrap();
     for layer in &layers[..2] {
-        assert_eq!(&layer.sectors.lock()[&1].0[..], &[0x39; 512]);
+        assert_eq!(read_layer(layer.clone(), 1, 1).await, &[0x39; 512]);
         assert_eq!(layer.flushes.load(Ordering::SeqCst), 1);
     }
-    assert!(layers[2].sectors.lock().is_empty());
+    assert_eq!(read_layer(layers[2].clone(), 0, 8).await, vec![0; 8 * 512]);
     assert_eq!(layers[2].flushes.load(Ordering::SeqCst), 0);
 }
 
@@ -316,7 +316,262 @@ async fn zero_write_shadows_a_warmed_parent_sector_without_changing_neighbors() 
     disk.read_vectored(&buffers.buffer(&mem), 2).await.unwrap();
     expected[512..1024].fill(0);
     assert_eq!(&mem.inner_buf_mut().unwrap()[..1536], expected);
-    for (sector, value) in [(2, 0x22), (3, 0x23), (4, 0x24)] {
-        assert_eq!(&parent.sectors.lock()[&sector].0[..], &[value; 512]);
+    assert_eq!(
+        read_layer(parent, 2, 3).await,
+        [vec![0x22; 512], vec![0x23; 512], vec![0x24; 512]].concat()
+    );
+}
+
+// Test: Read a range spanning three sparse layers, including a missing sector.
+// Expected: Topmost payloads take precedence, holes are zero, a fresh cache-only
+//       stack returns the entire result, and both lower layers remain unchanged.
+#[async_test]
+async fn sparse_fallback_preserves_precedence_payloads_and_lower_layers() {
+    let layers = std::array::from_fn::<_, 3, _>(|_| Arc::new(TestLayer::new(8)));
+    for (layer, sectors) in [
+        (&layers[0], &[(2, 0x12)][..]),
+        (&layers[1], &[(3, 0x23)][..]),
+        (
+            &layers[2],
+            &[(1, 0x31), (2, 0x32), (4, 0x34), (6, 0x36)][..],
+        ),
+    ] {
+        for &(sector, value) in sectors {
+            layer
+                .sectors
+                .lock()
+                .insert(sector, Data(vec![value; 512].into()));
+        }
     }
+    let disk = LayeredDisk::new(
+        false,
+        layers
+            .iter()
+            .enumerate()
+            .map(|(i, layer)| LayerConfiguration {
+                layer: DiskLayer::new(layer.clone()),
+                read_cache: i == 0,
+                write_through: false,
+            })
+            .collect(),
+    )
+    .await
+    .unwrap();
+    let mut mem = GuestMemory::allocate(6 * 512);
+    mem.inner_buf_mut().unwrap().fill(0xee);
+    let buffers = OwnedRequestBuffers::linear(0, 6 * 512, true);
+    disk.read_vectored(&buffers.buffer(&mem), 1).await.unwrap();
+    let expected = [0x31, 0x12, 0x23, 0x34, 0, 0x36]
+        .into_iter()
+        .flat_map(|v| vec![v; 512])
+        .collect::<Vec<_>>();
+    assert_eq!(&mem.inner_buf_mut().unwrap()[..6 * 512], expected);
+    assert_eq!(read_layer(layers[0].clone(), 1, 6).await, expected);
+    assert_eq!(
+        read_layer(layers[1].clone(), 1, 6).await,
+        [0, 0, 0x23, 0, 0, 0]
+            .into_iter()
+            .flat_map(|v| vec![v; 512])
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        read_layer(layers[2].clone(), 1, 6).await,
+        [0x31, 0x32, 0, 0x34, 0, 0x36]
+            .into_iter()
+            .flat_map(|v| vec![v; 512])
+            .collect::<Vec<_>>()
+    );
+}
+
+// Test: Fail cache population after a successful lower-layer read.
+// Expected: The read still returns every source byte, no cache data appears,
+//       and the parent is unchanged.
+#[async_test]
+async fn cache_write_failure_does_not_fail_or_corrupt_the_read() {
+    let mut cache = TestLayer::new(8);
+    cache.cache_write_error = true;
+    let cache = Arc::new(cache);
+    let parent = Arc::new(TestLayer::new(8));
+    let expected = [vec![0x41; 512], vec![0x42; 512]].concat();
+    for (sector, value) in [(2, 0x41), (3, 0x42)] {
+        parent
+            .sectors
+            .lock()
+            .insert(sector, Data(vec![value; 512].into()));
+    }
+    let disk = LayeredDisk::new(
+        false,
+        vec![
+            LayerConfiguration {
+                layer: DiskLayer::new(cache.clone()),
+                read_cache: true,
+                write_through: false,
+            },
+            LayerConfiguration {
+                layer: DiskLayer::new(parent.clone()),
+                read_cache: false,
+                write_through: false,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let mut mem = GuestMemory::allocate(1024);
+    mem.inner_buf_mut().unwrap().fill(0xee);
+    let buffers = OwnedRequestBuffers::linear(0, 1024, true);
+    disk.read_vectored(&buffers.buffer(&mem), 2).await.unwrap();
+    assert_eq!(&mem.inner_buf_mut().unwrap()[..1024], expected);
+    assert_eq!(read_layer(cache, 2, 2).await, vec![0; 1024]);
+    assert_eq!(read_layer(parent, 2, 2).await, expected);
+}
+
+// Test: Fail an upper-layer read while a lower layer has valid data.
+// Expected: The original IO error is returned rather than hidden by fallback,
+//       the caller's buffer is untouched, and the lower payload is preserved.
+#[async_test]
+async fn read_failure_is_not_a_sparse_miss() {
+    let mut failed = TestLayer::new(8);
+    failed.read_error = true;
+    let parent = Arc::new(TestLayer::new(8));
+    parent
+        .sectors
+        .lock()
+        .insert(2, Data(vec![0x52; 512].into()));
+    let disk = LayeredDisk::new(
+        false,
+        vec![
+            LayerConfiguration {
+                layer: DiskLayer::new(Arc::new(failed)),
+                read_cache: true,
+                write_through: false,
+            },
+            LayerConfiguration {
+                layer: DiskLayer::new(parent.clone()),
+                read_cache: false,
+                write_through: false,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let mut mem = GuestMemory::allocate(512);
+    mem.inner_buf_mut().unwrap().fill(0xee);
+    let buffers = OwnedRequestBuffers::linear(0, 512, true);
+    let Err(disk_backend::DiskError::Io(error)) =
+        disk.read_vectored(&buffers.buffer(&mem), 2).await
+    else {
+        panic!("expected the original upper-layer error");
+    };
+    assert_eq!(error.to_string(), "read failure");
+    assert_eq!(&mem.inner_buf_mut().unwrap()[..512], &[0xee; 512]);
+    assert_eq!(read_layer(parent, 2, 1).await, &[0x52; 512]);
+}
+
+// Test: Pause a parent read after copying its snapshot, then overwrite a cache
+//       sector and mutate the guest buffer before completing the read.
+// Expected: The read returns its stable snapshot; stale cache population never
+//       overwrites the newer write, and a fresh stack retains neighbors and data.
+#[async_test]
+async fn cache_population_owns_its_snapshot_and_preserves_a_newer_write() {
+    let (release, gate) = async_channel::bounded(1);
+    let mut parent = TestLayer::new(8);
+    *parent.read_gate.get_mut() = Some(gate);
+    for (sector, value) in [(2, 0x62), (3, 0x63), (4, 0x64)] {
+        parent
+            .sectors
+            .get_mut()
+            .insert(sector, Data(vec![value; 512].into()));
+    }
+    let parent = Arc::new(parent);
+    let cache = Arc::new(TestLayer::new(8));
+    let disk = LayeredDisk::new(
+        false,
+        vec![
+            LayerConfiguration {
+                layer: DiskLayer::new(cache.clone()),
+                read_cache: true,
+                write_through: false,
+            },
+            LayerConfiguration {
+                layer: DiskLayer::new(parent.clone()),
+                read_cache: false,
+                write_through: false,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let mem = GuestMemory::allocate(1536);
+    let buffers = OwnedRequestBuffers::linear(0, 1536, true);
+    let request = buffers.buffer(&mem);
+    let mut read = Box::pin(disk.read_vectored(&request, 2));
+    assert!(futures::poll!(&mut read).is_pending());
+
+    let mut write_mem = GuestMemory::allocate(512);
+    write_mem.inner_buf_mut().unwrap().fill(0xa3);
+    let write_buffers = OwnedRequestBuffers::linear(0, 512, true);
+    disk.write_vectored(&write_buffers.buffer(&write_mem), 3, false)
+        .await
+        .unwrap();
+    mem.write_at(0, &vec![0xee; 1536]).unwrap();
+    release.try_send(()).unwrap();
+    read.await.unwrap();
+    let snapshot = [vec![0x62; 512], vec![0x63; 512], vec![0x64; 512]].concat();
+    let mut actual = vec![0; 1536];
+    mem.read_at(0, &mut actual).unwrap();
+    assert_eq!(actual, snapshot);
+    drop(disk);
+    assert_eq!(
+        read_layer(cache, 2, 3).await,
+        [vec![0x62; 512], vec![0xa3; 512], vec![0x64; 512]].concat()
+    );
+    assert_eq!(read_layer(parent, 2, 3).await, snapshot);
+}
+
+// Test: Cancel a cache-miss read while the parent holds a copied snapshot.
+// Expected: Dropping the future releases its pending receiver, leaves the cache
+//       empty, and a later public read completes with the unchanged parent data.
+#[async_test]
+async fn canceled_cache_miss_does_not_publish_partial_cache_data() {
+    let (release, gate) = async_channel::bounded(1);
+    let mut parent = TestLayer::new(8);
+    *parent.read_gate.get_mut() = Some(gate);
+    parent
+        .sectors
+        .get_mut()
+        .insert(2, Data(vec![0x72; 512].into()));
+    let parent = Arc::new(parent);
+    let cache = Arc::new(TestLayer::new(8));
+    let disk = LayeredDisk::new(
+        false,
+        vec![
+            LayerConfiguration {
+                layer: DiskLayer::new(cache.clone()),
+                read_cache: true,
+                write_through: false,
+            },
+            LayerConfiguration {
+                layer: DiskLayer::new(parent.clone()),
+                read_cache: false,
+                write_through: false,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let mut mem = GuestMemory::allocate(512);
+    let buffers = OwnedRequestBuffers::linear(0, 512, true);
+    {
+        let request = buffers.buffer(&mem);
+        let mut read = Box::pin(disk.read_vectored(&request, 2));
+        assert!(futures::poll!(&mut read).is_pending());
+        drop(read);
+    }
+    assert!(release.try_send(()).is_err());
+    assert_eq!(read_layer(cache.clone(), 2, 1).await, &[0; 512]);
+    mem.inner_buf_mut().unwrap().fill(0xee);
+    disk.read_vectored(&buffers.buffer(&mem), 2).await.unwrap();
+    assert_eq!(&mem.inner_buf_mut().unwrap()[..512], &[0x72; 512]);
+    assert_eq!(read_layer(cache, 2, 1).await, &[0x72; 512]);
+    assert_eq!(read_layer(parent, 2, 1).await, &[0x72; 512]);
 }

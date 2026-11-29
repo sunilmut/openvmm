@@ -1693,6 +1693,7 @@ name = "disk_layered"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "async-trait",
  "disk_backend",
  "disk_backend_resources",
