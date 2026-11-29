@@ -186,6 +186,8 @@ mod tests {
     use super::*;
     use test_with_tracing::test;
 
+    // Test: Decode mode-seven size markers at every bit and all-ones input.
+    // Expected: Only address-field markers yield valid power-of-two sizes.
     #[test]
     fn mode7_first_zero_boundaries() {
         for bit in 0..64 {
@@ -201,12 +203,16 @@ mod tests {
         assert_eq!(IommuPte::mode7_page_size(0), Some(1 << 13));
     }
 
+    // Test: Check the page-table entry's architectural wire layout.
+    // Expected: Each entry occupies exactly eight bytes.
     #[test]
     fn test_pte_size() {
         assert_eq!(size_of::<IommuPte>(), PTE_SIZE);
         assert_eq!(PTE_SIZE, 8);
     }
 
+    // Test: Decode ordinary and mode-seven leaves versus an intermediate PDE.
+    // Expected: Only NextLevel zero and seven are recognized as leaves.
     #[test]
     fn test_pte_leaf_detection() {
         // NextLevel = 0 → leaf
@@ -222,6 +228,8 @@ mod tests {
         assert!(!pde.is_leaf());
     }
 
+    // Test: Decode present and absent page-table entries.
+    // Expected: Present status follows PR independently of other fields.
     #[test]
     fn test_pte_present() {
         let pte = IommuPte::new().with_pr(true);
@@ -231,6 +239,8 @@ mod tests {
         assert!(!pte.is_present());
     }
 
+    // Test: Compose read-only and read/write page permissions.
+    // Expected: Read and write bits remain independently selectable.
     #[test]
     fn test_pte_permissions() {
         let pte = IommuPte::new().with_ir(true).with_iw(false);
@@ -242,6 +252,8 @@ mod tests {
         assert!(pte.has_write());
     }
 
+    // Test: Convert a nontrivial PTE address field to a physical byte address.
+    // Expected: Reconstruction applies the architectural 12-bit shift.
     #[test]
     fn test_pte_address() {
         // Address field = 0x12345 → physical address = 0x12345 << 12 = 0x12345000
@@ -249,6 +261,8 @@ mod tests {
         assert_eq!(pte.phys_address(), 0x12345000);
     }
 
+    // Test: Extract a level-one index from a nontrivial virtual address.
+    // Expected: Exactly VA bits 20 through 12 select the entry.
     #[test]
     fn test_va_index_level1() {
         // VA = 0x12345678, level 1: bits [20:12] = 0x45678 >> 12 = 0x45 → index = 0x45
@@ -256,6 +270,8 @@ mod tests {
         assert_eq!(idx, (0x12345678u64 >> 12) as usize & 0x1FF);
     }
 
+    // Test: Extract a level-four index with high virtual-address bits set.
+    // Expected: Exactly VA bits 47 through 39 select entry 0xff.
     #[test]
     fn test_va_index_level4() {
         // VA = 0x0000_7F80_0000_0000, level 4: bits [47:39]
@@ -265,6 +281,8 @@ mod tests {
         assert_eq!(idx, 0xFF);
     }
 
+    // Test: Compute natural page sizes for levels one through four.
+    // Expected: Sizes scale from 4 KiB by each level's nine index bits.
     #[test]
     fn test_page_size_at_level() {
         assert_eq!(IommuPte::page_size_at_level(1), 4096); // 4KB
@@ -273,6 +291,8 @@ mod tests {
         assert_eq!(IommuPte::page_size_at_level(4), 512 * 1024 * 1024 * 1024); // 512GB
     }
 
+    // Test: Compute within-page masks for three natural page sizes.
+    // Expected: Each mask retains exactly its page's offset bits.
     #[test]
     fn test_page_offset_mask() {
         assert_eq!(IommuPte::page_offset_mask(1), 0xFFF); // 4KB - 1
@@ -280,6 +300,8 @@ mod tests {
         assert_eq!(IommuPte::page_offset_mask(3), 0x3FFF_FFFF); // 1GB - 1
     }
 
+    // Test: Compose a present leaf with address, permissions, and FC set.
+    // Expected: All leaf fields survive independently without address damage.
     #[test]
     fn test_pte_roundtrip() {
         let pte = IommuPte::new()
@@ -297,6 +319,8 @@ mod tests {
         assert_eq!(pte.address(), 0x00_DEAD_BEEF);
     }
 
+    // Test: Compose a present intermediate entry pointing to a lower table.
+    // Expected: NextLevel and physical address identify a non-leaf PDE.
     #[test]
     fn test_pde_roundtrip() {
         // PDE pointing to level 2, next-table at 0x100000
@@ -312,6 +336,8 @@ mod tests {
         assert_eq!(pde.phys_address(), 0x100000);
     }
 
+    // Test: Check the architectural page-table entry count and byte stride.
+    // Expected: Exactly 512 eight-byte entries fill one 4 KiB table.
     #[test]
     fn test_entries_per_table() {
         assert_eq!(ENTRIES_PER_TABLE, 512);
@@ -329,6 +355,8 @@ mod tests {
         ((paddr | (pgsize - 1)) & !(pgsize >> 1)) & PM_ADDR_MASK
     }
 
+    // Test: Decode a Linux-style mode-seven encoding for an 8 KiB page.
+    // Expected: Both page size and target base recover independently.
     #[test]
     fn test_mode7_page_size_roundtrip_small() {
         // 8 KiB page at paddr 0x80000.
@@ -347,6 +375,8 @@ mod tests {
         assert_eq!(IommuPte::mode7_page_base(raw, pgsize), paddr);
     }
 
+    // Test: Decode a Linux-style mode-seven encoding for a 16 KiB page.
+    // Expected: Both page size and target base recover independently.
     #[test]
     fn test_mode7_page_size_roundtrip_16k() {
         // 16 KiB page at paddr 0x80000.
@@ -363,6 +393,8 @@ mod tests {
         assert_eq!(IommuPte::mode7_page_base(raw, pgsize), paddr);
     }
 
+    // Test: Decode a Linux-style mode-seven encoding for a 64 KiB page.
+    // Expected: Both page size and target base recover independently.
     #[test]
     fn test_mode7_page_size_roundtrip_64k() {
         // 64 KiB page at paddr 0x1_0000.
@@ -379,6 +411,8 @@ mod tests {
         assert_eq!(IommuPte::mode7_page_base(raw, pgsize), paddr);
     }
 
+    // Test: Decode a Linux-style mode-seven encoding for a 4 MiB page.
+    // Expected: Both page size and target base recover independently.
     #[test]
     fn test_mode7_page_size_roundtrip_4m() {
         // 4 MiB page at paddr 0x40_0000.
@@ -395,6 +429,8 @@ mod tests {
         assert_eq!(IommuPte::mode7_page_base(raw, pgsize), paddr);
     }
 
+    // Test: Decode mode-seven size and address with permission/FC flags set.
+    // Expected: Non-address flags cannot alter decoded size or target base.
     #[test]
     fn test_mode7_page_size_with_flag_bits() {
         // Verify flag bits (PR, IR, IW, FC) don't affect size decoding.

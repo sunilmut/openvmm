@@ -180,12 +180,17 @@ impl EventEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
+    // Test: Check the event entry's wire layout.
+    // Expected: Four event DWORDs occupy exactly 16 bytes.
     #[test]
     fn test_event_entry_size() {
         assert_eq!(size_of::<EventEntry>(), 16);
     }
 
+    // Test: Check the architectural event-code encodings.
+    // Expected: Each supported event keeps its distinct specified value.
     #[test]
     fn test_event_codes() {
         assert_eq!(EventCode::ILLEGAL_DEV_TABLE_ENTRY.0, 0x01);
@@ -198,6 +203,9 @@ mod tests {
         assert_eq!(EventCode::INVALID_DEVICE_REQUEST.0, 0x08);
     }
 
+    // Test: Encode an illegal-DTE event with a high address and write flag.
+    // Expected: Requester, interrupt/write flags, and both address halves
+    //       occupy their architectural wire fields.
     #[test]
     fn test_illegal_dev_table_entry_event() {
         let event = EventEntry::illegal_dev_table_entry(0x1234, false, true, 0xDEAD_BEEF_0000);
@@ -212,6 +220,8 @@ mod tests {
         assert_eq!(event.dw3, 0x0000_DEAD);
     }
 
+    // Test: Encode an interrupt write page fault with a high address.
+    // Expected: Device, domain, direction, and address occupy their wire fields.
     #[test]
     fn test_io_page_fault_event() {
         let event = EventEntry::io_page_fault(0xABCD, 0x0042, true, true, 0x1_0000_0000);
@@ -228,6 +238,8 @@ mod tests {
         assert_eq!(event.dw3 & 0x7FFF_FFFF, 0x0000_0001);
     }
 
+    // Test: Encode an illegal-command event with a full 64-bit address.
+    // Expected: The event has no requester and preserves both address halves.
     #[test]
     fn test_illegal_command_error_event() {
         let event = EventEntry::illegal_command_error(0xFEDC_BA98_7654_3210);
@@ -237,6 +249,8 @@ mod tests {
         assert_eq!(event.dw3, 0xFEDC_BA98);
     }
 
+    // Test: Encode an invalid device request with a nonzero request type.
+    // Expected: Event code, requester, and request-type bits remain distinct.
     #[test]
     fn test_invalid_device_request_event() {
         let event = EventEntry::invalid_device_request(0x00FF, 0x03, 0xAAAA_BBBB_CCCC);

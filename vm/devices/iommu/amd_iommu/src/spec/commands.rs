@@ -210,7 +210,10 @@ impl From<&CommandEntry> for InvalidateInterruptTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
+    // Test: Decode a command opcode from an independent wire DWORD.
+    // Expected: The high nibble identifies COMPLETION_WAIT.
     #[test]
     fn test_command_entry_opcode() {
         let entry = CommandEntry {
@@ -222,6 +225,8 @@ mod tests {
         assert_eq!(entry.opcode(), CommandOpcode::COMPLETION_WAIT);
     }
 
+    // Test: Check the supported architectural command opcode encodings.
+    // Expected: Each command retains its specified, distinct opcode.
     #[test]
     fn test_command_opcodes() {
         assert_eq!(CommandOpcode::COMPLETION_WAIT.0, 0x01);
@@ -233,6 +238,8 @@ mod tests {
         assert_eq!(CommandOpcode::INVALIDATE_IOMMU_ALL.0, 0x08);
     }
 
+    // Test: Decode raw completion-wait flags, address, and two data DWORDs.
+    // Expected: Flags remain independent and the full 64-bit token is joined.
     #[test]
     fn test_completion_wait_fields() {
         // Build a COMPLETION_WAIT command: s=1, i=1, f=0,
@@ -255,6 +262,8 @@ mod tests {
         assert_eq!(data, 0xCAFE_BABE_DEAD_BEEF);
     }
 
+    // Test: Decode a completion-store target above 4 GiB.
+    // Expected: High address bits survive reconstruction without truncation.
     #[test]
     fn test_completion_wait_store_address_high() {
         // Test with a store address that uses the high bits.
@@ -273,6 +282,8 @@ mod tests {
         assert_eq!(cw.store_address(), 1u64 << 32);
     }
 
+    // Test: Decode an independently assembled device-table invalidation.
+    // Expected: Both opcode and requester 0xff are recovered.
     #[test]
     fn test_invalidate_devtab_entry() {
         let entry = CommandEntry {
@@ -286,6 +297,8 @@ mod tests {
         assert_eq!(inv.device_id(), 0xFF);
     }
 
+    // Test: Decode an independently assembled page invalidation command.
+    // Expected: Opcode, domain ID, and size/PDE flags remain independent.
     #[test]
     fn test_invalidate_iommu_pages() {
         let entry = CommandEntry {
@@ -301,6 +314,8 @@ mod tests {
         assert!(!dw2dw3.pde());
     }
 
+    // Test: Decode an independently assembled interrupt-table invalidation.
+    // Expected: Opcode and the full 16-bit requester ID are recovered.
     #[test]
     fn test_invalidate_interrupt_table() {
         let entry = CommandEntry {
@@ -314,6 +329,8 @@ mod tests {
         assert_eq!(inv.device_id(), 0xABCD);
     }
 
+    // Test: Decode a global invalidation's independent opcode DWORD.
+    // Expected: The command is identified as INVALIDATE_IOMMU_ALL.
     #[test]
     fn test_invalidate_iommu_all() {
         let entry = CommandEntry {
@@ -325,6 +342,8 @@ mod tests {
         assert_eq!(entry.opcode(), CommandOpcode::INVALIDATE_IOMMU_ALL);
     }
 
+    // Test: Check the command entry's wire layout.
+    // Expected: Four command DWORDs occupy exactly 16 bytes.
     #[test]
     fn test_command_entry_size() {
         assert_eq!(size_of::<CommandEntry>(), 16);

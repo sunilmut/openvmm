@@ -676,7 +676,10 @@ pub const PCI_CLASS_PROG_IF: u8 = 0x00;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
+    // Test: Check the architectural MMIO register offsets.
+    // Expected: Device, buffer, status, and XT registers keep their addresses.
     #[test]
     fn test_register_offsets() {
         assert_eq!(MmioRegister::DEV_TAB_BASE.0, 0x0000);
@@ -695,6 +698,8 @@ mod tests {
         assert_eq!(MmioRegister::IOMMU_STATUS.0, 0x2020);
     }
 
+    // Test: Compose a device-table base with a maximum size and high address.
+    // Expected: Address and size retain their full field widths independently.
     #[test]
     fn test_dev_tab_base_roundtrip() {
         let reg = DevTabBase::new()
@@ -704,6 +709,8 @@ mod tests {
         assert_eq!(reg.base_addr(), 0x0001_2345_6789);
     }
 
+    // Test: Compose a command-ring base with a nonzero length and high address.
+    // Expected: Length and address do not alias or truncate.
     #[test]
     fn test_cmd_buf_base_roundtrip() {
         let reg = CmdBufBase::new()
@@ -713,6 +720,8 @@ mod tests {
         assert_eq!(reg.base_addr(), 0x000A_BCD0_0000);
     }
 
+    // Test: Compose an event-ring base with a nonzero length and high address.
+    // Expected: Length and address do not alias or truncate.
     #[test]
     fn test_evt_log_base_roundtrip() {
         let reg = EvtLogBase::new()
@@ -722,6 +731,8 @@ mod tests {
         assert_eq!(reg.base_addr(), 0x000F_EDC0_0000);
     }
 
+    // Test: Compose independent IOMMU control enables and coherency.
+    // Expected: Selected bits stay set without enabling HT tunneling.
     #[test]
     fn test_iommu_ctrl_roundtrip() {
         let ctrl = IommuCtrl::new()
@@ -740,18 +751,24 @@ mod tests {
         assert!(!ctrl.ht_tun_en());
     }
 
+    // Test: Program the multibit interrupt-remapping-mode field.
+    // Expected: Both mode bits survive round-trip decoding.
     #[test]
     fn test_iommu_ctrl_int_remap_mode() {
         let ctrl = IommuCtrl::new().with_num_int_remap_mode(0b10);
         assert_eq!(ctrl.num_int_remap_mode(), 0b10);
     }
 
+    // Test: Program a command head beyond the low eight pointer bits.
+    // Expected: The complete pointer remains represented.
     #[test]
     fn test_cmd_buf_head_roundtrip() {
         let reg = CmdBufHead::new().with_head_ptr(0x100);
         assert_eq!(reg.head_ptr(), 0x100);
     }
 
+    // Test: Compose overflow, completion, and command-running status.
+    // Expected: Selected bits remain distinct from event status/running bits.
     #[test]
     fn test_iommu_status_roundtrip() {
         let status = IommuStatus::new()
@@ -765,6 +782,8 @@ mod tests {
         assert!(!status.evt_log_run());
     }
 
+    // Test: Compose the IOMMU capability ID, type, revision, and EFR flag.
+    // Expected: Fields survive independently without enabling IOTLB support.
     #[test]
     fn test_cap_header_roundtrip() {
         let hdr = CapHeader::new()
@@ -779,6 +798,8 @@ mod tests {
         assert!(!hdr.iotlb_sup());
     }
 
+    // Test: Compose an enabled capability MMIO base.
+    // Expected: Enable and the shifted address field remain independent.
     #[test]
     fn test_base_addr_low_roundtrip() {
         let reg = BaseAddrLow::new().with_enable(true).with_base_addr(0x3F400); // 0xFD000000 >> 14
@@ -786,6 +807,8 @@ mod tests {
         assert_eq!(reg.base_addr(), 0x3F400);
     }
 
+    // Test: Compose a valid capability device range.
+    // Expected: Bus and first/last device fields preserve the complete range.
     #[test]
     fn test_range_roundtrip() {
         let reg = Range::new()
@@ -799,6 +822,8 @@ mod tests {
         assert_eq!(reg.last_device(), 0xFF);
     }
 
+    // Test: Compose address-width and MSI-number capability fields.
+    // Expected: PA/VA widths retain 48 without setting the guest-VA field.
     #[test]
     fn test_misc_info0_roundtrip() {
         let reg = MiscInfo0::new()

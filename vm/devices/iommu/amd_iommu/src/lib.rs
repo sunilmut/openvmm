@@ -1786,6 +1786,7 @@ mod tests {
     use spec::registers::DevTabBase;
     use spec::registers::EvtLogHead;
     use spec::registers::ExtFeat;
+    use test_with_tracing::test;
 
     /// Test-only MMIO base address.
     const TEST_MMIO_BASE: u64 = 0xFD00_0000;
@@ -1845,6 +1846,8 @@ mod tests {
     // PCI Config Space Tests (1B.2)
     // =========================================================================
 
+    // Test: Read the emulated PCI vendor and device IDs.
+    // Expected: Enumeration identifies the AMD IOMMU function.
     #[test]
     fn test_pci_vendor_device_id() {
         let mut dev = create_test_device();
@@ -1853,6 +1856,8 @@ mod tests {
         assert_eq!(id >> 16, 0x1451, "device ID should be 0x1451");
     }
 
+    // Test: Read the PCI class, subclass, and programming interface.
+    // Expected: The function advertises a system-peripheral IOMMU.
     #[test]
     fn test_pci_class_code() {
         let mut dev = create_test_device();
@@ -1866,6 +1871,8 @@ mod tests {
         assert_eq!((class_rev >> 8) & 0xFF, 0x00, "prog_if: 0");
     }
 
+    // Test: Read the PCI capability-list pointer.
+    // Expected: The list starts at the IOMMU capability.
     #[test]
     fn test_pci_capability_pointer() {
         let mut dev = create_test_device();
@@ -1874,6 +1881,8 @@ mod tests {
         assert_eq!(cap_ptr & 0xFF, 0x40, "capability pointer should be 0x40");
     }
 
+    // Test: Decode the enumerated IOMMU capability header.
+    // Expected: Revision, feature flags, and the next capability are valid.
     #[test]
     fn test_pci_capability_header() {
         let mut dev = create_test_device();
@@ -1895,6 +1904,8 @@ mod tests {
         assert!(!header.cap_ext(), "CapExt should be clear");
     }
 
+    // Test: Reconstruct the MMIO address from the PCI capability.
+    // Expected: The enabled aperture matches the configured device address.
     #[test]
     fn test_pci_capability_mmio_base() {
         let mut dev = create_test_device();
@@ -1912,6 +1923,8 @@ mod tests {
         assert_eq!(mmio_addr, TEST_MMIO_BASE, "MMIO base should match");
     }
 
+    // Test: Decode the capability's covered device range.
+    // Expected: The valid range includes all device IDs on bus zero.
     #[test]
     fn test_pci_capability_device_range() {
         let mut dev = create_test_device();
@@ -1925,6 +1938,8 @@ mod tests {
         assert_eq!(range.last_device(), 0xFF, "last device should be 0xFF");
     }
 
+    // Test: Decode the capability's address widths and interrupt number.
+    // Expected: Both address widths are 48 bits and MSI number is zero.
     #[test]
     fn test_pci_capability_misc_info() {
         let mut dev = create_test_device();
@@ -1937,6 +1952,8 @@ mod tests {
         assert_eq!(misc.msi_num(), 0, "MsiNum should be 0");
     }
 
+    // Test: Query the preferred PCI location.
+    // Expected: The configured bus, device, and function are returned.
     #[test]
     fn test_suggested_bdf() {
         let mut dev = create_test_device();
@@ -1951,6 +1968,8 @@ mod tests {
     // MMIO Register Tests (1B.3, 1B.4)
     // =========================================================================
 
+    // Test: Read and decode extended features through MMIO.
+    // Expected: Implemented features are advertised without unsupported ones.
     #[test]
     fn test_extfeat_readback() {
         let mut dev = create_test_device();
@@ -1970,6 +1989,8 @@ mod tests {
         assert_eq!(feat.hats(), 0, "HATS should be 00 (4-level)");
     }
 
+    // Test: Write to the read-only extended-feature register.
+    // Expected: Its advertised value remains unchanged.
     #[test]
     fn test_extfeat_readonly() {
         let mut dev = create_test_device();
@@ -1982,6 +2003,8 @@ mod tests {
         );
     }
 
+    // Test: Enable and disable the IOMMU with valid command and event rings.
+    // Expected: Enable and both running indicators follow control changes.
     #[test]
     fn test_ctrl_enable_disable() {
         let mut dev = create_test_device_with_memory();
@@ -2037,6 +2060,8 @@ mod tests {
         assert!(!status.evt_log_run(), "EvtLogRun should be clear");
     }
 
+    // Test: Program a device-table base while disabled.
+    // Expected: MMIO preserves the complete address and size value.
     #[test]
     fn test_devtab_base_readback() {
         let mut dev = create_test_device();
@@ -2050,6 +2075,8 @@ mod tests {
         assert_eq!(readback, val, "DevTabBase should round-trip");
     }
 
+    // Test: Program a command-ring base while stopped.
+    // Expected: MMIO preserves the complete address and length value.
     #[test]
     fn test_cmdbuf_base_readback() {
         let mut dev = create_test_device();
@@ -2063,6 +2090,8 @@ mod tests {
         assert_eq!(readback, val, "CmdBufBase should round-trip");
     }
 
+    // Test: Attempt device-table relocation after enabling the IOMMU.
+    // Expected: The original base remains in force.
     #[test]
     fn test_devtab_base_locked_when_enabled() {
         let mut dev = create_test_device();
@@ -2093,6 +2122,8 @@ mod tests {
         );
     }
 
+    // Test: Clear one pending status bit with a write-one-to-clear access.
+    // Expected: The selected bit clears without clearing its peers.
     #[test]
     fn test_status_rw1c() {
         let mut dev = create_test_device();
@@ -2126,6 +2157,8 @@ mod tests {
         assert!(readback.com_wait_int(), "com_wait_int should remain set");
     }
 
+    // Test: Read a programmed 64-bit register as two DWORDs.
+    // Expected: Both halves reconstruct the complete programmed value.
     #[test]
     fn test_32bit_mmio_access() {
         let mut dev = create_test_device();
@@ -2144,6 +2177,8 @@ mod tests {
         );
     }
 
+    // Test: Program the lower and upper DWORDs of a register separately.
+    // Expected: Each write preserves its peer half.
     #[test]
     fn test_32bit_mmio_write() {
         let mut dev = create_test_device();
@@ -2160,6 +2195,8 @@ mod tests {
         assert_eq!(val, 0xDEAD_BEEF_1234_51FF);
     }
 
+    // Test: Query the chipset's static MMIO region.
+    // Expected: Exactly the named, configured 16 KiB aperture is exposed.
     #[test]
     fn test_static_mmio_region() {
         let mut dev = create_test_device();
@@ -2170,6 +2207,8 @@ mod tests {
         assert_eq!(*regions[0].1.end(), TEST_MMIO_BASE + MMIO_REGION_SIZE - 1);
     }
 
+    // Test: Read the registers of a newly constructed device.
+    // Expected: Programmable state starts clear, with features advertised.
     #[test]
     fn test_initial_state() {
         let mut dev = create_test_device();
@@ -2213,6 +2252,8 @@ mod tests {
         assert_ne!(mmio_read64(&mut dev, MmioRegister::EXT_FEAT.0 as u64), 0);
     }
 
+    // Test: Acknowledge consumed events by programming the event-log head.
+    // Expected: The visible head records the software-supplied pointer.
     #[test]
     fn test_evt_log_head_write() {
         let mut dev = create_test_device();
@@ -2275,6 +2316,8 @@ mod tests {
         mmio_write64(dev, MmioRegister::IOMMU_CTRL.0 as u64, ctrl.into_bits());
     }
 
+    // Test: Publish a page-fault event into a backed event ring.
+    // Expected: All 16 event bytes are recorded and the tail advances once.
     #[test]
     fn test_evtlog_write_and_read() {
         let mut dev = create_test_device_with_memory();
@@ -2303,8 +2346,11 @@ mod tests {
             .expect("should read event");
         assert_eq!(readback.event_code(), EventCode::IO_PAGE_FAULT);
         assert_eq!(readback.device_id(), 0x0100);
+        assert_eq!(readback.as_bytes(), event.as_bytes());
     }
 
+    // Test: Publish an event with event interrupts enabled.
+    // Expected: The visible event-interrupt status becomes pending.
     #[test]
     fn test_evtlog_interrupt_signal() {
         let mut dev = create_test_device_with_memory();
@@ -2318,6 +2364,8 @@ mod tests {
         assert!(status.evt_log_int(), "EventLogInt should be set");
     }
 
+    // Test: Fill all usable event-ring slots and publish one extra event.
+    // Expected: Overflow is reported without advancing the full ring's tail.
     #[test]
     fn test_evtlog_full() {
         let mut dev = create_test_device_with_memory();
@@ -2356,6 +2404,8 @@ mod tests {
         assert_eq!(tail.tail_ptr() as u64, 255);
     }
 
+    // Test: Consume one event from a full ring before publishing another.
+    // Expected: The tail wraps and no overflow is reported.
     #[test]
     fn test_evtlog_head_frees_space() {
         let mut dev = create_test_device_with_memory();
@@ -2444,6 +2494,8 @@ mod tests {
         mmio_write64(dev, MmioRegister::CMD_BUF_TAIL.0 as u64, tail.into_bits());
     }
 
+    // Test: Stop and relocate a command ring while the IOMMU stays enabled.
+    // Expected: New commands execute without replaying the old ring.
     #[test]
     fn test_cmdbuf_relocation_while_iommu_enabled() {
         let mut dev = create_test_device_with_memory();
@@ -2504,6 +2556,9 @@ mod tests {
         );
     }
 
+    // Test: Relocate after read/opcode faults and try three enable writes.
+    // Expected: Tail and upper-DWORD writes cannot restart a halted engine;
+    //       explicit CmdBufEn writes resume it without stopping the event log.
     #[test]
     fn test_cmdbuf_relocation_after_error_requires_restart() {
         enum Restart {
@@ -2672,6 +2727,8 @@ mod tests {
         }
     }
 
+    // Test: Program command/event bases and pointers as each engine stops.
+    // Expected: Only the stopped engine's registers become writable.
     #[test]
     fn test_buffer_registers_locked_only_while_buffer_running() {
         let mut dev = create_test_device_with_memory();
@@ -2755,6 +2812,8 @@ mod tests {
         );
     }
 
+    // Test: Consume an invalidation followed by a completion-store command.
+    // Expected: Both commands advance the head and the full token is stored.
     #[test]
     fn test_cmdbuf_basic_consumption() {
         let mut dev = create_test_device_with_memory();
@@ -2783,6 +2842,8 @@ mod tests {
         assert_eq!(readback, store_data, "store data should match");
     }
 
+    // Test: Consume an interrupt-requesting completion wait.
+    // Expected: Completion-interrupt status becomes pending.
     #[test]
     fn test_cmdbuf_completion_wait_interrupt() {
         let mut dev = create_test_device_with_memory();
@@ -2799,6 +2860,8 @@ mod tests {
         );
     }
 
+    // Test: Execute a completion wait with an enabled PCI MSI receiver.
+    // Expected: Pending status and the programmed MSI address/data appear.
     #[test]
     fn test_cmdbuf_completion_wait_delivers_msi() {
         // Create device with a connected MSI controller to verify actual
@@ -2863,6 +2926,8 @@ mod tests {
         assert_eq!(msi.1, 0x41, "MSI data should match");
     }
 
+    // Test: Consume commands spanning the final and first ring entries.
+    // Expected: Head wraps correctly and the post-wrap completion is stored.
     #[test]
     fn test_cmdbuf_wrap() {
         let mut dev = create_test_device_with_memory();
@@ -2897,6 +2962,8 @@ mod tests {
         assert_eq!(readback, store_data, "store data should match after wrap");
     }
 
+    // Test: Fetch a command with an unsupported opcode.
+    // Expected: The engine halts at that command and logs an illegal command.
     #[test]
     fn test_cmdbuf_unknown_opcode() {
         let mut dev = create_test_device_with_memory();
@@ -2942,6 +3009,8 @@ mod tests {
         assert_eq!(event.event_code(), EventCode::ILLEGAL_COMMAND_ERROR);
     }
 
+    // Test: Queue a completion-store command while the IOMMU is disabled.
+    // Expected: Neither the head nor the completion target changes.
     #[test]
     fn test_cmdbuf_not_processed_when_disabled() {
         let mut dev = create_test_device_with_memory();
@@ -2983,6 +3052,8 @@ mod tests {
         );
     }
 
+    // Test: Queue four invalidations followed by a completion store.
+    // Expected: All five commands are consumed and the final token is stored.
     #[test]
     fn test_cmdbuf_multiple_commands() {
         let mut dev = create_test_device_with_memory();
@@ -3016,12 +3087,14 @@ mod tests {
         assert_eq!(readback, store_data);
     }
 
+    // Test: Submit a global IOMMU invalidation command.
+    // Expected: The supported opcode is consumed successfully.
     #[test]
     fn test_cmdbuf_invalidate_all() {
         let mut dev = create_test_device_with_memory();
         setup_iommu_enabled(&mut dev);
 
-        // INVALIDATE_IOMMU_ALL is a no-op but should be consumed successfully.
+        // INVALIDATE_IOMMU_ALL should be consumed successfully.
         let cmd = CommandEntry {
             dw0: 0,
             dw1: (CommandOpcode::INVALIDATE_IOMMU_ALL.0 as u32) << 28,
@@ -3040,6 +3113,8 @@ mod tests {
         );
     }
 
+    // Test: Execute a completion wait requesting both store and interrupt.
+    // Expected: The completion token and pending status both become visible.
     #[test]
     fn test_cmdbuf_completion_wait_store_and_interrupt() {
         let mut dev = create_test_device_with_memory();
@@ -3175,6 +3250,8 @@ mod tests {
         }
     }
 
+    // Test: Translate through a valid DTE with translation validity clear.
+    // Expected: The requester receives a page fault rather than bypassing.
     #[test]
     fn test_translate_tv0_aborts() {
         let mut dev = create_test_device_for_translation();
@@ -3195,6 +3272,8 @@ mod tests {
         }
     }
 
+    // Test: Translate through a valid mode-zero DTE.
+    // Expected: The original IOVA passes through unchanged.
     #[test]
     fn test_translate_passthrough_mode0() {
         let mut dev = create_test_device_for_translation();
@@ -3209,6 +3288,8 @@ mod tests {
         assert_eq!(gpa, 0xABCD_0000);
     }
 
+    // Test: Translate while the IOMMU is disabled.
+    // Expected: The original IOVA passes through unchanged.
     #[test]
     fn test_translate_iommu_disabled() {
         let dev = create_test_device_for_translation();
@@ -3219,6 +3300,8 @@ mod tests {
         assert_eq!(gpa, 0xDEAD_BEEF);
     }
 
+    // Test: Translate through an invalid, zeroed DTE.
+    // Expected: The request bypasses translation instead of faulting.
     #[test]
     fn test_translate_dte_v0_passthrough() {
         let mut dev = create_test_device_for_translation();
@@ -3231,6 +3314,8 @@ mod tests {
         assert_eq!(gpa, 0x1000);
     }
 
+    // Test: Request a device ID beyond the configured table size.
+    // Expected: An illegal-DTE fault identifies the original requester.
     #[test]
     fn test_translate_device_id_out_of_range() {
         let mut dev = create_test_device_for_translation();
@@ -3248,6 +3333,8 @@ mod tests {
         }
     }
 
+    // Test: Walk a four-level page table through the device API.
+    // Expected: The IOVA resolves to the independently configured target.
     #[test]
     fn test_translate_4level() {
         let mut dev = create_test_device_for_translation();
@@ -3313,6 +3400,8 @@ mod tests {
         assert_eq!(gpa, target_gpa);
     }
 
+    // Test: Walk four levels with a nonzero within-page IOVA offset.
+    // Expected: Translation preserves that offset at the mapped target.
     #[test]
     fn test_translate_4level_with_offset() {
         let mut dev = create_test_device_for_translation();
@@ -3378,6 +3467,8 @@ mod tests {
         assert_eq!(gpa, target_gpa | 0x123);
     }
 
+    // Test: Walk a three-level page table.
+    // Expected: Translation starts at the configured root and reaches target.
     #[test]
     fn test_translate_3level() {
         let mut dev = create_test_device_for_translation();
@@ -3431,6 +3522,8 @@ mod tests {
         assert_eq!(gpa, target_gpa);
     }
 
+    // Test: Walk to a mode-zero leaf at level two.
+    // Expected: Both base and interior offsets use the full 2 MiB mapping.
     #[test]
     fn test_translate_2mb_large_page() {
         let mut dev = create_test_device_for_translation();
@@ -3511,6 +3604,8 @@ mod tests {
     /// Linux's `iommu_v1_map_pages` writes a 16 KiB mapping as four identical
     /// PTEs at the level-1 page table, each with `NextLevel = 7`, with the
     /// page size encoded in the trailing 1-bits of the address field.
+    // Test: Translate offsets across four replicated 16 KiB mode-seven PTEs.
+    // Expected: All offsets reach their intended bytes without 4 KiB aliasing.
     #[test]
     fn test_translate_mode7_16k_large_page() {
         let mut dev = create_test_device_for_translation();
@@ -3600,6 +3695,8 @@ mod tests {
 
     /// Same as above but for a 64 KiB page (16 replicated PTEs at L1) —
     /// the typical size for NVMe IO submission queues.
+    // Test: Translate boundaries and interior offsets of a 64 KiB mapping.
+    // Expected: All replicated mode-seven entries preserve the large offset.
     #[test]
     fn test_translate_mode7_64k_large_page() {
         let mut dev = create_test_device_for_translation();
@@ -3675,6 +3772,8 @@ mod tests {
 
     /// Mode-7 large page at L2 (4 MiB) — Linux writes 2 replicated entries
     /// in the level-2 table with the size encoded in the address field.
+    // Test: Translate through two replicated mode-seven leaves at level two.
+    // Expected: Offsets on both sides of 2 MiB resolve within the 4 MiB page.
     #[test]
     fn test_translate_mode7_4m_at_l2() {
         let mut dev = create_test_device_for_translation();
@@ -3744,6 +3843,8 @@ mod tests {
     }
 
     /// Read-only mode-7 page: writes must fault, reads must succeed.
+    // Test: Read and write a read-only mode-seven mapping at several offsets.
+    // Expected: Reads reach their target and writes report write page faults.
     #[test]
     fn test_translate_mode7_read_only_denies_write() {
         let mut dev = create_test_device_for_translation();
@@ -3828,6 +3929,8 @@ mod tests {
     }
 
     /// Write-only mode-7 page: reads must fault.
+    // Test: Read and write a write-only mode-seven mapping.
+    // Expected: Writes translate correctly and reads report read page faults.
     #[test]
     fn test_translate_mode7_write_only_denies_read() {
         let mut dev = create_test_device_for_translation();
@@ -3908,6 +4011,8 @@ mod tests {
 
     /// PDE without write permission AND-accumulates with a fully-permissive
     /// mode-7 PTE: writes must fault despite the leaf allowing them.
+    // Test: Walk a writable mode-seven leaf beneath a read-only parent.
+    // Expected: Parent permissions still deny writes while reads succeed.
     #[test]
     fn test_translate_mode7_pde_permission_restricts() {
         let mut dev = create_test_device_for_translation();
@@ -3988,6 +4093,8 @@ mod tests {
 
     /// Two adjacent 16 KiB mode-7 mappings must each return their own GPA;
     /// the page-size mask must not leak across region boundaries.
+    // Test: Translate across adjacent mode-seven mappings to different GPAs.
+    // Expected: The second mapping never aliases the first mapping's target.
     #[test]
     fn test_translate_mode7_adjacent_mappings_independent() {
         let mut dev = create_test_device_for_translation();
@@ -4083,6 +4190,8 @@ mod tests {
 
     /// A malformed mode-7 PTE with no zero bit in the address field
     /// (all-ones encoding) must produce a fault, not a panic or garbage GPA.
+    // Test: Walk a mode-seven leaf with an all-ones address field.
+    // Expected: Malformed size encoding returns a page fault, not a GPA.
     #[test]
     fn test_translate_mode7_malformed_address_field_faults() {
         let mut dev = create_test_device_for_translation();
@@ -4110,6 +4219,8 @@ mod tests {
 
     /// Mode-7 at L3: smallest non-default size is 2 GiB (count = 2). Verify
     /// the page walk handles huge mode-7 pages above the L2 default.
+    // Test: Translate a 2 GiB mode-seven mapping at level three.
+    // Expected: Offsets beyond the natural 1 GiB boundary do not alias.
     #[test]
     fn test_translate_mode7_2g_at_l3() {
         let mut dev = create_test_device_for_translation();
@@ -4171,6 +4282,8 @@ mod tests {
     /// page-size encoding. Confirms the encode-decode round trip recovers the
     /// real base even when the address field has bits set above the size
     /// marker.
+    // Test: Translate a mode-seven target with bits above its size marker.
+    // Expected: Size decoding preserves those target bits and every offset.
     #[test]
     fn test_translate_mode7_target_with_nontrivial_bits() {
         let mut dev = create_test_device_for_translation();
@@ -4247,6 +4360,8 @@ mod tests {
         }
     }
 
+    // Test: Walk an absent leaf for an enabled requester.
+    // Expected: The page fault retains device, domain, and original IOVA.
     #[test]
     fn test_translate_page_not_present() {
         let mut dev = create_test_device_for_translation();
@@ -4275,6 +4390,8 @@ mod tests {
         }
     }
 
+    // Test: Read and write a read-only ordinary leaf.
+    // Expected: Reads resolve correctly and writes report a write fault.
     #[test]
     fn test_translate_write_permission_denied() {
         let mut dev = create_test_device_for_translation();
@@ -4316,6 +4433,8 @@ mod tests {
         }
     }
 
+    // Test: Read a write-only ordinary leaf.
+    // Expected: Translation reports a read page fault.
     #[test]
     fn test_translate_read_permission_denied() {
         let mut dev = create_test_device_for_translation();
@@ -4352,6 +4471,8 @@ mod tests {
         }
     }
 
+    // Test: Walk a writable leaf through a DTE that denies writes.
+    // Expected: DTE permission restrictions prevail while reads succeed.
     #[test]
     fn test_translate_dte_permission_restricts() {
         let mut dev = create_test_device_for_translation();
@@ -4387,6 +4508,8 @@ mod tests {
         assert!(result.is_err());
     }
 
+    // Test: Request translation with reserved DTE paging mode seven.
+    // Expected: An illegal-DTE fault identifies the requester.
     #[test]
     fn test_translate_reserved_mode7() {
         let mut dev = create_test_device_for_translation();
@@ -4407,6 +4530,8 @@ mod tests {
         }
     }
 
+    // Test: Translate first, last, and interior bytes of an ordinary page.
+    // Expected: Each IOVA offset is preserved at the mapped GPA.
     #[test]
     fn test_translate_iova_offset_preserved() {
         let mut dev = create_test_device_for_translation();
@@ -4444,6 +4569,8 @@ mod tests {
         }
     }
 
+    // Test: Convert page, DTE, and table-hardware faults into event entries.
+    // Expected: Event codes and requester IDs match their originating faults.
     #[test]
     fn test_translate_fault_to_event() {
         // Test that IommuFault::to_event_entry produces correct event entries.
@@ -4512,6 +4639,8 @@ mod tests {
             .expect("write IRTE");
     }
 
+    // Test: Look up a backed, enabled ordinary interrupt-remapping entry.
+    // Expected: Destination, vector, and destination mode match the entry.
     #[test]
     fn test_irte_lookup_valid() {
         let mut dev = create_test_device_for_translation();
@@ -4540,6 +4669,8 @@ mod tests {
         assert!(!irte_out.dm);
     }
 
+    // Test: Look up an interrupt entry with remapping disabled.
+    // Expected: Lookup faults for the requester instead of delivering it.
     #[test]
     fn test_irte_lookup_invalid_remap_disabled() {
         let mut dev = create_test_device_for_translation();
@@ -4564,6 +4695,8 @@ mod tests {
         }
     }
 
+    // Test: Look up an interrupt index outside the configured table length.
+    // Expected: The out-of-range lookup faults.
     #[test]
     fn test_irte_lookup_index_out_of_range() {
         let mut dev = create_test_device_for_translation();
@@ -4579,6 +4712,8 @@ mod tests {
         assert!(result.is_err());
     }
 
+    // Test: Look up an interrupt table through a DTE with IV clear.
+    // Expected: An illegal-DTE interrupt fault identifies the requester.
     #[test]
     fn test_irte_lookup_iv_not_set() {
         let mut dev = create_test_device_for_translation();
@@ -4610,6 +4745,8 @@ mod tests {
         }
     }
 
+    // Test: Remap a physical, fixed-delivery MSI through its table index.
+    // Expected: MSI destination, vector, and delivery mode match the entry.
     #[test]
     fn test_remap_msi_basic() {
         let mut dev = create_test_device_for_translation();
@@ -4641,6 +4778,8 @@ mod tests {
         assert_eq!((new_data >> 8) & 0x7, 0); // delivery mode = Fixed
     }
 
+    // Test: Remap an MSI with a logical-destination interrupt entry.
+    // Expected: The output retains logical mode, destination, and vector.
     #[test]
     fn test_remap_msi_logical_destination() {
         let mut dev = create_test_device_for_translation();
@@ -4668,6 +4807,8 @@ mod tests {
         assert_eq!(new_data & 0xFF, 0x50);
     }
 
+    // Test: Remap an MSI through a pass-through DTE.
+    // Expected: The complete address and data remain unchanged.
     #[test]
     fn test_remap_msi_passthrough() {
         let mut dev = create_test_device_for_translation();
@@ -4686,6 +4827,8 @@ mod tests {
         assert_eq!(new_data, orig_data);
     }
 
+    // Test: Remap an MSI through an abort DTE.
+    // Expected: An illegal-DTE interrupt fault identifies the requester.
     #[test]
     fn test_remap_msi_abort() {
         let mut dev = create_test_device_for_translation();
@@ -4711,6 +4854,8 @@ mod tests {
         }
     }
 
+    // Test: Remap an MSI with a reserved interrupt-control encoding.
+    // Expected: The request faults rather than being delivered.
     #[test]
     fn test_remap_msi_reserved_int_ctl() {
         let mut dev = create_test_device_for_translation();
@@ -4725,6 +4870,8 @@ mod tests {
         assert!(result.is_err());
     }
 
+    // Test: Enable GA mode and remap a nonzero 128-bit interrupt-table index.
+    // Expected: The GA entry supplies vector, destination, and delivery mode.
     #[test]
     fn test_remap_msi_ga_mode_128bit_irte() {
         // This test exercises the GA (Guest APIC) IRTE path that Linux uses
@@ -4818,6 +4965,8 @@ mod tests {
     /// full 32-bit x2APIC destination from `destination_lo` (24 bits in the
     /// low qword) and `destination_hi` (8 bits in the high qword), per spec
     /// §2.2.5.2.
+    // Test: Look up a GA entry with destination bits in both QWORDs.
+    // Expected: The public result preserves the full 32-bit x2APIC ID.
     #[test]
     fn test_remap_msi_ga_mode_x2apic_destination() {
         let mut dev = create_test_device_for_translation();
@@ -4869,6 +5018,8 @@ mod tests {
 
     /// Verify that `ADVERTISED_EXT_FEAT` advertises `XTSup` (bit 2), `IASup`
     /// (bit 6), and `GASup` (bit 7) when read via MMIO.
+    // Test: Read extended features needed for the Linux GA driver path.
+    // Expected: XTSup, IASup, and GASup are all advertised.
     #[test]
     fn test_ext_feat_advertises_xtsup_iasup_gasup() {
         let mut dev = create_test_device();
@@ -4882,6 +5033,8 @@ mod tests {
     /// Verify that the `XTEn` and `IntCapXTEn` bits round-trip through the
     /// IOMMU control register. When `EFR[XTSup]=1`, both bits are valid
     /// software-settable bits in `IOMMU_CTRL` (§3.4.8).
+    // Test: Program XTEn and IntCapXTEn through MMIO.
+    // Expected: Both advertised extended-interrupt control bits round-trip.
     #[test]
     fn test_iommu_ctrl_xten_intcapxten_roundtrip() {
         let mut dev = create_test_device();
@@ -4907,6 +5060,8 @@ mod tests {
     /// these registers (§3.4.13) hold the IOMMU's own MSI destination in
     /// x2APIC format and must not fall through to the "unknown register"
     /// warn-and-discard path.
+    // Test: Program distinct 64-bit General and PPR XT interrupt controls.
+    // Expected: Both values retain high destination bits without aliasing.
     #[test]
     fn test_xt_interrupt_control_registers_roundtrip() {
         use spec::registers::XtIntCtrl;
@@ -4943,6 +5098,8 @@ mod tests {
         assert_eq!(decoded.xt_int_vector(), 0x80);
     }
 
+    // Test: Remap an MSI while the IOMMU is disabled.
+    // Expected: The original address and data pass through unchanged.
     #[test]
     fn test_remap_msi_iommu_disabled() {
         let guest_memory = GuestMemory::allocate(0x10_0000);
@@ -4955,6 +5112,8 @@ mod tests {
         assert_eq!(new_data, 0x30);
     }
 
+    // Test: Remap an MSI whose index exceeds the configured table length.
+    // Expected: Remapping faults instead of accessing another entry.
     #[test]
     fn test_remap_msi_index_out_of_range() {
         let mut dev = create_test_device_for_translation();
@@ -4970,6 +5129,8 @@ mod tests {
         assert!(result.is_err());
     }
 
+    // Test: Remap an interrupt with arbitrated delivery.
+    // Expected: Destination and vector change with lowest-priority mode set.
     #[test]
     fn test_remap_msi_arbitrated_delivery() {
         let mut dev = create_test_device_for_translation();
@@ -4994,6 +5155,8 @@ mod tests {
         assert_eq!((new_data >> 8) & 0x7, 1); // delivery mode = Arbitrated
     }
 
+    // Test: Look up four interrupt entries with distinct vectors and targets.
+    // Expected: Each index selects its own entry without aliasing.
     #[test]
     fn test_irte_lookup_multiple_indices() {
         let mut dev = create_test_device_for_translation();
@@ -5144,6 +5307,8 @@ mod tests {
         (gm, msi)
     }
 
+    // Test: Read known backing bytes through a translated GuestMemory.
+    // Expected: The complete buffer comes from the mapped GPA.
     #[test]
     fn test_translating_memory_basic_read() {
         let dev = setup_iommu_for_wrappers();
@@ -5169,6 +5334,8 @@ mod tests {
         assert_eq!(buf, [0xDE, 0xAD, 0xBE, 0xEF]);
     }
 
+    // Test: Write through a translated GuestMemory at a nonzero IOVA offset.
+    // Expected: The complete payload appears at the corresponding GPA offset.
     #[test]
     fn test_translating_memory_basic_write() {
         let dev = setup_iommu_for_wrappers();
@@ -5191,6 +5358,8 @@ mod tests {
         assert_eq!(buf, [0xCA, 0xFE]);
     }
 
+    // Test: Read through the memory adapter using a mode-zero DTE.
+    // Expected: Backing bytes at the original IOVA are returned.
     #[test]
     fn test_translating_memory_passthrough() {
         let guest_memory = GuestMemory::allocate(0x10_0000);
@@ -5222,6 +5391,8 @@ mod tests {
         assert_eq!(buf, [0x42]);
     }
 
+    // Test: Read an unmapped IOVA through the memory adapter.
+    // Expected: The adapter returns a translation error.
     #[test]
     fn test_translating_memory_fault() {
         let dev = setup_iommu_for_wrappers();
@@ -5241,6 +5412,8 @@ mod tests {
         assert!(result.is_err(), "unmapped IOVA should fault");
     }
 
+    // Test: Read through the memory adapter while the IOMMU is disabled.
+    // Expected: The read bypasses translation and returns backing bytes.
     #[test]
     fn test_translating_memory_disabled_bypass() {
         let guest_memory = GuestMemory::allocate(0x10_0000);
@@ -5264,6 +5437,8 @@ mod tests {
         assert_eq!(buf, [0xAA]);
     }
 
+    // Test: Deliver an indexed interrupt through the MSI wrapper.
+    // Expected: Requester identity is preserved with remapped address/vector.
     #[test]
     fn test_signal_msi_remapped() {
         let dev = setup_iommu_for_wrappers();
@@ -5287,6 +5462,8 @@ mod tests {
         assert_eq!(data & 0xFF, 0x40); // vector 0x40
     }
 
+    // Test: Deliver a requester-tagged MSI while the IOMMU is disabled.
+    // Expected: Requester, address, and data all pass through unchanged.
     #[test]
     fn test_signal_msi_iommu_disabled() {
         let guest_memory = GuestMemory::allocate(0x10_0000);
@@ -5311,6 +5488,8 @@ mod tests {
         assert_eq!(data, 0x30);
     }
 
+    // Test: Deliver an MSI through the wrapper for an aborting requester.
+    // Expected: The underlying interrupt receiver sees no delivery.
     #[test]
     fn test_signal_msi_fault_drops_interrupt() {
         let dev = setup_iommu_for_wrappers();
@@ -5338,9 +5517,12 @@ mod tests {
         );
     }
 
+    // Test: Read through a device memory context and send an untagged MSI.
+    // Expected: Translation returns the backing byte, but the MSI is dropped
+    //       without publishing a fault for an unidentified requester.
     #[test]
     fn test_device_context() {
-        let dev = setup_iommu_for_wrappers();
+        let mut dev = setup_iommu_for_wrappers();
         let shared = dev.shared_state().clone();
         let mock_msi = MockSignalMsi::new();
 
@@ -5348,7 +5530,7 @@ mod tests {
             &shared,
             wrapper_bus_range(),
             &dev.shared.guest_memory,
-            mock_msi,
+            mock_msi.clone(),
         );
 
         // Verify the returned GuestMemory works.
@@ -5357,9 +5539,20 @@ mod tests {
         gm.read_at(0x0, &mut buf).unwrap();
         assert_eq!(buf, [0x55]);
 
-        // Verify the MSI wrapper works.
+        // Without a requester ID, the wrapper must not deliver an MSI.
         msi.signal_msi(None, 0xFEE0_0000, 0);
-        // (IRTE 0 remaps to vector 0x40, dest 3 — verified in other tests)
+        assert!(mock_msi.last().is_none());
+        assert_eq!(
+            dev.shared
+                .guest_memory
+                .read_plain::<u128>(0x9_0000)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            mmio_read64(&mut dev, MmioRegister::EVT_LOG_TAIL.0 as u64),
+            0
+        );
     }
 
     // =========================================================================
@@ -5389,6 +5582,9 @@ mod tests {
     /// 13. Write via IommuTranslatingMemory at IOVA, read from GPA, verify.
     /// 14. Read from unmapped IOVA, verify error + event log entry.
     /// 15. Fire MSI via IommuSignalMsi, verify remapped vector/destination.
+    // Test: Initialize the model through PCI/MMIO and exercise memory/MSI.
+    // Expected: Discovery, command completion, translated bytes, fault events,
+    //       and remapped interrupts agree through the complete software stack.
     #[test]
     fn test_end_to_end_full_stack() {
         // =====================================================================
@@ -5877,6 +6073,8 @@ mod tests {
         dev
     }
 
+    // Test: Write a typed DWORD through translated memory.
+    // Expected: The complete value appears at the translated GPA offset.
     #[test]
     fn test_translating_memory_write_plain_u32() {
         let dev = setup_iommu_for_wrappers();
@@ -5896,6 +6094,8 @@ mod tests {
         assert_eq!(val, 0xDEAD_BEEF);
     }
 
+    // Test: Read a typed DWORD through translated memory.
+    // Expected: The complete backing value is returned at the IOVA offset.
     #[test]
     fn test_translating_memory_read_plain_u32() {
         let dev = setup_iommu_for_wrappers();
@@ -5917,6 +6117,8 @@ mod tests {
         assert_eq!(val, 0xCAFE_BABE);
     }
 
+    // Test: Fill a within-page translated range.
+    // Expected: Every requested backing byte has the fill value.
     #[test]
     fn test_translating_memory_fill() {
         let dev = setup_iommu_for_wrappers();
@@ -5937,6 +6139,8 @@ mod tests {
         assert!(buf.iter().all(|&b| b == 0xAB));
     }
 
+    // Test: Write and read a full page through translated memory.
+    // Expected: Both raw and translated reads preserve the complete pattern.
     #[test]
     fn test_translating_memory_large_intra_page() {
         let dev = setup_iommu_for_wrappers();
@@ -5966,6 +6170,8 @@ mod tests {
         assert_eq!(via_iommu, data);
     }
 
+    // Test: Read across two IOVA pages mapped to noncontiguous GPAs.
+    // Expected: Both halves come from their respective backing pages.
     #[test]
     fn test_translating_memory_cross_page_read() {
         let dev = setup_iommu_two_pages();
@@ -5997,6 +6203,8 @@ mod tests {
         assert_eq!(&buf[16..], &[0x22; 16], "second half from page 1");
     }
 
+    // Test: Write across two IOVA pages mapped to noncontiguous GPAs.
+    // Expected: Every payload byte reaches its respective backing page.
     #[test]
     fn test_translating_memory_cross_page_write() {
         let dev = setup_iommu_two_pages();
@@ -6030,6 +6238,8 @@ mod tests {
         assert_eq!(&buf1, &data[16..]);
     }
 
+    // Test: Fill across two IOVA pages mapped to noncontiguous GPAs.
+    // Expected: Every byte in both translated halves receives the fill value.
     #[test]
     fn test_translating_memory_cross_page_fill() {
         let dev = setup_iommu_two_pages();
@@ -6062,6 +6272,8 @@ mod tests {
         assert!(buf1.iter().all(|&b| b == 0xCC));
     }
 
+    // Test: Write through a subrange crossing an IOVA page boundary.
+    // Expected: Subrange offsets reach both noncontiguous backing pages.
     #[test]
     fn test_translating_memory_subrange_cross_page_write() {
         let dev = setup_iommu_two_pages();
@@ -6093,6 +6305,8 @@ mod tests {
         assert_eq!(&buf1, &data[16..]);
     }
 
+    // Test: Write a paged range crossing an IOVA page boundary.
+    // Expected: Both translated pages retain their complete payload halves.
     #[test]
     fn test_translating_memory_paged_range_write() {
         let dev = setup_iommu_two_pages();
@@ -6125,6 +6339,8 @@ mod tests {
         assert_eq!(&buf1, &data[16..]);
     }
 
+    // Test: Write across translated pages in multi-region guest backing.
+    // Expected: Both payload halves reach the second region's mapped pages.
     #[test]
     fn test_translating_memory_multi_region_target() {
         let dev = setup_iommu_multi_region_target();
@@ -6155,6 +6371,8 @@ mod tests {
         assert_eq!(&buf1, &data[16..]);
     }
 
+    // Test: Write the last and first byte on either side of a page boundary.
+    // Expected: The two bytes reach distinct translated backing pages.
     #[test]
     fn test_translating_memory_cross_page_single_byte() {
         let dev = setup_iommu_two_pages();
@@ -6180,6 +6398,8 @@ mod tests {
         assert_eq!(b1, [0xBB]);
     }
 
+    // Test: Read across a mapped page into an unmapped second page.
+    // Expected: The valid prefix is read and the second page faults.
     #[test]
     fn test_translating_memory_cross_page_fault_second_page() {
         // Map only page 0, leave page 1 unmapped. A cross-page access
@@ -6196,12 +6416,17 @@ mod tests {
 
         // Read 32 bytes starting at IOVA 0x0FF0 — last 16 bytes cross into
         // unmapped page 1.
-        let mut buf = [0u8; 32];
+        dev.shared
+            .guest_memory
+            .write_at(0xA_0FF0, &[0x42; 16])
+            .unwrap();
+        let mut buf = [0x5a; 32];
         let result = iommu_gm.read_at(0x0FF0, &mut buf);
         assert!(
             result.is_err(),
             "cross-page read into unmapped page should fault"
         );
+        assert_eq!(&buf[..16], &[0x42; 16]);
     }
 
     /// Test 3-level page table translation with high IOVAs (like Linux's
@@ -6209,6 +6434,9 @@ mod tests {
     ///
     /// This mimics the real page table layout a Linux 6.1 guest creates
     /// for an AMD IOMMU with mode=3 (3-level, 39-bit VA space).
+    // Test: Access reverse-allocated high IOVAs through a three-level table.
+    // Expected: Read/write, typed, subrange, and cross-page operations preserve
+    //       their complete data at each independently mapped target.
     #[test]
     fn test_translating_memory_3level_high_iova() {
         let guest_memory = GuestMemory::allocate(0x20_0000); // 2MB
@@ -6376,6 +6604,8 @@ mod tests {
     /// §3.4.15: If software sets the command buffer tail pointer to an offset
     /// beyond the buffer length, IOMMU behavior is undefined. The emulator
     /// masks to the buffer size to prevent an infinite spin.
+    // Test: Publish a command tail outside a 256-entry ring.
+    // Expected: All 44 accepted commands are consumed at the masked tail.
     #[test]
     fn test_cmdbuf_out_of_range_tail_no_spin() {
         let mut dev = create_test_device_with_memory();
@@ -6410,6 +6640,8 @@ mod tests {
     /// §3.4.15: If software sets the event log head pointer to an offset
     /// beyond the buffer length, IOMMU behavior is undefined. The emulator
     /// masks to the buffer size so the overflow check stays within the ring.
+    // Test: Publish an event with an out-of-range software head pointer.
+    // Expected: The event is recorded exactly once inside the configured ring.
     #[test]
     fn test_evtlog_out_of_range_head_masked() {
         let mut dev = create_test_device_with_memory();
@@ -6430,17 +6662,13 @@ mod tests {
         // Tail should have advanced (event was written successfully).
         let tail =
             EvtLogTail::from_bits(mmio_read64(&mut dev, MmioRegister::EVT_LOG_TAIL.0 as u64));
-        assert!(tail.tail_ptr() > 0, "event should have been logged");
+        assert_eq!(tail.tail_ptr(), 1, "event should have been logged once");
+        let recorded: EventEntry = dev.shared.guest_memory.read_plain(0x1000).unwrap();
+        assert_eq!(recorded.as_bytes(), event.as_bytes());
     }
 
-    /// A 2-byte DMA read at IOVA u64::MAX must hit the `checked_add`
-    /// overflow guard after the first 1-byte chunk succeeds.
-    ///
-    /// Setup: 1-level page table with L1[511] mapped to a backed GPA.
-    /// IOVA u64::MAX has L1 index 511 and page offset 0xFFF, so the
-    /// first chunk is 1 byte and translates successfully. Advancing
-    /// the IOVA for the second chunk requires u64::MAX + 1, which
-    /// overflows and returns an error.
+    // Test: Read two bytes at u64::MAX with a backed low-bit alias present.
+    // Expected: Address bounds reject the overflow without reading the alias.
     #[test]
     fn test_translating_memory_iova_overflow() {
         let guest_memory = GuestMemory::allocate(0x10_0000);
@@ -6478,20 +6706,16 @@ mod tests {
             mock_msi,
         );
 
-        // Write a known byte at the target GPA + 0xFFF so the first
-        // chunk's read succeeds with real data.
+        // A backed low-bit alias must not make the out-of-range access valid.
         dev.shared
             .guest_memory
             .write_at(target_gpa + 0xFFF, &[0x42])
             .unwrap();
 
-        // 2-byte read at IOVA u64::MAX:
-        //   chunk 1: 1 byte at page offset 0xFFF → translates to
-        //            target_gpa + 0xFFF → succeeds
-        //   advance: u64::MAX + 1 → checked_add overflow → error
-        let mut buf = [0u8; 2];
+        let mut buf = [0x5a; 2];
         let result = iommu_gm.read_at(u64::MAX, &mut buf);
         assert!(result.is_err(), "should fail on IOVA overflow, not wrap");
+        assert_eq!(buf, [0x5a; 2]);
     }
 
     // =========================================================================
@@ -6502,7 +6726,8 @@ mod tests {
     /// regardless of whether ComWaitIntEn is set. ComWaitIntEn only gates
     /// MSI delivery, not the status bit.
     ///
-    /// Deviation #4: the emulator only sets ComWaitInt when ComWaitIntEn=1.
+    // Test: Execute an interrupt completion wait with MSI delivery disabled.
+    // Expected: ComWaitInt still becomes pending independently of MSI gating.
     #[test]
     fn test_completion_wait_sets_comwaitint_without_comwaitinten() {
         let mut dev = create_test_device_with_memory();
@@ -6555,8 +6780,8 @@ mod tests {
     /// §2.5.1: When EventOverflow is set and EventIntEn=1, the IOMMU must
     /// deliver an MSI so the guest discovers the overflow promptly.
     ///
-    /// Deviation #5: the emulator sets EventOverflow but does not deliver
-    /// the MSI.
+    // Test: Overflow a full event ring with event interrupts enabled.
+    // Expected: Overflow delivers exactly the programmed MSI address/data.
     #[test]
     fn test_evtlog_overflow_delivers_msi() {
         let guest_memory = GuestMemory::allocate(0x10000);
@@ -6588,8 +6813,7 @@ mod tests {
 
         setup_iommu_enabled(&mut dev);
 
-        // Drain any MSIs from setup.
-        while msi_controller.get_next_interrupt().is_some() {}
+        assert!(msi_controller.get_next_interrupt().is_none());
 
         // Fill the event log (255 entries to leave ring "full").
         for i in 0..255 {
@@ -6597,8 +6821,14 @@ mod tests {
             dev.write_event(event);
         }
 
-        // Drain MSIs from the 255 normal events.
-        while msi_controller.get_next_interrupt().is_some() {}
+        // Each accepted event must deliver exactly one programmed MSI.
+        for _ in 0..255 {
+            assert_eq!(
+                msi_controller.get_next_interrupt(),
+                Some((0xFEE0_0000, 0x41))
+            );
+        }
+        assert!(msi_controller.get_next_interrupt().is_none());
 
         // Clear EventLogInt so we observe only the overflow path.
         mmio_write64(
@@ -6617,19 +6847,19 @@ mod tests {
         assert!(status.evt_overflow(), "EventOverflow should be set");
 
         // Per spec §2.5.1: overflow with EventIntEn=1 must deliver MSI.
-        let msi = msi_controller.get_next_interrupt();
-        assert!(
-            msi.is_some(),
-            "MSI must be delivered on event log overflow when EventIntEn=1 (spec §2.5.1)"
+        assert_eq!(
+            msi_controller.get_next_interrupt(),
+            Some((0xFEE0_0000, 0x41))
         );
+        assert!(msi_controller.get_next_interrupt().is_none());
     }
 
     /// §2.5: "When an event log overflow condition exists, the IOMMU
     /// ceases recording events until software resets the event logging
     /// function." Events must be dropped while EventOverflow is set.
     ///
-    /// Deviation #6: the emulator continues writing events as long as
-    /// the ring buffer has physical space (e.g., after head advances).
+    // Test: Free physical ring space without acknowledging event overflow.
+    // Expected: Event publication stays halted until overflow is cleared.
     #[test]
     fn test_evtlog_drops_events_while_overflow_set() {
         let mut dev = create_test_device_with_memory();
@@ -6677,8 +6907,8 @@ mod tests {
     /// generate a COMMAND_HARDWARE_ERROR event (code 0x06) and halt the
     /// command buffer.
     ///
-    /// Deviation #7: the emulator halts the command buffer but does not
-    /// log the event.
+    // Test: Fetch a command from unmapped guest backing.
+    // Expected: The engine halts and logs a command-hardware-error event.
     #[test]
     fn test_cmdbuf_read_failure_logs_hardware_error_event() {
         // Allocate only 0x10000 bytes of guest memory.
@@ -6755,9 +6985,8 @@ mod tests {
     /// §2.2.3: "Virtual addresses are [Mode×9+12]-bit." If any upper bits
     /// of the IOVA are non-zero, the IOMMU must generate an IO_PAGE_FAULT.
     ///
-    /// Deviation #9: the emulator does not validate the IOVA width. With
-    /// Mode=4 (48-bit VA), an IOVA with bits above 47 set is silently
-    /// accepted and translated (the upper bits are ignored by va_index).
+    // Test: Translate a valid low IOVA and its out-of-width alias.
+    // Expected: Only the valid IOVA translates; the alias reports a page fault.
     #[test]
     fn test_translate_rejects_iova_exceeding_va_width() {
         let mut dev = create_test_device_for_translation();

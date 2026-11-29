@@ -129,13 +129,18 @@ open_enum! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
+    // Test: Check the ordinary interrupt-entry wire size.
+    // Expected: The Rust layout occupies exactly one four-byte entry.
     #[test]
     fn test_irte_size() {
         assert_eq!(size_of::<Irte>(), IRTE_SIZE);
         assert_eq!(IRTE_SIZE, 4);
     }
 
+    // Test: Construct a fixed, physical-destination interrupt entry.
+    // Expected: Remap enable, type, destination, and vector remain independent.
     #[test]
     fn test_irte_basic_roundtrip() {
         let irte = Irte::new()
@@ -152,12 +157,16 @@ mod tests {
         assert!(!irte.guest_mode());
     }
 
+    // Test: Decode an entry with remapping disabled.
+    // Expected: RemapEn remains clear.
     #[test]
     fn test_irte_disabled() {
         let irte = Irte::new().with_remap_en(false);
         assert!(!irte.remap_en());
     }
 
+    // Test: Construct a logical-destination interrupt entry.
+    // Expected: Logical mode, full destination mask, and vector are preserved.
     #[test]
     fn test_irte_logical_destination() {
         let irte = Irte::new()
@@ -170,18 +179,24 @@ mod tests {
         assert_eq!(irte.vector(), 0x30);
     }
 
+    // Test: Set interrupt-page-fault suppression independently of remap enable.
+    // Expected: The suppression flag is retained.
     #[test]
     fn test_irte_suppress_iopf() {
         let irte = Irte::new().with_remap_en(true).with_sup_iopf(true);
         assert!(irte.sup_iopf());
     }
 
+    // Test: Check interrupt delivery-type wire encodings.
+    // Expected: Fixed and arbitrated modes use their architectural values.
     #[test]
     fn test_int_types() {
         assert_eq!(IntType::FIXED.0, 0);
         assert_eq!(IntType::ARBITRATED.0, 1);
     }
 
+    // Test: Decode an independently assembled interrupt-entry DWORD.
+    // Expected: Physical mode, destination five, and vector 0x80 are recovered.
     #[test]
     fn test_irte_from_raw_u32() {
         // Construct a raw u32 representing an IRTE:

@@ -4,8 +4,10 @@
 use super::*;
 use test_with_tracing::test;
 
-// Test: Look up multiple device IDs in a device table whose base points outside guest memory through both device and shared-state APIs.
-// Expected: Each lookup returns DevTabHardwareError with the original requester and exact 32-byte entry GPA, never interpreting missing memory as an invalid or pass-through entry.
+// Test: Look up multiple device IDs in an unmapped device table through both
+//       device and shared-state APIs.
+// Expected: Each lookup reports DevTabHardwareError with the original requester
+//       and exact 32-byte entry GPA, not an invalid or pass-through entry.
 #[test]
 fn unreadable_device_table_preserves_requester_and_exact_entry_address() {
     let mut dev = create_test_device_for_translation();
@@ -24,8 +26,10 @@ fn unreadable_device_table_preserves_requester_and_exact_entry_address() {
     }
 }
 
-// Test: Attempt every unsupported MMIO width against a programmed command-ring register through the advertised chipset MMIO interface.
-// Expected: Invalid reads fill the complete caller buffer with open-bus bytes, invalid writes leave the programmed register unchanged, and the static region covers exactly the advertised register aperture.
+// Test: Attempt unsupported widths against a programmed command-ring register
+//       through the advertised chipset MMIO interface.
+// Expected: Invalid reads fill the complete buffer with open-bus bytes, invalid
+//       writes preserve the register, and the region matches the aperture.
 #[test]
 fn unsupported_mmio_widths_return_open_bus_without_mutating_registers() {
     let mut dev = create_test_device_for_translation();
@@ -61,8 +65,10 @@ fn unsupported_mmio_widths_return_open_bus_without_mutating_registers() {
     assert_eq!(mmio_read64(&mut dev, 0x3ff8), 0);
 }
 
-// Test: Program extended interrupt registers and an enabled IOMMU, attempt unsupported save, then reset through ChangeDeviceState while retaining shared translation state.
-// Expected: Save reports NotSupported without changing state; reset clears programmed/control registers, preserves the advertised capabilities, and makes preexisting translation handles bypass again.
+// Test: Program interrupt/control state, attempt unsupported save, then reset
+//       through ChangeDeviceState while retaining shared translation handles.
+// Expected: Save reports NotSupported without mutation; reset clears programmed
+//       state, preserves capabilities, and makes existing handles bypass again.
 #[test]
 fn reset_clears_programmed_state_without_invalidating_shared_translation_handles() {
     use vmcore::device_state::ChangeDeviceState;
@@ -115,8 +121,10 @@ fn reset_clears_programmed_state_without_invalidating_shared_translation_handles
     );
 }
 
-// Test: Execute an unmapped completion-store command followed by a valid completion-store command in the same ring batch.
-// Expected: The invalid target cannot panic or prevent later accepted commands from progressing, the second store reaches its exact target, and the visible head consumes both commands.
+// Test: Execute an unmapped completion-store target followed by a valid target
+//       in the same ring batch.
+// Expected: The invalid target cannot prevent accepted work from progressing;
+//       the second store reaches its target and the head consumes both commands.
 #[test]
 fn completion_store_failure_does_not_prevent_later_command_progress() {
     let mut dev = create_test_device_with_memory();
@@ -143,8 +151,9 @@ fn completion_store_failure_does_not_prevent_later_command_progress() {
     );
 }
 
-// Test: Look up a zeroed GA-format interrupt entry whose RemapEn bit is clear.
-// Expected: Lookup returns the exact device/domain interrupt page fault rather than accepting the stored destination/vector.
+// Test: Look up a zeroed GA-format interrupt entry with RemapEn clear.
+// Expected: Lookup reports the exact device/domain interrupt page fault instead
+//       of accepting the stored destination/vector.
 #[test]
 fn ga_entry_without_remap_enable_faults_with_device_and_domain() {
     let mut dev = create_test_device_for_translation();
@@ -166,8 +175,10 @@ fn ga_entry_without_remap_enable_faults_with_device_and_domain() {
     ));
 }
 
-// Test: Deliver an MSI through the public InterruptRemapper interface using pass-through and target-abort device entries.
-// Expected: Pass-through preserves the exact address/data without an event; abort drops delivery and logs the exact interrupt fault payload for the requester.
+// Test: Deliver an MSI through public InterruptRemapper using pass-through and
+//       target-abort device entries.
+// Expected: Pass-through preserves address/data without an event; abort drops
+//       delivery and logs the exact interrupt fault payload for the requester.
 #[test]
 fn registered_route_remapper_preserves_valid_msi_and_logs_abort_fault() {
     for pass_through in [true, false] {
@@ -208,8 +219,10 @@ fn registered_route_remapper_preserves_valid_msi_and_logs_abort_fault() {
     }
 }
 
-// Test: Read basic and GA-format interrupt-remapping entries from an unmapped guest address at a nonzero index.
-// Expected: Both formats return PageTabHardwareError with the original device ID and exact format-dependent entry GPA rather than remapping an interrupt or returning a generic page fault.
+// Test: Read ordinary and GA-format interrupt entries from unmapped guest
+//       memory at a nonzero index.
+// Expected: Both report PageTabHardwareError with the original requester and
+//       format-dependent entry GPA, not a remapped MSI or generic page fault.
 #[test]
 fn unreadable_interrupt_tables_report_exact_device_and_entry_address() {
     for ga in [false, true] {
@@ -230,8 +243,10 @@ fn unreadable_interrupt_tables_report_exact_device_and_entry_address() {
     }
 }
 
-// Test: Attempt to publish an event into unmapped guest memory, then reconfigure the log to valid backing and retry.
-// Expected: A failed write neither advances the visible event tail nor announces a logged event, and a subsequent valid publication records exactly the requested event and advances the tail once.
+// Test: Publish an event into unmapped memory, then reconfigure valid backing
+//       and retry publication.
+// Expected: Failure neither advances tail nor announces an event; the valid
+//       publication records all requested bytes and advances tail once.
 #[test]
 fn failed_event_log_write_does_not_publish_tail_or_interrupt_status() {
     let mut dev = create_test_device_for_translation();
@@ -290,8 +305,223 @@ fn failed_event_log_write_does_not_publish_tail_or_interrupt_status() {
     );
 }
 
-// Test: Execute successive store-and-interrupt completion waits with an MSI receiver that reads the completion word synchronously.
-// Expected: Each delivered MSI observes its own complete 64-bit store, never the previous token, and each command advances the visible head exactly once.
+// Test: Translate both exclusion-range endpoints and adjacent addresses with
+//       global and per-requester exclusion permissions through the public
+//       translator, including a peer requester without per-device permission.
+// Expected: Only authorized addresses bypass; faults suppress the operation
+//       callback and publish exact requester/domain/address/direction bytes.
+#[test]
+fn exclusion_range_boundaries_enforce_requester_permissions_and_fault_callbacks() {
+    use iommu_common::IommuTranslator;
+    use std::cell::Cell;
+
+    for allow_all in [false, true] {
+        for device_excluded in [false, true] {
+            let mut dev = create_test_device_for_translation();
+            setup_iommu_with_devtab(&mut dev, 0x1_0000, 256);
+            for requester in [0x71, 0x72] {
+                let mut dte = make_dte_with_translation(0x5_0000, 1, true, true, 0x2345);
+                dte.dw1 = dte.dw1.with_ex(requester == 0x71 && device_excluded);
+                write_dte(&dev, 0x1_0000, requester, &dte);
+            }
+            mmio_write64(
+                &mut dev,
+                MmioRegister::EXCL_BASE.0 as u64,
+                ExclBase::new()
+                    .with_ex_en(true)
+                    .with_allow(allow_all)
+                    .with_base_addr(2)
+                    .into_bits(),
+            );
+            mmio_write64(
+                &mut dev,
+                MmioRegister::EXCL_LIMIT.0 as u64,
+                ExclLimit::new().with_limit_addr(2).into_bits(),
+            );
+            let translator = dev.shared_state().translator();
+            let mut events = 0;
+            for requester in [0x71, 0x72] {
+                for write in [false, true] {
+                    for iova in [0x1fffu64, 0x2000, 0x2fff, 0x3000] {
+                        let observed = Cell::new(None);
+                        let result = translator.translate(requester, iova, write, |gpa| {
+                            observed.set(Some(gpa));
+                            0x1234_5678u32
+                        });
+                        let bypass = (allow_all || (requester == 0x71 && device_excluded))
+                            && (0x2000..=0x2fff).contains(&iova);
+                        if bypass {
+                            assert_eq!(result.unwrap(), 0x1234_5678);
+                            assert_eq!(observed.get(), Some(iova));
+                        } else {
+                            let fault = result.unwrap_err();
+                            assert_eq!(fault.iova, iova);
+                            assert!(matches!(fault.error, IommuFault::IoPageFault {
+                                        device_id, domain_id: 0x2345, address, is_write
+                                    } if device_id == requester && address == iova && is_write == write));
+                            assert_eq!(observed.get(), None);
+                            let mut recorded = [0u8; 16];
+                            dev.shared
+                                .guest_memory
+                                .read_at(0x9_0000 + events * 16, &mut recorded)
+                                .unwrap();
+                            let expected = [
+                                u32::from(requester) << 16,
+                                0x2000_2345,
+                                iova as u32,
+                                if write { 0x8000_0000 } else { 0 },
+                            ]
+                            .map(u32::to_le_bytes)
+                            .concat();
+                            assert_eq!(recorded.as_slice(), expected);
+                            events += 1;
+                        }
+                        assert_eq!(
+                            EvtLogTail::from_bits(mmio_read64(
+                                &mut dev,
+                                MmioRegister::EVT_LOG_TAIL.0 as u64
+                            ))
+                            .tail_ptr() as u64,
+                            events
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Test: Register live, removed, and dropped routes, then issue repeated,
+//       mixed-device, global, and pre-error interrupt invalidations via MMIO.
+// Expected: Coalescing preserves every affected live route, skips removed
+//       routes, releases locks before public remapping callbacks, and retains
+//       accepted invalidations when a later illegal command halts the batch.
+#[test]
+fn command_invalidations_preserve_live_routes_and_pre_error_accepted_work() {
+    use iommu_common::InterruptRemapper;
+    use iommu_common::RetranslateInterrupts;
+
+    struct Route {
+        requester: u16,
+        shared: Arc<IommuSharedState>,
+        deliveries: parking_lot::Mutex<Vec<(u64, u32)>>,
+    }
+
+    impl RetranslateInterrupts for Route {
+        fn device_id(&self) -> u16 {
+            self.requester
+        }
+
+        fn retranslate(&self) {
+            let msi = self
+                .shared
+                .remap_msi(self.requester, 0xfee0_0000, 0x41)
+                .unwrap();
+            self.deliveries.lock().push(msi);
+        }
+    }
+
+    let mut dev = create_test_device_with_memory();
+    mmio_write64(
+        &mut dev,
+        MmioRegister::DEV_TAB_BASE.0 as u64,
+        DevTabBase::new().with_base_addr(4).with_size(0).into_bits(),
+    );
+    setup_iommu_enabled(&mut dev);
+    let shared = dev.shared_state().clone();
+    let routes: Vec<_> = (1..=5)
+        .map(|requester| {
+            let route = Arc::new(Route {
+                requester,
+                shared: shared.clone(),
+                deliveries: parking_lot::Mutex::new(Vec::new()),
+            });
+            shared.register_route(&(route.clone() as Arc<dyn RetranslateInterrupts>));
+            route
+        })
+        .collect();
+    shared.unregister_route(&(routes[3].clone() as Arc<dyn RetranslateInterrupts>));
+    let mut routes = routes;
+    let dropped = Arc::downgrade(&routes[4]);
+    drop(routes.pop().unwrap());
+    assert!(
+        dropped.upgrade().is_none(),
+        "registration must not own a route"
+    );
+
+    let invalidate = |requester| CommandEntry {
+        dw0: requester,
+        dw1: 0x5000_0000,
+        dw2: 0,
+        dw3: 0,
+    };
+    let mut cursor = 0;
+    for (commands, counts, head) in [
+        (vec![invalidate(1), invalidate(1)], [1, 0, 0, 0], 2),
+        (vec![invalidate(1), invalidate(2)], [2, 1, 1, 0], 4),
+        (
+            vec![CommandEntry {
+                dw0: 0,
+                dw1: 0x8000_0000,
+                dw2: 0,
+                dw3: 0,
+            }],
+            [3, 2, 2, 0],
+            5,
+        ),
+        (
+            vec![
+                invalidate(1),
+                CommandEntry {
+                    dw0: 0,
+                    dw1: 0xf000_0000,
+                    dw2: 0,
+                    dw3: 0,
+                },
+                invalidate(2),
+            ],
+            [4, 2, 2, 0],
+            6,
+        ),
+    ] {
+        for command in commands {
+            write_cmd(&dev, cursor, &command);
+            cursor += 1;
+        }
+        poke_tail(&mut dev, cursor);
+        for (route, count) in routes.iter().zip(counts) {
+            assert_eq!(*route.deliveries.lock(), vec![(0xfee0_0000, 0x41); count]);
+        }
+        assert_eq!(
+            CmdBufHead::from_bits(mmio_read64(&mut dev, MmioRegister::CMD_BUF_HEAD.0 as u64))
+                .head_ptr(),
+            head
+        );
+    }
+    assert!(
+        !IommuStatus::from_bits(mmio_read64(&mut dev, MmioRegister::IOMMU_STATUS.0 as u64))
+            .cmd_buf_run()
+    );
+    let mut recorded = [0u8; 16];
+    dev.shared
+        .guest_memory
+        .read_at(0x1000, &mut recorded)
+        .unwrap();
+    assert_eq!(
+        recorded,
+        [0, 0, 0, 0, 0, 0, 0, 0x50, 0x60, 0, 0, 0, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        EvtLogTail::from_bits(mmio_read64(&mut dev, MmioRegister::EVT_LOG_TAIL.0 as u64))
+            .tail_ptr(),
+        1
+    );
+}
+
+// Test: Execute successive store-and-interrupt completion waits with an MSI
+//       receiver that reads the completion word synchronously.
+// Expected: Each delivered MSI observes its own complete 64-bit store, never
+//       the previous token, and each command advances the head exactly once.
 #[test]
 fn completion_store_is_visible_when_its_msi_is_delivered() {
     struct CompletionObserver {

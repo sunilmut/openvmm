@@ -234,13 +234,18 @@ pub const INT_CTL_RESERVED: u8 = 0b11;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
+    // Test: Check the device-table entry wire size.
+    // Expected: The Rust layout occupies exactly 32 bytes.
     #[test]
     fn test_dte_size() {
         assert_eq!(size_of::<Dte>(), DTE_SIZE);
         assert_eq!(DTE_SIZE, 32);
     }
 
+    // Test: Set device and translation validity with four-level paging.
+    // Expected: Both validity bits and the paging mode remain independent.
     #[test]
     fn test_dte_dw0_valid_and_mode() {
         let dw0 = DteDw0::new().with_v(true).with_tv(true).with_mode(4);
@@ -249,6 +254,8 @@ mod tests {
         assert_eq!(dw0.paging_mode(), PagingMode::FOUR_LEVEL);
     }
 
+    // Test: Encode a page-table root above the 32-bit address boundary.
+    // Expected: Root-address reconstruction preserves the 4 GiB bit.
     #[test]
     fn test_dte_dw0_page_table_root() {
         // Set page table root to physical address 0x1_0000_0000 (4GB).
@@ -257,6 +264,8 @@ mod tests {
         assert_eq!(dw0.page_table_root_address(), 0x1_0000_0000);
     }
 
+    // Test: Construct writable and read-only device-table entries.
+    // Expected: Read and write permissions remain independently selectable.
     #[test]
     fn test_dte_dw0_permissions() {
         let dw0 = DteDw0::new().with_ir(true).with_iw(true);
@@ -268,12 +277,16 @@ mod tests {
         assert!(!dw0_ro.iw());
     }
 
+    // Test: Program a nontrivial 16-bit domain ID.
+    // Expected: Domain decoding preserves all programmed bits.
     #[test]
     fn test_dte_dw1_domain_id() {
         let dw1 = DteDw1::new().with_domain_id(0x1234);
         assert_eq!(dw1.domain_id(), 0x1234);
     }
 
+    // Test: Configure interrupt validity, mode, table length, and root.
+    // Expected: Length is decoded in entries and root is shifted by six bits.
     #[test]
     fn test_dte_dw2_interrupt_remapping() {
         let dw2 = DteDw2::new()
@@ -287,6 +300,8 @@ mod tests {
         assert_eq!(dw2.int_tab_address(), 0x40000);
     }
 
+    // Test: Check the architectural interrupt-control encodings.
+    // Expected: Abort, pass-through, and remap retain their distinct values.
     #[test]
     fn test_dte_dw2_int_ctl_modes() {
         assert_eq!(IntCtl::ABORT.0, 0b00);
@@ -294,6 +309,8 @@ mod tests {
         assert_eq!(IntCtl::REMAP.0, 0b10);
     }
 
+    // Test: Enable all special-interrupt pass-through flags.
+    // Expected: INIT, ExtINT, NMI, and both local-interrupt flags are retained.
     #[test]
     fn test_dte_dw2_passthrough_interrupts() {
         let dw2 = DteDw2::new()
@@ -309,6 +326,8 @@ mod tests {
         assert!(dw2.lint1_pass());
     }
 
+    // Test: Check all supported DTE paging-mode encodings.
+    // Expected: Disabled and one- through six-level modes have distinct values.
     #[test]
     fn test_paging_modes() {
         assert_eq!(PagingMode::DISABLED.0, 0);
@@ -320,6 +339,8 @@ mod tests {
         assert_eq!(PagingMode::SIX_LEVEL.0, 6);
     }
 
+    // Test: Decode a DTE with valid control but invalid translation fields.
+    // Expected: Validity bits stay independent with the paging mode clear.
     #[test]
     fn test_dte_passthrough_config() {
         // DTE configured for pass-through: V=1, TV=0
@@ -338,6 +359,8 @@ mod tests {
         assert_eq!(dte.dw0.paging_mode(), PagingMode::DISABLED);
     }
 
+    // Test: Compose a full translation and interrupt-remapping DTE.
+    // Expected: Root, permissions, domain, and interrupt fields do not alias.
     #[test]
     fn test_dte_full_translation_config() {
         // DTE configured for 4-level translation with interrupt remapping.
