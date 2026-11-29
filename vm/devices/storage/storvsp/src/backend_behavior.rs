@@ -8,10 +8,25 @@ use stackfuture::StackFuture;
 use std::collections::VecDeque;
 use test_with_tracing::test;
 
+const BACKEND_SECTORS: u64 = DISK_BYTES / BLOCK_BYTES as u64;
+const MULTICHANNEL_MEMORY_BYTES: usize = 128 * 1024;
+const IO_PAGE: u64 = 16;
+const IO_PAGE_STRIDE: u64 = 2;
+const IO_OFFSET: usize = 64;
+const BURST_REQUESTS: usize = 3;
+const RELEASE_ORDER: [usize; BURST_REQUESTS] = [2, 0, 1];
+const STATUS_SELECTOR_BYTE: usize = 1;
+
 #[derive(Default)]
 struct Gate {
     entered: event_listener::Event,
     release: event_listener::Event,
+}
+
+impl Gate {
+    fn release_all(&self) {
+        self.release.notify(usize::MAX);
+    }
 }
 
 #[derive(Inspect)]
@@ -35,7 +50,7 @@ impl AsyncScsiDisk for Backend {
             }
             ScsiResult {
                 scsi_status: ScsiStatus::GOOD,
-                srb_status: SrbStatus(request.cdb[1]),
+                srb_status: SrbStatus(request.cdb[STATUS_SELECTOR_BYTE]),
                 tx: 0,
                 sense_data: None,
             }
@@ -48,10 +63,11 @@ impl ScsiSaveRestore for Backend {
         Ok(self
             .save_supported
             .then_some(ScsiSavedState::ScsiDisk(ScsiDiskSavedState {
-                sector_count: 2048,
+                sector_count: BACKEND_SECTORS,
                 sense_data: None,
             })))
     }
+
     fn restore(&self, _: &ScsiSavedState) -> Result<(), RestoreError> {
         Ok(())
     }
@@ -61,6 +77,39 @@ struct Reply {
     result: ScsiResult,
     data: Vec<u8>,
     gate: Option<Arc<Gate>>,
+}
+
+impl Reply {
+    fn success(data: Vec<u8>) -> Self {
+        Self {
+            result: ScsiResult {
+                scsi_status: ScsiStatus::GOOD,
+                srb_status: SrbStatus::SUCCESS,
+                tx: data.len(),
+                sense_data: None,
+            },
+            data,
+            gate: None,
+        }
+    }
+
+    fn check_condition(sense: scsi::SenseData) -> Self {
+        Self {
+            result: ScsiResult {
+                scsi_status: ScsiStatus::CHECK_CONDITION,
+                srb_status: SrbStatus::ERROR,
+                tx: 0,
+                sense_data: Some(sense),
+            },
+            ..Self::success(Vec::new())
+        }
+    }
+
+    fn overrun(data: Vec<u8>) -> Self {
+        let mut reply = Self::success(data);
+        reply.result.srb_status = SrbStatus::DATA_OVERRUN;
+        reply
+    }
 }
 
 #[derive(Inspect)]
@@ -77,6 +126,22 @@ impl ScriptedBackend {
             replies: Mutex::new(replies.into()),
             requests: Default::default(),
         }
+    }
+
+    fn assert_requests(&self, expected: &ScsiRequest, count: usize) {
+        let requests = self.requests.lock();
+        assert_eq!(requests.len(), count);
+        for request in requests.iter() {
+            assert_eq!(
+                request.cdb.as_slice(),
+                &expected.payload[..size_of::<scsi::Cdb16>()]
+            );
+            assert_eq!(request.srb_flags, expected.srb_flags);
+        }
+        assert!(
+            self.replies.lock().is_empty(),
+            "backend replies were not consumed"
+        );
     }
 }
 
@@ -126,9 +191,22 @@ fn backend_controller(backend: Arc<dyn AsyncScsiDisk>) -> ScsiController {
     controller
 }
 
+async fn backend_fixture(driver: &DefaultDriver, backend: Arc<dyn AsyncScsiDisk>) -> Fixture {
+    Fixture::with_controller(driver, &backend_controller(backend)).await
+}
+
+async fn io_fixture(driver: &DefaultDriver, controller: &ScsiController) -> Fixture {
+    Fixture::new(
+        driver,
+        controller,
+        GuestMemory::allocate(MULTICHANNEL_MEMORY_BYTES),
+    )
+    .await
+}
+
 // Test: Retry TEST UNIT READY after a backend check condition with fixed sense.
-// Expected: The guest receives the declared sense length and complete sense
-//       bytes, then a clean success on the same channel with no stale sense.
+// Expected: The declared sense bytes reach the guest, then the same channel
+//       returns a clean success and forwards both commands unchanged.
 #[async_test]
 async fn test_unit_ready_sense_is_consumable_and_retry_is_clean(driver: DefaultDriver) {
     let sense = scsi::SenseData::new(
@@ -137,490 +215,185 @@ async fn test_unit_ready_sense_is_consumable_and_retry_is_clean(driver: DefaultD
         0,
     );
     let backend = Arc::new(ScriptedBackend::new(vec![
-        Reply {
-            result: ScsiResult {
-                scsi_status: ScsiStatus::CHECK_CONDITION,
-                srb_status: SrbStatus::ERROR,
-                tx: 0,
-                sense_data: Some(sense),
-            },
-            data: Vec::new(),
-            gate: None,
-        },
-        Reply {
-            result: ScsiResult {
-                scsi_status: ScsiStatus::GOOD,
-                srb_status: SrbStatus::SUCCESS,
-                tx: 0,
-                sense_data: None,
-            },
-            data: Vec::new(),
-            gate: None,
-        },
+        Reply::check_condition(sense),
+        Reply::success(Vec::new()),
     ]));
-    let fixture = Fixture::new(
-        &driver,
-        &backend_controller(backend.clone()),
-        GuestMemory::allocate(65536),
-    )
-    .await;
-    let mut guest = fixture.open(&driver).await;
-    for step in 0..4 {
-        guest.negotiate_step(step).await;
-    }
-    let mut tur = request(SrbStatus::SUCCESS);
-    tur.payload[1] = 0;
-    tur.srb_flags = 0x100;
-    let (header, response) = guest.scsi(&tur, 0).await;
-    assert_eq!(header.status, storvsp_protocol::NtStatus::IO_DEVICE_ERROR);
-    assert_eq!(response.sense_info_ex_length, 20);
-    let mut expected = successful_completion(0);
-    expected.scsi_status = ScsiStatus::CHECK_CONDITION;
-    expected.srb_status = SrbStatusAndFlags::new()
-        .with_status(SrbStatus::ERROR)
-        .with_autosense_valid(true);
-    expected.payload[..size_of_val(&sense)].copy_from_slice(sense.as_bytes());
-    assert_eq!(response.as_bytes(), expected.as_bytes());
+    let fixture = backend_fixture(&driver, backend.clone()).await;
+    let mut guest = fixture.ready_guest(&driver).await;
+    let tur = unit_ready_request();
 
     let (header, response) = guest.scsi(&tur, 0).await;
-    assert_eq!(header.status, storvsp_protocol::NtStatus::SUCCESS);
-    assert_eq!(response.as_bytes(), successful_completion(0).as_bytes());
-    {
-        let requests = backend.requests.lock();
-        assert_eq!(requests.len(), 2);
-        for request in requests.iter() {
-            assert_eq!(&request.cdb[..6], &tur.payload[..6]);
-            assert_eq!(request.srb_flags, tur.srb_flags);
-        }
-    }
+
+    assert_sense_error(&header, &response, SrbStatus::ERROR, &sense);
+
+    let (header, response) = guest.scsi(&tur, 0).await;
+
+    assert_success(&header, &response, 0);
+    backend.assert_requests(&tur, 2);
     drop(guest);
     fixture.finish().await;
 }
 
 // Test: Return a nonzero partial DATA OVERRUN for a guarded guest read buffer.
-// Expected: BUFFER OVERFLOW preserves the precise transfer and residual lengths,
-//       with correct data and no writes to the remainder or surrounding guards.
+// Expected: The exact partial length and residual reach the guest; transferred
+//       data is correct and the rest of the physical page remains untouched.
 #[async_test]
 async fn partial_data_overrun_preserves_transfer_length_and_remainder(driver: DefaultDriver) {
-    let data: Vec<_> = (0..137).collect();
-    let backend = Arc::new(ScriptedBackend::new(vec![Reply {
-        result: ScsiResult {
-            scsi_status: ScsiStatus::GOOD,
-            srb_status: SrbStatus::DATA_OVERRUN,
-            tx: data.len(),
-            sense_data: None,
-        },
-        data: data.clone(),
-        gate: None,
-    }]));
-    let fixture = Fixture::new(
-        &driver,
-        &backend_controller(backend),
-        GuestMemory::allocate(128 * 1024),
-    )
-    .await;
-    let mut guest = fixture.open(&driver).await;
-    for step in 0..4 {
-        guest.negotiate_step(step).await;
-    }
-    let gpa = 16 * PAGE_SIZE as u64;
-    fixture
-        .bus
-        .memory
-        .write_at(gpa, &[0xa5; PAGE_SIZE])
-        .unwrap();
-    let read = block_request(ScsiPath::default(), false);
-    let range = PagedRange::new(64, 512, &[16]).unwrap();
+    const PARTIAL_BYTES: usize = 137;
+    let data: Vec<u8> = (0..PARTIAL_BYTES as u8).collect();
+    let backend = Arc::new(ScriptedBackend::new(vec![Reply::overrun(data.clone())]));
+    let fixture = io_fixture(&driver, &backend_controller(backend)).await;
+    let mut guest = fixture.ready_guest(&driver).await;
+    prime_page(&fixture.bus.memory, IO_PAGE);
+    let read = block_request(ScsiPath::default(), IoDirection::Read);
+    let range = PagedRange::new(IO_OFFSET, BLOCK_BYTES, &[IO_PAGE]).unwrap();
+
     let transaction = guest.submit_scsi_ranges(read.as_bytes(), &[range]).await;
     let (header, payload) = guest.completion(transaction).await;
-    assert_eq!(header.status, storvsp_protocol::NtStatus::BUFFER_OVERFLOW);
-    let response = storvsp_protocol::ScsiRequest::read_from_prefix(&payload)
-        .unwrap()
-        .0;
-    let mut expected = successful_completion(137);
+
+    assert_eq!(header.status, NtStatus::BUFFER_OVERFLOW);
+    let (response, _) = ScsiRequest::read_from_prefix(&payload).unwrap();
+    let mut expected = successful_completion(PARTIAL_BYTES as u32);
     expected.srb_status = SrbStatusAndFlags::new().with_status(SrbStatus::DATA_OVERRUN);
     assert_eq!(response.as_bytes(), expected.as_bytes());
     assert_eq!(
         read.data_transfer_length - response.data_transfer_length,
-        375
+        (BLOCK_BYTES - PARTIAL_BYTES) as u32
     );
-    let mut actual = [0; PAGE_SIZE];
-    fixture.bus.memory.read_at(gpa, &mut actual).unwrap();
-    let mut expected = [0xa5; PAGE_SIZE];
-    expected[64..64 + data.len()].copy_from_slice(&data);
-    assert_eq!(actual, expected);
+    assert_guarded_page(&fixture.bus.memory, IO_PAGE, &data);
     drop(guest);
     fixture.finish().await;
 }
 
 // Test: Forward a full READ16 CDB and nonzero guest SRB flags to the backend.
-// Expected: All 16 command bytes, including group and control fields, and
-//       every SRB flag arrive unchanged; the guest receives the matching data.
+// Expected: Every command byte and SRB flag arrives unchanged, and the guest
+//       receives a complete successful reply and the expected block.
 #[async_test]
 async fn full_cdb_and_srb_flags_reach_the_backend(driver: DefaultDriver) {
-    let backend = Arc::new(ScriptedBackend::new(vec![Reply {
-        result: ScsiResult {
-            scsi_status: ScsiStatus::GOOD,
-            srb_status: SrbStatus::SUCCESS,
-            tx: 512,
-            sense_data: None,
-        },
-        data: vec![0x3c; 512],
-        gate: None,
-    }]));
-    let fixture = Fixture::new(
-        &driver,
-        &backend_controller(backend.clone()),
-        GuestMemory::allocate(65536),
-    )
-    .await;
-    let mut guest = fixture.open(&driver).await;
-    for step in 0..4 {
-        guest.negotiate_step(step).await;
-    }
-    let cdb = scsi::Cdb16 {
-        operation_code: ScsiOp::READ16,
-        flags: scsi::Cdb16Flags::new()
-            .with_fua(true)
-            .with_disable_page_out(true),
-        logical_block: 0x0102030405060708.into(),
-        transfer_blocks: 1.into(),
-        reserved2: 0x1d,
-        control: 0x04,
-    };
-    let mut read = block_request(ScsiPath::default(), false);
-    read.cdb_length = 16;
-    read.payload[..16].copy_from_slice(cdb.as_bytes());
-    read.srb_flags |= 0x102;
-    read.queue_tag = 0x35;
-    read.queue_action = 0x20;
-    read.time_out_value = 60;
-    let (header, response) = guest.scsi(&read, 512).await;
-    assert_eq!(header.status, storvsp_protocol::NtStatus::SUCCESS);
-    assert_eq!(response.as_bytes(), successful_completion(512).as_bytes());
-    {
-        let requests = backend.requests.lock();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].cdb.as_slice(), cdb.as_bytes());
-        assert_eq!(requests[0].srb_flags, read.srb_flags);
-    }
-    let mut data = [0; 512];
-    fixture.bus.memory.read_at(32768, &mut data).unwrap();
-    assert_eq!(data, [0x3c; 512]);
+    const READ_BYTE: u8 = 0x3c;
+    let backend = Arc::new(ScriptedBackend::new(vec![Reply::success(vec![
+        READ_BYTE;
+        BLOCK_BYTES
+    ])]));
+    let fixture = backend_fixture(&driver, backend.clone()).await;
+    let mut guest = fixture.ready_guest(&driver).await;
+    let read = full_read16();
+
+    let (header, response) = guest.scsi(&read, BLOCK_BYTES).await;
+
+    assert_success(&header, &response, BLOCK_BYTES);
+    backend.assert_requests(&read, 1);
+    assert_eq!(fixture.read_data(BLOCK_BYTES), vec![READ_BYTE; BLOCK_BYTES]);
     drop(guest);
     fixture.finish().await;
 }
 
-// Test: Open secondary rings before or after END INITIALIZATION and keep three
-//       distinguishable reads pending across primary and secondary channels.
-// Expected: Out-of-order releases return each transaction and data exactly once,
-//       preserve physical guards and leave both completion rings empty.
+// Test: Queue distinguishable reads on primary and secondary rings, creating
+//       the secondary channel before and after END INITIALIZATION.
+// Expected: Out-of-order releases preserve transaction IDs, commands, data and
+//       physical guards, with no duplicate or leftover completions.
 #[async_test]
 async fn secondary_channel_io_correlates_out_of_order_completions(driver: DefaultDriver) {
-    use storvsp_protocol::{NtStatus, Operation};
-    for during_initialization in [true, false] {
-        let gates: [Arc<Gate>; 3] = std::array::from_fn(|_| Arc::new(Gate::default()));
-        let backends: Vec<_> = gates
-            .iter()
-            .enumerate()
-            .map(|(index, gate)| {
-                Arc::new(ScriptedBackend::new(vec![Reply {
-                    result: ScsiResult {
-                        scsi_status: ScsiStatus::GOOD,
-                        srb_status: SrbStatus::SUCCESS,
-                        tx: 512,
-                        sense_data: None,
-                    },
-                    data: vec![0x31 + u8::try_from(index).unwrap(); 512],
-                    gate: Some(gate.clone()),
-                }]))
-            })
-            .collect();
-        let controller = ScsiController::new();
-        for (index, backend) in backends.iter().enumerate() {
-            controller
-                .attach(
-                    ScsiPath {
-                        lun: u8::try_from(index).unwrap(),
-                        ..ScsiPath::default()
-                    },
-                    ScsiControllerDisk::new(backend.clone()),
-                )
-                .unwrap();
-        }
-        let fixture = Fixture::new(&driver, &controller, GuestMemory::allocate(128 * 1024)).await;
-        let mut primary = fixture.open(&driver).await;
-        for step in 0..3 {
-            primary.negotiate_step(step).await;
-        }
-        if !during_initialization {
-            primary.negotiate_step(3).await;
-        }
-        assert_eq!(
-            primary
-                .exchange(Operation::CREATE_SUB_CHANNELS, 1u16.as_bytes())
-                .await
-                .0
-                .status,
-            NtStatus::SUCCESS
-        );
-        let mut secondary = fixture.open_channel(&driver, 1).await;
-        if during_initialization {
-            primary.negotiate_step(3).await;
-        }
-        let gpns = [16u64, 18, 20];
-        let mut transactions = [0; 3];
-        let entered: Vec<_> = gates.iter().map(|gate| gate.entered.listen()).collect();
-        // Queue the burst before waiting: poll-mode masks incoming interrupts
-        // while a pending backend request waits for its completion wakeup.
-        for index in 0..3 {
-            fixture
-                .bus
-                .memory
-                .write_at(gpns[index] * PAGE_SIZE as u64, &[0xa5; PAGE_SIZE])
-                .unwrap();
-            let mut read = block_request(
-                ScsiPath {
-                    lun: u8::try_from(index).unwrap(),
-                    ..ScsiPath::default()
-                },
-                false,
+    for timing in SUBCHANNEL_TIMINGS {
+        let burst = Burst::new();
+        let fixture = io_fixture(&driver, &burst.controller()).await;
+        let mut channels = ChannelPair::open(&fixture, &driver, timing).await;
+
+        let transactions = burst.submit(&fixture, &mut channels, &driver).await;
+        for index in RELEASE_ORDER {
+            burst.gates[index].release.notify(1);
+            let (header, payload) = channels
+                .for_request(index)
+                .completion(transactions[index])
+                .await;
+
+            assert_payload_success(&header, &payload, BLOCK_BYTES);
+            assert_guarded_page(
+                &fixture.bus.memory,
+                io_page(index),
+                &vec![peer_marker(index); BLOCK_BYTES],
             );
-            read.payload[5] = 3 + u8::try_from(index).unwrap();
-            let range = PagedRange::new(64, 512, &gpns[index..index + 1]).unwrap();
-            let guest = if index == 0 {
-                &mut primary
-            } else {
-                &mut secondary
-            };
-            transactions[index] = guest.submit_scsi_ranges(read.as_bytes(), &[range]).await;
         }
-        for listener in entered {
-            bounded(&driver, listener).await;
-        }
-        assert_ne!(transactions[0], transactions[1]);
-        assert_ne!(transactions[1], transactions[2]);
-        for index in [2, 0, 1] {
-            gates[index].release.notify(1);
-            let guest = if index == 0 {
-                &mut primary
-            } else {
-                &mut secondary
-            };
-            let (header, payload) = guest.completion(transactions[index]).await;
-            assert_eq!(header.status, NtStatus::SUCCESS);
-            assert_eq!(payload, successful_completion(512).as_bytes());
-            let mut actual = [0; PAGE_SIZE];
-            fixture
-                .bus
-                .memory
-                .read_at(gpns[index] * PAGE_SIZE as u64, &mut actual)
-                .unwrap();
-            let mut expected = [0xa5; PAGE_SIZE];
-            expected[64..576].fill(0x31 + u8::try_from(index).unwrap());
-            assert_eq!(actual, expected);
-        }
-        for (index, backend) in backends.iter().enumerate() {
-            let requests = backend.requests.lock();
-            assert_eq!(requests.len(), 1);
-            assert_eq!(requests[0].cdb[5], 3 + u8::try_from(index).unwrap());
-            assert_eq!(requests[0].srb_flags, scsi::srb::SRB_FLAGS_DATA_IN);
-        }
-        for guest in [&mut primary, &mut secondary] {
-            assert!(matches!(
-                guest.queue.split().0.try_read(),
-                Err(queue::TryReadError::Empty)
-            ));
-        }
-        drop(secondary);
-        drop(primary);
+        burst.assert_requests();
+        channels.primary.assert_no_completions();
+        channels.secondary.assert_no_completions();
+        drop(channels);
         fixture.finish().await;
     }
 }
 
-fn request(status: SrbStatus) -> storvsp_protocol::ScsiRequest {
-    let mut request = inquiry(0);
-    request.payload = [0; 20];
-    request.payload[0] = ScsiOp::TEST_UNIT_READY.0;
-    request.payload[1] = status.0;
-    request.data_transfer_length = 0;
-    request
-}
-
 // Test: Complete SCSI requests with the backend's distinct SRB failure statuses.
-// Expected: Transaction IDs and SRB statuses are preserved and each guest reply
-//       uses the corresponding NTSTATUS, including the generic error case.
+// Expected: Each full reply preserves the SRB status and uses its corresponding
+//       NTSTATUS, without autosense or transferred data.
 #[async_test]
 async fn backend_statuses_map_to_guest_error_completions(driver: DefaultDriver) {
-    use storvsp_protocol::NtStatus;
-    let controller = backend_controller(Arc::new(Backend {
+    let backend = Arc::new(Backend {
         gate: None,
         save_supported: true,
-    }));
-    let fixture = Fixture::new(&driver, &controller, GuestMemory::allocate(65536)).await;
-    let mut guest = fixture.open(&driver).await;
-    for step in 0..4 {
-        guest.negotiate_step(step).await;
-    }
-    for (status, expected) in [
-        (SrbStatus::BUSY, NtStatus::DEVICE_BUSY),
-        (SrbStatus::NO_DEVICE, NtStatus::DEVICE_DOES_NOT_EXIST),
-        (SrbStatus::INVALID_LUN, NtStatus::DEVICE_DOES_NOT_EXIST),
-        (
-            SrbStatus::INVALID_TARGET_ID,
-            NtStatus::DEVICE_DOES_NOT_EXIST,
-        ),
-        (SrbStatus::NO_HBA, NtStatus::DEVICE_DOES_NOT_EXIST),
-        (SrbStatus::TIMEOUT, NtStatus::IO_TIMEOUT),
-        (SrbStatus::COMMAND_TIMEOUT, NtStatus::IO_TIMEOUT),
-        (SrbStatus::SELECTION_TIMEOUT, NtStatus::DEVICE_NOT_CONNECTED),
-        (SrbStatus::BAD_FUNCTION, NtStatus::INVALID_DEVICE_REQUEST),
-        (
-            SrbStatus::BAD_SRB_BLOCK_LENGTH,
-            NtStatus::INVALID_DEVICE_REQUEST,
-        ),
-        (SrbStatus::DATA_OVERRUN, NtStatus::BUFFER_OVERFLOW),
-        (SrbStatus::REQUEST_FLUSHED, NtStatus::UNSUCCESSFUL),
-        (SrbStatus::ABORTED, NtStatus::CANCELLED),
-        (SrbStatus::ERROR, NtStatus::IO_DEVICE_ERROR),
-    ] {
-        let (header, reply) = guest.scsi(&request(status), 0).await;
-        assert_eq!(header.status, expected);
-        assert_eq!(reply.srb_status.status(), status);
-        assert!(!reply.srb_status.autosense_valid());
-        assert_eq!(reply.scsi_status, ScsiStatus::GOOD);
-        assert_eq!(reply.data_transfer_length, 0);
-        assert_eq!(reply.payload, [0; 20]);
+    });
+    let fixture = backend_fixture(&driver, backend).await;
+    let mut guest = fixture.ready_guest(&driver).await;
+
+    for case in STATUS_CASES {
+        let (header, response) = guest.scsi(&status_request(case.srb), 0).await;
+
+        assert_eq!(header.status, case.nt, "SRB {:?}", case.srb);
+        let mut expected = successful_completion(0);
+        expected.srb_status = SrbStatusAndFlags::new().with_status(case.srb);
+        assert_eq!(
+            response.as_bytes(),
+            expected.as_bytes(),
+            "SRB {:?}",
+            case.srb
+        );
     }
     drop(guest);
     fixture.finish().await;
 }
 
-// Test: Save an in-flight request, restore it into a fresh device and release I/O.
-// Expected: A fresh backend completes the original transaction with the full
-//       successful reply, then independently completes another request.
+// Test: Save pending I/O and restore it into a fresh device with a fresh backend.
+// Expected: Releasing the new backend completes the original transaction;
+//       an independently gated retry also returns a complete successful reply.
 #[async_test]
 async fn pending_io_survives_device_snapshot_restore(driver: DefaultDriver) {
-    let gate = Arc::new(Gate::default());
-    let controller = backend_controller(Arc::new(Backend {
-        gate: Some(gate.clone()),
-        save_supported: true,
-    }));
-    let memory = GuestMemory::allocate(65536);
-    let original = Fixture::new(&driver, &controller, memory.clone()).await;
-    let mut guest = original.open(&driver).await;
-    for step in 0..4 {
-        guest.negotiate_step(step).await;
-    }
-    let entered = gate.entered.listen();
-    let transaction = guest.submit_scsi(&request(SrbStatus::SUCCESS), 0).await;
-    bounded(&driver, entered).await;
-    original.handle.stop().await;
-    let saved = original.handle.save().await.unwrap().unwrap();
-    gate.release.notify(usize::MAX);
+    let memory = GuestMemory::allocate(GUEST_MEMORY_BYTES);
+    let original = GatedFixture::new(&driver, memory.clone()).await;
+    let mut guest = original.fixture.ready_guest(&driver).await;
+    let transaction = original.submit_and_wait(&driver, &mut guest).await;
+    let saved = original.fixture.snapshot().await;
+    original.gate.release_all();
     drop(guest);
-    original.finish().await;
+    original.fixture.finish().await;
 
-    let restored_gate = Arc::new(Gate::default());
-    let restored_controller = backend_controller(Arc::new(Backend {
-        gate: Some(restored_gate.clone()),
-        save_supported: true,
-    }));
-    let restored = Fixture::new(&driver, &restored_controller, memory).await;
-    let (mut guest, open, gpadl) = restored.rings(&driver);
-    *restored.bus.offers.lock()[0].plan.lock() = Some(RestoreResult {
-        open_request: Some(open),
-        gpadls: vec![RestoredGpadl {
-            request: gpadl,
-            accepted: true,
-        }],
-    });
-    restored.handle.restore(saved).await.unwrap();
-    let entered = restored_gate.entered.listen();
-    restored.handle.start();
-    bounded(&driver, entered).await;
-    restored_gate.release.notify(usize::MAX);
+    let restored = GatedFixture::new(&driver, memory).await;
+    let mut guest = restored.restore_and_wait(&driver, saved).await;
+    restored.gate.release_all();
     let (header, payload) = guest.completion(transaction).await;
-    assert_eq!(header.status, storvsp_protocol::NtStatus::SUCCESS);
-    assert_eq!(payload, successful_completion(0).as_bytes());
-    let reply = storvsp_protocol::ScsiRequest::read_from_prefix(&payload)
-        .unwrap()
-        .0;
-    assert_eq!(reply.srb_status.status(), SrbStatus::SUCCESS);
-    assert_eq!(reply.scsi_status, ScsiStatus::GOOD);
-    assert_eq!(reply.data_transfer_length, 0);
-    assert!(!reply.srb_status.autosense_valid());
-    assert_eq!(reply.payload, [0; 20]);
-    // A new request must progress independently of the restored request.
-    let entered = restored_gate.entered.listen();
-    let retry = guest.submit_scsi(&request(SrbStatus::SUCCESS), 0).await;
-    bounded(&driver, entered).await;
-    restored_gate.release.notify(usize::MAX);
+
+    assert_payload_success(&header, &payload, 0);
+
+    let retry = restored.submit_and_wait(&driver, &mut guest).await;
+    restored.gate.release_all();
     let (header, payload) = guest.completion(retry).await;
-    assert_eq!(header.status, storvsp_protocol::NtStatus::SUCCESS);
-    assert_eq!(payload, successful_completion(0).as_bytes());
+
+    assert_payload_success(&header, &payload, 0);
     drop(guest);
-    restored.finish().await;
+    restored.fixture.finish().await;
 }
 
-// Test: Restore corrupt pending requests and a pending request before negotiation.
-// Expected: Oversized CDB payloads, malformed GPA ranges, range length conflicts
-//       and premature requests are rejected as invalid saved state.
+// Test: Restore corrupt pending requests or requests saved before negotiation.
+// Expected: Oversized commands, malformed ranges, conflicting transfer lengths
+//       and premature requests all fail with an explicit restore error.
 #[async_test]
 async fn pending_request_snapshots_validate_payloads_and_ranges(driver: DefaultDriver) {
-    for case in 0..4 {
-        let fixture = Fixture::new(&driver, &controller(), GuestMemory::allocate(65536)).await;
-        let (_, open, gpadl) = fixture.rings(&driver);
-        *fixture.bus.offers.lock()[0].plan.lock() = Some(RestoreResult {
-            open_request: Some(open),
-            gpadls: vec![RestoredGpadl {
-                request: gpadl,
-                accepted: true,
-            }],
-        });
-        let mut request = request(SrbStatus::SUCCESS);
-        let mut external_data = state::RangeSavedState {
-            buf: Vec::new(),
-            count: 0,
-        };
-        let protocol_state = if case == 3 {
-            state::ProtocolState::Init(state::InitState::QueryVersion)
-        } else {
-            state::ProtocolState::Ready {
-                version: storvsp_protocol::VERSION_BLUE,
-            }
-        };
-        if case == 1 {
-            external_data.count = 1;
-        }
-        if case == 2 {
-            request.data_transfer_length = 512;
-        }
-        let request = if case == 0 {
-            vec![0; 4096]
-        } else {
-            request.as_bytes().to_vec()
-        };
-        let saved = state::SavedState {
-            protocol_state,
-            drives: Vec::new(),
-            channels: vec![state::ChannelSavedState {
-                channel: Some(state::WorkerSavedState {
-                    scsi_requests: vec![state::ScsiRequestSavedState {
-                        transaction_id: 17,
-                        external_data,
-                        request,
-                    }],
-                }),
-            }],
-        };
-        assert!(
-            fixture
-                .handle
-                .restore(SavedStateBlob::new(saved))
-                .await
-                .is_err()
-        );
+    for case in InvalidPendingRequest::CASES {
+        let fixture = Fixture::disk(&driver).await;
+        drop(fixture.prepare_open_restore(&driver));
+        let saved = case.saved_state();
+
+        let result = fixture.handle.restore(saved).await;
+
+        assert!(result.is_err(), "{case:?}");
         fixture.finish().await;
     }
 }
@@ -629,11 +402,341 @@ async fn pending_request_snapshots_validate_payloads_and_ranges(driver: DefaultD
 // Expected: Saving returns an explicit error rather than omitting that drive.
 #[async_test]
 async fn unsupported_backend_snapshot_is_reported(driver: DefaultDriver) {
-    let controller = backend_controller(Arc::new(Backend {
+    let backend = Arc::new(Backend {
         gate: None,
         save_supported: false,
-    }));
-    let fixture = Fixture::new(&driver, &controller, GuestMemory::allocate(65536)).await;
+    });
+    let fixture = backend_fixture(&driver, backend).await;
+
     assert!(fixture.handle.save().await.is_err());
     fixture.finish().await;
+}
+
+fn status_request(status: SrbStatus) -> ScsiRequest {
+    let mut request = inquiry(0);
+    request.payload = [0; SENSE_BYTES];
+    request.payload[0] = ScsiOp::TEST_UNIT_READY.0;
+    // This synthetic backend uses the otherwise reserved byte to select its status.
+    request.payload[STATUS_SELECTOR_BYTE] = status.0;
+    request.data_transfer_length = 0;
+    request
+}
+
+fn unit_ready_request() -> ScsiRequest {
+    const GUEST_SRB_FLAGS: u32 = 0x100;
+    let mut request = status_request(SrbStatus::SUCCESS);
+    request.payload[STATUS_SELECTOR_BYTE] = 0;
+    request.srb_flags = GUEST_SRB_FLAGS;
+    request
+}
+
+fn full_read16() -> ScsiRequest {
+    const LOGICAL_BLOCK: u64 = 0x0102030405060708;
+    const GROUP_NUMBER: u8 = 0x1d;
+    const CONTROL_BYTE: u8 = 0x04;
+    const EXTRA_SRB_FLAGS: u32 = 0x102;
+    const QUEUE_TAG: u8 = 0x35;
+    const QUEUE_ACTION: u8 = 0x20;
+    const TIMEOUT_SECONDS: u32 = 60;
+    let cdb = scsi::Cdb16 {
+        operation_code: ScsiOp::READ16,
+        flags: scsi::Cdb16Flags::new()
+            .with_fua(true)
+            .with_disable_page_out(true),
+        logical_block: LOGICAL_BLOCK.into(),
+        transfer_blocks: 1.into(),
+        reserved2: GROUP_NUMBER,
+        control: CONTROL_BYTE,
+    };
+    let mut request = block_request(ScsiPath::default(), IoDirection::Read);
+    request.cdb_length = size_of::<scsi::Cdb16>() as u8;
+    request.payload[..size_of::<scsi::Cdb16>()].copy_from_slice(cdb.as_bytes());
+    request.srb_flags |= EXTRA_SRB_FLAGS;
+    request.queue_tag = QUEUE_TAG;
+    request.queue_action = QUEUE_ACTION;
+    request.time_out_value = TIMEOUT_SECONDS;
+    request
+}
+
+fn io_page(index: usize) -> u64 {
+    IO_PAGE + IO_PAGE_STRIDE * index as u64
+}
+
+fn prime_page(memory: &GuestMemory, page: u64) {
+    memory
+        .write_at(page * PAGE_SIZE as u64, &[GUARD_BYTE; PAGE_SIZE])
+        .unwrap();
+}
+
+fn assert_guarded_page(memory: &GuestMemory, page: u64, data: &[u8]) {
+    let mut expected = [GUARD_BYTE; PAGE_SIZE];
+    expected[IO_OFFSET..IO_OFFSET + data.len()].copy_from_slice(data);
+    assert_eq!(
+        read_memory(memory, page * PAGE_SIZE as u64, PAGE_SIZE),
+        expected,
+        "page {page}"
+    );
+}
+
+struct ChannelPair {
+    primary: Guest,
+    secondary: Guest,
+}
+
+impl ChannelPair {
+    async fn open(fixture: &Fixture, driver: &DefaultDriver, timing: SubchannelTiming) -> Self {
+        let mut primary = fixture.open(driver).await;
+        primary.prepare_subchannels(timing).await;
+        primary.assert_subchannels(1, NtStatus::SUCCESS).await;
+        let secondary = fixture.open_channel(driver, 1).await;
+        primary.finish_subchannels(timing).await;
+        Self { primary, secondary }
+    }
+
+    fn for_request(&mut self, index: usize) -> &mut Guest {
+        if index == 0 {
+            &mut self.primary
+        } else {
+            &mut self.secondary
+        }
+    }
+}
+
+struct Burst {
+    gates: [Arc<Gate>; BURST_REQUESTS],
+    backends: [Arc<ScriptedBackend>; BURST_REQUESTS],
+}
+
+impl Burst {
+    fn new() -> Self {
+        let gates: [Arc<Gate>; BURST_REQUESTS] = std::array::from_fn(|_| Arc::new(Gate::default()));
+        let backends = std::array::from_fn(|index| {
+            Arc::new(ScriptedBackend::new(vec![Reply {
+                gate: Some(gates[index].clone()),
+                ..Reply::success(vec![peer_marker(index); BLOCK_BYTES])
+            }]))
+        });
+        Self { gates, backends }
+    }
+
+    fn controller(&self) -> ScsiController {
+        let controller = ScsiController::new();
+        for (index, backend) in self.backends.iter().enumerate() {
+            let path = ScsiPath {
+                lun: index as u8,
+                ..ScsiPath::default()
+            };
+            controller
+                .attach(path, ScsiControllerDisk::new(backend.clone()))
+                .unwrap();
+        }
+        controller
+    }
+
+    async fn submit(
+        &self,
+        fixture: &Fixture,
+        channels: &mut ChannelPair,
+        driver: &DefaultDriver,
+    ) -> [u64; BURST_REQUESTS] {
+        let entered: Vec<_> = self
+            .gates
+            .iter()
+            .map(|gate| gate.entered.listen())
+            .collect();
+        let mut transactions = [0; BURST_REQUESTS];
+        // Queue the whole burst before waiting: poll mode masks incoming interrupts
+        // while a backend request waits for its completion wakeup.
+        for (index, transaction) in transactions.iter_mut().enumerate() {
+            prime_page(&fixture.bus.memory, io_page(index));
+            let pages = [io_page(index)];
+            let range = PagedRange::new(IO_OFFSET, BLOCK_BYTES, &pages).unwrap();
+            *transaction = channels
+                .for_request(index)
+                .submit_scsi_ranges(burst_request(index).as_bytes(), &[range])
+                .await;
+        }
+        for listener in entered {
+            bounded(driver, listener).await;
+        }
+        for (index, transaction) in transactions.iter().enumerate() {
+            assert!(
+                !transactions[..index].contains(transaction),
+                "duplicate transaction {transaction}"
+            );
+        }
+        transactions
+    }
+
+    fn assert_requests(&self) {
+        for (index, backend) in self.backends.iter().enumerate() {
+            backend.assert_requests(&burst_request(index), 1);
+        }
+    }
+}
+
+fn burst_request(index: usize) -> ScsiRequest {
+    let path = ScsiPath {
+        lun: index as u8,
+        ..ScsiPath::default()
+    };
+    let mut request = block_request(path, IoDirection::Read);
+    let (mut cdb, _) = scsi::Cdb10::read_from_prefix(&request.payload).unwrap();
+    cdb.logical_block = (TEST_BLOCK + index as u32).into();
+    request.payload[..size_of::<scsi::Cdb10>()].copy_from_slice(cdb.as_bytes());
+    request
+}
+
+struct StatusCase {
+    srb: SrbStatus,
+    nt: NtStatus,
+}
+
+const STATUS_CASES: [StatusCase; 14] = [
+    StatusCase {
+        srb: SrbStatus::BUSY,
+        nt: NtStatus::DEVICE_BUSY,
+    },
+    StatusCase {
+        srb: SrbStatus::NO_DEVICE,
+        nt: NtStatus::DEVICE_DOES_NOT_EXIST,
+    },
+    StatusCase {
+        srb: SrbStatus::INVALID_LUN,
+        nt: NtStatus::DEVICE_DOES_NOT_EXIST,
+    },
+    StatusCase {
+        srb: SrbStatus::INVALID_TARGET_ID,
+        nt: NtStatus::DEVICE_DOES_NOT_EXIST,
+    },
+    StatusCase {
+        srb: SrbStatus::NO_HBA,
+        nt: NtStatus::DEVICE_DOES_NOT_EXIST,
+    },
+    StatusCase {
+        srb: SrbStatus::TIMEOUT,
+        nt: NtStatus::IO_TIMEOUT,
+    },
+    StatusCase {
+        srb: SrbStatus::COMMAND_TIMEOUT,
+        nt: NtStatus::IO_TIMEOUT,
+    },
+    StatusCase {
+        srb: SrbStatus::SELECTION_TIMEOUT,
+        nt: NtStatus::DEVICE_NOT_CONNECTED,
+    },
+    StatusCase {
+        srb: SrbStatus::BAD_FUNCTION,
+        nt: NtStatus::INVALID_DEVICE_REQUEST,
+    },
+    StatusCase {
+        srb: SrbStatus::BAD_SRB_BLOCK_LENGTH,
+        nt: NtStatus::INVALID_DEVICE_REQUEST,
+    },
+    StatusCase {
+        srb: SrbStatus::DATA_OVERRUN,
+        nt: NtStatus::BUFFER_OVERFLOW,
+    },
+    StatusCase {
+        srb: SrbStatus::REQUEST_FLUSHED,
+        nt: NtStatus::UNSUCCESSFUL,
+    },
+    StatusCase {
+        srb: SrbStatus::ABORTED,
+        nt: NtStatus::CANCELLED,
+    },
+    StatusCase {
+        srb: SrbStatus::ERROR,
+        nt: NtStatus::IO_DEVICE_ERROR,
+    },
+];
+
+struct GatedFixture {
+    fixture: Fixture,
+    gate: Arc<Gate>,
+}
+
+impl GatedFixture {
+    async fn new(driver: &DefaultDriver, memory: GuestMemory) -> Self {
+        let gate = Arc::new(Gate::default());
+        let controller = backend_controller(Arc::new(Backend {
+            gate: Some(gate.clone()),
+            save_supported: true,
+        }));
+        let fixture = Fixture::new(driver, &controller, memory).await;
+        Self { fixture, gate }
+    }
+
+    async fn submit_and_wait(&self, driver: &DefaultDriver, guest: &mut Guest) -> u64 {
+        let entered = self.gate.entered.listen();
+        let transaction = guest
+            .submit_scsi(&status_request(SrbStatus::SUCCESS), 0)
+            .await;
+        bounded(driver, entered).await;
+        transaction
+    }
+
+    async fn restore_and_wait(&self, driver: &DefaultDriver, saved: SavedStateBlob) -> Guest {
+        let guest = self.fixture.prepare_open_restore(driver);
+        self.fixture.handle.restore(saved).await.unwrap();
+        let entered = self.gate.entered.listen();
+        self.fixture.handle.start();
+        bounded(driver, entered).await;
+        guest
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum InvalidPendingRequest {
+    OversizedCdb,
+    MalformedRange,
+    ConflictingLength,
+    BeforeNegotiation,
+}
+
+impl InvalidPendingRequest {
+    const CASES: [Self; 4] = [
+        Self::OversizedCdb,
+        Self::MalformedRange,
+        Self::ConflictingLength,
+        Self::BeforeNegotiation,
+    ];
+
+    fn saved_state(self) -> SavedStateBlob {
+        const SAVED_TRANSACTION_ID: u64 = 17;
+        let mut request = status_request(SrbStatus::SUCCESS);
+        let mut external_data = state::RangeSavedState {
+            buf: Vec::new(),
+            count: 0,
+        };
+        let protocol_state = match self {
+            Self::BeforeNegotiation => state::ProtocolState::Init(state::InitState::QueryVersion),
+            _ => state::ProtocolState::Ready {
+                version: storvsp_protocol::VERSION_BLUE,
+            },
+        };
+        if matches!(self, Self::MalformedRange) {
+            external_data.count = 1;
+        }
+        if matches!(self, Self::ConflictingLength) {
+            request.data_transfer_length = BLOCK_BYTES as u32;
+        }
+        let request = match self {
+            Self::OversizedCdb => vec![0; PAGE_SIZE],
+            _ => request.as_bytes().to_vec(),
+        };
+        SavedStateBlob::new(state::SavedState {
+            protocol_state,
+            drives: Vec::new(),
+            channels: vec![state::ChannelSavedState {
+                channel: Some(state::WorkerSavedState {
+                    scsi_requests: vec![state::ScsiRequestSavedState {
+                        transaction_id: SAVED_TRANSACTION_ID,
+                        external_data,
+                        request,
+                    }],
+                }),
+            }],
+        })
+    }
 }

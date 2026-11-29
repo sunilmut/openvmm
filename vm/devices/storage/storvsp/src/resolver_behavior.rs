@@ -8,22 +8,37 @@ use storvsp_resources::{
     ScsiControllerHandle, ScsiControllerRequest, ScsiDeviceAndPath, StorvspIdeDeviceHandle,
 };
 use test_with_tracing::test;
-use vm_resource::kind::ScsiDeviceHandleKind;
+use vm_resource::kind::{ScsiDeviceHandleKind, VmbusDeviceHandleKind};
 use vm_resource::{ResolveResource, Resource, ResourceId, ResourceResolver};
 use vmbus_channel::resources::{ResolveVmbusDeviceHandleParams, ResolvedVmbusDevice};
+
+const RUNTIME_PATH: ScsiPath = ScsiPath {
+    path: 0,
+    target: 3,
+    lun: 5,
+};
+
+#[derive(Clone, Copy)]
+enum Media {
+    Working,
+    Failing,
+}
 
 #[derive(mesh::MeshPayload)]
 struct TestDisk {
     fail: bool,
 }
+
 impl ResourceId<ScsiDeviceHandleKind> for TestDisk {
     const ID: &'static str = "storvsp-behavior-disk";
 }
 
 struct DiskResolver;
+
 impl ResolveResource<ScsiDeviceHandleKind, TestDisk> for DiskResolver {
     type Output = ResolvedScsiDevice;
     type Error = std::io::Error;
+
     fn resolve(
         &self,
         resource: TestDisk,
@@ -33,7 +48,7 @@ impl ResolveResource<ScsiDeviceHandleKind, TestDisk> for DiskResolver {
             return Err(std::io::Error::other("test media resolution failed"));
         }
         Ok(scsidisk::SimpleScsiDisk::new(
-            disklayer_ram::ram_disk(1024 * 1024, false).unwrap(),
+            disklayer_ram::ram_disk(DISK_BYTES, false).unwrap(),
             Default::default(),
         )
         .into())
@@ -48,10 +63,12 @@ fn resolver() -> ResourceResolver {
     resolver
 }
 
-fn device(path: ScsiPath, fail: bool) -> ScsiDeviceAndPath {
+fn device(path: ScsiPath, media: Media) -> ScsiDeviceAndPath {
     ScsiDeviceAndPath {
         path,
-        device: Resource::new(TestDisk { fail }),
+        device: Resource::new(TestDisk {
+            fail: matches!(media, Media::Failing),
+        }),
     }
 }
 
@@ -61,156 +78,245 @@ fn config(
 ) -> ScsiControllerHandle {
     ScsiControllerHandle {
         instance_id: Guid::new_random(),
-        io_queue_depth: Some(4),
-        max_sub_channel_count: 2,
+        io_queue_depth: Some(IO_QUEUE_DEPTH),
+        max_sub_channel_count: MAX_SUBCHANNELS,
         devices,
         requests,
         poll_mode_queue_depth: Some(0),
     }
 }
 
-// Test: Resolve a controller and add or remove media through its request channel.
-// Expected: Runtime requests succeed for valid media and report duplicate paths,
-//       missing paths and media-resolution errors through their RPC replies.
+async fn resolve_device(
+    resolver: &ResourceResolver,
+    source: &VmTaskDriverSource,
+    resource: Resource<VmbusDeviceHandleKind>,
+) -> anyhow::Result<ResolvedVmbusDevice> {
+    Ok(resolver
+        .resolve(
+            resource,
+            ResolveVmbusDeviceHandleParams {
+                driver_source: source,
+            },
+        )
+        .await?)
+}
+
+async fn add_media(
+    send: &mesh::Sender<ScsiControllerRequest>,
+    path: ScsiPath,
+    media: Media,
+) -> anyhow::Result<()> {
+    Ok(send
+        .call_failable(ScsiControllerRequest::AddDevice, device(path, media))
+        .await?)
+}
+
+async fn remove_media(
+    send: &mesh::Sender<ScsiControllerRequest>,
+    path: ScsiPath,
+) -> anyhow::Result<()> {
+    Ok(send
+        .call_failable(ScsiControllerRequest::RemoveDevice, path)
+        .await?)
+}
+
+// Test: Resolve a SCSI controller configured with a runtime request channel.
+// Expected: Its offer preserves the instance ID, SCSI interface and channel limit.
+#[async_test]
+async fn controller_resources_publish_guest_identity(driver: DefaultDriver) {
+    let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
+    let (_, receive) = mesh::channel();
+    let input = config(Vec::new(), Some(receive));
+    let instance_id = input.instance_id;
+
+    let ResolvedVmbusDevice(device) = resolve_device(&resolver(), &source, Resource::new(input))
+        .await
+        .unwrap();
+
+    assert_eq!(device.offer().instance_id, instance_id);
+    assert_eq!(
+        device.offer().interface_id,
+        storvsp_protocol::SCSI_INTERFACE_ID
+    );
+    assert_eq!(device.max_subchannels(), MAX_SUBCHANNELS);
+}
+
+// Test: Add and remove media through a resolved controller's runtime RPC channel.
+// Expected: Duplicate paths, missing paths and failed media return errors;
+//       valid requests still work after the offered device is dropped.
 #[async_test]
 async fn runtime_controller_requests_report_media_and_path_errors(driver: DefaultDriver) {
     let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
-    let resolver = resolver();
     let (send, receive) = mesh::channel();
     let input = config(Vec::new(), Some(receive));
-    let instance_id = input.instance_id;
-    let resolved: ResolvedVmbusDevice = resolver
-        .resolve(
-            Resource::new(input),
-            ResolveVmbusDeviceHandleParams {
-                driver_source: &source,
-            },
-        )
+    let path = RUNTIME_PATH;
+    let resolved = resolve_device(&resolver(), &source, Resource::new(input))
         .await
         .unwrap();
-    assert_eq!(resolved.0.offer().instance_id, instance_id);
-    assert_eq!(
-        resolved.0.offer().interface_id,
-        storvsp_protocol::SCSI_INTERFACE_ID
-    );
-    assert_eq!(resolved.0.max_subchannels(), 2);
-    let path = ScsiPath {
-        path: 0,
-        target: 3,
-        lun: 5,
-    };
-    send.call_failable(ScsiControllerRequest::AddDevice, device(path, false))
-        .await
-        .unwrap();
-    assert!(
-        send.call_failable(ScsiControllerRequest::AddDevice, device(path, false))
-            .await
-            .is_err()
-    );
-    assert!(
-        send.call_failable(
-            ScsiControllerRequest::AddDevice,
-            device(ScsiPath::default(), true)
-        )
-        .await
-        .is_err()
-    );
-    send.call_failable(ScsiControllerRequest::RemoveDevice, path)
-        .await
-        .unwrap();
-    assert!(
-        send.call_failable(ScsiControllerRequest::RemoveDevice, path)
-            .await
-            .is_err()
-    );
+
+    add_media(&send, path, Media::Working).await.unwrap();
+    let duplicate = add_media(&send, path, Media::Working).await;
+    assert!(duplicate.is_err(), "duplicate path");
+    let failed_media = add_media(&send, ScsiPath::default(), Media::Failing).await;
+    assert!(failed_media.is_err(), "failed media");
+    remove_media(&send, path).await.unwrap();
+    assert!(remove_media(&send, path).await.is_err(), "missing path");
+
     drop(resolved);
-    send.call_failable(ScsiControllerRequest::AddDevice, device(path, false))
-        .await
-        .unwrap();
-    send.call_failable(ScsiControllerRequest::RemoveDevice, path)
-        .await
-        .unwrap();
-    drop(send);
+    add_media(&send, path, Media::Working).await.unwrap();
+    remove_media(&send, path).await.unwrap();
 }
 
-// Test: Resolve initial media lists containing backend failures or duplicate paths.
-// Expected: Controller creation fails explicitly instead of dropping bad entries
-//       or replacing a previously attached disk.
+// Test: Resolve initial media lists with backend failures or duplicate paths.
+// Expected: Creation fails explicitly instead of dropping or replacing entries.
 #[async_test]
 async fn initial_controller_devices_reject_bad_media_and_duplicate_paths(driver: DefaultDriver) {
     let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
     let resolver = resolver();
-    for devices in [
-        vec![device(ScsiPath::default(), true)],
-        vec![
-            device(ScsiPath::default(), false),
-            device(ScsiPath::default(), false),
-        ],
-    ] {
-        let result: Result<ResolvedVmbusDevice, _> = resolver
-            .resolve(
-                Resource::new(config(devices, None)),
-                ResolveVmbusDeviceHandleParams {
-                    driver_source: &source,
-                },
-            )
-            .await;
-        assert!(result.is_err());
+
+    for case in InitialMediaError::CASES {
+        let input = config(case.devices(), None);
+        let result = resolve_device(&resolver, &source, Resource::new(input)).await;
+
+        assert!(result.is_err(), "{case:?}");
     }
 }
 
-// Test: Resolve IDE accelerator resources for valid and invalid addresses.
-// Expected: Valid offers expose the requested IDE channel/device identity; invalid
-//       addresses and unresolved media fail instead of creating an offer.
+// Test: Resolve valid IDE accelerator addresses.
+// Expected: Offers publish the requested identity, IDE properties and no subchannels.
 #[async_test]
 async fn ide_resources_validate_addresses_and_publish_guest_identity(driver: DefaultDriver) {
     let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
     let resolver = resolver();
-    for (channel_id, device_id, fail) in [
-        (0, 0, false),
-        (1, 1, false),
-        (2, 0, false),
-        (0, 2, false),
-        (0, 0, true),
-    ] {
-        let resource = StorvspIdeDeviceHandle {
-            channel_id,
-            device_id,
-            disk: Resource::new(TestDisk { fail }),
-            io_queue_depth: None,
-        };
-        let result: Result<ResolvedVmbusDevice, _> = resolver
-            .resolve(
-                Resource::new(resource),
-                ResolveVmbusDeviceHandleParams {
-                    driver_source: &source,
-                },
-            )
-            .await;
-        if channel_id > 1 || device_id > 1 || fail {
-            assert!(result.is_err());
-        } else {
-            let resolved = result.unwrap();
-            let offer = resolved.0.offer();
-            assert_eq!(
-                offer.interface_id,
-                storvsp_protocol::IDE_ACCELERATOR_INTERFACE_ID
-            );
-            assert_eq!(offer.instance_id.data1, u32::from(channel_id));
-            assert_eq!(offer.instance_id.data2, u16::from(device_id));
-            let ChannelType::Interface { user_defined } = offer.channel_type else {
-                panic!("expected IDE interface");
-            };
-            let properties = storvsp_protocol::OfferProperties::read_from_prefix(&user_defined[..])
-                .unwrap()
-                .0;
-            assert_eq!(properties.path_id, channel_id);
-            assert_eq!(properties.target_id, device_id);
-            assert_eq!(
-                properties.flags,
-                storvsp_protocol::OFFER_PROPERTIES_FLAG_IDE_DEVICE
-            );
-            assert_eq!(resolved.0.max_subchannels(), 0);
+
+    for case in VALID_IDE_ADDRESSES {
+        let resolved = resolve_device(&resolver, &source, case.resource())
+            .await
+            .unwrap();
+
+        assert_ide_identity(&resolved, &case);
+    }
+}
+
+// Test: Resolve IDE resources with invalid channel/device addresses or failed media.
+// Expected: Every invalid resource fails rather than publishing an offer.
+#[async_test]
+async fn ide_resources_reject_invalid_addresses_and_media(driver: DefaultDriver) {
+    let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
+    let resolver = resolver();
+
+    for case in INVALID_IDE_RESOURCES {
+        let result = resolve_device(&resolver, &source, case.resource()).await;
+
+        assert!(result.is_err(), "{}", case.name);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum InitialMediaError {
+    BackendFailure,
+    DuplicatePath,
+}
+
+impl InitialMediaError {
+    const CASES: [Self; 2] = [Self::BackendFailure, Self::DuplicatePath];
+
+    fn devices(self) -> Vec<ScsiDeviceAndPath> {
+        match self {
+            Self::BackendFailure => vec![device(ScsiPath::default(), Media::Failing)],
+            Self::DuplicatePath => vec![
+                device(ScsiPath::default(), Media::Working),
+                device(ScsiPath::default(), Media::Working),
+            ],
         }
     }
+}
+
+struct IdeCase {
+    name: &'static str,
+    channel: u8,
+    device: u8,
+    media: Media,
+}
+
+impl IdeCase {
+    fn resource(&self) -> Resource<VmbusDeviceHandleKind> {
+        Resource::new(StorvspIdeDeviceHandle {
+            channel_id: self.channel,
+            device_id: self.device,
+            disk: Resource::new(TestDisk {
+                fail: matches!(self.media, Media::Failing),
+            }),
+            io_queue_depth: None,
+        })
+    }
+}
+
+const VALID_IDE_ADDRESSES: [IdeCase; 2] = [
+    IdeCase {
+        name: "primary master",
+        channel: 0,
+        device: 0,
+        media: Media::Working,
+    },
+    IdeCase {
+        name: "secondary slave",
+        channel: 1,
+        device: 1,
+        media: Media::Working,
+    },
+];
+
+const INVALID_IDE_RESOURCES: [IdeCase; 3] = [
+    IdeCase {
+        name: "invalid channel",
+        channel: 2,
+        device: 0,
+        media: Media::Working,
+    },
+    IdeCase {
+        name: "invalid device",
+        channel: 0,
+        device: 2,
+        media: Media::Working,
+    },
+    IdeCase {
+        name: "failed media",
+        channel: 0,
+        device: 0,
+        media: Media::Failing,
+    },
+];
+
+fn assert_ide_identity(resolved: &ResolvedVmbusDevice, case: &IdeCase) {
+    let ResolvedVmbusDevice(device) = resolved;
+    let offer = device.offer();
+    assert_eq!(
+        offer.interface_id,
+        storvsp_protocol::IDE_ACCELERATOR_INTERFACE_ID
+    );
+    assert_eq!(
+        offer.instance_id.data1,
+        u32::from(case.channel),
+        "{}",
+        case.name
+    );
+    assert_eq!(
+        offer.instance_id.data2,
+        u16::from(case.device),
+        "{}",
+        case.name
+    );
+    let ChannelType::Interface { user_defined } = offer.channel_type else {
+        panic!("expected IDE interface");
+    };
+    let (properties, _) =
+        storvsp_protocol::OfferProperties::read_from_prefix(&user_defined[..]).unwrap();
+    assert_eq!(properties.path_id, case.channel);
+    assert_eq!(properties.target_id, case.device);
+    assert_eq!(
+        properties.flags,
+        storvsp_protocol::OFFER_PROPERTIES_FLAG_IDE_DEVICE
+    );
+    assert_eq!(device.max_subchannels(), 0);
 }

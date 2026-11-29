@@ -1,6 +1,11 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+//! Guest-visible storage scenarios and their shared fixtures.
+//!
+//! Keep test functions within 30 physical lines, including signature and braces.
+//! Put Test/Expected comments and attributes outside that limit.
+
 use super::state;
 use crate::*;
 use futures::StreamExt;
@@ -9,6 +14,7 @@ use mesh::rpc::RpcSend;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
 use pal_async::task::{Spawn, Task};
+use storvsp_protocol::{NtStatus, Operation, ProtocolVersion, ScsiRequest};
 use test_with_tracing::test;
 use vmbus_channel::bus::{
     ChannelRequest, ChannelServerRequest, GpadlRequest, OfferInput, OfferResources, OpenData,
@@ -23,6 +29,69 @@ use vmcore::notify::{Notify, PolledNotify};
 use vmcore::slim_event::SlimEvent;
 use vmcore::vm_task::SingleDriverBackend;
 
+const GUEST_MEMORY_BYTES: usize = 64 * 1024;
+const DISK_BYTES: u64 = 1024 * 1024;
+const BLOCK_BYTES: usize = 512;
+const TEST_BLOCK: u32 = 3;
+const DATA_PAGE: u64 = 8;
+const DATA_GPA: u64 = DATA_PAGE * PAGE_SIZE as u64;
+const RING_PAGES: u64 = 8;
+const RING_HALF_PAGES: u64 = RING_PAGES / 2;
+const RING_BYTES: u64 = RING_PAGES * PAGE_SIZE as u64;
+const TRANSACTION_STRIDE: u64 = 100;
+const MAX_SUBCHANNELS: u16 = 2;
+const IO_QUEUE_DEPTH: u32 = 4;
+const INQUIRY_BYTES: usize = 96;
+const GUARD_BYTES: usize = 32;
+const GUARD_BYTE: u8 = 0xa5;
+const RETRY_GUARD_BYTE: u8 = 0x5a;
+const ABSENT_LUN: u8 = 3;
+const ABSENT_DEVICE_TYPE: u8 = 0x7f;
+const UNSUPPORTED_VERSION: u16 = u16::MAX;
+const MAX_TRANSFER_BYTES: usize = 256 * 1024;
+const SENSE_BYTES: usize = storvsp_protocol::MAX_DATA_BUFFER_LENGTH_WITH_PADDING;
+const OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const COMPLETION_REQUESTED: u32 = 1;
+const RESET_OPERATIONS: [Operation; 3] = [
+    Operation::RESET_BUS,
+    Operation::RESET_ADAPTER,
+    Operation::RESET_LUN,
+];
+
+#[derive(Clone, Copy, Debug)]
+enum NegotiationStage {
+    Begin,
+    Version,
+    Properties,
+    End,
+    Ready,
+}
+
+const NEGOTIATION_STAGES: [NegotiationStage; 5] = [
+    NegotiationStage::Begin,
+    NegotiationStage::Version,
+    NegotiationStage::Properties,
+    NegotiationStage::End,
+    NegotiationStage::Ready,
+];
+
+#[derive(Clone, Copy, Debug)]
+enum SubchannelTiming {
+    DuringInitialization,
+    AfterInitialization,
+}
+
+const SUBCHANNEL_TIMINGS: [SubchannelTiming; 2] = [
+    SubchannelTiming::DuringInitialization,
+    SubchannelTiming::AfterInitialization,
+];
+
+#[derive(Clone, Copy, Debug)]
+enum IoDirection {
+    Read,
+    Write,
+}
+
 #[path = "resolver_behavior.rs"]
 mod resolver_behavior;
 
@@ -35,49 +104,28 @@ mod backend_behavior;
 //       rejects a second creation request without preventing normal I/O.
 #[async_test]
 async fn subchannel_limits_allow_retry_and_ready_reconfiguration(driver: DefaultDriver) {
-    use storvsp_protocol::{NtStatus, Operation};
-    for during_initialization in [true, false] {
-        let fixture = Fixture::new(&driver, &controller(), GuestMemory::allocate(65536)).await;
+    for timing in SUBCHANNEL_TIMINGS {
+        let fixture = Fixture::disk(&driver).await;
         let mut guest = fixture.open(&driver).await;
-        for step in 0..3 {
-            guest.negotiate_step(step).await;
-        }
-        if !during_initialization {
-            guest.negotiate_step(3).await;
-        }
-        for (count, expected) in [(3u16, NtStatus::INVALID_PARAMETER), (2, NtStatus::SUCCESS)] {
-            assert_eq!(
-                guest
-                    .exchange(Operation::CREATE_SUB_CHANNELS, count.as_bytes())
-                    .await
-                    .0
-                    .status,
-                expected
-            );
-        }
-        if during_initialization {
-            assert_eq!(
-                guest
-                    .exchange(Operation::CREATE_SUB_CHANNELS, 1u16.as_bytes())
-                    .await
-                    .0
-                    .status,
-                NtStatus::INVALID_DEVICE_STATE
-            );
-            guest.negotiate_step(3).await;
-        }
-        assert_eq!(
+        guest.prepare_subchannels(timing).await;
+
+        guest
+            .assert_subchannels(MAX_SUBCHANNELS + 1, NtStatus::INVALID_PARAMETER)
+            .await;
+        guest
+            .assert_subchannels(MAX_SUBCHANNELS, NtStatus::SUCCESS)
+            .await;
+        if matches!(timing, SubchannelTiming::DuringInitialization) {
             guest
-                .exchange(Operation::CREATE_SUB_CHANNELS, 1u16.as_bytes())
-                .await
-                .0
-                .status,
-            NtStatus::SUCCESS
-        );
-        assert_eq!(
-            guest.exchange(Operation::RESET_BUS, &[]).await.0.status,
-            NtStatus::SUCCESS
-        );
+                .assert_subchannels(1, NtStatus::INVALID_DEVICE_STATE)
+                .await;
+        }
+        guest.finish_subchannels(timing).await;
+        guest.assert_subchannels(1, NtStatus::SUCCESS).await;
+        guest
+            .assert_status(Operation::RESET_BUS, &[], NtStatus::SUCCESS)
+            .await;
+
         drop(guest);
         fixture.finish().await;
     }
@@ -87,7 +135,7 @@ async fn bounded<T>(driver: &DefaultDriver, operation: impl Future<Output = T>) 
     let mut timer = pal_async::timer::PolledTimer::new(driver);
     match futures::future::select(
         std::pin::pin!(operation),
-        std::pin::pin!(timer.sleep(std::time::Duration::from_secs(5))),
+        std::pin::pin!(timer.sleep(OPERATION_TIMEOUT)),
     )
     .await
     {
@@ -194,7 +242,7 @@ impl Guest {
         assert_eq!(packet.transaction_id(), transaction_id);
         let mut reader = packet.reader();
         let header: storvsp_protocol::Packet = reader.read_plain().unwrap();
-        assert_eq!(header.operation, storvsp_protocol::Operation::COMPLETE_IO);
+        assert_eq!(header.operation, Operation::COMPLETE_IO);
         assert_eq!(header.flags, 0);
         let mut payload = vec![0; reader.len()];
         reader.read(&mut payload).unwrap();
@@ -203,24 +251,22 @@ impl Guest {
 
     async fn scsi(
         &mut self,
-        request: &storvsp_protocol::ScsiRequest,
+        request: &ScsiRequest,
         length: usize,
-    ) -> (storvsp_protocol::Packet, storvsp_protocol::ScsiRequest) {
+    ) -> (storvsp_protocol::Packet, ScsiRequest) {
         let transaction_id = self.submit_scsi(request, length).await;
         let (header, payload) = self.completion(transaction_id).await;
-        let response = storvsp_protocol::ScsiRequest::read_from_prefix(&payload)
-            .unwrap()
-            .0;
+        let (response, _) = ScsiRequest::read_from_prefix(&payload).unwrap();
         (header, response)
     }
 
-    async fn submit_scsi(&mut self, request: &storvsp_protocol::ScsiRequest, length: usize) -> u64 {
+    async fn submit_scsi(&mut self, request: &ScsiRequest, length: usize) -> u64 {
         self.submit_scsi_bytes(request.as_bytes(), length).await
     }
 
     async fn submit_scsi_bytes(&mut self, request: &[u8], length: usize) -> u64 {
         let ranges: Vec<_> = (length != 0)
-            .then(|| PagedRange::new(0, length, &[8]).unwrap())
+            .then(|| PagedRange::new(0, length, &[DATA_PAGE]).unwrap())
             .into_iter()
             .collect();
         self.submit_scsi_ranges(request, &ranges).await
@@ -228,9 +274,9 @@ impl Guest {
 
     async fn submit_scsi_ranges(&mut self, request: &[u8], ranges: &[PagedRange<'_>]) -> u64 {
         let header = storvsp_protocol::Packet {
-            operation: storvsp_protocol::Operation::EXECUTE_SRB,
-            flags: 1,
-            status: storvsp_protocol::NtStatus::SUCCESS,
+            operation: Operation::EXECUTE_SRB,
+            flags: COMPLETION_REQUESTED,
+            status: NtStatus::SUCCESS,
         };
         let packet_type = if ranges.is_empty() {
             OutgoingPacketType::InBandWithCompletion
@@ -254,13 +300,13 @@ impl Guest {
 
     async fn exchange(
         &mut self,
-        operation: storvsp_protocol::Operation,
+        operation: Operation,
         payload: &[u8],
     ) -> (storvsp_protocol::Packet, Vec<u8>) {
         let header = storvsp_protocol::Packet {
             operation,
-            flags: 1,
-            status: storvsp_protocol::NtStatus::SUCCESS,
+            flags: COMPLETION_REQUESTED,
+            status: NtStatus::SUCCESS,
         };
         let transaction_id = self.transaction;
         self.transaction += 1;
@@ -277,23 +323,83 @@ impl Guest {
         self.completion(transaction_id).await
     }
 
-    async fn negotiate_step(&mut self, phase: usize) {
-        use storvsp_protocol::Operation;
-        let version = storvsp_protocol::ProtocolVersion {
+    async fn negotiate_step(&mut self, phase: NegotiationStage) {
+        let version = ProtocolVersion {
             major_minor: storvsp_protocol::VERSION_BLUE,
             reserved: 0,
         };
         let (operation, payload) = match phase {
-            0 => (Operation::BEGIN_INITIALIZATION, &[][..]),
-            1 => (Operation::QUERY_PROTOCOL_VERSION, version.as_bytes()),
-            2 => (Operation::QUERY_PROPERTIES, &[][..]),
-            3 => (Operation::END_INITIALIZATION, &[][..]),
-            _ => panic!("invalid negotiation phase"),
+            NegotiationStage::Begin => (Operation::BEGIN_INITIALIZATION, &[][..]),
+            NegotiationStage::Version => (Operation::QUERY_PROTOCOL_VERSION, version.as_bytes()),
+            NegotiationStage::Properties => (Operation::QUERY_PROPERTIES, &[][..]),
+            NegotiationStage::End => (Operation::END_INITIALIZATION, &[][..]),
+            NegotiationStage::Ready => panic!("ready is not a negotiation request"),
         };
-        assert_eq!(
-            self.exchange(operation, payload).await.0.status,
-            storvsp_protocol::NtStatus::SUCCESS
-        );
+        self.assert_status(operation, payload, NtStatus::SUCCESS)
+            .await;
+    }
+
+    async fn assert_status(&mut self, operation: Operation, payload: &[u8], expected: NtStatus) {
+        let (header, _) = self.exchange(operation, payload).await;
+        assert_eq!(header.status, expected, "operation {operation:?}");
+    }
+
+    async fn assert_subchannels(&mut self, count: u16, expected: NtStatus) {
+        self.assert_status(Operation::CREATE_SUB_CHANNELS, count.as_bytes(), expected)
+            .await;
+    }
+
+    async fn assert_invalid_state(&mut self, operation: Operation) {
+        self.assert_status(operation, &[], NtStatus::INVALID_DEVICE_STATE)
+            .await;
+    }
+
+    async fn negotiate_until(&mut self, stage: NegotiationStage) {
+        for &phase in &NEGOTIATION_STAGES[..stage as usize] {
+            self.negotiate_step(phase).await;
+        }
+    }
+
+    async fn resume_negotiation(&mut self, stage: NegotiationStage) {
+        for &phase in &NEGOTIATION_STAGES[stage as usize..NegotiationStage::Ready as usize] {
+            self.negotiate_step(phase).await;
+        }
+    }
+
+    async fn prepare_subchannels(&mut self, timing: SubchannelTiming) {
+        tracing::info!(?timing, "creating storage subchannels");
+        let stage = match timing {
+            SubchannelTiming::DuringInitialization => NegotiationStage::End,
+            SubchannelTiming::AfterInitialization => NegotiationStage::Ready,
+        };
+        self.negotiate_until(stage).await;
+    }
+
+    async fn finish_subchannels(&mut self, timing: SubchannelTiming) {
+        if matches!(timing, SubchannelTiming::DuringInitialization) {
+            self.negotiate_step(NegotiationStage::End).await;
+        }
+    }
+
+    async fn assert_enumeration(&mut self) {
+        let (mut reader, _) = self.queue.split();
+        let packet = bounded(&self.driver, reader.read()).await.unwrap();
+        let IncomingPacket::Data(packet) = &*packet else {
+            panic!("expected bus enumeration");
+        };
+        let mut reader = packet.reader();
+        let header: storvsp_protocol::Packet = reader.read_plain().unwrap();
+        assert_eq!(header.operation, Operation::ENUMERATE_BUS);
+        assert_eq!(header.flags, 0);
+        assert_eq!(header.status, NtStatus::SUCCESS);
+        let mut payload = vec![u8::MAX; reader.len()];
+        reader.read(&mut payload).unwrap();
+        assert_eq!(payload, [0; storvsp_protocol::SCSI_REQUEST_LEN_V2]);
+    }
+
+    fn assert_no_completions(&mut self) {
+        let (mut reader, _) = self.queue.split();
+        assert!(matches!(reader.try_read(), Err(queue::TryReadError::Empty)));
     }
 }
 
@@ -303,6 +409,57 @@ struct Fixture {
 }
 
 impl Fixture {
+    async fn with_controller(driver: &DefaultDriver, controller: &ScsiController) -> Self {
+        Self::new(
+            driver,
+            controller,
+            GuestMemory::allocate(GUEST_MEMORY_BYTES),
+        )
+        .await
+    }
+
+    async fn empty(driver: &DefaultDriver) -> Self {
+        Self::with_controller(driver, &ScsiController::new()).await
+    }
+
+    async fn disk(driver: &DefaultDriver) -> Self {
+        Self::with_controller(driver, &controller()).await
+    }
+
+    async fn ready_guest(&self, driver: &DefaultDriver) -> Guest {
+        let mut guest = self.open(driver).await;
+        guest.negotiate_until(NegotiationStage::Ready).await;
+        guest
+    }
+
+    async fn snapshot(&self) -> SavedStateBlob {
+        self.handle.stop().await;
+        self.handle.save().await.unwrap().unwrap()
+    }
+
+    fn prepare_open_restore(&self, driver: &DefaultDriver) -> Guest {
+        let (guest, open, request) = self.rings(driver);
+        *self.bus.offers.lock()[0].plan.lock() = Some(RestoreResult {
+            open_request: Some(open),
+            gpadls: vec![RestoredGpadl {
+                request,
+                accepted: true,
+            }],
+        });
+        guest
+    }
+
+    fn fill_data(&self, length: usize, byte: u8) {
+        self.bus
+            .memory
+            .write_at(DATA_GPA, &vec![byte; length])
+            .unwrap();
+    }
+
+    fn read_data(&self, length: usize) -> Vec<u8> {
+        read_memory(&self.bus.memory, DATA_GPA, length)
+    }
+
     async fn new(driver: &DefaultDriver, controller: &ScsiController, memory: GuestMemory) -> Self {
         let bus = Bus {
             memory,
@@ -314,8 +471,8 @@ impl Fixture {
             &VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone())),
             controller,
             Guid::new_random(),
-            2,
-            4,
+            MAX_SUBCHANNELS,
+            IO_QUEUE_DEPTH,
         );
         let handle = offer_channel(driver, &bus, device).await.unwrap();
         Self { bus, handle }
@@ -339,12 +496,12 @@ impl Fixture {
         index: u16,
     ) -> (Guest, OpenRequest, GpadlRequest) {
         let id = GpadlId(u32::from(index) + 1);
-        let first_page = u64::from(index) * 8;
+        let first_page = u64::from(index) * RING_PAGES;
         let notify = Notify::from_slim_event(Arc::new(SlimEvent::new()));
         let open = OpenRequest {
             open_data: OpenData {
                 target_vp: Some(0),
-                ring_offset: 4,
+                ring_offset: RING_HALF_PAGES as u32,
                 ring_gpadl_id: id,
                 event_flag: 0,
                 connection_id: 0,
@@ -358,14 +515,14 @@ impl Fixture {
         let request = GpadlRequest {
             id,
             count: 1,
-            buf: std::iter::once(32768)
-                .chain(first_page..first_page + 8)
+            buf: std::iter::once(RING_BYTES)
+                .chain(first_page..first_page + RING_PAGES)
                 .collect(),
         };
         let guest_map = GpadlMap::new();
-        let pages = std::iter::once(32768)
-            .chain(first_page + 4..first_page + 8)
-            .chain(first_page..first_page + 4)
+        let pages = std::iter::once(RING_BYTES)
+            .chain(first_page + RING_HALF_PAGES..first_page + RING_PAGES)
+            .chain(first_page..first_page + RING_HALF_PAGES)
             .collect();
         guest_map.add(id, MultiPagedRangeBuf::from_range_buffer(1, pages).unwrap());
         let (in_ring, out_ring) =
@@ -380,7 +537,7 @@ impl Fixture {
                 }),
             })
             .unwrap(),
-            transaction: 100 + u64::from(index) * 100,
+            transaction: TRANSACTION_STRIDE + u64::from(index) * TRANSACTION_STRIDE,
             driver: driver.clone(),
         };
         (guest, open, request)
@@ -423,14 +580,22 @@ impl Fixture {
 
 fn controller() -> ScsiController {
     let controller = ScsiController::new();
+    controller.attach(ScsiPath::default(), ram_disk()).unwrap();
+    controller
+}
+
+fn ram_disk() -> ScsiControllerDisk {
     let disk = scsidisk::SimpleScsiDisk::new(
-        disklayer_ram::ram_disk(1024 * 1024, false).unwrap(),
+        disklayer_ram::ram_disk(DISK_BYTES, false).unwrap(),
         Default::default(),
     );
-    controller
-        .attach(ScsiPath::default(), ScsiControllerDisk::new(Arc::new(disk)))
-        .unwrap();
-    controller
+    ScsiControllerDisk::new(Arc::new(disk))
+}
+
+fn read_memory(memory: &GuestMemory, gpa: u64, length: usize) -> Vec<u8> {
+    let mut data = vec![0; length];
+    memory.read_at(gpa, &mut data).unwrap();
+    data
 }
 
 // Test: Save and restore an open channel at every protocol negotiation boundary.
@@ -438,44 +603,26 @@ fn controller() -> ScsiController {
 //       without restarting negotiation or losing its configured disks.
 #[async_test]
 async fn snapshots_resume_each_negotiation_phase(driver: DefaultDriver) {
-    for phase in 0..=4 {
-        let memory = GuestMemory::allocate(65536);
-        let original_controller = controller();
-        let original = Fixture::new(&driver, &original_controller, memory.clone()).await;
+    for stage in NEGOTIATION_STAGES {
+        tracing::info!(?stage, "restoring negotiation boundary");
+        let memory = GuestMemory::allocate(GUEST_MEMORY_BYTES);
+        let original = Fixture::new(&driver, &controller(), memory.clone()).await;
         let mut guest = original.open(&driver).await;
-        for step in 0..phase {
-            guest.negotiate_step(step).await;
-        }
-        original.handle.stop().await;
-        let saved = original.handle.save().await.unwrap().unwrap();
+        guest.negotiate_until(stage).await;
+        let saved = original.snapshot().await;
         drop(guest);
         original.finish().await;
-        let restored_controller = controller();
-        let restored = Fixture::new(&driver, &restored_controller, memory).await;
-        let (mut guest, open, request) = restored.rings(&driver);
-        *restored.bus.offers.lock()[0].plan.lock() = Some(RestoreResult {
-            open_request: Some(open),
-            gpadls: vec![RestoredGpadl {
-                request,
-                accepted: true,
-            }],
-        });
+
+        let restored = Fixture::new(&driver, &controller(), memory).await;
+        let mut guest = restored.prepare_open_restore(&driver);
         restored.handle.restore(saved).await.unwrap();
         restored.handle.start();
-        for step in phase..4 {
-            guest.negotiate_step(step).await;
-        }
-        let (reply, _) = guest
-            .exchange(storvsp_protocol::Operation::RESET_BUS, &[])
+        guest.resume_negotiation(stage).await;
+
+        guest
+            .assert_status(Operation::RESET_BUS, &[], NtStatus::SUCCESS)
             .await;
-        assert_eq!(reply.status, storvsp_protocol::NtStatus::SUCCESS);
-        let (header, response) = guest.scsi(&inquiry(0), 96).await;
-        assert_eq!(header.status, storvsp_protocol::NtStatus::SUCCESS);
-        assert_eq!(response.as_bytes(), successful_completion(96).as_bytes());
-        let mut identity = [0; 36];
-        restored.bus.memory.read_at(32768, &mut identity).unwrap();
-        assert_eq!(identity[0] & 0x1f, 0);
-        assert_eq!(&identity[8..16], b"Msft    ");
+        assert_attached_identity(&restored, &mut guest).await;
         drop(guest);
         restored.finish().await;
     }
@@ -485,98 +632,67 @@ async fn snapshots_resume_each_negotiation_phase(driver: DefaultDriver) {
 // Expected: Restore rejects each invalid input with an error before opening rings.
 #[async_test]
 async fn malformed_snapshots_reject_channel_counts_and_versions(driver: DefaultDriver) {
-    for (count, protocol_state) in [
-        (0, state::ProtocolState::Init(state::InitState::Begin)),
-        (4, state::ProtocolState::Init(state::InitState::Begin)),
-        (
-            2,
-            state::ProtocolState::Init(state::InitState::QueryVersion),
-        ),
-        (1, state::ProtocolState::Ready { version: 0xffff }),
-        (
-            1,
-            state::ProtocolState::Init(state::InitState::QueryProperties { version: 0xffff }),
-        ),
-    ] {
-        let fixture = Fixture::new(
-            &driver,
-            &ScsiController::new(),
-            GuestMemory::allocate(65536),
-        )
-        .await;
-        let state = state::SavedState {
-            protocol_state,
-            channels: vec![state::ChannelSavedState { channel: None }; count],
-            drives: Vec::new(),
-        };
-        assert!(
-            fixture
-                .handle
-                .restore(SavedStateBlob::new(state))
-                .await
-                .is_err()
-        );
+    for case in invalid_snapshot_cases() {
+        let fixture = Fixture::empty(&driver).await;
+        let name = case.name;
+
+        let result = fixture.handle.restore(case.into_saved_state()).await;
+
+        assert!(result.is_err(), "snapshot {name}");
         fixture.finish().await;
     }
 }
 
-fn inquiry(lun: u8) -> storvsp_protocol::ScsiRequest {
-    let mut request = storvsp_protocol::ScsiRequest::new_zeroed();
+fn inquiry(lun: u8) -> ScsiRequest {
+    let cdb = scsi::CdbInquiry {
+        operation_code: ScsiOp::INQUIRY.0,
+        allocation_length: (INQUIRY_BYTES as u16).into(),
+        ..FromZeros::new_zeroed()
+    };
+    let mut request = ScsiRequest::new_zeroed();
     request.length = storvsp_protocol::SCSI_REQUEST_LEN_V2 as u16;
     request.lun = lun;
-    request.cdb_length = 6;
-    request.data_in = 1;
-    request.data_transfer_length = 96;
-    request.payload[0] = ScsiOp::INQUIRY.0;
-    request.payload[4] = 96;
+    request.cdb_length = size_of::<scsi::CdbInquiry>() as u8;
+    request.data_in = storvsp_protocol::SCSI_IOCTL_DATA_IN;
+    request.data_transfer_length = INQUIRY_BYTES as u32;
+    request.payload[..size_of::<scsi::CdbInquiry>()].copy_from_slice(cdb.as_bytes());
     request
 }
 
 // Test: Enumerate absent LUNs using guest INQUIRY commands.
-// Expected: The wire reply identifies an absent device, nonzero LUNs omit vendor
-//       identity, and malformed directions, lengths and VPD requests fail.
+// Expected: The complete reply identifies an absent device; only LUN zero
+//       includes the vendor, product and revision fields.
 #[async_test]
-async fn absent_lun_inquiry_reports_identity_and_validates_cdb(driver: DefaultDriver) {
-    let fixture = Fixture::new(
-        &driver,
-        &ScsiController::new(),
-        GuestMemory::allocate(65536),
-    )
-    .await;
-    let mut guest = fixture.open(&driver).await;
-    for step in 0..4 {
-        guest.negotiate_step(step).await;
+async fn absent_lun_inquiry_reports_identity(driver: DefaultDriver) {
+    let fixture = Fixture::empty(&driver).await;
+    let mut guest = fixture.ready_guest(&driver).await;
+
+    for lun in [0, ABSENT_LUN] {
+        let (header, response) = guest.scsi(&inquiry(lun), INQUIRY_BYTES).await;
+
+        assert_success(&header, &response, INQUIRY_BYTES);
+        assert_eq!(
+            fixture.read_data(INQUIRY_BYTES),
+            absent_identity(lun),
+            "LUN {lun}"
+        );
     }
-    for lun in [0, 3] {
-        let (header, response) = guest.scsi(&inquiry(lun), 96).await;
-        assert_eq!(header.status, storvsp_protocol::NtStatus::SUCCESS);
-        assert_eq!(response.srb_status.status(), SrbStatus::SUCCESS);
-        let mut data = [0; 96];
-        fixture.bus.memory.read_at(32768, &mut data).unwrap();
-        let mut expected = [0; 96];
-        // The 96-byte allocation truncates the advertised 104-byte identity.
-        expected[..5].copy_from_slice(&[0x7f, 0, 5, 2, 99]);
-        if lun == 0 {
-            expected[8..36].copy_from_slice(b"Msft    Virtual Disk    1.0 ");
-        }
-        assert_eq!(data, expected);
-        assert_eq!(response.as_bytes(), successful_completion(96).as_bytes());
-    }
-    for (direction, allocation, flags, page, external_len) in [
-        (0, 96, 0, 0, 96),
-        (1, 1, 0, 0, 96),
-        (1, 96, 1, 0, 96),
-        (1, 96, 0, 1, 96),
-        (1, 96, 0, 0, 8),
-    ] {
-        let mut request = inquiry(3);
-        request.data_in = direction;
-        request.payload[4] = allocation;
-        request.payload[1] = flags;
-        request.payload[2] = page;
-        request.data_transfer_length = external_len as u32;
-        let (header, response) = guest.scsi(&request, external_len).await;
-        assert_ne!(header.status, storvsp_protocol::NtStatus::SUCCESS);
+    drop(guest);
+    fixture.finish().await;
+}
+
+// Test: Send INQUIRY with invalid direction, allocation, VPD, page or buffer size.
+// Expected: Every malformed request returns INVALID REQUEST and valid autosense.
+#[async_test]
+async fn absent_lun_inquiry_rejects_malformed_requests(driver: DefaultDriver) {
+    let fixture = Fixture::empty(&driver).await;
+    let mut guest = fixture.ready_guest(&driver).await;
+
+    for case in InvalidInquiry::CASES {
+        let (request, external_bytes) = case.request();
+        let (header, response) = guest.scsi(&request, external_bytes).await;
+
+        assert_ne!(header.status, NtStatus::SUCCESS, "{case:?}");
         assert_eq!(response.srb_status.status(), SrbStatus::INVALID_REQUEST);
         assert!(response.srb_status.autosense_valid());
     }
@@ -589,55 +705,31 @@ async fn absent_lun_inquiry_reports_identity_and_validates_cdb(driver: DefaultDr
 //       complete negotiation without reopening the channel.
 #[async_test]
 async fn negotiation_retries_recover_from_version_and_order_errors(driver: DefaultDriver) {
-    use storvsp_protocol::{NtStatus, Operation, ProtocolVersion};
-    let fixture = Fixture::new(
-        &driver,
-        &ScsiController::new(),
-        GuestMemory::allocate(65536),
-    )
-    .await;
+    let fixture = Fixture::empty(&driver).await;
     let mut guest = fixture.open(&driver).await;
-    guest.negotiate_step(0).await;
-    assert_eq!(
-        guest
-            .exchange(Operation::QUERY_PROPERTIES, &[])
-            .await
-            .0
-            .status,
-        NtStatus::INVALID_DEVICE_STATE
-    );
     let unsupported = ProtocolVersion {
-        major_minor: 0xffff,
+        major_minor: UNSUPPORTED_VERSION,
         reserved: 0,
     };
-    assert_eq!(
-        guest
-            .exchange(Operation::QUERY_PROTOCOL_VERSION, unsupported.as_bytes())
-            .await
-            .0
-            .status,
-        NtStatus::REVISION_MISMATCH
-    );
-    guest.negotiate_step(1).await;
-    assert_eq!(
-        guest.exchange(Operation::RESET_BUS, &[]).await.0.status,
-        NtStatus::INVALID_DEVICE_STATE
-    );
-    guest.negotiate_step(2).await;
-    assert_eq!(
-        guest.exchange(Operation::RESET_BUS, &[]).await.0.status,
-        NtStatus::INVALID_DEVICE_STATE
-    );
-    guest.negotiate_step(3).await;
-    for operation in [
-        Operation::RESET_BUS,
-        Operation::RESET_ADAPTER,
-        Operation::RESET_LUN,
-    ] {
-        assert_eq!(
-            guest.exchange(operation, &[]).await.0.status,
-            NtStatus::SUCCESS
-        );
+
+    guest.negotiate_step(NegotiationStage::Begin).await;
+    guest
+        .assert_invalid_state(Operation::QUERY_PROPERTIES)
+        .await;
+    guest
+        .assert_status(
+            Operation::QUERY_PROTOCOL_VERSION,
+            unsupported.as_bytes(),
+            NtStatus::REVISION_MISMATCH,
+        )
+        .await;
+    for stage in [NegotiationStage::Version, NegotiationStage::Properties] {
+        guest.negotiate_step(stage).await;
+        guest.assert_invalid_state(Operation::RESET_BUS).await;
+    }
+    guest.negotiate_step(NegotiationStage::End).await;
+    for operation in RESET_OPERATIONS {
+        guest.assert_status(operation, &[], NtStatus::SUCCESS).await;
     }
     drop(guest);
     fixture.finish().await;
@@ -648,69 +740,22 @@ async fn negotiation_retries_recover_from_version_and_order_errors(driver: Defau
 //       guest request is handled at the restored protocol boundary.
 #[async_test]
 async fn closed_snapshots_restore_legacy_and_subchannel_protocol_states(driver: DefaultDriver) {
-    use storvsp_protocol::{NtStatus, Operation};
-    for (protocol_state, channel_count, next_step) in [
-        (state::ProtocolState::Init(state::InitState::Begin), 1, 0),
-        (
-            state::ProtocolState::Init(state::InitState::QueryVersion),
-            1,
-            1,
-        ),
-        (
-            state::ProtocolState::Init(state::InitState::QueryProperties {
-                version: storvsp_protocol::VERSION_WIN6,
-            }),
-            1,
-            2,
-        ),
-        (
-            state::ProtocolState::Init(state::InitState::EndInitialization {
-                version: storvsp_protocol::VERSION_WIN7,
-                can_create_subchannels: false,
-            }),
-            1,
-            3,
-        ),
-        (
-            state::ProtocolState::Init(state::InitState::EndInitialization {
-                version: storvsp_protocol::VERSION_WIN8,
-                can_create_subchannels: false,
-            }),
-            3,
-            3,
-        ),
-        (
-            state::ProtocolState::Ready {
-                version: storvsp_protocol::VERSION_BLUE,
-            },
-            3,
-            4,
-        ),
-    ] {
-        let fixture = Fixture::new(
-            &driver,
-            &ScsiController::new(),
-            GuestMemory::allocate(65536),
-        )
-        .await;
-        let state = state::SavedState {
-            protocol_state,
-            channels: vec![state::ChannelSavedState { channel: None }; channel_count],
-            drives: Vec::new(),
-        };
+    for case in valid_snapshot_cases() {
+        tracing::info!(case = case.name, "restoring closed channels");
+        let fixture = Fixture::empty(&driver).await;
+        let next_stage = case.next_stage;
         fixture
             .handle
-            .restore(SavedStateBlob::new(state))
+            .restore(case.into_saved_state())
             .await
             .unwrap();
         let mut guest = fixture.open(&driver).await;
-        for step in next_step..4 {
-            guest.negotiate_step(step).await;
-        }
-        assert_eq!(
-            guest.exchange(Operation::RESET_BUS, &[]).await.0.status,
-            NtStatus::SUCCESS
-        );
+
+        guest.resume_negotiation(next_stage).await;
+
+        guest
+            .assert_status(Operation::RESET_BUS, &[], NtStatus::SUCCESS)
+            .await;
         drop(guest);
         fixture.finish().await;
     }
@@ -722,9 +767,10 @@ async fn closed_snapshots_restore_legacy_and_subchannel_protocol_states(driver: 
 #[cfg(feature = "ioperf")]
 #[async_test]
 async fn performance_guest_helper_completes_batched_reads(driver: DefaultDriver) {
+    const BATCHED_READS: usize = 8;
     let mut tester = ioperf::PerfTester::new(driver).await;
     tester.read(1).await;
-    tester.read(8).await;
+    tester.read(BATCHED_READS).await;
 }
 
 // Test: Retry an absent-LUN inquiry after a direction error on the same channel.
@@ -732,82 +778,63 @@ async fn performance_guest_helper_completes_batched_reads(driver: DefaultDriver)
 //       successful retry reports only its own result and preserves buffer guards.
 #[async_test]
 async fn inquiry_error_sense_does_not_leak_into_successful_retry(driver: DefaultDriver) {
-    let fixture = Fixture::new(
-        &driver,
-        &ScsiController::new(),
-        GuestMemory::allocate(65536),
-    )
-    .await;
-    let mut guest = fixture.open(&driver).await;
-    for step in 0..4 {
-        guest.negotiate_step(step).await;
-    }
-    fixture.bus.memory.write_at(32768, &[0x5a; 128]).unwrap();
-    let mut invalid = inquiry(3);
-    invalid.data_in = 0;
-    let (header, response) = guest.scsi(&invalid, 96).await;
-    assert_eq!(header.status, storvsp_protocol::NtStatus::IO_DEVICE_ERROR);
-    assert_eq!(response.scsi_status, ScsiStatus::CHECK_CONDITION);
-    assert_eq!(response.srb_status.status(), SrbStatus::INVALID_REQUEST);
-    assert!(response.srb_status.autosense_valid());
-    assert_eq!(response.sense_info_ex_length, 20);
-    assert_eq!(response.data_transfer_length, 0);
-    // Fixed-format sense: ILLEGAL REQUEST / INVALID FIELD IN CDB.
-    assert_eq!(response.payload[0] & 0x7f, 0x70);
-    assert_eq!(response.payload[2] & 0x0f, 0x05);
-    assert_eq!(&response.payload[12..14], &[0x24, 0]);
-    assert_eq!(
-        response.payload,
-        [
-            0x70, 0, 5, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0x24, 0, 0, 0, 0, 0, 0, 0
-        ]
-    );
-    let mut data = [0; 128];
-    fixture.bus.memory.read_at(32768, &mut data).unwrap();
-    assert_eq!(data, [0x5a; 128]);
+    let fixture = Fixture::empty(&driver).await;
+    let mut guest = fixture.ready_guest(&driver).await;
+    let guarded_bytes = INQUIRY_BYTES + GUARD_BYTES;
+    fixture.fill_data(guarded_bytes, RETRY_GUARD_BYTE);
+    let (invalid, _) = InvalidInquiry::WrongDirection.request();
 
-    let (header, response) = guest.scsi(&inquiry(3), 96).await;
-    assert_eq!(header.status, storvsp_protocol::NtStatus::SUCCESS);
-    assert_eq!(response.scsi_status, ScsiStatus::GOOD);
-    assert_eq!(response.srb_status.status(), SrbStatus::SUCCESS);
-    assert!(!response.srb_status.autosense_valid());
-    assert_eq!(response.payload, [0; 20]);
-    assert_eq!(response.data_transfer_length, 96);
-    assert_eq!(response.as_bytes(), successful_completion(96).as_bytes());
-    fixture.bus.memory.read_at(32768, &mut data).unwrap();
-    assert_eq!(data[0], 0x7f);
-    assert_eq!(&data[96..], &[0x5a; 32]);
+    let (header, response) = guest.scsi(&invalid, INQUIRY_BYTES).await;
+
+    let sense = scsi::SenseData::new(
+        scsi::SenseKey::ILLEGAL_REQUEST,
+        AdditionalSenseCode::INVALID_CDB,
+        0,
+    );
+    assert_sense_error(&header, &response, SrbStatus::INVALID_REQUEST, &sense);
+    assert_eq!(
+        fixture.read_data(guarded_bytes),
+        vec![RETRY_GUARD_BYTE; guarded_bytes]
+    );
+
+    let (header, response) = guest.scsi(&inquiry(ABSENT_LUN), INQUIRY_BYTES).await;
+
+    assert_success(&header, &response, INQUIRY_BYTES);
+    let data = fixture.read_data(guarded_bytes);
+    assert_eq!(data[0], ABSENT_DEVICE_TYPE);
+    assert_eq!(&data[INQUIRY_BYTES..], &[RETRY_GUARD_BYTE; GUARD_BYTES]);
     drop(guest);
     fixture.finish().await;
 }
 
-fn successful_completion(transferred: u32) -> storvsp_protocol::ScsiRequest {
-    storvsp_protocol::ScsiRequest {
-        length: 52,
+fn successful_completion(transferred: u32) -> ScsiRequest {
+    ScsiRequest {
+        length: storvsp_protocol::SCSI_REQUEST_LEN_V2 as u16,
         srb_status: SrbStatusAndFlags::new().with_status(SrbStatus::SUCCESS),
         scsi_status: ScsiStatus::GOOD,
-        cdb_length: 16,
-        sense_info_ex_length: 20,
+        cdb_length: size_of::<scsi::Cdb16>() as u8,
+        sense_info_ex_length: SENSE_BYTES as u8,
         data_transfer_length: transferred,
         ..FromZeros::new_zeroed()
     }
 }
 
-fn block_request(path: ScsiPath, write: bool) -> storvsp_protocol::ScsiRequest {
+fn block_request(path: ScsiPath, direction: IoDirection) -> ScsiRequest {
+    let write = matches!(direction, IoDirection::Write);
     let cdb = scsi::Cdb10 {
         operation_code: if write { ScsiOp::WRITE } else { ScsiOp::READ },
-        logical_block: 3.into(),
+        logical_block: TEST_BLOCK.into(),
         transfer_blocks: 1.into(),
         ..FromZeros::new_zeroed()
     };
-    let mut request = storvsp_protocol::ScsiRequest {
-        length: 52,
+    let mut request = ScsiRequest {
+        length: storvsp_protocol::SCSI_REQUEST_LEN_V2 as u16,
         path_id: path.path,
         target_id: path.target,
         lun: path.lun,
-        cdb_length: 10,
+        cdb_length: size_of::<scsi::Cdb10>() as u8,
         data_in: u8::from(!write),
-        data_transfer_length: 512,
+        data_transfer_length: BLOCK_BYTES as u32,
         srb_flags: if write {
             scsi::srb::SRB_FLAGS_DATA_OUT
         } else {
@@ -815,28 +842,43 @@ fn block_request(path: ScsiPath, write: bool) -> storvsp_protocol::ScsiRequest {
         },
         ..FromZeros::new_zeroed()
     };
-    request.payload[..10].copy_from_slice(cdb.as_bytes());
+    request.payload[..size_of::<scsi::Cdb10>()].copy_from_slice(cdb.as_bytes());
     request
 }
 
-async fn assert_report_luns(fixture: &Fixture, guest: &mut Guest, path: ScsiPath, expected: &[u8]) {
-    let mut request = block_request(path, false);
-    request.payload = [0; 20];
-    request.payload[0] = ScsiOp::REPORT_LUNS.0;
-    request.cdb_length = 12;
-    request.payload[9] = 64;
-    request.data_transfer_length = 64;
-    fixture.bus.memory.write_at(32768, &[0xa5; 64]).unwrap();
-    let (header, response) = guest.scsi(&request, 64).await;
-    assert_eq!(header.status, storvsp_protocol::NtStatus::SUCCESS);
+async fn assert_report_luns(fixture: &Fixture, guest: &mut Guest, path: ScsiPath, luns: &[u8]) {
+    const ALLOCATION_BYTES: usize = 64;
+    const LUN_ENTRY_BYTES: usize = 8;
+    const LIST_HEADER_BYTES: usize = 8;
+    let cdb = scsi::ReportLuns {
+        operation_code: ScsiOp::REPORT_LUNS,
+        allocation_length: (ALLOCATION_BYTES as u32).into(),
+        ..FromZeros::new_zeroed()
+    };
+    let mut request = block_request(path, IoDirection::Read);
+    request.payload = [0; SENSE_BYTES];
+    request.cdb_length = size_of::<scsi::ReportLuns>() as u8;
+    request.payload[..size_of::<scsi::ReportLuns>()].copy_from_slice(cdb.as_bytes());
+    request.data_transfer_length = ALLOCATION_BYTES as u32;
+    fixture.fill_data(ALLOCATION_BYTES, GUARD_BYTE);
+    let (header, response) = guest.scsi(&request, ALLOCATION_BYTES).await;
+    let list_bytes = luns.len() * LUN_ENTRY_BYTES;
+    let transferred = LIST_HEADER_BYTES + list_bytes;
+    assert_success(&header, &response, transferred);
+    let mut expected = vec![0; transferred];
+    expected[..size_of::<u32>()].copy_from_slice(&(list_bytes as u32).to_be_bytes());
+    for (entry, &lun) in expected[LIST_HEADER_BYTES..]
+        .chunks_exact_mut(LUN_ENTRY_BYTES)
+        .zip(luns)
+    {
+        entry[..size_of::<u16>()].copy_from_slice(&u16::from(lun).to_be_bytes());
+    }
+    expected.resize(ALLOCATION_BYTES, GUARD_BYTE);
     assert_eq!(
-        response.as_bytes(),
-        successful_completion(expected.len() as u32).as_bytes()
+        fixture.read_data(ALLOCATION_BYTES),
+        expected,
+        "path {path:?}"
     );
-    let mut data = [0; 64];
-    fixture.bus.memory.read_at(32768, &mut data).unwrap();
-    assert_eq!(&data[..expected.len()], expected);
-    assert_eq!(&data[expected.len()..], &vec![0xa5; 64 - expected.len()]);
 }
 
 // Test: Negotiate supported versions, falling back from 0x0602 to 0x0600, and
@@ -845,62 +887,30 @@ async fn assert_report_luns(fixture: &Fixture, guest: &mut Guest, path: ScsiPath
 //       SCSI replies match the selected wire format, including legacy sizes.
 #[async_test]
 async fn negotiated_versions_preserve_capabilities_and_completion_framing(driver: DefaultDriver) {
-    use storvsp_protocol::{NtStatus, Operation};
-    for (version, size, subchannels, flags) in [
-        (0x0200u16, 36, 0u16, 0u32),
-        (0x0402, 36, 0, 0),
-        (0x0501, 52, 2, 1),
-        (0x0600, 52, 2, 1),
-    ] {
-        let fixture = Fixture::new(&driver, &controller(), GuestMemory::allocate(65536)).await;
+    for case in VERSION_CASES {
+        let fixture = Fixture::disk(&driver).await;
         let mut guest = fixture.open(&driver).await;
-        guest.negotiate_step(0).await;
-        if version == 0x0600 {
-            let newer_version = storvsp_protocol::ProtocolVersion {
-                major_minor: 0x0602,
-                reserved: 0,
-            };
-            let mut newer_request = vec![0xa5; size];
-            newer_request[..4].copy_from_slice(newer_version.as_bytes());
-            let (header, payload) = guest
-                .exchange(Operation::QUERY_PROTOCOL_VERSION, &newer_request)
-                .await;
-            assert_eq!(header.status, NtStatus::REVISION_MISMATCH);
-            let mut expected = vec![0; 52];
-            expected[..4].copy_from_slice(newer_version.as_bytes());
-            assert_eq!(payload, expected);
+        guest.negotiate_step(NegotiationStage::Begin).await;
+
+        if case.version == storvsp_protocol::VERSION_BLUE {
+            assert_newer_version_rejected(&mut guest).await;
         }
-        let mut version_request = vec![0xa5; size];
-        version_request[..4].copy_from_slice(&[version as u8, (version >> 8) as u8, 0, 0]);
-        let (header, payload) = guest
-            .exchange(Operation::QUERY_PROTOCOL_VERSION, &version_request)
-            .await;
-        assert_eq!(header.status, NtStatus::SUCCESS);
-        let mut expected_version = vec![0; size];
-        expected_version[..2].copy_from_slice(&version.to_le_bytes());
-        assert_eq!(payload, expected_version);
-        let (header, payload) = guest
-            .exchange(Operation::QUERY_PROPERTIES, &vec![0xa5; size])
-            .await;
-        assert_eq!(header.status, NtStatus::SUCCESS);
-        let mut expected_properties = vec![0; size];
-        expected_properties[4..6].copy_from_slice(&subchannels.to_le_bytes());
-        expected_properties[8..12].copy_from_slice(&flags.to_le_bytes());
-        expected_properties[12..16].copy_from_slice(&0x40000u32.to_le_bytes());
-        assert_eq!(payload, expected_properties);
-        guest.negotiate_step(3).await;
-        let mut request = block_request(ScsiPath::default(), false);
-        request.queue_tag = 0xa5;
-        request.queue_sort_key = 0x12345678;
+        assert_version_reply(&mut guest, case.version, case.wire_bytes, NtStatus::SUCCESS).await;
+        assert_properties_reply(&mut guest, &case).await;
+        guest.negotiate_step(NegotiationStage::End).await;
+        let request = tagged_read();
         let transaction = guest
-            .submit_scsi_bytes(&request.as_bytes()[..size], 512)
+            .submit_scsi_bytes(&request.as_bytes()[..case.wire_bytes], BLOCK_BYTES)
             .await;
         let (header, payload) = guest.completion(transaction).await;
-        assert_eq!(header.status, NtStatus::SUCCESS);
-        assert_eq!(payload, &successful_completion(512).as_bytes()[..size]);
-        let mut data = [0xff; 512];
-        fixture.bus.memory.read_at(32768, &mut data).unwrap();
-        assert_eq!(data, [0; 512]);
+
+        case.assert_scsi_reply(&header, &payload);
+        assert_eq!(
+            fixture.read_data(BLOCK_BYTES),
+            vec![0; BLOCK_BYTES],
+            "version {:#06x}",
+            case.version
+        );
         drop(guest);
         fixture.finish().await;
     }
@@ -912,61 +922,26 @@ async fn negotiated_versions_preserve_capabilities_and_completion_framing(driver
 //       page prefixes, suffixes or intervening physical-page guards.
 #[async_test]
 async fn scatter_gather_disk_io_preserves_physical_guards(driver: DefaultDriver) {
-    let fixture = Fixture::new(&driver, &controller(), GuestMemory::allocate(1024 * 1024)).await;
-    let mut guest = fixture.open(&driver).await;
-    for step in 0..4 {
-        guest.negotiate_step(step).await;
-    }
-    let offset = 3584;
-    for length in [1024usize, 0x40000] {
-        let gpns: Vec<_> = (0..(offset + length).div_ceil(PAGE_SIZE))
-            .map(|index| 16 + 2 * u64::try_from(index).unwrap())
-            .collect();
-        let range = PagedRange::new(offset, length, &gpns).unwrap();
-        let data: Vec<_> = (0..length)
-            .map(|index| ((index * 17 + index / PAGE_SIZE) % 251) as u8)
-            .collect();
-        let arena_gpa = gpns[0] * PAGE_SIZE as u64;
-        let arena_length = usize::try_from(gpns.last().unwrap() + 2 - gpns[0]).unwrap() * PAGE_SIZE;
-        let guards = vec![0xa5; arena_length];
-        let mut expected = guards.clone();
-        let mut consumed = 0;
-        for (index, &gpn) in gpns.iter().enumerate() {
-            let start = if index == 0 { offset } else { 0 };
-            let count = (PAGE_SIZE - start).min(length - consumed);
-            let physical_offset = usize::try_from(gpn - gpns[0]).unwrap() * PAGE_SIZE + start;
-            expected[physical_offset..physical_offset + count]
-                .copy_from_slice(&data[consumed..consumed + count]);
-            consumed += count;
-        }
-        assert_eq!(consumed, length);
-        for write in [true, false] {
-            fixture.bus.memory.write_at(arena_gpa, &guards).unwrap();
-            if write {
-                RequestBuffers::new(&fixture.bus.memory, range, true)
-                    .writer()
-                    .write(&data)
-                    .unwrap();
-            }
-            let cdb = scsi::Cdb10 {
-                operation_code: if write { ScsiOp::WRITE } else { ScsiOp::READ },
-                logical_block: 3.into(),
-                transfer_blocks: u16::try_from(length / 512).unwrap().into(),
-                ..FromZeros::new_zeroed()
-            };
-            let mut request = block_request(ScsiPath::default(), write);
-            request.data_transfer_length = u32::try_from(length).unwrap();
-            request.payload[..10].copy_from_slice(cdb.as_bytes());
+    const PAGE_CROSSING_BYTES: usize = 1024;
+    let fixture = Fixture::new(
+        &driver,
+        &controller(),
+        GuestMemory::allocate(DISK_BYTES as usize),
+    )
+    .await;
+    let mut guest = fixture.ready_guest(&driver).await;
+
+    for length in [PAGE_CROSSING_BYTES, MAX_TRANSFER_BYTES] {
+        let buffer = ScatterBuffer::new(length);
+        let range = buffer.range();
+        for direction in [IoDirection::Write, IoDirection::Read] {
+            buffer.prime(&fixture.bus.memory, direction);
+            let request = buffer.request(direction);
             let transaction = guest.submit_scsi_ranges(request.as_bytes(), &[range]).await;
             let (header, payload) = guest.completion(transaction).await;
-            assert_eq!(header.status, storvsp_protocol::NtStatus::SUCCESS);
-            assert_eq!(
-                payload,
-                successful_completion(u32::try_from(length).unwrap()).as_bytes()
-            );
-            let mut actual = vec![0; arena_length];
-            fixture.bus.memory.read_at(arena_gpa, &mut actual).unwrap();
-            assert_eq!(actual, expected);
+
+            assert_payload_success(&header, &payload, length);
+            buffer.assert_preserved(&fixture.bus.memory, direction);
         }
     }
     drop(guest);
@@ -978,124 +953,533 @@ async fn scatter_gather_disk_io_preserves_physical_guards(driver: DefaultDriver)
 //       replacement and removal leave each peer's stored block intact.
 #[async_test]
 async fn sparse_luns_and_disk_removal_preserve_addressed_peers(driver: DefaultDriver) {
-    let controller = ScsiController::new();
-    let paths = [
-        ScsiPath {
-            path: 0,
-            target: 0,
-            lun: 9,
-        },
-        ScsiPath {
-            path: 0,
-            target: 0,
-            lun: 2,
-        },
-        ScsiPath {
-            path: 0,
-            target: 1,
-            lun: 5,
-        },
-        ScsiPath {
-            path: 1,
-            target: 0,
-            lun: 7,
-        },
+    let controller = sparse_controller();
+    let fixture = Fixture::with_controller(&driver, &controller).await;
+    let mut guest = fixture.ready_guest(&driver).await;
+    seed_peer_blocks(&fixture, &mut guest).await;
+
+    assert!(controller.attach(HIGH_LUN_PATH, ram_disk()).is_err());
+    for case in SPARSE_LUN_LISTS {
+        assert_report_luns(&fixture, &mut guest, case.path, case.luns).await;
+    }
+    controller.remove(REMOVED_LUN_PATH).unwrap();
+    guest.assert_enumeration().await;
+
+    assert!(controller.remove(REMOVED_LUN_PATH).is_err());
+    assert_report_luns(&fixture, &mut guest, HIGH_LUN_PATH, &[HIGH_LUN_PATH.lun]).await;
+    assert_removed_lun(&mut guest, REMOVED_LUN_PATH).await;
+    assert_peer_blocks(&fixture, &mut guest).await;
+    drop(guest);
+    fixture.finish().await;
+}
+
+fn assert_success(header: &storvsp_protocol::Packet, response: &ScsiRequest, transferred: usize) {
+    assert_eq!(header.status, NtStatus::SUCCESS);
+    assert_eq!(response.scsi_status, ScsiStatus::GOOD);
+    assert_eq!(response.srb_status.status(), SrbStatus::SUCCESS);
+    assert_eq!(
+        response.as_bytes(),
+        successful_completion(transferred as u32).as_bytes()
+    );
+}
+
+fn assert_payload_success(header: &storvsp_protocol::Packet, payload: &[u8], transferred: usize) {
+    assert_eq!(header.status, NtStatus::SUCCESS);
+    assert_eq!(
+        payload,
+        successful_completion(transferred as u32).as_bytes()
+    );
+}
+
+fn assert_sense_error(
+    header: &storvsp_protocol::Packet,
+    response: &ScsiRequest,
+    status: SrbStatus,
+    sense: &scsi::SenseData,
+) {
+    assert_eq!(header.status, NtStatus::IO_DEVICE_ERROR);
+    assert_eq!(response.sense_info_ex_length, SENSE_BYTES as u8);
+    let mut expected = successful_completion(0);
+    expected.scsi_status = ScsiStatus::CHECK_CONDITION;
+    expected.srb_status = SrbStatusAndFlags::new()
+        .with_status(status)
+        .with_autosense_valid(true);
+    expected.payload[..size_of::<scsi::SenseData>()].copy_from_slice(sense.as_bytes());
+    assert_eq!(response.as_bytes(), expected.as_bytes());
+}
+
+async fn assert_attached_identity(fixture: &Fixture, guest: &mut Guest) {
+    const DEVICE_TYPE_MASK: u8 = 0x1f;
+    let (header, response) = guest.scsi(&inquiry(0), INQUIRY_BYTES).await;
+    assert_success(&header, &response, INQUIRY_BYTES);
+    let data = fixture.read_data(size_of::<scsi::InquiryData>());
+    let (identity, _) = scsi::InquiryData::read_from_prefix(&data).unwrap();
+    assert_eq!(
+        identity.header.device_type & DEVICE_TYPE_MASK,
+        scsi::DIRECT_ACCESS_DEVICE
+    );
+    assert_eq!(&identity.vendor_id, b"Msft    ");
+}
+
+fn absent_identity(lun: u8) -> Vec<u8> {
+    const SPC3_VERSION: u8 = 5;
+    const RESPONSE_DATA_FORMAT: u8 = 2;
+    let mut identity = scsi::InquiryData::new_zeroed();
+    identity.header.device_type = ABSENT_DEVICE_TYPE;
+    identity.header.versions = SPC3_VERSION;
+    identity.header.flags3 =
+        scsi::InquiryDataFlag3::new().with_response_data_format(RESPONSE_DATA_FORMAT);
+    identity.header.additional_length =
+        (size_of::<scsi::InquiryData>() - size_of::<scsi::InquiryDataHeader>()) as u8;
+    if lun == 0 {
+        identity.vendor_id = *b"Msft    ";
+        identity.product_id = *b"Virtual Disk    ";
+        identity.product_revision_level = *b"1.0 ";
+    }
+    // The guest allocation truncates the identity; its advertised length stays intact.
+    identity.as_bytes()[..INQUIRY_BYTES].to_vec()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum InvalidInquiry {
+    WrongDirection,
+    ShortAllocation,
+    UnsupportedVpd,
+    UnsupportedPage,
+    ShortBuffer,
+}
+
+impl InvalidInquiry {
+    const CASES: [Self; 5] = [
+        Self::WrongDirection,
+        Self::ShortAllocation,
+        Self::UnsupportedVpd,
+        Self::UnsupportedPage,
+        Self::ShortBuffer,
     ];
-    for path in paths {
-        let disk = scsidisk::SimpleScsiDisk::new(
-            disklayer_ram::ram_disk(1024 * 1024, false).unwrap(),
-            Default::default(),
+
+    fn request(self) -> (ScsiRequest, usize) {
+        const SHORT_BUFFER_BYTES: usize = 8;
+        let mut request = inquiry(ABSENT_LUN);
+        let (mut cdb, _) = scsi::CdbInquiry::read_from_prefix(&request.payload).unwrap();
+        let mut external_bytes = INQUIRY_BYTES;
+        match self {
+            Self::WrongDirection => request.data_in = storvsp_protocol::SCSI_IOCTL_DATA_OUT,
+            Self::ShortAllocation => cdb.allocation_length = 1.into(),
+            Self::UnsupportedVpd => cdb.flags = cdb.flags.with_vpd(true),
+            Self::UnsupportedPage => cdb.page_code = 1,
+            Self::ShortBuffer => external_bytes = SHORT_BUFFER_BYTES,
+        }
+        request.data_transfer_length = external_bytes as u32;
+        request.payload[..size_of::<scsi::CdbInquiry>()].copy_from_slice(cdb.as_bytes());
+        (request, external_bytes)
+    }
+}
+
+struct SnapshotCase {
+    name: &'static str,
+    protocol_state: state::ProtocolState,
+    channel_count: usize,
+    next_stage: NegotiationStage,
+}
+
+impl SnapshotCase {
+    fn into_saved_state(self) -> SavedStateBlob {
+        SavedStateBlob::new(state::SavedState {
+            protocol_state: self.protocol_state,
+            channels: vec![state::ChannelSavedState { channel: None }; self.channel_count],
+            drives: Vec::new(),
+        })
+    }
+}
+
+fn invalid_snapshot_cases() -> [SnapshotCase; 5] {
+    use state::{InitState, ProtocolState};
+    [
+        SnapshotCase {
+            name: "missing primary channel",
+            protocol_state: ProtocolState::Init(InitState::Begin),
+            channel_count: 0,
+            next_stage: NegotiationStage::Begin,
+        },
+        SnapshotCase {
+            name: "too many channels",
+            protocol_state: ProtocolState::Init(InitState::Begin),
+            channel_count: usize::from(MAX_SUBCHANNELS) + 2,
+            next_stage: NegotiationStage::Begin,
+        },
+        SnapshotCase {
+            name: "subchannel before version negotiation",
+            protocol_state: ProtocolState::Init(InitState::QueryVersion),
+            channel_count: 2,
+            next_stage: NegotiationStage::Version,
+        },
+        SnapshotCase {
+            name: "unsupported ready version",
+            protocol_state: ProtocolState::Ready {
+                version: UNSUPPORTED_VERSION,
+            },
+            channel_count: 1,
+            next_stage: NegotiationStage::Ready,
+        },
+        SnapshotCase {
+            name: "unsupported initialization version",
+            protocol_state: ProtocolState::Init(InitState::QueryProperties {
+                version: UNSUPPORTED_VERSION,
+            }),
+            channel_count: 1,
+            next_stage: NegotiationStage::Properties,
+        },
+    ]
+}
+
+fn valid_snapshot_cases() -> [SnapshotCase; 6] {
+    use state::{InitState, ProtocolState};
+    [
+        SnapshotCase {
+            name: "before begin",
+            protocol_state: ProtocolState::Init(InitState::Begin),
+            channel_count: 1,
+            next_stage: NegotiationStage::Begin,
+        },
+        SnapshotCase {
+            name: "before version",
+            protocol_state: ProtocolState::Init(InitState::QueryVersion),
+            channel_count: 1,
+            next_stage: NegotiationStage::Version,
+        },
+        SnapshotCase {
+            name: "legacy properties",
+            protocol_state: ProtocolState::Init(InitState::QueryProperties {
+                version: storvsp_protocol::VERSION_WIN6,
+            }),
+            channel_count: 1,
+            next_stage: NegotiationStage::Properties,
+        },
+        SnapshotCase {
+            name: "legacy end initialization",
+            protocol_state: ProtocolState::Init(InitState::EndInitialization {
+                version: storvsp_protocol::VERSION_WIN7,
+                can_create_subchannels: false,
+            }),
+            channel_count: 1,
+            next_stage: NegotiationStage::End,
+        },
+        SnapshotCase {
+            name: "end initialization with subchannels",
+            protocol_state: ProtocolState::Init(InitState::EndInitialization {
+                version: storvsp_protocol::VERSION_WIN8,
+                can_create_subchannels: false,
+            }),
+            channel_count: usize::from(MAX_SUBCHANNELS) + 1,
+            next_stage: NegotiationStage::End,
+        },
+        SnapshotCase {
+            name: "ready with subchannels",
+            protocol_state: ProtocolState::Ready {
+                version: storvsp_protocol::VERSION_BLUE,
+            },
+            channel_count: usize::from(MAX_SUBCHANNELS) + 1,
+            next_stage: NegotiationStage::Ready,
+        },
+    ]
+}
+
+struct VersionCase {
+    version: u16,
+    wire_bytes: usize,
+    max_subchannels: u16,
+    flags: u32,
+}
+
+impl VersionCase {
+    fn assert_scsi_reply(&self, header: &storvsp_protocol::Packet, payload: &[u8]) {
+        assert_eq!(
+            header.status,
+            NtStatus::SUCCESS,
+            "version {:#06x}",
+            self.version
         );
-        controller
-            .attach(path, ScsiControllerDisk::new(Arc::new(disk)))
-            .unwrap();
+        let expected = successful_completion(BLOCK_BYTES as u32);
+        assert_eq!(
+            payload,
+            &expected.as_bytes()[..self.wire_bytes],
+            "version {:#06x}",
+            self.version
+        );
     }
-    let fixture = Fixture::new(&driver, &controller, GuestMemory::allocate(65536)).await;
-    let mut guest = fixture.open(&driver).await;
-    for step in 0..4 {
-        guest.negotiate_step(step).await;
-    }
-    for (index, path) in paths.into_iter().enumerate() {
-        fixture
-            .bus
-            .memory
-            .write_at(32768, &[0x31 + index as u8; 512])
-            .unwrap();
-        let (header, response) = guest.scsi(&block_request(path, true), 512).await;
-        assert_eq!(header.status, storvsp_protocol::NtStatus::SUCCESS);
-        assert_eq!(response.as_bytes(), successful_completion(512).as_bytes());
-    }
-    let replacement = scsidisk::SimpleScsiDisk::new(
-        disklayer_ram::ram_disk(1024 * 1024, false).unwrap(),
-        Default::default(),
-    );
-    assert!(
-        controller
-            .attach(paths[0], ScsiControllerDisk::new(Arc::new(replacement)))
-            .is_err()
-    );
-    for (path, expected) in [
-        (
-            paths[0],
-            &[
-                0, 0, 0, 16, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0,
-            ][..],
-        ),
-        (
-            paths[2],
-            &[0, 0, 0, 8, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0][..],
-        ),
-        (
-            paths[3],
-            &[0, 0, 0, 8, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0][..],
-        ),
-    ] {
-        assert_report_luns(&fixture, &mut guest, path, expected).await;
-    }
-    controller.remove(paths[1]).unwrap();
-    {
-        let (mut reader, _) = guest.queue.split();
-        let packet = bounded(&driver, reader.read()).await.unwrap();
-        let IncomingPacket::Data(packet) = &*packet else {
-            panic!("expected bus enumeration")
-        };
-        let mut reader = packet.reader();
-        let header: storvsp_protocol::Packet = reader.read_plain().unwrap();
-        assert_eq!(header.operation, storvsp_protocol::Operation::ENUMERATE_BUS);
-        assert_eq!(header.flags, 0);
-        assert_eq!(header.status, storvsp_protocol::NtStatus::SUCCESS);
-        let mut payload = vec![0xff; reader.len()];
-        reader.read(&mut payload).unwrap();
-        assert_eq!(payload, [0; 52]);
-    }
-    assert!(controller.remove(paths[1]).is_err());
-    assert_report_luns(
-        &fixture,
-        &mut guest,
-        paths[0],
-        &[0, 0, 0, 8, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0],
+}
+
+async fn assert_newer_version_rejected(guest: &mut Guest) {
+    assert_version_reply(
+        guest,
+        storvsp_protocol::VERSION_THRESHOLD,
+        storvsp_protocol::SCSI_REQUEST_LEN_V2,
+        NtStatus::REVISION_MISMATCH,
     )
     .await;
-    let (header, response) = guest.scsi(&block_request(paths[1], false), 512).await;
+}
+
+const VERSION_CASES: [VersionCase; 4] = [
+    VersionCase {
+        version: storvsp_protocol::VERSION_WIN6,
+        wire_bytes: storvsp_protocol::SCSI_REQUEST_LEN_V1,
+        max_subchannels: 0,
+        flags: 0,
+    },
+    VersionCase {
+        version: storvsp_protocol::VERSION_WIN7,
+        wire_bytes: storvsp_protocol::SCSI_REQUEST_LEN_V1,
+        max_subchannels: 0,
+        flags: 0,
+    },
+    VersionCase {
+        version: storvsp_protocol::VERSION_WIN8,
+        wire_bytes: storvsp_protocol::SCSI_REQUEST_LEN_V2,
+        max_subchannels: MAX_SUBCHANNELS,
+        flags: storvsp_protocol::STORAGE_CHANNEL_SUPPORTS_MULTI_CHANNEL,
+    },
+    VersionCase {
+        version: storvsp_protocol::VERSION_BLUE,
+        wire_bytes: storvsp_protocol::SCSI_REQUEST_LEN_V2,
+        max_subchannels: MAX_SUBCHANNELS,
+        flags: storvsp_protocol::STORAGE_CHANNEL_SUPPORTS_MULTI_CHANNEL,
+    },
+];
+
+async fn assert_version_reply(
+    guest: &mut Guest,
+    version: u16,
+    wire_bytes: usize,
+    status: NtStatus,
+) {
+    let version = ProtocolVersion {
+        major_minor: version,
+        reserved: 0,
+    };
+    let mut request = vec![GUARD_BYTE; wire_bytes];
+    version.write_to_prefix(&mut request).unwrap();
+    let (header, payload) = guest
+        .exchange(Operation::QUERY_PROTOCOL_VERSION, &request)
+        .await;
+    assert_eq!(
+        header.status, status,
+        "version {:#06x}",
+        version.major_minor
+    );
+    let mut expected = vec![0; wire_bytes];
+    version.write_to_prefix(&mut expected).unwrap();
+    assert_eq!(payload, expected, "version {:#06x}", version.major_minor);
+}
+
+async fn assert_properties_reply(guest: &mut Guest, case: &VersionCase) {
+    let (header, payload) = guest
+        .exchange(
+            Operation::QUERY_PROPERTIES,
+            &vec![GUARD_BYTE; case.wire_bytes],
+        )
+        .await;
     assert_eq!(
         header.status,
-        storvsp_protocol::NtStatus::DEVICE_DOES_NOT_EXIST
+        NtStatus::SUCCESS,
+        "version {:#06x}",
+        case.version
     );
+    let properties = storvsp_protocol::ChannelProperties {
+        maximum_sub_channel_count: case.max_subchannels,
+        flags: case.flags,
+        max_transfer_bytes: MAX_TRANSFER_BYTES as u32,
+        ..FromZeros::new_zeroed()
+    };
+    let mut expected = vec![0; case.wire_bytes];
+    properties.write_to_prefix(&mut expected).unwrap();
+    assert_eq!(payload, expected, "version {:#06x}", case.version);
+}
+
+fn tagged_read() -> ScsiRequest {
+    const QUEUE_TAG: u8 = 0xa5;
+    const QUEUE_SORT_KEY: u32 = 0x12345678;
+    let mut request = block_request(ScsiPath::default(), IoDirection::Read);
+    request.queue_tag = QUEUE_TAG;
+    request.queue_sort_key = QUEUE_SORT_KEY;
+    request
+}
+
+struct ScatterBuffer {
+    gpns: Vec<u64>,
+    data: Vec<u8>,
+    guards: Vec<u8>,
+    expected: Vec<u8>,
+}
+
+impl ScatterBuffer {
+    const OFFSET: usize = PAGE_SIZE - BLOCK_BYTES;
+    const FIRST_PAGE: u64 = 16;
+    const PAGE_STRIDE: u64 = 2;
+
+    fn new(length: usize) -> Self {
+        const PATTERN_MULTIPLIER: usize = 17;
+        const PATTERN_MODULUS: usize = 251;
+        let gpns: Vec<_> = (0..(Self::OFFSET + length).div_ceil(PAGE_SIZE))
+            .map(|index| Self::FIRST_PAGE + Self::PAGE_STRIDE * index as u64)
+            .collect();
+        let data: Vec<_> = (0..length)
+            .map(|index| ((index * PATTERN_MULTIPLIER + index / PAGE_SIZE) % PATTERN_MODULUS) as u8)
+            .collect();
+        let arena_pages =
+            usize::try_from(gpns.last().unwrap() + Self::PAGE_STRIDE - gpns[0]).unwrap();
+        let guards = vec![GUARD_BYTE; arena_pages * PAGE_SIZE];
+        let mut expected = guards.clone();
+        let mut consumed = 0;
+        for (index, &gpn) in gpns.iter().enumerate() {
+            let start = if index == 0 { Self::OFFSET } else { 0 };
+            let count = (PAGE_SIZE - start).min(length - consumed);
+            let physical_offset = usize::try_from(gpn - gpns[0]).unwrap() * PAGE_SIZE + start;
+            expected[physical_offset..physical_offset + count]
+                .copy_from_slice(&data[consumed..consumed + count]);
+            consumed += count;
+        }
+        assert_eq!(consumed, length);
+        Self {
+            gpns,
+            data,
+            guards,
+            expected,
+        }
+    }
+
+    fn range(&self) -> PagedRange<'_> {
+        PagedRange::new(Self::OFFSET, self.data.len(), &self.gpns).unwrap()
+    }
+
+    fn prime(&self, memory: &GuestMemory, direction: IoDirection) {
+        memory
+            .write_at(Self::FIRST_PAGE * PAGE_SIZE as u64, &self.guards)
+            .unwrap();
+        if matches!(direction, IoDirection::Write) {
+            RequestBuffers::new(memory, self.range(), true)
+                .writer()
+                .write(&self.data)
+                .unwrap();
+        }
+    }
+
+    fn request(&self, direction: IoDirection) -> ScsiRequest {
+        let mut request = block_request(ScsiPath::default(), direction);
+        let (mut cdb, _) = scsi::Cdb10::read_from_prefix(&request.payload).unwrap();
+        cdb.transfer_blocks = u16::try_from(self.data.len() / BLOCK_BYTES).unwrap().into();
+        request.payload[..size_of::<scsi::Cdb10>()].copy_from_slice(cdb.as_bytes());
+        request.data_transfer_length = u32::try_from(self.data.len()).unwrap();
+        request
+    }
+
+    fn assert_preserved(&self, memory: &GuestMemory, direction: IoDirection) {
+        let actual = read_memory(
+            memory,
+            Self::FIRST_PAGE * PAGE_SIZE as u64,
+            self.expected.len(),
+        );
+        assert_eq!(
+            actual,
+            self.expected,
+            "{direction:?}, {} bytes",
+            self.data.len()
+        );
+    }
+}
+
+const HIGH_LUN_PATH: ScsiPath = ScsiPath {
+    path: 0,
+    target: 0,
+    lun: 9,
+};
+const REMOVED_LUN_PATH: ScsiPath = ScsiPath {
+    path: 0,
+    target: 0,
+    lun: 2,
+};
+const OTHER_TARGET_PATH: ScsiPath = ScsiPath {
+    path: 0,
+    target: 1,
+    lun: 5,
+};
+const OTHER_PATH: ScsiPath = ScsiPath {
+    path: 1,
+    target: 0,
+    lun: 7,
+};
+const SPARSE_PATHS: [ScsiPath; 4] = [
+    HIGH_LUN_PATH,
+    REMOVED_LUN_PATH,
+    OTHER_TARGET_PATH,
+    OTHER_PATH,
+];
+
+struct LunListCase {
+    path: ScsiPath,
+    luns: &'static [u8],
+}
+
+const SPARSE_LUN_LISTS: [LunListCase; 3] = [
+    LunListCase {
+        path: HIGH_LUN_PATH,
+        luns: &[REMOVED_LUN_PATH.lun, HIGH_LUN_PATH.lun],
+    },
+    LunListCase {
+        path: OTHER_TARGET_PATH,
+        luns: &[OTHER_TARGET_PATH.lun],
+    },
+    LunListCase {
+        path: OTHER_PATH,
+        luns: &[OTHER_PATH.lun],
+    },
+];
+
+fn sparse_controller() -> ScsiController {
+    let controller = ScsiController::new();
+    for path in SPARSE_PATHS {
+        controller.attach(path, ram_disk()).unwrap();
+    }
+    controller
+}
+
+fn peer_marker(index: usize) -> u8 {
+    const FIRST_PEER_MARKER: u8 = 0x31;
+    FIRST_PEER_MARKER + u8::try_from(index).unwrap()
+}
+
+async fn seed_peer_blocks(fixture: &Fixture, guest: &mut Guest) {
+    for (index, path) in SPARSE_PATHS.into_iter().enumerate() {
+        fixture.fill_data(BLOCK_BYTES, peer_marker(index));
+        let request = block_request(path, IoDirection::Write);
+        let (header, response) = guest.scsi(&request, BLOCK_BYTES).await;
+        assert_success(&header, &response, BLOCK_BYTES);
+    }
+}
+
+async fn assert_removed_lun(guest: &mut Guest, path: ScsiPath) {
+    let (header, response) = guest
+        .scsi(&block_request(path, IoDirection::Read), BLOCK_BYTES)
+        .await;
+    assert_eq!(header.status, NtStatus::DEVICE_DOES_NOT_EXIST);
     assert_eq!(response.srb_status.status(), SrbStatus::INVALID_LUN);
     assert_eq!(response.scsi_status, ScsiStatus::CHECK_CONDITION);
     assert_eq!(response.data_transfer_length, 0);
     assert!(!response.srb_status.autosense_valid());
-    assert_eq!(response.payload, [0; 20]);
-    for index in [0, 2, 3] {
-        fixture.bus.memory.write_at(32768, &[0xa5; 544]).unwrap();
-        let (header, response) = guest.scsi(&block_request(paths[index], false), 512).await;
-        assert_eq!(header.status, storvsp_protocol::NtStatus::SUCCESS);
-        assert_eq!(response.as_bytes(), successful_completion(512).as_bytes());
-        let mut data = [0; 544];
-        fixture.bus.memory.read_at(32768, &mut data).unwrap();
-        assert_eq!(&data[..512], &[0x31 + index as u8; 512]);
-        assert_eq!(&data[512..], &[0xa5; 32]);
+    assert_eq!(response.payload, [0; SENSE_BYTES]);
+}
+
+async fn assert_peer_blocks(fixture: &Fixture, guest: &mut Guest) {
+    for (index, path) in SPARSE_PATHS.into_iter().enumerate() {
+        if path == REMOVED_LUN_PATH {
+            continue;
+        }
+        fixture.fill_data(BLOCK_BYTES + GUARD_BYTES, GUARD_BYTE);
+        let request = block_request(path, IoDirection::Read);
+        let (header, response) = guest.scsi(&request, BLOCK_BYTES).await;
+        assert_success(&header, &response, BLOCK_BYTES);
+        let mut expected = vec![peer_marker(index); BLOCK_BYTES];
+        expected.extend_from_slice(&[GUARD_BYTE; GUARD_BYTES]);
+        assert_eq!(fixture.read_data(expected.len()), expected, "peer {index}");
     }
-    drop(guest);
-    fixture.finish().await;
 }

@@ -1935,13 +1935,14 @@ impl SaveRestoreVmbusDevice for StorageDevice {
 mod tests {
     use super::*;
     use crate::test_helpers::TestWorker;
-    use crate::test_helpers::parse_guest_completion;
     use crate::test_helpers::parse_guest_completion_check_flags_status;
+    use guestmem::PAGE_SIZE;
     use pal_async::DefaultDriver;
     use pal_async::async_test;
     use scsi::srb::SrbStatus;
     use scsi_buffers::OwnedRequestBuffers;
     use std::task::Wake;
+    use storvsp_protocol::{NtStatus, Operation, ProtocolVersion};
     use test_with_tracing::test;
     use vmbus_channel::connected_async_channels;
     use vmcore::vm_task::SingleDriverBackend;
@@ -1956,6 +1957,182 @@ mod tests {
                 state: self.state.clone(),
             }
         }
+    }
+
+    const CHANNEL_RING_BYTES: usize = 16 * 1024;
+    const GUEST_MEMORY_BYTES: usize = 16 * 1024;
+    const IO_BYTES: usize = 4 * 1024;
+    const WRITE_GPA: u64 = IO_BYTES as u64;
+    const READ_GPA: u64 = 2 * IO_BYTES as u64;
+    const WRITE_BYTE: u8 = 7;
+    const TEST_BLOCK: u32 = 1;
+    const LARGE_DISK_BYTES: u64 = 10 * 1024 * 1024;
+    const ASYNC_DISK_BYTES: u64 = 64 * 1024;
+    const DVD_BYTES: u64 = 2 * 1024 * 1024;
+    const DVD_QUEUE_DEPTH: u32 = 64;
+    const HOTPLUG_LUNS: u8 = 4;
+    const LUN_BUFFER_BYTES: usize = 256;
+    const LUN_ENTRY_BYTES: usize = 8;
+    const LUN_HEADER_BYTES: usize = 8;
+
+    struct WorkerFixture {
+        controller: ScsiController,
+        memory: GuestMemory,
+        guest: test_helpers::TestGuest,
+        worker: TestWorker,
+    }
+
+    impl WorkerFixture {
+        fn empty(driver: &DefaultDriver) -> Self {
+            Self::with_controller(driver, ScsiController::new())
+        }
+
+        fn with_disk(driver: &DefaultDriver, disk_bytes: u64) -> Self {
+            let controller = ScsiController::new();
+            controller
+                .attach(ScsiPath::default(), ram_disk(disk_bytes))
+                .unwrap();
+            Self::with_controller(driver, controller)
+        }
+
+        fn with_controller(driver: &DefaultDriver, controller: ScsiController) -> Self {
+            let (host, guest) = connected_async_channels(CHANNEL_RING_BYTES);
+            let memory = GuestMemory::allocate(GUEST_MEMORY_BYTES);
+            let worker = TestWorker::start(controller.clone(), driver, memory.clone(), host, None);
+            Self {
+                controller,
+                memory,
+                guest: test_helpers::TestGuest {
+                    queue: Queue::new(guest).unwrap(),
+                    transaction_id: 0,
+                },
+                worker,
+            }
+        }
+
+        async fn send_operation(&mut self, operation: Operation, payload: &[u8]) {
+            let header = storvsp_protocol::Packet {
+                operation,
+                flags: 0,
+                status: NtStatus::SUCCESS,
+            };
+            self.guest
+                .send_data_packet_sync(&[header.as_bytes(), payload])
+                .await;
+        }
+
+        async fn expect_status(&mut self, operation: Operation, payload: &[u8], status: NtStatus) {
+            self.send_operation(operation, payload).await;
+            self.guest
+                .verify_completion(|packet| {
+                    parse_guest_completion_check_flags_status(packet, 0, status)
+                })
+                .await;
+        }
+
+        async fn negotiate_to_properties(&mut self) {
+            use storvsp_protocol::{NtStatus, Operation, ProtocolVersion};
+            self.expect_status(Operation::BEGIN_INITIALIZATION, &[], NtStatus::SUCCESS)
+                .await;
+            let version = ProtocolVersion {
+                major_minor: storvsp_protocol::VERSION_BLUE,
+                reserved: 0,
+            };
+            self.expect_status(
+                Operation::QUERY_PROTOCOL_VERSION,
+                version.as_bytes(),
+                NtStatus::SUCCESS,
+            )
+            .await;
+            self.expect_status(Operation::QUERY_PROPERTIES, &[], NtStatus::SUCCESS)
+                .await;
+        }
+
+        async fn assert_write(&mut self, path: ScsiPath, status: SrbStatus) {
+            self.memory
+                .write_at(WRITE_GPA, &[WRITE_BYTE; IO_BYTES])
+                .unwrap();
+            self.guest
+                .send_write_packet(path, WRITE_GPA, TEST_BLOCK, IO_BYTES)
+                .await;
+            self.guest
+                .verify_completion(|packet| test_helpers::parse_guest_completed_io(packet, status))
+                .await;
+        }
+
+        async fn read_block(&mut self, path: ScsiPath) -> [u8; IO_BYTES] {
+            self.guest
+                .send_read_packet(path, READ_GPA, TEST_BLOCK, IO_BYTES)
+                .await;
+            self.guest
+                .verify_completion(|packet| {
+                    test_helpers::parse_guest_completed_io(packet, SrbStatus::SUCCESS)
+                })
+                .await;
+            let mut data = [0; IO_BYTES];
+            self.memory.read_at(READ_GPA, &mut data).unwrap();
+            data
+        }
+
+        async fn assert_luns(&mut self, count: usize, allocation_bytes: usize) {
+            const LIST_GPA: u64 = 0;
+            let transferred = LUN_HEADER_BYTES + count * LUN_ENTRY_BYTES;
+            self.guest
+                .send_report_luns_packet(ScsiPath::default(), LIST_GPA, allocation_bytes)
+                .await;
+            self.guest
+                .verify_completion(|packet| {
+                    test_helpers::parse_guest_completed_io_check_tx_len(
+                        packet,
+                        SrbStatus::SUCCESS,
+                        Some(transferred),
+                    )
+                })
+                .await;
+            let mut data = [0; LUN_BUFFER_BYTES];
+            self.memory.read_at(LIST_GPA, &mut data).unwrap();
+            let list_bytes = u32::from_be_bytes(data[..size_of::<u32>()].try_into().unwrap());
+            assert_eq!(
+                list_bytes as usize,
+                count * LUN_ENTRY_BYTES,
+                "{count} disks"
+            );
+        }
+
+        async fn add_disk(&mut self, lun: u8) {
+            self.controller
+                .attach(lun_path(lun), ram_disk(LARGE_DISK_BYTES))
+                .unwrap();
+            self.guest
+                .verify_completion(test_helpers::parse_guest_enumerate_bus)
+                .await;
+        }
+
+        async fn remove_disk(&mut self, lun: u8) {
+            self.controller.remove(lun_path(lun)).unwrap();
+            self.guest
+                .verify_completion(test_helpers::parse_guest_enumerate_bus)
+                .await;
+        }
+
+        async fn finish(self) {
+            self.guest.verify_graceful_close(self.worker).await;
+        }
+    }
+
+    fn lun_path(lun: u8) -> ScsiPath {
+        ScsiPath {
+            lun,
+            ..ScsiPath::default()
+        }
+    }
+
+    fn ram_disk(bytes: u64) -> ScsiControllerDisk {
+        let disk = scsidisk::SimpleScsiDisk::new(
+            disklayer_ram::ram_disk(bytes, false).unwrap(),
+            Default::default(),
+        );
+        ScsiControllerDisk::new(Arc::new(disk))
     }
 
     // Test: Notify before polling, coalesce notifications and reset the latch.
@@ -1984,19 +2161,20 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct RescanWakeCount(AtomicU32);
+    struct RescanWakeCount {
+        wakes: AtomicU32,
+    }
 
     impl Wake for RescanWakeCount {
         fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Relaxed);
+            self.wakes.fetch_add(1, Relaxed);
         }
     }
 
-    // Test: Replace a notification receiver's waker and deliver a delayed wake.
-    // Expected: Only the current waiter is signaled; consuming a notification
-    //       and receiving a delayed wake do not disarm later notifications.
+    // Test: Replace a notification receiver's waker while waiting.
+    // Expected: Only the current waiter is signaled and consumes the notification.
     #[test]
-    fn test_rescan_notification_rearms_and_updates_waker() {
+    fn test_rescan_notification_updates_waiter() {
         let notification = RescanNotification::default();
         let first = Arc::new(RescanWakeCount::default());
         let second = Arc::new(RescanWakeCount::default());
@@ -2010,19 +2188,32 @@ mod tests {
         assert!(receiver.poll(&mut first_cx).is_pending());
         assert!(receiver.poll(&mut second_cx).is_pending());
         notification.notify();
-        assert_eq!(first.0.load(Relaxed), 0);
-        assert_eq!(second.0.load(Relaxed), 1);
+        assert_eq!(first.wakes.load(Relaxed), 0);
+        assert_eq!(second.wakes.load(Relaxed), 1);
         assert!(receiver.poll(&mut second_cx).is_ready());
+    }
 
-        assert!(receiver.poll(&mut second_cx).is_pending());
-        // A delayed wake from the previous notification must not disarm the
-        // receiver when its pending flag has already been consumed.
-        let delayed_waker = second_waker.clone();
-        delayed_waker.wake();
-        assert!(receiver.poll(&mut second_cx).is_pending());
+    // Test: Deliver a delayed wake after consuming a rescan notification.
+    // Expected: The receiver remains armed and receives the next notification.
+    #[test]
+    fn test_rescan_notification_rearms_after_delayed_wake() {
+        const EXPECTED_TOTAL_WAKES: u32 = 3;
+        let notification = RescanNotification::default();
+        let counter = Arc::new(RescanWakeCount::default());
+        let waker = Waker::from(counter.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut receiver = notification.receiver();
+        assert!(receiver.poll(&mut cx).is_pending());
         notification.notify();
-        assert_eq!(second.0.load(Relaxed), 3);
-        assert!(receiver.poll(&mut second_cx).is_ready());
+        assert!(receiver.poll(&mut cx).is_ready());
+        assert!(receiver.poll(&mut cx).is_pending());
+
+        waker.wake_by_ref();
+        assert!(receiver.poll(&mut cx).is_pending());
+        notification.notify();
+
+        assert_eq!(counter.wakes.load(Relaxed), EXPECTED_TOTAL_WAKES);
+        assert!(receiver.poll(&mut cx).is_ready());
     }
 
     // Test: Write and read a block through a negotiated storage channel.
@@ -2030,71 +2221,16 @@ mod tests {
     //       the written bytes before the worker closes gracefully.
     #[async_test]
     async fn test_channel_working(driver: DefaultDriver) {
-        // set up the channels and worker
-        let (host, guest) = connected_async_channels(16 * 1024);
-        let guest_queue = Queue::new(guest).unwrap();
+        let mut fixture = WorkerFixture::with_disk(&driver, LARGE_DISK_BYTES);
+        fixture.guest.perform_protocol_negotiation().await;
 
-        let test_guest_mem = GuestMemory::allocate(16384);
-        let controller = ScsiController::new();
-        let disk = scsidisk::SimpleScsiDisk::new(
-            disklayer_ram::ram_disk(10 * 1024 * 1024, false).unwrap(),
-            Default::default(),
-        );
-        controller
-            .attach(
-                ScsiPath {
-                    path: 0,
-                    target: 0,
-                    lun: 0,
-                },
-                ScsiControllerDisk::new(Arc::new(disk)),
-            )
-            .unwrap();
-
-        let test_worker = TestWorker::start(
-            controller.clone(),
-            driver.clone(),
-            test_guest_mem.clone(),
-            host,
-            None,
-        );
-
-        let mut guest = test_helpers::TestGuest {
-            queue: guest_queue,
-            transaction_id: 0,
-        };
-
-        guest.perform_protocol_negotiation().await;
-
-        // Set up the buffer for a write request
-        const IO_LEN: usize = 4 * 1024;
-        let write_buf = [7u8; IO_LEN];
-        let write_gpa = 4 * 1024u64;
-        test_guest_mem.write_at(write_gpa, &write_buf).unwrap();
-        guest
-            .send_write_packet(ScsiPath::default(), write_gpa, 1, IO_LEN)
+        fixture
+            .assert_write(ScsiPath::default(), SrbStatus::SUCCESS)
             .await;
+        let data = fixture.read_block(ScsiPath::default()).await;
 
-        guest
-            .verify_completion(|p| test_helpers::parse_guest_completed_io(p, SrbStatus::SUCCESS))
-            .await;
-
-        let read_gpa = 8 * 1024u64;
-        guest
-            .send_read_packet(ScsiPath::default(), read_gpa, 1, IO_LEN)
-            .await;
-
-        guest
-            .verify_completion(|p| test_helpers::parse_guest_completed_io(p, SrbStatus::SUCCESS))
-            .await;
-        let mut read_buf = [0u8; IO_LEN];
-        test_guest_mem.read_at(read_gpa, &mut read_buf).unwrap();
-        for (b1, b2) in read_buf.iter().zip(write_buf.iter()) {
-            assert_eq!(b1, b2);
-        }
-
-        // stop everything
-        guest.verify_graceful_close(test_worker).await;
+        assert_eq!(data, [WRITE_BYTE; IO_BYTES]);
+        fixture.finish().await;
     }
 
     // Test: Query an unsupported version with padded and oversized packets.
@@ -2102,165 +2238,54 @@ mod tests {
     //       the protocol maximum, including ring alignment.
     #[async_test]
     async fn test_packet_sizes(driver: DefaultDriver) {
-        // set up the channels and worker
-        let (host, guest) = connected_async_channels(16384);
-        let guest_queue = Queue::new(guest).unwrap();
-
-        let test_guest_mem = GuestMemory::allocate(1024);
-        let controller = ScsiController::new();
-
-        let _worker = TestWorker::start(
-            controller.clone(),
-            driver.clone(),
-            test_guest_mem,
-            host,
-            None,
-        );
-
-        let mut guest = test_helpers::TestGuest {
-            queue: guest_queue,
-            transaction_id: 0,
-        };
-
-        let negotiate_packet = storvsp_protocol::Packet {
-            operation: storvsp_protocol::Operation::BEGIN_INITIALIZATION,
-            flags: 0,
-            status: storvsp_protocol::NtStatus::SUCCESS,
-        };
-        guest
-            .send_data_packet_sync(&[negotiate_packet.as_bytes()])
+        let mut fixture = WorkerFixture::empty(&driver);
+        fixture
+            .expect_status(Operation::BEGIN_INITIALIZATION, &[], NtStatus::SUCCESS)
             .await;
+        let payload = unsupported_version_payload();
 
-        guest.verify_completion(parse_guest_completion).await;
-
-        let header = storvsp_protocol::Packet {
-            operation: storvsp_protocol::Operation::QUERY_PROTOCOL_VERSION,
-            flags: 0,
-            status: storvsp_protocol::NtStatus::SUCCESS,
-        };
-
-        let mut buf = [0u8; 128];
-        storvsp_protocol::ProtocolVersion {
-            major_minor: !0,
-            reserved: 0,
-        }
-        .write_to_prefix(&mut buf[..])
-        .unwrap(); // PANIC: Infallable since `ProtcolVersion` is less than 128 bytes
-
-        for &(len, resp_len) in &[(48, 48), (50, 56), (56, 56), (64, 64), (72, 64)] {
-            guest
-                .send_data_packet_sync(&[header.as_bytes(), &buf[..len - size_of_val(&header)]])
+        for case in PACKET_SIZE_CASES {
+            let payload_bytes = case.request_bytes - size_of::<storvsp_protocol::Packet>();
+            fixture
+                .send_operation(Operation::QUERY_PROTOCOL_VERSION, &payload[..payload_bytes])
                 .await;
 
-            guest
-                .verify_completion(|packet| {
-                    let IncomingPacket::Completion(packet) = packet else {
-                        unreachable!()
-                    };
-                    assert_eq!(packet.reader().len(), resp_len);
-                    assert_eq!(
-                        packet
-                            .reader()
-                            .read_plain::<storvsp_protocol::Packet>()
-                            .unwrap()
-                            .status,
-                        storvsp_protocol::NtStatus::REVISION_MISMATCH
-                    );
-                    Ok(())
-                })
+            fixture
+                .guest
+                .verify_completion(|packet| assert_packet_size(packet, &case))
                 .await;
         }
+        fixture.finish().await;
     }
 
     // Test: End initialization before beginning it.
     // Expected: The guest receives INVALID_DEVICE_STATE.
     #[async_test]
     async fn test_wrong_first_packet(driver: DefaultDriver) {
-        // set up the channels and worker
-        let (host, guest) = connected_async_channels(16384);
-        let guest_queue = Queue::new(guest).unwrap();
+        let mut fixture = WorkerFixture::empty(&driver);
 
-        let test_guest_mem = GuestMemory::allocate(1024);
-        let controller = ScsiController::new();
-
-        let _worker = TestWorker::start(
-            controller.clone(),
-            driver.clone(),
-            test_guest_mem,
-            host,
-            None,
-        );
-
-        let mut guest = test_helpers::TestGuest {
-            queue: guest_queue,
-            transaction_id: 0,
-        };
-
-        // Protocol negotiation done out of order
-        let negotiate_packet = storvsp_protocol::Packet {
-            operation: storvsp_protocol::Operation::END_INITIALIZATION,
-            flags: 0,
-            status: storvsp_protocol::NtStatus::SUCCESS,
-        };
-        guest
-            .send_data_packet_sync(&[negotiate_packet.as_bytes()])
+        fixture
+            .expect_status(
+                Operation::END_INITIALIZATION,
+                &[],
+                NtStatus::INVALID_DEVICE_STATE,
+            )
             .await;
 
-        guest
-            .verify_completion(|packet| {
-                let IncomingPacket::Completion(packet) = packet else {
-                    unreachable!()
-                };
-                assert_eq!(
-                    packet
-                        .reader()
-                        .read_plain::<storvsp_protocol::Packet>()
-                        .unwrap()
-                        .status,
-                    storvsp_protocol::NtStatus::INVALID_DEVICE_STATE
-                );
-                Ok(())
-            })
-            .await;
+        fixture.finish().await;
     }
 
     // Test: Send an operation that is not a supported guest request.
     // Expected: The worker terminates with that exact unrecognized operation.
     #[async_test]
     async fn test_unrecognized_operation(driver: DefaultDriver) {
-        // set up the channels and worker
-        let (host, guest) = connected_async_channels(16384);
-        let guest_queue = Queue::new(guest).unwrap();
+        let mut fixture = WorkerFixture::empty(&driver);
 
-        let test_guest_mem = GuestMemory::allocate(1024);
-        let controller = ScsiController::new();
+        fixture.send_operation(Operation::REMOVE_DEVICE, &[]).await;
 
-        let worker = TestWorker::start(
-            controller.clone(),
-            driver.clone(),
-            test_guest_mem,
-            host,
-            None,
-        );
-
-        let mut guest = test_helpers::TestGuest {
-            queue: guest_queue,
-            transaction_id: 0,
-        };
-
-        // Send packet with unrecognized operation
-        let negotiate_packet = storvsp_protocol::Packet {
-            operation: storvsp_protocol::Operation::REMOVE_DEVICE,
-            flags: 0,
-            status: storvsp_protocol::NtStatus::SUCCESS,
-        };
-        guest
-            .send_data_packet_sync(&[negotiate_packet.as_bytes()])
-            .await;
-
-        match worker.teardown().await {
+        match fixture.worker.teardown().await {
             Err(WorkerError::PacketError(PacketError::UnrecognizedOperation(
-                storvsp_protocol::Operation::REMOVE_DEVICE,
+                Operation::REMOVE_DEVICE,
             ))) => {}
             result => panic!("Worker failed with unexpected result {:?}!", result),
         }
@@ -2271,134 +2296,37 @@ mod tests {
     //       INVALID_PARAMETER.
     #[async_test]
     async fn test_too_many_subchannels(driver: DefaultDriver) {
-        // set up the channels and worker
-        let (host, guest) = connected_async_channels(16384);
-        let guest_queue = Queue::new(guest).unwrap();
+        const REQUESTED_SUBCHANNELS: u16 = 1;
+        let mut fixture = WorkerFixture::empty(&driver);
+        fixture.negotiate_to_properties().await;
 
-        let test_guest_mem = GuestMemory::allocate(1024);
-        let controller = ScsiController::new();
-
-        let _worker = TestWorker::start(
-            controller.clone(),
-            driver.clone(),
-            test_guest_mem,
-            host,
-            None,
-        );
-
-        let mut guest = test_helpers::TestGuest {
-            queue: guest_queue,
-            transaction_id: 0,
-        };
-
-        let negotiate_packet = storvsp_protocol::Packet {
-            operation: storvsp_protocol::Operation::BEGIN_INITIALIZATION,
-            flags: 0,
-            status: storvsp_protocol::NtStatus::SUCCESS,
-        };
-        guest
-            .send_data_packet_sync(&[negotiate_packet.as_bytes()])
-            .await;
-        guest.verify_completion(parse_guest_completion).await;
-
-        let version_packet = storvsp_protocol::Packet {
-            operation: storvsp_protocol::Operation::QUERY_PROTOCOL_VERSION,
-            flags: 0,
-            status: storvsp_protocol::NtStatus::SUCCESS,
-        };
-        let version = storvsp_protocol::ProtocolVersion {
-            major_minor: storvsp_protocol::VERSION_BLUE,
-            reserved: 0,
-        };
-        guest
-            .send_data_packet_sync(&[version_packet.as_bytes(), version.as_bytes()])
-            .await;
-        guest.verify_completion(parse_guest_completion).await;
-
-        let properties_packet = storvsp_protocol::Packet {
-            operation: storvsp_protocol::Operation::QUERY_PROPERTIES,
-            flags: 0,
-            status: storvsp_protocol::NtStatus::SUCCESS,
-        };
-        guest
-            .send_data_packet_sync(&[properties_packet.as_bytes()])
+        fixture
+            .expect_status(
+                Operation::CREATE_SUB_CHANNELS,
+                REQUESTED_SUBCHANNELS.as_bytes(),
+                NtStatus::INVALID_PARAMETER,
+            )
             .await;
 
-        guest.verify_completion(parse_guest_completion).await;
-
-        let negotiate_packet = storvsp_protocol::Packet {
-            operation: storvsp_protocol::Operation::CREATE_SUB_CHANNELS,
-            flags: 0,
-            status: storvsp_protocol::NtStatus::SUCCESS,
-        };
-        // Create sub channels more than maximum_sub_channel_count
-        guest
-            .send_data_packet_sync(&[negotiate_packet.as_bytes(), 1_u16.as_bytes()])
-            .await;
-
-        guest
-            .verify_completion(|packet| {
-                let IncomingPacket::Completion(packet) = packet else {
-                    unreachable!()
-                };
-                assert_eq!(
-                    packet
-                        .reader()
-                        .read_plain::<storvsp_protocol::Packet>()
-                        .unwrap()
-                        .status,
-                    storvsp_protocol::NtStatus::INVALID_PARAMETER
-                );
-                Ok(())
-            })
-            .await;
+        fixture.finish().await;
     }
 
     // Test: Begin initialization again after completing negotiation.
     // Expected: The ready channel rejects the request with INVALID_DEVICE_STATE.
     #[async_test]
     async fn test_begin_init_on_ready(driver: DefaultDriver) {
-        // set up the channels and worker
-        let (host, guest) = connected_async_channels(16384);
-        let guest_queue = Queue::new(guest).unwrap();
+        let mut fixture = WorkerFixture::empty(&driver);
+        fixture.guest.perform_protocol_negotiation().await;
 
-        let test_guest_mem = GuestMemory::allocate(1024);
-        let controller = ScsiController::new();
-
-        let _worker = TestWorker::start(
-            controller.clone(),
-            driver.clone(),
-            test_guest_mem,
-            host,
-            None,
-        );
-
-        let mut guest = test_helpers::TestGuest {
-            queue: guest_queue,
-            transaction_id: 0,
-        };
-
-        guest.perform_protocol_negotiation().await;
-
-        // Protocol negotiation done out of order
-        let negotiate_packet = storvsp_protocol::Packet {
-            operation: storvsp_protocol::Operation::BEGIN_INITIALIZATION,
-            flags: 0,
-            status: storvsp_protocol::NtStatus::SUCCESS,
-        };
-        guest
-            .send_data_packet_sync(&[negotiate_packet.as_bytes()])
+        fixture
+            .expect_status(
+                Operation::BEGIN_INITIALIZATION,
+                &[],
+                NtStatus::INVALID_DEVICE_STATE,
+            )
             .await;
 
-        guest
-            .verify_completion(|p| {
-                parse_guest_completion_check_flags_status(
-                    p,
-                    0,
-                    storvsp_protocol::NtStatus::INVALID_DEVICE_STATE,
-                )
-            })
-            .await;
+        fixture.finish().await;
     }
 
     // Test: Add and remove four disks while a negotiated guest is running.
@@ -2406,285 +2334,138 @@ mod tests {
     //       and changes the addressed disk's write result without closing.
     #[async_test]
     async fn test_hot_add_remove(driver: DefaultDriver) {
-        // set up channels and worker.
-        let (host, guest) = connected_async_channels(16 * 1024);
-        let guest_queue = Queue::new(guest).unwrap();
-
-        let test_guest_mem = GuestMemory::allocate(16384);
-        // create a controller with no disk yet.
-        let controller = ScsiController::new();
-
-        let test_worker = TestWorker::start(
-            controller.clone(),
-            driver.clone(),
-            test_guest_mem.clone(),
-            host,
-            None,
-        );
-
-        let mut guest = test_helpers::TestGuest {
-            queue: guest_queue,
-            transaction_id: 0,
-        };
-
-        guest.perform_protocol_negotiation().await;
-
-        // Verify no LUNs are reported initially.
-        let mut lun_list_buffer: [u8; 256] = [0; 256];
-        let mut disk_count = 0;
-        guest
-            .send_report_luns_packet(ScsiPath::default(), 0, lun_list_buffer.len())
-            .await;
-        guest
-            .verify_completion(|p| {
-                test_helpers::parse_guest_completed_io_check_tx_len(p, SrbStatus::SUCCESS, Some(8))
-            })
-            .await;
-        test_guest_mem.read_at(0, &mut lun_list_buffer).unwrap();
-        let lun_list_size = u32::from_be_bytes(lun_list_buffer[0..4].try_into().unwrap());
-        assert_eq!(lun_list_size, disk_count as u32 * 8);
-
-        // Set up a buffer for writes.
-        const IO_LEN: usize = 4 * 1024;
-        let write_buf = [7u8; IO_LEN];
-        let write_gpa = 4 * 1024u64;
-        test_guest_mem.write_at(write_gpa, &write_buf).unwrap();
-
-        guest
-            .send_write_packet(ScsiPath::default(), write_gpa, 1, IO_LEN)
-            .await;
-        guest
-            .verify_completion(|p| {
-                test_helpers::parse_guest_completed_io(p, SrbStatus::INVALID_LUN)
-            })
+        let mut fixture = WorkerFixture::empty(&driver);
+        fixture.guest.perform_protocol_negotiation().await;
+        fixture.assert_luns(0, LUN_BUFFER_BYTES).await;
+        fixture
+            .assert_write(ScsiPath::default(), SrbStatus::INVALID_LUN)
             .await;
 
-        // Add some disks while the guest is running.
-        for lun in 0..4 {
-            let disk = scsidisk::SimpleScsiDisk::new(
-                disklayer_ram::ram_disk(10 * 1024 * 1024, false).unwrap(),
-                Default::default(),
-            );
-            controller
-                .attach(
-                    ScsiPath {
-                        path: 0,
-                        target: 0,
-                        lun,
-                    },
-                    ScsiControllerDisk::new(Arc::new(disk)),
-                )
-                .unwrap();
-            guest
-                .verify_completion(test_helpers::parse_guest_enumerate_bus)
+        for lun in 0..HOTPLUG_LUNS {
+            fixture.add_disk(lun).await;
+            fixture
+                .assert_luns(usize::from(lun) + 1, LUN_BUFFER_BYTES)
                 .await;
-
-            disk_count += 1;
-            guest
-                .send_report_luns_packet(ScsiPath::default(), 0, 256)
-                .await;
-            guest
-                .verify_completion(|p| {
-                    test_helpers::parse_guest_completed_io_check_tx_len(
-                        p,
-                        SrbStatus::SUCCESS,
-                        Some((disk_count + 1) * 8),
-                    )
-                })
-                .await;
-            test_guest_mem.read_at(0, &mut lun_list_buffer).unwrap();
-            let lun_list_size = u32::from_be_bytes(lun_list_buffer[0..4].try_into().unwrap());
-            assert_eq!(lun_list_size, disk_count as u32 * 8);
-
-            guest
-                .send_write_packet(
-                    ScsiPath {
-                        path: 0,
-                        target: 0,
-                        lun,
-                    },
-                    write_gpa,
-                    1,
-                    IO_LEN,
-                )
-                .await;
-            guest
-                .verify_completion(|p| {
-                    test_helpers::parse_guest_completed_io(p, SrbStatus::SUCCESS)
-                })
+            fixture
+                .assert_write(lun_path(lun), SrbStatus::SUCCESS)
                 .await;
         }
-
-        // Remove all disks while the guest is running.
-        for lun in 0..4 {
-            controller
-                .remove(ScsiPath {
-                    path: 0,
-                    target: 0,
-                    lun,
-                })
-                .unwrap();
-            guest
-                .verify_completion(test_helpers::parse_guest_enumerate_bus)
-                .await;
-
-            disk_count -= 1;
-            guest
-                .send_report_luns_packet(ScsiPath::default(), 0, 4096)
-                .await;
-            guest
-                .verify_completion(|p| {
-                    test_helpers::parse_guest_completed_io_check_tx_len(
-                        p,
-                        SrbStatus::SUCCESS,
-                        Some((disk_count + 1) * 8),
-                    )
-                })
-                .await;
-            test_guest_mem.read_at(0, &mut lun_list_buffer).unwrap();
-            let lun_list_size = u32::from_be_bytes(lun_list_buffer[0..4].try_into().unwrap());
-            assert_eq!(lun_list_size, disk_count as u32 * 8);
-
-            guest
-                .send_write_packet(
-                    ScsiPath {
-                        path: 0,
-                        target: 0,
-                        lun,
-                    },
-                    write_gpa,
-                    1,
-                    IO_LEN,
-                )
-                .await;
-            guest
-                .verify_completion(|p| {
-                    test_helpers::parse_guest_completed_io(p, SrbStatus::INVALID_LUN)
-                })
+        for lun in 0..HOTPLUG_LUNS {
+            fixture.remove_disk(lun).await;
+            let remaining = usize::from(HOTPLUG_LUNS - lun - 1);
+            fixture.assert_luns(remaining, IO_BYTES).await;
+            fixture
+                .assert_write(lun_path(lun), SrbStatus::INVALID_LUN)
                 .await;
         }
-
-        guest.verify_graceful_close(test_worker).await;
+        fixture.finish().await;
     }
 
     // Test: Write and read through an asynchronously dispatched RAM disk.
     // Expected: Successful completions accompany an exact full-buffer round trip.
     #[async_test]
     async fn test_async_disk(driver: DefaultDriver) {
-        let device = disklayer_ram::ram_disk(64 * 1024, false).unwrap();
-        let controller = ScsiController::new();
-        let disk = ScsiControllerDisk::new(Arc::new(scsidisk::SimpleScsiDisk::new(
-            device,
-            Default::default(),
-        )));
-        controller
-            .attach(
-                ScsiPath {
-                    path: 0,
-                    target: 0,
-                    lun: 0,
-                },
-                disk,
-            )
-            .unwrap();
+        let mut fixture = WorkerFixture::with_disk(&driver, ASYNC_DISK_BYTES);
+        fixture.guest.perform_protocol_negotiation().await;
 
-        let (host, guest) = connected_async_channels(16 * 1024);
-        let guest_queue = Queue::new(guest).unwrap();
-
-        let mut guest = test_helpers::TestGuest {
-            queue: guest_queue,
-            transaction_id: 0,
-        };
-
-        let test_guest_mem = GuestMemory::allocate(16384);
-        let worker = TestWorker::start(
-            controller.clone(),
-            &driver,
-            test_guest_mem.clone(),
-            host,
-            None,
-        );
-
-        let negotiate_packet = storvsp_protocol::Packet {
-            operation: storvsp_protocol::Operation::BEGIN_INITIALIZATION,
-            flags: 0,
-            status: storvsp_protocol::NtStatus::SUCCESS,
-        };
-        guest
-            .send_data_packet_sync(&[negotiate_packet.as_bytes()])
+        fixture
+            .assert_write(ScsiPath::default(), SrbStatus::SUCCESS)
             .await;
-        guest.verify_completion(parse_guest_completion).await;
+        let data = fixture.read_block(ScsiPath::default()).await;
 
-        let version_packet = storvsp_protocol::Packet {
-            operation: storvsp_protocol::Operation::QUERY_PROTOCOL_VERSION,
-            flags: 0,
-            status: storvsp_protocol::NtStatus::SUCCESS,
-        };
-        let version = storvsp_protocol::ProtocolVersion {
-            major_minor: storvsp_protocol::VERSION_BLUE,
-            reserved: 0,
-        };
-        guest
-            .send_data_packet_sync(&[version_packet.as_bytes(), version.as_bytes()])
-            .await;
-        guest.verify_completion(parse_guest_completion).await;
-
-        let properties_packet = storvsp_protocol::Packet {
-            operation: storvsp_protocol::Operation::QUERY_PROPERTIES,
-            flags: 0,
-            status: storvsp_protocol::NtStatus::SUCCESS,
-        };
-        guest
-            .send_data_packet_sync(&[properties_packet.as_bytes()])
-            .await;
-        guest.verify_completion(parse_guest_completion).await;
-
-        let negotiate_packet = storvsp_protocol::Packet {
-            operation: storvsp_protocol::Operation::END_INITIALIZATION,
-            flags: 0,
-            status: storvsp_protocol::NtStatus::SUCCESS,
-        };
-        guest
-            .send_data_packet_sync(&[negotiate_packet.as_bytes()])
-            .await;
-        guest.verify_completion(parse_guest_completion).await;
-
-        const IO_LEN: usize = 4 * 1024;
-        let write_buf = [7u8; IO_LEN];
-        let write_gpa = 4 * 1024u64;
-        test_guest_mem.write_at(write_gpa, &write_buf).unwrap();
-        guest
-            .send_write_packet(ScsiPath::default(), write_gpa, 1, IO_LEN)
-            .await;
-        guest
-            .verify_completion(|p| test_helpers::parse_guest_completed_io(p, SrbStatus::SUCCESS))
-            .await;
-
-        let read_gpa = 8 * 1024u64;
-        guest
-            .send_read_packet(ScsiPath::default(), read_gpa, 1, IO_LEN)
-            .await;
-        guest
-            .verify_completion(|p| test_helpers::parse_guest_completed_io(p, SrbStatus::SUCCESS))
-            .await;
-        let mut read_buf = [0u8; IO_LEN];
-        test_guest_mem.read_at(read_gpa, &mut read_buf).unwrap();
-        for (b1, b2) in read_buf.iter().zip(write_buf.iter()) {
-            assert_eq!(b1, b2);
-        }
-
-        guest.verify_graceful_close(worker).await;
+        assert_eq!(data, [WRITE_BYTE; IO_BYTES]);
+        fixture.finish().await;
     }
-    fn make_medium_removal_request(prevent: bool) -> Request {
+    struct PacketSizeCase {
+        request_bytes: usize,
+        reply_bytes: usize,
+    }
+
+    const LEGACY_PACKET_BYTES: usize =
+        size_of::<storvsp_protocol::Packet>() + storvsp_protocol::SCSI_REQUEST_LEN_V1;
+    const MAX_PACKET_BYTES: usize =
+        size_of::<storvsp_protocol::Packet>() + storvsp_protocol::SCSI_REQUEST_LEN_MAX;
+    const RING_ALIGNMENT_BYTES: usize = 8;
+    const ALIGNED_LEGACY_PACKET_BYTES: usize = LEGACY_PACKET_BYTES + RING_ALIGNMENT_BYTES;
+    const PACKET_SIZE_CASES: [PacketSizeCase; 5] = [
+        PacketSizeCase {
+            request_bytes: LEGACY_PACKET_BYTES,
+            reply_bytes: LEGACY_PACKET_BYTES,
+        },
+        PacketSizeCase {
+            request_bytes: LEGACY_PACKET_BYTES + size_of::<u16>(),
+            reply_bytes: ALIGNED_LEGACY_PACKET_BYTES,
+        },
+        PacketSizeCase {
+            request_bytes: ALIGNED_LEGACY_PACKET_BYTES,
+            reply_bytes: ALIGNED_LEGACY_PACKET_BYTES,
+        },
+        PacketSizeCase {
+            request_bytes: MAX_PACKET_BYTES,
+            reply_bytes: MAX_PACKET_BYTES,
+        },
+        PacketSizeCase {
+            request_bytes: MAX_PACKET_BYTES + RING_ALIGNMENT_BYTES,
+            reply_bytes: MAX_PACKET_BYTES,
+        },
+    ];
+
+    const VERSION_PAYLOAD_BUFFER_BYTES: usize = 128;
+
+    fn unsupported_version_payload() -> [u8; VERSION_PAYLOAD_BUFFER_BYTES] {
+        let mut payload = [0; VERSION_PAYLOAD_BUFFER_BYTES];
+        ProtocolVersion {
+            major_minor: u16::MAX,
+            reserved: 0,
+        }
+        .write_to_prefix(&mut payload)
+        .unwrap();
+        payload
+    }
+
+    fn assert_packet_size(
+        packet: &IncomingPacket<'_, vmbus_ring::FlatRingMem>,
+        case: &PacketSizeCase,
+    ) -> Result<(), PacketError> {
+        let IncomingPacket::Completion(completion) = packet else {
+            panic!("expected completion");
+        };
+        assert_eq!(
+            completion.reader().len(),
+            case.reply_bytes,
+            "{}-byte request",
+            case.request_bytes
+        );
+        parse_guest_completion_check_flags_status(packet, 0, NtStatus::REVISION_MISMATCH)
+    }
+
+    fn dvd_device(
+        driver: DefaultDriver,
+        dvd: Arc<scsidisk::scsidvd::SimpleScsiDvd>,
+    ) -> StorageDevice {
+        let controller = ScsiController::new();
+        controller
+            .attach(ScsiPath::default(), ScsiControllerDisk::new(dvd))
+            .unwrap();
+        StorageDevice::build_scsi(
+            &VmTaskDriverSource::new(SingleDriverBackend::new(driver)),
+            &controller,
+            Guid::new_random(),
+            0,
+            DVD_QUEUE_DEPTH,
+        )
+    }
+
+    fn make_medium_lock_request() -> Request {
         let cdb = scsi::CdbMediaRemoval {
             operation_code: ScsiOp::MEDIUM_REMOVAL,
             lun: 0,
             reserved: [0; 2],
             flags: scsi::MediaRemovalFlags::new()
-                .with_prevent(prevent)
+                .with_prevent(true)
                 .with_persistent(false),
         };
-        let mut data = [0u8; 16];
+        let mut data = [0u8; size_of::<scsi::Cdb16>()];
         data[..size_of::<scsi::CdbMediaRemoval>()].copy_from_slice(cdb.as_bytes());
         Request {
             cdb: data,
@@ -2702,7 +2483,7 @@ mod tests {
                 .with_load_eject(true),
             control: 0,
         };
-        let mut data = [0u8; 16];
+        let mut data = [0u8; size_of::<scsi::Cdb16>()];
         data[..size_of::<scsi::StartStop>()].copy_from_slice(cdb.as_bytes());
         Request {
             cdb: data,
@@ -2710,73 +2491,39 @@ mod tests {
         }
     }
 
-    /// Closing the primary channel is what ends the nexus, so it is what has to
-    /// be tested.
-    ///
-    /// The scsidisk tests call `clear_nexus_state` on the device directly, which
-    /// says the device clears its own state but nothing about the caller. With
-    /// only those, deleting the `clear_nexus_state` call in `close()` leaves
-    /// both of them green while the reopened-channel and machine-reset behaviour
-    /// comes back. This drives the real `VmbusDevice::close` and observes the
-    /// result the way an initiator would, through a SCSI command, rather than
-    /// through the device's internals.
+    // Drive the actual channel close; calling the disk's clear_nexus_state
+    // directly would not protect the device-to-backend boundary.
     // Test: Lock a DVD tray, attempt ejection and close the primary channel.
     // Expected: Ejection fails while the nexus is live and succeeds after close
     //       clears the same drive's nexus-scoped lock.
     #[async_test]
     async fn test_close_ends_the_nexus(driver: DefaultDriver) {
-        let controller = ScsiController::new();
         let dvd = Arc::new(scsidisk::scsidvd::SimpleScsiDvd::new(Some(
-            disklayer_ram::ram_disk(2 * 1024 * 1024, false).unwrap(),
+            disklayer_ram::ram_disk(DVD_BYTES, false).unwrap(),
         )));
-        controller
-            .attach(
-                ScsiPath {
-                    path: 0,
-                    target: 0,
-                    lun: 0,
-                },
-                ScsiControllerDisk::new(dvd.clone()),
-            )
-            .unwrap();
-
-        let mut device = StorageDevice::build_scsi(
-            &VmTaskDriverSource::new(SingleDriverBackend::new(driver)),
-            &controller,
-            Guid::new_random(),
-            0,
-            64,
-        );
-
+        let mut device = dvd_device(driver, dvd.clone());
         let external_data = OwnedRequestBuffers::new(&[0]);
-        let guest_mem = GuestMemory::allocate(4096);
+        let guest_mem = GuestMemory::allocate(PAGE_SIZE);
         let buffers = external_data.buffer(&guest_mem);
 
-        // The initiator locks the tray. This is the nexus-scoped state that must
-        // not reach whoever opens the channel next.
         let locked = dvd
-            .execute_scsi(&buffers, &make_medium_removal_request(true))
+            .execute_scsi(&buffers, &make_medium_lock_request())
             .await;
         assert_eq!(locked.scsi_status, ScsiStatus::GOOD);
-
-        // Control: while the nexus lives the lock holds, so the eject is refused.
-        // Without this the final assertion would only show that ejecting works.
         let refused = dvd.execute_scsi(&buffers, &make_eject_request()).await;
         assert_ne!(
             refused.scsi_status,
             ScsiStatus::GOOD,
-            "the tray lock did not take, so the rest of this test proves nothing"
+            "tray lock must prevent ejection"
         );
 
         device.close(0).await;
 
-        // Same command, same drive, same media: it succeeds only because closing
-        // the primary channel dropped the lock.
         let allowed = dvd.execute_scsi(&buffers, &make_eject_request()).await;
         assert_eq!(
             allowed.scsi_status,
             ScsiStatus::GOOD,
-            "the tray lock outlived the nexus"
+            "tray lock outlived the nexus"
         );
     }
 }
