@@ -254,22 +254,169 @@ mod test {
     use crate::Vtl2SettingsErrorInfo;
     use guid::Guid;
     use prost::Message;
+    use test_with_tracing::test;
 
+    fn sample_disk_params(device_id: &str, model_number: &str) -> crate::DiskParameters {
+        crate::DiskParameters {
+            device_id: device_id.into(),
+            vendor_id: "Msft".into(),
+            product_id: "Virtual Disk".into(),
+            product_revision_level: "1.0".into(),
+            serial_number: "some serial number".into(),
+            model_number: model_number.into(),
+            medium_rotation_rate: 0,
+            physical_sector_size: None,
+            fua: Some(false),
+            write_cache: Some(true),
+            scsi_disk_size_in_bytes: None,
+            odx: None,
+            unmap: None,
+            max_transfer_length: None,
+        }
+    }
+
+    fn sample_backing(sub_device_path: u32) -> crate::PhysicalDevices {
+        crate::PhysicalDevices::Single {
+            device: crate::PhysicalDevice {
+                device_type: crate::DeviceType::NVMe,
+                vmbus_instance_id: "3217a48a-c820-4727-8c4c-3e2086aba839".parse().unwrap(),
+                sub_device_path,
+            },
+        }
+    }
+
+    fn assert_sample_settings(settings: &crate::Vtl2Settings, legacy: bool) {
+        assert_eq!(settings.fixed.scsi_sub_channels, 31);
+        assert_eq!(settings.fixed.io_ring_size, 256);
+        assert_eq!(settings.fixed.max_bounce_buffer_pages, None);
+        assert_eq!(
+            settings.dynamic.ide_controller,
+            Some(crate::IdeController {
+                instance_id: "9e14fd10-19cb-4da5-b667-e8e38a436cb8".parse().unwrap(),
+                disks: vec![crate::IdeDisk {
+                    channel: 0,
+                    location: 0,
+                    disk_params: sample_disk_params(
+                        "d32872fd-e6a6-474c-a1a6-dd0d5248857e",
+                        "some model number",
+                    ),
+                    physical_devices: sample_backing(1),
+                    ntfs_guid: None,
+                    is_dvd: false,
+                }],
+                io_queue_depth: None,
+            })
+        );
+        let mut scsi_controllers = vec![crate::ScsiController {
+            instance_id: if legacy {
+                "ca56751f-e643-4bef-bf54-f73678e8b7b5"
+            } else {
+                "ca567511-e643-4bef-bf54-f73678e8b7b5"
+            }
+            .parse()
+            .unwrap(),
+            disks: [
+                ("8c3c18a5-fd30-4700-bea3-d1a643ea77d0", 0, 2),
+                ("231dccec-d821-469c-afb7-622711249aaa", 1, 3),
+            ]
+            .map(|(id, location, path)| crate::ScsiDisk {
+                location,
+                disk_params: sample_disk_params(id, "some model number"),
+                physical_devices: sample_backing(path),
+                ntfs_guid: None,
+                is_dvd: false,
+            })
+            .into(),
+            io_queue_depth: None,
+        }];
+        if !legacy {
+            scsi_controllers.push(crate::ScsiController {
+                instance_id: "ca567512-e643-4bef-bf54-f73678e8b7b5".parse().unwrap(),
+                disks: vec![crate::ScsiDisk {
+                    location: 2,
+                    disk_params: sample_disk_params(
+                        "9A1714E8-4490-4D97-B4D8-E80888A7992E",
+                        "some module number",
+                    ),
+                    physical_devices: crate::PhysicalDevices::Striped {
+                        devices: [
+                            "1B863315-B019-4F7B-AE4B-D1A4E60FC73E",
+                            "0C6F3775-E810-4BD2-975A-FFE1413BBA89",
+                            "F7B7ECC5-82B9-4FCB-BA61-9D2ADD490FD4",
+                            "5ED341EE-D76C-483D-AB90-3FA84FD8555B",
+                            "96FD55DC-9922-4618-AC35-A29639A19887",
+                            "280FE622-D2D6-433B-A7E1-9DE878640324",
+                        ]
+                        .map(|id| crate::PhysicalDevice {
+                            device_type: crate::DeviceType::NVMe,
+                            vmbus_instance_id: id.parse().unwrap(),
+                            sub_device_path: 1,
+                        })
+                        .into(),
+                        chunk_size_in_kb: 128,
+                    },
+                    ntfs_guid: None,
+                    is_dvd: false,
+                }],
+                io_queue_depth: None,
+            });
+        }
+        assert_eq!(settings.dynamic.scsi_controllers, scsi_controllers);
+        assert!(settings.dynamic.nvme_controllers.is_empty());
+        assert_eq!(
+            nic_snapshot(settings),
+            [(
+                "9e14fd10-19cb-4da5-b667-e8e38a436cb8".parse().unwrap(),
+                None,
+                None,
+            )]
+        );
+    }
+
+    fn nic_snapshot(settings: &crate::Vtl2Settings) -> Vec<(Guid, Option<Guid>, Option<u16>)> {
+        settings
+            .dynamic
+            .nic_devices
+            .iter()
+            .map(|nic| {
+                (
+                    nic.instance_id,
+                    nic.subordinate_instance_id,
+                    nic.max_sub_channels,
+                )
+            })
+            .collect()
+    }
+
+    // Test: Decode the minimal version-only JSON configuration.
+    // Expected: Documented queue defaults apply and no devices are invented.
     #[test]
-    fn smoke_test_sample() {
+    fn minimal_sample_uses_queue_defaults_without_devices() {
         // { "version": "V1" }
         let json = b"{ \"version\": \"V1\" }";
-        crate::Vtl2Settings::read_from(json, Default::default()).unwrap();
+        let settings = crate::Vtl2Settings::read_from(json, Default::default()).unwrap();
+        assert_eq!(settings.fixed.scsi_sub_channels, 0);
+        assert_eq!(settings.fixed.io_ring_size, 256);
+        assert_eq!(settings.fixed.max_bounce_buffer_pages, None);
+        assert!(settings.dynamic.ide_controller.is_none());
+        assert!(settings.dynamic.scsi_controllers.is_empty());
+        assert!(settings.dynamic.nvme_controllers.is_empty());
+        assert!(settings.dynamic.nic_devices.is_empty());
     }
 
+    // Test: Decode the namespaced sample with single and striped physical backing.
+    // Expected: Every disk identity, option and ordered backing reaches its controller.
     #[test]
-    fn smoke_test_namespace() {
+    fn namespace_sample_preserves_complete_storage_configuration() {
         let json = include_bytes!("vtl2s_test_namespace.json");
-        crate::Vtl2Settings::read_from(json, Default::default()).unwrap();
+        let settings = crate::Vtl2Settings::read_from(json, Default::default()).unwrap();
+        assert_sample_settings(&settings, false);
     }
 
+    // Test: Encode the sample's outer envelope as protobuf, retaining nested JSON bytes.
+    // Expected: The inner bytes remain exact and the complete configuration is preserved.
     #[test]
-    fn smoke_test_namespace_mix_protobuf_json() {
+    fn protobuf_envelope_preserves_nested_json_and_storage_configuration() {
         let json = include_bytes!("vtl2s_test_namespace.json");
         let settings: Vtl2Settings = crate::Vtl2Settings::read(json).unwrap();
         // read only decode the top level payload, namespace settings chunk keeps its encoding
@@ -277,25 +424,72 @@ mod test {
         assert_eq!(base_json, include_bytes!("vtl2s_test_json.json"));
         let mut buf = Vec::new();
         settings.encode(&mut buf).unwrap();
-        crate::Vtl2Settings::read_from(&buf, Default::default()).unwrap();
+        let settings = crate::Vtl2Settings::read_from(&buf, Default::default()).unwrap();
+        assert_sample_settings(&settings, false);
     }
 
+    // Test: Decode legacy disk declarations including string-valued sub-device paths.
+    // Expected: Legacy aliases preserve all disk options and the correct backing identities.
     #[test]
-    fn smoke_test_compat() {
-        crate::Vtl2Settings::read_from(
+    fn legacy_sample_preserves_complete_storage_configuration() {
+        let settings = crate::Vtl2Settings::read_from(
             include_bytes!("vtl2s_test_compat.json"),
             Default::default(),
         )
         .unwrap();
+        assert_sample_settings(&settings, true);
     }
 
+    // Test: Decode exactly four SCSI controllers, including a VScsi-backed disk.
+    // Expected: All four distinct identities survive, including the disk's backing type.
     #[test]
     fn validation_test_max_storage_controllers() {
-        crate::Vtl2Settings::read_from(
+        let settings = crate::Vtl2Settings::read_from(
             include_bytes!("vtl2s_test_max_storage_controllers.json"),
             Default::default(),
         )
         .unwrap();
+        assert_eq!(settings.fixed.scsi_sub_channels, 1);
+        assert!(settings.dynamic.ide_controller.is_none());
+        assert!(settings.dynamic.nvme_controllers.is_empty());
+        assert!(settings.dynamic.nic_devices.is_empty());
+        let controllers = &settings.dynamic.scsi_controllers;
+        assert_eq!(controllers.len(), 4);
+        for (controller, id) in controllers.iter().zip([
+            "0bf355d1-0cae-411e-9662-86c3035556ae",
+            "0bf355d2-0cae-411e-9662-86c3035556ae",
+            "0bf355d3-0cae-411e-9662-86c3035556ae",
+            "0bf355d4-0cae-411e-9662-86c3035556ae",
+        ]) {
+            assert_eq!(controller.instance_id, id.parse().unwrap());
+            assert_eq!(controller.io_queue_depth, None);
+        }
+        assert!(controllers[1..].iter().all(|c| c.disks.is_empty()));
+        let [disk] = controllers[0].disks.as_slice() else {
+            panic!("expected one disk on the first controller");
+        };
+        assert_eq!(disk.location, 0);
+        assert_eq!(
+            disk.disk_params,
+            crate::DiskParameters {
+                vendor_id: "SCSI".into(),
+                product_id: "SCSI Disk".into(),
+                serial_number: "2".into(),
+                ..sample_disk_params("9fb1f839-b879-423a-93fe-43691514125c", "3")
+            }
+        );
+        assert_eq!(disk.ntfs_guid, None);
+        assert!(!disk.is_dvd);
+        assert_eq!(
+            disk.physical_devices,
+            crate::PhysicalDevices::Single {
+                device: crate::PhysicalDevice {
+                    device_type: crate::DeviceType::VScsi,
+                    vmbus_instance_id: "0E1F3333-9C52-45E1-8B45-7C7A69A25786".parse().unwrap(),
+                    sub_device_path: 0,
+                },
+            }
+        );
     }
 
     fn stable_error_json(err: &Vtl2SettingsErrorInfo) -> String {
@@ -306,6 +500,8 @@ mod test {
         serde_json::to_string(&value).unwrap()
     }
 
+    // Test: Decode one SCSI controller beyond the four-controller boundary.
+    // Expected: Exactly one stable error identifies the excess controller.
     #[test]
     fn validation_test_storage_controllers_exceeds_limits() {
         let err = crate::Vtl2Settings::read_from(
@@ -326,6 +522,8 @@ mod test {
         assert_eq!(stable_error_json(&err).as_str(), expected);
     }
 
+    // Test: Decode device and acceleration namespaces with paired and zero GUIDs.
+    // Expected: Each of the three NIC identities retains its requested pairing.
     #[test]
     fn namespace_test_nic_namespaces() {
         /*
@@ -411,6 +609,8 @@ mod test {
         assert_eq!(true, nic2.subordinate_instance_id.is_none());
     }
 
+    // Test: Apply a base update with no network information to populated settings.
+    // Expected: Existing NIC identities and pairings remain unchanged.
     #[test]
     fn namespace_test_empty_nic_devices_ignored_json() {
         let old_settings = crate::Vtl2Settings::read_from(
@@ -433,8 +633,11 @@ mod test {
         )
         .unwrap();
         assert_eq!(3, settings.dynamic.nic_devices.len());
+        assert_eq!(nic_snapshot(&settings), nic_snapshot(&old_settings));
     }
 
+    // Test: Apply the device and acceleration JSON namespaces to an empty network.
+    // Expected: The new NICs and their pairings match the decoded update.
     #[test]
     fn namespace_test_adding_nic_devices_json() {
         let old_settings = crate::Vtl2Settings::read_from(
@@ -457,8 +660,11 @@ mod test {
         )
         .unwrap();
         assert_eq!(3, settings.dynamic.nic_devices.len());
+        assert_eq!(nic_snapshot(&settings), nic_snapshot(&nic_settings));
     }
 
+    // Test: Encode the outer network envelope as protobuf while retaining inner JSON.
+    // Expected: All NIC identities and pairings survive the mixed encoding.
     #[test]
     fn namespace_test_adding_nic_devices_protobuf() {
         let json = include_bytes!("vtl2s_test_nic_namespaces.json");
@@ -468,8 +674,12 @@ mod test {
         settings.encode(&mut buf).unwrap();
         let settings = crate::Vtl2Settings::read_from(&buf, Default::default()).unwrap();
         assert_eq!(3, settings.dynamic.nic_devices.len());
+        let expected = crate::Vtl2Settings::read_from(json, Default::default()).unwrap();
+        assert_eq!(nic_snapshot(&settings), nic_snapshot(&expected));
     }
 
+    // Test: Send an explicit empty protobuf NetworkDevice update to populated settings.
+    // Expected: All old NICs are removed while the fixed configuration is preserved.
     #[test]
     fn namespace_test_empty_nic_devices_protobuf() {
         let old_settings = crate::Vtl2Settings::read_from(
@@ -493,7 +703,17 @@ mod test {
 
         let mut buf = Vec::new();
         empty_vtl2_settings.encode(&mut buf).unwrap();
+        let old_fixed = old_settings.fixed.clone();
         let settings = crate::Vtl2Settings::read_from(&buf, old_settings).unwrap();
         assert_eq!(0, settings.dynamic.nic_devices.len());
+        assert_eq!(
+            settings.fixed.scsi_sub_channels,
+            old_fixed.scsi_sub_channels
+        );
+        assert_eq!(settings.fixed.io_ring_size, old_fixed.io_ring_size);
+        assert_eq!(
+            settings.fixed.max_bounce_buffer_pages,
+            old_fixed.max_bounce_buffer_pages
+        );
     }
 }

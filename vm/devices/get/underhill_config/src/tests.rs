@@ -109,3 +109,49 @@ fn envelope_errors_accumulate_with_stable_host_diagnostics() {
         ]
     );
 }
+
+// Test: Decode an empty protobuf and an unknown protobuf group beginning with '{'.
+// Expected: Both are valid no-op updates, preserving every existing device and option.
+#[test]
+fn protobuf_json_detection_fallback_preserves_the_previous_configuration() {
+    let mut original = read(storage_document(vec![controller(
+        "SCSI",
+        vec![json!({"location": 63, "is_dvd": true})],
+    )]))
+    .unwrap();
+    original.fixed.scsi_sub_channels = 17;
+    original.fixed.io_ring_size = 64;
+    original.fixed.max_bounce_buffer_pages = Some(1024);
+    original.dynamic.nic_devices = vec![NicDevice {
+        instance_id: CONTROLLER.parse().unwrap(),
+        subordinate_instance_id: Some(BACKING.parse().unwrap()),
+        max_sub_channels: Some(9),
+    }];
+
+    // Field 15's start/end group keys are 0x7b/0x7c. The whole message is
+    // valid protobuf, but its leading '{' initially selects the JSON decoder.
+    for bytes in [&[][..], &[0x7b, 0x7c][..]] {
+        let parsed = Vtl2Settings::read_from(bytes, original.clone()).unwrap();
+        assert_eq!(parsed.fixed.scsi_sub_channels, 17);
+        assert_eq!(parsed.fixed.io_ring_size, 64);
+        assert_eq!(parsed.fixed.max_bounce_buffer_pages, Some(1024));
+        assert_eq!(
+            parsed.dynamic.ide_controller,
+            original.dynamic.ide_controller
+        );
+        assert_eq!(
+            parsed.dynamic.scsi_controllers,
+            original.dynamic.scsi_controllers
+        );
+        assert_eq!(
+            parsed.dynamic.nvme_controllers,
+            original.dynamic.nvme_controllers
+        );
+        let [nic] = parsed.dynamic.nic_devices.as_slice() else {
+            panic!("expected the existing NIC");
+        };
+        assert_eq!(nic.instance_id, CONTROLLER.parse().unwrap());
+        assert_eq!(nic.subordinate_instance_id, Some(BACKING.parse().unwrap()));
+        assert_eq!(nic.max_sub_channels, Some(9));
+    }
+}
