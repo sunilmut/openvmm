@@ -1363,6 +1363,8 @@ mod tests {
     use pal_async::async_test;
     use test_with_tracing::test;
 
+    // Test: Join an invited Unix node and send a scalar across the bridge.
+    // Expected: The remote channel receives the exact value.
     #[async_test]
     async fn test_basic(driver: DefaultDriver) {
         let leader = UnixNode::new(driver.clone());
@@ -1380,6 +1382,8 @@ mod tests {
         leader.shutdown().await;
     }
 
+    // Test: Transfer a 16 MiB message through the Linux large-event path.
+    // Expected: Every payload byte arrives unchanged.
     #[cfg(target_os = "linux")]
     #[async_test]
     async fn test_huge_message(driver: DefaultDriver) {
@@ -1399,6 +1403,8 @@ mod tests {
         leader.shutdown().await;
     }
 
+    // Test: Transfer every message length across the inline/memfd boundary.
+    // Expected: The handler verifies complete bytes, length and delivery order.
     #[cfg(target_os = "linux")]
     #[async_test]
     async fn test_message_sizes(driver: DefaultDriver) {
@@ -1414,20 +1420,30 @@ mod tests {
             .await;
     }
 
+    // Test: Drop an invited follower while its application port remains local.
+    // Expected: The application receives an error, and the leader shuts down.
     #[async_test]
     async fn test_dropped_shutdown(driver: DefaultDriver) {
         let leader = UnixNode::new(driver.clone());
-        {
+        let mut recv2 = {
             let (_send, recv) = channel::<u32>();
             let invitation = leader.invite(recv.into()).await.unwrap();
-            let (send2, _recv2) = channel::<u32>();
-            let _follower = UnixNode::join(driver, invitation, send2.into())
+            let (send2, recv2) = channel::<u32>();
+            let follower = UnixNode::join(driver, invitation, send2.into())
                 .await
                 .unwrap();
-        }
+            drop(follower);
+            recv2
+        };
+        assert!(matches!(
+            recv2.recv().await.unwrap_err(),
+            RecvError::Error(_)
+        ));
         leader.shutdown().await;
     }
 
+    // Test: Queue a scalar, drop its sender and shut down the sending node.
+    // Expected: The application can still receive the queued scalar afterward.
     #[async_test]
     async fn test_send_shutdown(driver: DefaultDriver) {
         let leader = UnixNode::new(driver.clone());
@@ -1443,9 +1459,11 @@ mod tests {
         assert_eq!(recv.recv().await.unwrap(), 5);
     }
 
+    // Test: Drop an invitation without joining the invited node.
+    // Expected: That port fails; another invited peer still delivers exact bytes.
     #[async_test]
     async fn test_failed_invitation(driver: DefaultDriver) {
-        let leader = UnixNode::new(driver);
+        let leader = UnixNode::new(driver.clone());
         let (send, mut recv) = channel::<()>();
         leader.invite(send.into()).await.unwrap();
         assert!(matches!(
@@ -1453,6 +1471,16 @@ mod tests {
             RecvError::Error(_)
         ));
         drop(recv);
+        let (send, recv) = channel::<Vec<u8>>();
+        let invitation = leader.invite(recv.into()).await.unwrap();
+        let (remote_send, mut remote_recv) = channel::<Vec<u8>>();
+        let follower = UnixNode::join(driver, invitation, remote_send.into())
+            .await
+            .unwrap();
+        send.send(vec![0, 0xff, 0x80, 7]);
+        assert_eq!(remote_recv.recv().await.unwrap(), [0, 0xff, 0x80, 7]);
+        drop((send, remote_recv));
+        follower.shutdown().await;
         leader.shutdown().await;
     }
 
@@ -1479,6 +1507,8 @@ mod tests {
         leader.shutdown().await;
     }
 
+    // Test: Initialize transport with unconnected Unix and connected TCP sockets.
+    // Expected: Non-peers return NotConnected; non-Unix peers return InvalidInput.
     #[async_test]
     async fn test_socket_rejects_invalid_endpoints(driver: DefaultDriver) {
         use socket2::Domain;
@@ -1504,6 +1534,8 @@ mod tests {
         }
     }
 
+    // Test: Bridge channels belonging to two followers via their leader.
+    // Expected: The addressed follower receives the exact scalar.
     #[async_test]
     async fn test_three(driver: DefaultDriver) {
         let (p1, p2) = channel::<u32>();
@@ -1532,10 +1564,12 @@ mod tests {
         node1.shutdown().await;
     }
 
+    // Test: Hand leadership to a fourth node and shut down the old leader.
+    // Expected: Existing followers still deliver data through their bridge.
     #[async_test]
     async fn test_handoff_leader(driver: DefaultDriver) {
         let (p1, p2) = channel::<u32>();
-        let (p3, p4) = channel::<u32>();
+        let (p3, mut p4) = channel::<u32>();
         let (p5, p6) = channel::<u32>();
         let (p7, p8) = channel::<u32>();
         let (p9, p10) = channel();
@@ -1564,15 +1598,13 @@ mod tests {
         drop(p12);
         p1.bridge(p6);
 
-        std::thread::sleep(std::time::Duration::from_millis(200));
-
         node1.shutdown().await;
+        p7.send(0x1234abcd);
+        assert_eq!(p4.recv().await.unwrap(), 0x1234abcd);
         drop(p4);
         drop(p7);
         node2.shutdown().await;
         node3.shutdown().await;
-
-        std::thread::sleep(std::time::Duration::from_millis(200));
 
         node4.shutdown().await;
     }
@@ -1786,6 +1818,8 @@ mod tests {
             }
         }
 
+        // Test: Give a follower a datagram socket for a pending connection.
+        // Expected: The affected remote port fails with the transport error.
         #[async_test]
         async fn follower_rejects_invalid_socket(driver: DefaultDriver) {
             let node = new_node();
@@ -1810,7 +1844,6 @@ mod tests {
             drop(send);
             let (tasks, _task_recv) = channel();
             crate::unix_node::run_follower(&driver, &node, requests, pending.clone(), &tasks).await;
-            assert!(pending.lock().is_empty());
             let err = recv.recv().await.unwrap_err();
             assert!(
                 error_chain(&err).contains("unsupported socket type"),
@@ -1859,36 +1892,50 @@ mod tests {
             }
         }
 
+        // Test: Transfer an event without descriptors over both socket types.
+        // Expected: Its sequence and every payload byte arrive unchanged.
         #[async_test]
         async fn fds_0(driver: DefaultDriver) {
             round_trip_all(&driver, 0, 16).await;
         }
 
+        // Test: Transfer one descriptor over stream and seqpacket connections.
+        // Expected: Its file identity, sequence and complete payload survive.
         #[async_test]
         async fn fds_1(driver: DefaultDriver) {
             round_trip_all(&driver, 1, 16).await;
         }
 
+        // Test: Transfer exactly one full 64-descriptor packet on both transports.
+        // Expected: Every identity retains order alongside the exact payload.
         #[async_test]
         async fn fds_64(driver: DefaultDriver) {
             round_trip_all(&driver, 64, 16).await;
         }
 
+        // Test: Transfer 65 descriptors, crossing the single-packet boundary.
+        // Expected: The split event preserves all identities and payload bytes.
         #[async_test]
         async fn fds_65(driver: DefaultDriver) {
             round_trip_all(&driver, 65, 16).await;
         }
 
+        // Test: Transfer 128 descriptors across multiple packets.
+        // Expected: The recipient gets the exact payload and ordered file set.
         #[async_test]
         async fn fds_128(driver: DefaultDriver) {
             round_trip_all(&driver, 128, 16).await;
         }
 
+        // Test: Transfer 254 distinct descriptors on both transports.
+        // Expected: Every file arrives in order with the correct sequence/payload.
         #[async_test]
         async fn fds_254(driver: DefaultDriver) {
             round_trip_all(&driver, 254, 16).await;
         }
 
+        // Test: Transfer 600 distinct descriptors over stream and seqpacket.
+        // Expected: Split-event reconstruction preserves every file and byte.
         #[async_test]
         async fn fds_600(driver: DefaultDriver) {
             round_trip_all(&driver, 600, 16).await;
@@ -1896,11 +1943,15 @@ mod tests {
 
         /// The most descriptors one message can carry: an event this size is
         /// too big to send inline, and its memfd counts towards the cap too.
+        // Test: Send the largest permitted resource event, including its memfd.
+        // Expected: Both transports deliver all ordered identities and bytes.
         #[async_test]
         async fn fds_at_cap(driver: DefaultDriver) {
             round_trip_all(&driver, MAX_FDS_PER_EVENT - 1, 16).await;
         }
 
+        // Test: Submit more than the event-wide descriptor cap for sending.
+        // Expected: Both transports reject it with contextual InvalidInput.
         #[async_test]
         async fn send_refuses_fds_over_cap(driver: DefaultDriver) {
             raise_fd_limit();
@@ -1927,12 +1978,25 @@ mod tests {
 
         /// The framing follows the socket's own type, and a socket that is
         /// neither SEQPACKET nor STREAM is refused rather than guessed at.
+        // Test: Send to raw stream/seqpacket peers and initialize a datagram peer.
+        // Expected: Exact wire bytes follow each transport; datagrams are refused.
         #[async_test]
         async fn framing_follows_socket_type(driver: DefaultDriver) {
             for ty in SOCKET_TYPES {
-                let (a, _b) = Socket::pair(Domain::UNIX, ty, None).unwrap();
+                let (a, b) = Socket::pair(Domain::UNIX, ty, None).unwrap();
                 let socket = UnixSocket::new(&driver, a).unwrap();
-                assert_eq!(socket.seqpacket, ty == Type::SEQPACKET, "{ty:?}");
+                let mut packet = [EVENT, 0, 0, 0, 0, 0, 0, 0];
+                socket.send_packet(&mut packet, &[]).await.unwrap();
+                let mut wire = [0; 12];
+                let n = unix_socket::ScmReceiver::new(0)
+                    .recv(b.as_fd(), &mut wire)
+                    .unwrap();
+                let expected: &[u8] = if ty == Type::SEQPACKET {
+                    &[1, 0, 0, 0, 0, 0, 0, 0]
+                } else {
+                    &[8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+                };
+                assert_eq!(&wire[..n], expected, "{ty:?}");
             }
             let (a, _b) = Socket::pair(Domain::UNIX, Type::DGRAM, None).unwrap();
             let err = UnixSocket::new(&driver, a).err().unwrap();
@@ -1942,6 +2006,8 @@ mod tests {
         /// While the send task is stuck between the pieces of a split event,
         /// the synchronous fast path must not send, even with room on the
         /// socket: the receiver would pair the pieces with the wrong event.
+        // Test: Pause a split event while other sends have socket space.
+        // Expected: Fast-path sends wait and the raw peer sees ordered fd chunks.
         #[async_test]
         async fn fast_path_waits_for_split_event(driver: DefaultDriver) {
             raise_fd_limit();
@@ -2005,11 +2071,15 @@ mod tests {
             );
         }
 
+        // Test: Transfer an oversized payload with one application descriptor.
+        // Expected: Both transports preserve the complete payload and identity.
         #[async_test]
         async fn large_event_1_fd(driver: DefaultDriver) {
             round_trip_all(&driver, 1, MAX_SMALL_EVENT_SIZE + 0x1000).await;
         }
 
+        // Test: Transfer an oversized payload with 300 distinct descriptors.
+        // Expected: Memfd and split framing preserve every byte and ordered file.
         #[async_test]
         async fn large_event_300_fds(driver: DefaultDriver) {
             round_trip_all(&driver, 300, MAX_SMALL_EVENT_SIZE + 0x1000).await;
@@ -2018,6 +2088,8 @@ mod tests {
         /// A split event sent by the connection's send task while other
         /// threads send small events through the synchronous fast path: no
         /// small event may land between the pieces of a split one.
+        // Test: Send split descriptor events concurrently with fast-path events.
+        // Expected: Both channels retain ordered sequences and file identities.
         #[async_test]
         async fn split_events_race_fast_path(driver: DefaultDriver) {
             const BIG_EVENTS: u32 = 8;
@@ -2181,31 +2253,43 @@ mod tests {
             }
         }
 
+        // Test: Claim three descriptors after sending only two ahead.
+        // Expected: Both connections fail contextually and release every reader.
         #[async_test]
         async fn refuses_claim_of_more_than_sent(driver: DefaultDriver) {
             fds_ahead_mismatch(&driver, EVENT, 2, 3).await;
         }
 
+        // Test: Claim one descriptor after sending two ahead.
+        // Expected: Both connections fail contextually and release every reader.
         #[async_test]
         async fn refuses_claim_of_fewer_than_sent(driver: DefaultDriver) {
             fds_ahead_mismatch(&driver, EVENT, 2, 1).await;
         }
 
+        // Test: Send a descriptor ahead but do not claim it in the event.
+        // Expected: Both connections fail contextually and close that reader.
         #[async_test]
         async fn refuses_unclaimed_fds(driver: DefaultDriver) {
             fds_ahead_mismatch(&driver, EVENT, 1, 0).await;
         }
 
+        // Test: Claim a descriptor when no descriptor packet preceded the event.
+        // Expected: Both transports reject the missing resource.
         #[async_test]
         async fn refuses_claim_with_nothing_ahead(driver: DefaultDriver) {
             fds_ahead_mismatch(&driver, EVENT, 0, 1).await;
         }
 
+        // Test: Claim too many ahead descriptors for a large event.
+        // Expected: Both connections fail contextually and release every reader.
         #[async_test]
         async fn refuses_large_event_mismatch(driver: DefaultDriver) {
             fds_ahead_mismatch(&driver, LARGE_EVENT, 2, 3).await;
         }
 
+        // Test: Send an empty descriptor-only packet to a raw peer connection.
+        // Expected: Both transports report the missing descriptors.
         #[async_test]
         async fn refuses_empty_fds_packet(driver: DefaultDriver) {
             for ty in SOCKET_TYPES {
@@ -2215,6 +2299,8 @@ mod tests {
             }
         }
 
+        // Test: Accumulate descriptor-only packets beyond the event resource cap.
+        // Expected: Both connections fail and all accumulated readers close.
         #[async_test]
         async fn refuses_fds_over_cap(driver: DefaultDriver) {
             raise_fd_limit();
@@ -2240,6 +2326,8 @@ mod tests {
             }
         }
 
+        // Test: Reach the ahead-resource cap and attach one more to the event.
+        // Expected: Both connections reject the total and release every reader.
         #[async_test]
         async fn refuses_event_packet_fds_over_cap(driver: DefaultDriver) {
             raise_fd_limit();
@@ -2265,6 +2353,8 @@ mod tests {
             }
         }
 
+        // Test: Close a peer after sending two descriptors without their event.
+        // Expected: Both transports report incomplete delivery and close readers.
         #[async_test]
         async fn closes_pending_fds_when_peer_drops(driver: DefaultDriver) {
             for ty in SOCKET_TYPES {

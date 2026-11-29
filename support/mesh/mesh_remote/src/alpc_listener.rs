@@ -236,12 +236,12 @@ mod tests {
         value: u32,
     }
 
+    // Test: Connect through a named ALPC listener's Unix-socket handshake.
+    // Expected: The resulting bridge delivers the client's exact scalar.
     #[async_test]
     async fn test_unix_socket_end_to_end(driver: DefaultDriver) {
-        let mut name_bytes = [0u8; 16];
-        getrandom::fill(&mut name_bytes).unwrap();
-        let socket_name = format!("mesh-test-{:0x}.sock", u128::from_ne_bytes(name_bytes));
-        let socket_path = std::env::temp_dir().join(&socket_name);
+        let socket_dir = tempfile::tempdir().unwrap();
+        let socket_path = socket_dir.path().join("mesh-test.sock");
 
         // Create the leader node and listen for connections.
         let leader = AlpcNode::new_named(driver.clone()).unwrap();
@@ -277,6 +277,8 @@ mod tests {
         leader.shutdown().await;
     }
 
+    // Test: Join raw bridged ports through a named listener.
+    // Expected: A server-to-client message retains its scalar value.
     #[async_test]
     async fn test_unix_socket_bidirectional(driver: DefaultDriver) {
         let socket_dir = tempfile::tempdir().unwrap();

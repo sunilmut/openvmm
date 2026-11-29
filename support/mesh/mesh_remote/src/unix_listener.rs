@@ -439,6 +439,8 @@ mod tests {
         text: String,
     }
 
+    // Test: Send a typed payload through a task-owned Unix listener.
+    // Expected: Both scalar and text fields are reconstructed exactly.
     #[async_test]
     async fn test_send_recv_simple_payload(driver: DefaultDriver) {
         let dir = tempfile::tempdir().unwrap();
@@ -479,6 +481,8 @@ mod tests {
         text: String,
     }
 
+    // Test: Join a listener invitation and queue a message before shutdown.
+    // Expected: The server receives both exact fields before the client exits.
     #[async_test]
     async fn test_end_to_end(driver: DefaultDriver) {
         let dir = tempfile::tempdir().unwrap();
@@ -516,5 +520,115 @@ mod tests {
 
         client_task.await;
         leader.shutdown().await;
+    }
+
+    // Test: Receive two independently framed messages, one at both size caps.
+    // Expected: Full bytes and all file identities survive without frame overlap.
+    #[async_test]
+    async fn payload_frame_boundaries_preserve_bytes_and_descriptors(driver: DefaultDriver) {
+        use futures::AsyncWriteExt;
+        use std::os::unix::fs::MetadataExt;
+
+        let (left, right) = UnixStream::pair().unwrap();
+        let mut left = PolledSocket::new(&driver, left).unwrap();
+        let mut right = PolledSocket::new(&driver, right).unwrap();
+        let mut files = Vec::new();
+        for byte in [0x11, 0x22, 0x33, 0x44] {
+            let mut file = tempfile::tempfile().unwrap();
+            io::Write::write_all(&mut file, &[byte]).unwrap();
+            files.push(file);
+        }
+        let identities: Vec<_> = files
+            .iter()
+            .map(|file| {
+                let m = file.metadata().unwrap();
+                (m.dev(), m.ino())
+            })
+            .collect();
+        let payload: Vec<_> = (0..4096).map(|i| (i % 251) as u8).collect();
+        let header = [0, 16, 0, 0, 4, 0, 0, 0];
+        let n = send_with_fds(
+            left.get().as_fd(),
+            &[IoSlice::new(&header), IoSlice::new(&payload)],
+            files.iter().map(|file| file.as_fd()),
+        )
+        .unwrap();
+        assert_eq!(n, header.len() + payload.len());
+        drop(files);
+        left.write_all(&[3, 0, 0, 0, 0, 0, 0, 0, 0xfe, 0, 0x81])
+            .await
+            .unwrap();
+        let first = recv_serialized(&mut right).await.unwrap();
+        assert_eq!(first.data, payload);
+        let received: Vec<_> = first
+            .resources
+            .into_iter()
+            .map(|resource| {
+                let Resource::Os(OsResource::Fd(fd)) = resource else {
+                    panic!("expected a file descriptor");
+                };
+                let m = std::fs::File::from(fd).metadata().unwrap();
+                (m.dev(), m.ino())
+            })
+            .collect();
+        assert_eq!(received, identities);
+        let second = recv_serialized(&mut right).await.unwrap();
+        assert_eq!(second.data, [0xfe, 0, 0x81]);
+        assert!(second.resources.is_empty());
+    }
+
+    // Test: A raw listener sends oversized, mismatched or incomplete invitations.
+    // Expected: Public join reports the exact bound, framing or decode failure.
+    #[async_test]
+    async fn join_by_path_rejects_invalid_invitation_frames(driver: DefaultDriver) {
+        use futures::AsyncWriteExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        for (case, frame) in [
+            vec![1, 16, 0, 0, 0, 0, 0, 0],
+            vec![0, 0, 0, 0, 5, 0, 0, 0],
+            vec![0, 0, 0, 0, 4, 0, 0, 0],
+            vec![0, 0, 0],
+            vec![2, 0, 0, 0, 0, 0, 0, 0, 1],
+            vec![1, 0, 0, 0, 0, 0, 0, 0, 0xff],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.path().join(format!("invalid-{case}.sock"));
+            let listener = UnixListener::bind(&path).unwrap();
+            let mut listener = PolledSocket::new(&driver, listener).unwrap();
+            let client_driver = driver.clone();
+            let (send, recv) = mesh_channel::channel::<u32>();
+            let ((), result) = futures::join!(
+                async {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut stream = PolledSocket::new(&driver, stream).unwrap();
+                    stream.write_all(&frame).await.unwrap();
+                },
+                UnixNode::join_by_path(client_driver, &path, recv.into())
+            );
+            let error = result.err().expect("invalid invitation was accepted");
+            match (case, error) {
+                (0, JoinByPathError::Recv(RecvPayloadError::DataTooLarge { len, max })) => {
+                    assert_eq!((len, max), (4097, 4096));
+                }
+                (1, JoinByPathError::Recv(RecvPayloadError::TooManyFds { count, max })) => {
+                    assert_eq!((count, max), (5, 4));
+                }
+                (
+                    2,
+                    JoinByPathError::Recv(RecvPayloadError::FdCountMismatch { expected, actual }),
+                ) => {
+                    assert_eq!((expected, actual), (4, 0));
+                }
+                (3 | 4, JoinByPathError::Recv(RecvPayloadError::Io(error))) => {
+                    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+                }
+                (5, JoinByPathError::Recv(RecvPayloadError::Deserialize(_))) => {}
+                (case, error) => panic!("case {case}: unexpected error {error:?}"),
+            }
+            drop(send);
+        }
     }
 }

@@ -192,8 +192,8 @@ mod tests {
         assert_eq!(error.to_string(), "mapping size cannot be 0");
     }
 
-    // Test: Seal a message spanning a page boundary and try mutating or resizing its backing file.
-    // Expected: The payload is unchanged in both mappings, and kernel seals reject every mutation.
+    // Test: Seal a page-spanning message and try mutating/resizing its file.
+    // Expected: Both mappings retain the bytes and kernel seals reject mutations.
     #[test]
     fn sealed_message_remains_immutable_across_multiple_mappings() {
         let expected: Vec<_> = (0..4097).map(|i| (i % 251) as u8).collect();

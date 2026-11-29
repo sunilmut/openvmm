@@ -16,14 +16,14 @@ pub(crate) async fn test_message_sizes(left: Port, right: Port, range: RangeIncl
     let counter = Arc::new(Counter {
         count: AtomicUsize::new(*range.start()),
         event: event_listener::Event::new(),
+        payload: (0..*range.end()).map(|i| i as u8).collect(),
     });
     let _right = right.set_handler(CountHandler(counter.clone()));
-    let buf = vec![0; *range.end()];
     for i in range {
         if i % 0x1000 == 0 {
             tracing::info!(i, "at message");
         }
-        left.send(Message::serialized(&buf[..i], Vec::new()));
+        left.send(Message::serialized(&counter.payload[..i], Vec::new()));
         loop {
             let listener = counter.event.listen();
             if counter.count.load(Relaxed) == i + 1 {
@@ -37,6 +37,7 @@ pub(crate) async fn test_message_sizes(left: Port, right: Port, range: RangeIncl
 struct Counter {
     count: AtomicUsize,
     event: event_listener::Event,
+    payload: Vec<u8>,
 }
 
 struct CountHandler(Arc<Counter>);
@@ -45,8 +46,12 @@ impl HandlePortEvent for CountHandler {
     fn message<'a>(
         &mut self,
         _control: &mut mesh_node::local_node::PortControl<'_, 'a>,
-        _message: Message<'a>,
+        message: Message<'a>,
     ) -> Result<(), mesh_node::local_node::HandleMessageError> {
+        let (data, resources) = message.serialize();
+        let size = self.0.count.load(Relaxed);
+        assert_eq!(&*data, &self.0.payload[..size]);
+        assert!(resources.is_empty());
         self.0.count.fetch_add(1, Relaxed);
         self.0.event.notify(1);
         Ok(())

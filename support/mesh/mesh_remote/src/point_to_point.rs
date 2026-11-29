@@ -292,6 +292,8 @@ mod tests {
     use test_with_tracing::test;
     use unix_socket::UnixStream;
 
+    // Test: Send a scalar through a public point-to-point mesh.
+    // Expected: The remote channel receives the exact value before shutdown.
     #[async_test]
     async fn test_point_to_point(driver: DefaultDriver) {
         let (left, right) = UnixStream::pair().unwrap();
@@ -311,6 +313,8 @@ mod tests {
     /// affected port: the message containing the resource is lost, and all
     /// subsequent messages on the same port are also lost because the
     /// port's sequence counter gets out of sync.
+    // Test: Send an unsupported socket resource and close its channel.
+    // Expected: No resource is delivered, and shutdown reports a receive error.
     #[async_test]
     async fn test_point_to_point_os_resource_dropped(driver: DefaultDriver) {
         let (left_sock, right_sock) = UnixStream::pair().unwrap();
@@ -408,5 +412,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    // Test: Shut down a mesh after its header reaches a silent peer.
+    // Expected: Cancellation closes the stream and the not-yet-bridged channel.
+    #[async_test]
+    async fn shutdown_cancels_pending_address_exchange(driver: DefaultDriver) {
+        use futures::AsyncReadExt;
+
+        let (left, right) = UnixStream::pair().unwrap();
+        let left = PolledSocket::new(&driver, left).unwrap();
+        let mut peer = PolledSocket::new(&driver, right).unwrap();
+        let (send, mut recv) = channel::<u32>();
+        let mesh = PointToPointMesh::new(&driver, left, send.into());
+        let mut header = [0; 36];
+        peer.read_exact(&mut header).await.unwrap();
+        assert_eq!(&header[..4], b"mesh");
+        mesh.shutdown().await;
+        assert!(matches!(
+            recv.recv().await.unwrap_err(),
+            mesh_channel::RecvError::Closed
+        ));
+        let mut remaining = Vec::new();
+        peer.read_to_end(&mut remaining).await.unwrap();
+        assert!(remaining.is_empty());
     }
 }

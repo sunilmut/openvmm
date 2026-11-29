@@ -1222,6 +1222,8 @@ mod tests {
     use test_with_tracing::test;
     use unix_socket::UnixStream;
 
+    // Test: Join an ALPC invitation and send a scalar across the bridge.
+    // Expected: The remote receiver gets the exact value.
     #[async_test]
     async fn test_two(driver: DefaultDriver) {
         let (send, recv) = channel::<u32>();
@@ -1239,6 +1241,8 @@ mod tests {
         node2.shutdown().await;
     }
 
+    // Test: Transfer an 8 MiB payload over an ALPC connection.
+    // Expected: Every payload byte arrives unchanged.
     #[async_test]
     async fn test_huge_message(driver: DefaultDriver) {
         let (send, recv) = channel::<Vec<u8>>();
@@ -1257,6 +1261,8 @@ mod tests {
         node2.shutdown().await;
     }
 
+    // Test: Transfer every payload size around the ALPC inline boundary.
+    // Expected: The handler validates each length and every delivered byte.
     #[async_test]
     async fn test_message_sizes(driver: DefaultDriver) {
         let (p1, p2) = mesh_node::local_node::Port::new_pair();
@@ -1269,6 +1275,8 @@ mod tests {
             .await;
     }
 
+    // Test: Bridge two ALPC followers through their leader.
+    // Expected: The addressed follower receives the exact scalar.
     #[async_test]
     async fn test_three(driver: DefaultDriver) {
         let (p1, p2) = channel::<u32>();
@@ -1296,6 +1304,8 @@ mod tests {
         node3.shutdown().await;
     }
 
+    // Test: Transfer an event handle and signal the original.
+    // Expected: The received handle observes the same event signal.
     #[async_test]
     async fn test_handle(driver: DefaultDriver) {
         let (send, irecv) = channel::<Event>();
@@ -1315,6 +1325,8 @@ mod tests {
         node2.shutdown().await;
     }
 
+    // Test: Transfer a socket endpoint over ALPC and write through its peer.
+    // Expected: The received endpoint yields exactly the written bytes and EOF.
     #[async_test]
     async fn test_socket(driver: DefaultDriver) {
         let (send, irecv) = channel::<UnixStream>();
@@ -1333,6 +1345,8 @@ mod tests {
         assert_eq!(&buf, b"abc");
     }
 
+    // Test: Discard an ALPC invitation without joining it.
+    // Expected: Its application port receives a node error.
     #[async_test]
     async fn test_failed_invitation(driver: DefaultDriver) {
         let node = AlpcNode::new(driver).unwrap();
@@ -1346,17 +1360,25 @@ mod tests {
         node.shutdown().await;
     }
 
+    // Test: Drop a connected ALPC leader.
+    // Expected: Its follower's application port fails and shutdown completes.
     #[async_test]
     async fn test_failed_node(driver: DefaultDriver) {
         let (_send, irecv) = channel::<()>();
-        let (isend, _recv) = channel::<()>();
+        let (isend, mut recv) = channel::<()>();
         let node1 = AlpcNode::new(driver.clone()).unwrap();
         let (invitation, _handle) = node1.invite(irecv.into()).unwrap();
         let node2 = AlpcNode::join(driver, invitation, isend.into()).unwrap();
         drop(node1);
+        assert!(matches!(
+            recv.recv().await.unwrap_err(),
+            RecvError::Error(_)
+        ));
         node2.shutdown().await;
     }
 
+    // Test: Hand a sender to one follower before a second follower joins.
+    // Expected: The transferred sender delivers to the newly joined follower.
     #[async_test]
     async fn test_handoff_invitation(driver: DefaultDriver) {
         let (p1, p2) = channel::<mesh_channel::Sender<()>>();
@@ -1382,6 +1404,8 @@ mod tests {
         node3.shutdown().await;
     }
 
+    // Test: Join a named ALPC invitation after its invitation handle completes.
+    // Expected: The named connection delivers the exact scalar.
     #[async_test]
     async fn test_named_directory(driver: DefaultDriver) {
         let node1 = AlpcNode::new_named(driver.clone()).unwrap();
