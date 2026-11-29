@@ -349,11 +349,165 @@ async fn writer_failure_disables_capture_without_stopping_network_traffic(driver
             queue.rx_poll(&mut pool, &mut received).unwrap(),
             successful_packets + 2
         );
+        for (index, id) in received[..successful_packets + 2].iter().enumerate() {
+            assert_eq!(id.0, index as u32);
+            assert_eq!(pool.rx_metadata(*id).unwrap().len, 6);
+            let mut delivered = [0; 6];
+            pool.guest_memory()
+                .read_at(u64::from(id.0) * 2048, &mut delivered)
+                .unwrap();
+            assert_eq!(&delivered, b"packet");
+        }
         assert_eq!(decode(&capture).1.len(), successful_packets);
         apply(&mut endpoint, &control, stop()).await;
         drop(queues);
         endpoint.stop().await;
     }
+}
+
+// Test: Pass start streams through two endpoints as the VF manager does.
+// Expected: Each endpoint owns one distinct stream; stopping one leaves its
+//       peer's capture and complete packet delivery unchanged.
+#[async_test]
+async fn chained_capture_streams_remain_independent(driver: DefaultDriver) {
+    let (mut first, first_control) = endpoint();
+    let (mut second, second_control) = endpoint();
+    let first_capture = Capture::default();
+    let second_capture = Capture::default();
+    let (remaining, action) = apply(
+        &mut first,
+        &first_control,
+        start(3, vec![first_capture.clone(), second_capture.clone()]),
+    )
+    .await;
+    assert!(matches!(action, Some(EndpointAction::RestartRequired)));
+    let (remaining, action) = apply(&mut second, &second_control, remaining).await;
+    assert!(matches!(action, Some(EndpointAction::RestartRequired)));
+    let Some(OperationData::OpStartData(data)) = remaining.op_data else {
+        panic!("start lost its stream data");
+    };
+    assert!(data.writers.is_empty());
+
+    let mut first_queues = queues(&mut first, &driver).await;
+    let mut second_queues = queues(&mut second, &driver).await;
+    let first_memory = GuestMemory::allocate(16384);
+    first_memory.write_at(8192, b"first!").unwrap();
+    let second_memory = GuestMemory::allocate(16384);
+    second_memory.write_at(8192, b"second").unwrap();
+    let mut first_pool = Bufs::new(first_memory);
+    let mut second_pool = Bufs::new(second_memory);
+    first_queues[0].rx_avail(&mut first_pool, &[RxId(0)]);
+    second_queues[0].rx_avail(&mut second_pool, &[RxId(0), RxId(1)]);
+    assert_eq!(
+        first_queues[0]
+            .tx_avail(&mut first_pool, &[packet(8192, 6, 1)])
+            .unwrap(),
+        (true, 1)
+    );
+    assert_eq!(
+        second_queues[0]
+            .tx_avail(&mut second_pool, &[packet(8192, 6, 2)])
+            .unwrap(),
+        (true, 1)
+    );
+    assert_eq!(
+        decode(&first_capture),
+        (vec![3], vec![(6, b"fir".to_vec())])
+    );
+    assert_eq!(
+        decode(&second_capture),
+        (vec![3], vec![(6, b"sec".to_vec())])
+    );
+    assert!(matches!(
+        apply(&mut first, &first_control, stop()).await.1,
+        Some(EndpointAction::RestartRequired)
+    ));
+    assert_eq!(
+        second_queues[0]
+            .tx_avail(&mut second_pool, &[packet(8192, 6, 3)])
+            .unwrap(),
+        (true, 1)
+    );
+    assert_eq!(
+        decode(&first_capture),
+        (vec![3], vec![(6, b"fir".to_vec())])
+    );
+    assert_eq!(
+        decode(&second_capture),
+        (vec![3], vec![(6, b"sec".to_vec()); 2])
+    );
+    let mut received = [RxId(99); 2];
+    assert_eq!(
+        second_queues[0]
+            .rx_poll(&mut second_pool, &mut received)
+            .unwrap(),
+        2
+    );
+    for (index, id) in received.iter().enumerate() {
+        assert_eq!(id.0, index as u32);
+        assert_eq!(second_pool.rx_metadata(*id).unwrap().len, 6);
+        let mut delivered = [0; 6];
+        second_pool
+            .guest_memory()
+            .read_at(u64::from(id.0) * 2048, &mut delivered)
+            .unwrap();
+        assert_eq!(&delivered, b"second");
+    }
+    drop(first_queues);
+    drop(second_queues);
+    first.stop().await;
+    second.stop().await;
+}
+
+// Test: Cancel an action waiter and the reply to an already submitted start.
+// Expected: A fresh waiter processes accepted work, capture still writes the
+//       complete packet, and a newly constructed endpoint starts disabled.
+#[async_test]
+async fn cancelled_waiters_preserve_accepted_capture_work(driver: DefaultDriver) {
+    let (mut endpoint, control) = endpoint();
+    assert!(endpoint.wait_for_endpoint_action().now_or_never().is_none());
+    let capture = Capture::default();
+    let mut request = Box::pin(control.packet_capture(start(6, vec![capture.clone()])));
+    assert!(request.as_mut().now_or_never().is_none());
+    drop(request);
+    assert!(matches!(
+        endpoint.wait_for_endpoint_action().await,
+        EndpointAction::RestartRequired
+    ));
+    let memory = GuestMemory::allocate(16384);
+    memory.write_at(8192, b"packet").unwrap();
+    let mut pool = Bufs::new(memory);
+    let mut capture_queues = queues(&mut endpoint, &driver).await;
+    capture_queues[0].rx_avail(&mut pool, &[RxId(0)]);
+    assert_eq!(
+        capture_queues[0]
+            .tx_avail(&mut pool, &[packet(8192, 6, 1)])
+            .unwrap(),
+        (true, 1)
+    );
+    assert_eq!(decode(&capture), (vec![6], vec![(6, b"packet".to_vec())]));
+    drop(capture_queues);
+    endpoint.stop().await;
+    drop(endpoint);
+    let (mut fresh, fresh_control) = self::endpoint();
+    assert!(apply(&mut fresh, &fresh_control, stop()).await.1.is_none());
+    let mut fresh_queues = queues(&mut fresh, &driver).await;
+    fresh_queues[0].rx_avail(&mut pool, &[RxId(1)]);
+    fresh_queues[0]
+        .tx_avail(&mut pool, &[packet(8192, 6, 2)])
+        .unwrap();
+    let mut received = [RxId(99)];
+    assert_eq!(
+        fresh_queues[0].rx_poll(&mut pool, &mut received).unwrap(),
+        1
+    );
+    assert_eq!(received[0].0, 1);
+    let mut delivered = [0; 6];
+    pool.guest_memory().read_at(2048, &mut delivered).unwrap();
+    assert_eq!(&delivered, b"packet");
+    assert_eq!(decode(&capture), (vec![6], vec![(6, b"packet".to_vec())]));
+    drop(fresh_queues);
+    fresh.stop().await;
 }
 
 // Test: Use a disabled capture endpoint for ordinary loopback traffic.
