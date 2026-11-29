@@ -6,6 +6,7 @@ use super::*;
 use crate::service::diagnostics::DiagnosticsEmitter;
 use pal_async::async_test;
 use std::mem::offset_of;
+use test_with_tracing::test;
 use uefi_specs::hyperv::advanced_logger::{
     AdvancedLoggerInfo, AdvancedLoggerMessageEntryV2, DXE_PHASE, SIG_ENTRY, SIG_HEADER,
 };

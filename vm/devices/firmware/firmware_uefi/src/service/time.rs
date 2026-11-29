@@ -240,6 +240,8 @@ mod tests {
         (time_access, service)
     }
 
+    // Test: Set a guest calendar time and advance the mock clock by two seconds.
+    // Expected: GetTime preserves all fields and reflects the elapsed seconds.
     #[test]
     fn test_basic_get_time_set_time() {
         let (time_access, mut service) = new_test_time_service();
@@ -263,8 +265,9 @@ mod tests {
         assert_eq!(init_time, new_time);
     }
 
+    // Test: Set a time with a timezone outside the EFI range.
+    // Expected: The service returns InvalidArg without changing the clock.
     #[test]
-    #[should_panic]
     fn test_validate_timezone() {
         let (_, mut service) = new_test_time_service();
         let init_time = EFI_TIME {
@@ -280,11 +283,17 @@ mod tests {
             daylight: EfiDaylight::new().with_adjust_daylight(true),
             pad2: 0,
         };
-        service.set_time(init_time).unwrap();
+        let before = service.get_time().unwrap();
+        assert!(matches!(
+            service.set_time(init_time),
+            Err(TimeServiceError::InvalidArg)
+        ));
+        assert_eq!(service.get_time().unwrap(), before);
     }
 
+    // Test: Set a time with an undefined daylight bit.
+    // Expected: The service returns InvalidArg without changing the clock.
     #[test]
-    #[should_panic]
     fn test_validate_daylight() {
         let (_, mut service) = new_test_time_service();
         let init_time = EFI_TIME {
@@ -300,6 +309,53 @@ mod tests {
             daylight: EfiDaylight::from(4),
             pad2: 0,
         };
-        service.set_time(init_time).unwrap();
+        let before = service.get_time().unwrap();
+        assert!(matches!(
+            service.set_time(init_time),
+            Err(TimeServiceError::InvalidArg)
+        ));
+        assert_eq!(service.get_time().unwrap(), before);
+    }
+
+    // Test: Restore zone/daylight metadata while the separately owned clock advances.
+    // Expected: GetTime uses the restored metadata and current clock, not the saved time.
+    #[test]
+    fn restore_preserves_metadata_without_rewinding_clock() {
+        use vmcore::save_restore::SaveRestore;
+
+        let (clock, mut service) = new_test_time_service();
+        let time = EFI_TIME {
+            year: 2024,
+            month: 2,
+            day: 29,
+            hour: 23,
+            minute: 59,
+            second: 59,
+            timezone: EfiTimezone(-480),
+            daylight: EfiDaylight::new().with_adjust_daylight(true),
+            ..EFI_TIME::default()
+        };
+        service.set_time(time).unwrap();
+        let saved = service.save().unwrap();
+        service
+            .set_time(EFI_TIME {
+                timezone: EfiTimezone(60),
+                daylight: EfiDaylight::new(),
+                ..time
+            })
+            .unwrap();
+        clock.tick(Duration::from_secs(2));
+        service.restore(saved).unwrap();
+        assert_eq!(
+            service.get_time().unwrap(),
+            EFI_TIME {
+                month: 3,
+                day: 1,
+                hour: 0,
+                minute: 0,
+                second: 1,
+                ..time
+            }
+        );
     }
 }

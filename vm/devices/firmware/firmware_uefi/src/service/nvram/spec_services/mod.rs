@@ -1490,6 +1490,7 @@ mod test {
     // if one tries to use any particularly "exotic" chars (that cannot be
     // represented in UCS-2).
     use pal_async::async_test;
+    use test_with_tracing::test;
     use wchar::wchz;
 
     use zerocopy::IntoBytes;
@@ -1562,6 +1563,8 @@ mod test {
         }
     }
 
+    // Test: Read and enumerate mixed boot/runtime variables across ExitBootServices.
+    // Expected: Exact bytes survive and boot-only variables disappear at runtime.
     #[async_test]
     async fn runtime_vars() {
         let nvram_storage = InMemoryNvram::new();
@@ -1690,6 +1693,8 @@ mod test {
         assert!(err.is_none());
     }
 
+    // Test: Delete an existing variable with mismatched then matching attributes.
+    // Expected: Mismatch preserves its bytes; matching deletion removes it.
     #[async_test]
     async fn delete_with_mismatched_attributes_fails() {
         let nvram_storage = InMemoryNvram::new();
@@ -1740,6 +1745,8 @@ mod test {
         assert!(err.is_none());
     }
 
+    // Test: Delete a regular variable with mismatched then no-access attributes.
+    // Expected: Mismatch is rejected; the no-access deletion exception succeeds.
     #[async_test]
     async fn delete_non_authenticated_variable_with_attributes_requires_match() {
         let nvram_storage = InMemoryNvram::new();
@@ -1791,6 +1798,8 @@ mod test {
         assert!(err.is_none());
     }
 
+    // Test: Delete a non-authenticated variable using no access attributes.
+    // Expected: The variable disappears even with nonzero supplied data.
     #[async_test]
     async fn delete_non_authenticated_variable_with_no_access_attributes() {
         let nvram_storage = InMemoryNvram::new();
@@ -1825,6 +1834,8 @@ mod test {
         assert!(err.is_none());
     }
 
+    // Test: Delete a variable with zero data and matching attributes.
+    // Expected: Reads return NOT_FOUND without attributes or data.
     #[async_test]
     async fn delete_with_zero_data_size() {
         let nvram_storage = InMemoryNvram::new();
@@ -1857,6 +1868,8 @@ mod test {
         assert!(err.is_none());
     }
 
+    // Test: Delete runtime and boot-only variables after ExitBootServices.
+    // Expected: Only the runtime variable is deleted; boot-only data stays hidden.
     #[async_test]
     async fn delete_runtime_variable_at_runtime_requires_runtime_access() {
         let nvram_storage = InMemoryNvram::new();
@@ -1916,6 +1929,8 @@ mod test {
         assert!(matches!(err, Some(NvramError::InvalidRuntimeAccess)));
     }
 
+    // Test: Append with mismatched then matching attributes.
+    // Expected: Only the valid append contributes bytes; APPEND_WRITE is not stored.
     #[async_test]
     async fn append_requires_attribute_match() {
         let nvram_storage = InMemoryNvram::new();
@@ -1962,6 +1977,9 @@ mod test {
 
     // Test: Probe an existing variable with a null, zero-capacity data buffer, then retry with the required capacity.
     // Expected: The probe reports BUFFER_TOO_SMALL, exact size and attributes without data; the retry returns the unchanged variable.
+    // IGNORED: The RAM-only regression still returns SUCCESS instead of
+    //       BUFFER_TOO_SMALL when enabled on the synchronized source.
+    //       Retain it until a separately authorized production fix is available.
     #[async_test]
     #[ignore = "Product bug: null-buffer size probe returns SUCCESS and variable data instead of BUFFER_TOO_SMALL"]
     async fn known_bug_get_variable_null_buffer_probe_reports_required_capacity() {
@@ -2048,5 +2066,59 @@ mod test {
             assert_eq!(data, Some(b"firmware".to_vec()));
             assert_eq!((returned_attributes, size), (attributes, 8));
         }
+    }
+
+    // Test: Restore runtime NVRAM containing peer variables, then reset for boot.
+    // Expected: Runtime visibility survives restore; reset reveals intact boot-only data.
+    #[async_test]
+    async fn runtime_visibility_survives_restore_and_reset_preserves_peer_values() {
+        use vmcore::save_restore::SaveRestore;
+
+        let runtime_name = wchz!(u16, "RuntimePeer").as_bytes();
+        let boot_name = wchz!(u16, "BootPeer").as_bytes();
+        let runtime_attr: u32 = EfiVariableAttributes::DEFAULT_ATTRIBUTES.into();
+        let boot_attr: u32 = EfiVariableAttributes::DEFAULT_ATTRIBUTES
+            .with_runtime_access(false)
+            .into();
+        let mut source = NvramSpecServices::new(InMemoryNvram::new());
+        source.prepare_for_boot();
+        source
+            .set_test_var(runtime_name, runtime_attr, b"runtime payload")
+            .await
+            .unwrap_efi_success();
+        source
+            .set_test_var(boot_name, boot_attr, b"boot payload")
+            .await
+            .unwrap_efi_success();
+        source.exit_boot_services();
+        let state = source.save().unwrap();
+        drop(source);
+
+        let mut restored = NvramSpecServices::new(InMemoryNvram::new());
+        restored.restore(state).unwrap();
+        assert_eq!(
+            restored.get_test_var(runtime_name).await.unwrap_efi_success(),
+            (runtime_attr, Some(b"runtime payload".to_vec()))
+        );
+        let NvramResult((attr, data), status, error) = restored.get_test_var(boot_name).await;
+        assert_eq!((attr, data), (0, None));
+        assert_eq!(status, EfiStatus::NOT_FOUND);
+        assert!(matches!(error, Some(NvramError::InvalidRuntimeAccess)));
+        let NvramResult((), status, error) = restored
+            .set_test_var(boot_name, boot_attr, b"must not overwrite")
+            .await;
+        assert_eq!(status, EfiStatus::INVALID_PARAMETER);
+        assert!(matches!(error, Some(NvramError::InvalidRuntimeAccess)));
+
+        restored.reset();
+        restored.prepare_for_boot();
+        assert_eq!(
+            restored.get_test_var(runtime_name).await.unwrap_efi_success(),
+            (runtime_attr, Some(b"runtime payload".to_vec()))
+        );
+        assert_eq!(
+            restored.get_test_var(boot_name).await.unwrap_efi_success(),
+            (boot_attr, Some(b"boot payload".to_vec()))
+        );
     }
 }

@@ -323,11 +323,15 @@ mod save_restore {
             restored.stop().await;
         }
 
+        // Test: Stop a pending PIO watchdog callback, restore and rearm the timer.
+        // Expected: Stop waits; restore does not refire; rearming fires once on time.
         #[async_test]
         async fn port_io_stop_restore_and_rearm(driver: DefaultDriver) {
             check_stop_restore_and_rearm(driver, false).await;
         }
 
+        // Test: Stop a pending MMIO watchdog callback, restore and rearm the timer.
+        // Expected: Stop waits; restore does not refire; rearming fires once on time.
         #[async_test]
         async fn mmio_stop_restore_and_rearm(driver: DefaultDriver) {
             check_stop_restore_and_rearm(driver, true).await;

@@ -159,6 +159,8 @@ mod tests {
         }
     }
 
+    // Test: Match approved exact, prefix and image messages with common line endings.
+    // Expected: Each is suppressed and counted under its narrow pattern.
     #[test]
     fn approved_messages_are_suppressed_with_or_without_line_endings() {
         let mut suppressor = LogSuppressor::new();
@@ -179,6 +181,8 @@ mod tests {
         assert_eq!(suppressor.suppressed_logs.len(), 10);
     }
 
+    // Test: Filter approved VMBus warnings for ten channel GUIDs and line endings.
+    // Expected: All thirty warnings share one suppression counter.
     #[test]
     fn approved_vmbus_channel_warnings_are_suppressed() {
         let mut suppressor = LogSuppressor::new();
@@ -209,6 +213,8 @@ mod tests {
         assert_eq!(suppressor.suppressed_logs.len(), 1);
     }
 
+    // Test: Match single-line VMBus warning suffix variations.
+    // Expected: Each suffix is suppressed under the same approved prefix.
     #[test]
     fn vmbus_channel_warnings_are_suppressed_regardless_of_suffix() {
         let mut suppressor = LogSuppressor::new();
@@ -223,6 +229,8 @@ mod tests {
         );
     }
 
+    // Test: Filter approved boot and capsule messages at observed levels and phases.
+    // Expected: Each message is suppressed once without depending on phase.
     #[test]
     fn approved_boot_and_capsule_messages_are_suppressed_at_observed_levels_and_phases() {
         let mut suppressor = LogSuppressor::new();
@@ -243,6 +251,8 @@ mod tests {
         }
     }
 
+    // Test: Match similar statuses, altered identifiers and embedded extra errors.
+    // Expected: None is suppressed or counted as an approved message.
     #[test]
     fn similar_messages_and_other_statuses_remain_visible() {
         let mut suppressor = LogSuppressor::new();
@@ -280,6 +290,8 @@ mod tests {
         assert!(suppressor.suppressed_logs.is_empty());
     }
 
+    // Test: Repeat existing substring filters and vary unsupported-image addresses.
+    // Expected: Each original pattern retains its exact accumulated count.
     #[test]
     fn existing_filters_and_suppression_counts_are_preserved() {
         let mut suppressor = LogSuppressor::new();
@@ -306,6 +318,8 @@ mod tests {
         );
     }
 
+    // Test: Filter an approved INFO message at default and full log levels.
+    // Expected: Level rejection precedes suppression and cannot increment its count.
     #[test]
     fn level_filtering_still_precedes_suppression() {
         let mut suppressor = LogSuppressor::new();

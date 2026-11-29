@@ -66,7 +66,10 @@ impl Inspect for Gpa {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
+    // Test: Validate ordinary, high-bit and minimum nonzero diagnostic addresses.
+    // Expected: All are accepted and the ordinary address round-trips exactly.
     #[test]
     fn test_valid_gpa() {
         assert!(Gpa::new(0x1000).is_ok());
@@ -75,16 +78,22 @@ mod tests {
         assert_eq!(Gpa::new(0x1000).unwrap().get(), 0x1000);
     }
 
+    // Test: Validate the reserved zero diagnostic address.
+    // Expected: InvalidValue retains the rejected address.
     #[test]
     fn test_invalid_gpa_zero() {
         assert_eq!(Gpa::new(0), Err(GpaError::InvalidValue(0)));
     }
 
+    // Test: Validate the reserved all-ones diagnostic address.
+    // Expected: InvalidValue retains the rejected address.
     #[test]
     fn test_invalid_gpa_max() {
         assert_eq!(Gpa::new(u32::MAX), Err(GpaError::InvalidValue(u32::MAX)));
     }
 
+    // Test: Widen a validated diagnostic address for guest memory access.
+    // Expected: All address bits are preserved.
     #[test]
     fn test_as_u64() {
         let gpa = Gpa::new(0x1234_5678).unwrap();

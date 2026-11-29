@@ -214,6 +214,8 @@ mod tests {
         buffer.resize(buffer.len().next_multiple_of(ALIGNMENT), 0);
     }
 
+    // Test: Process split approved messages, an unrelated error and final fragments.
+    // Expected: Assembly precedes filtering and only the unrelated error survives.
     #[test]
     fn processing_filters_assembled_messages_and_preserves_other_errors() {
         let mut buffer = Vec::new();

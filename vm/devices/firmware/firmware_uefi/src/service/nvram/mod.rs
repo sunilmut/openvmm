@@ -711,6 +711,7 @@ mod tests {
     use super::*;
     use firmware_uefi_custom_vars::ApplyDeltaError;
     use pal_async::async_test;
+    use test_with_tracing::test;
     use ucs2::Ucs2LeSlice;
     use uefi_nvram_specvars::signature_list::SignatureData;
     use uefi_nvram_specvars::signature_list::SignatureList;
@@ -760,6 +761,8 @@ mod tests {
         }
     }
 
+    // Test: Fill the RAM-backed compatibility store and attempt writes and appends.
+    // Expected: Capacity and length errors are distinct and existing bytes survive.
     #[async_test]
     async fn full_nvram_guest_writes_return_out_of_resources() {
         use hcl_compat_uefi_nvram_storage::HclCompatNvram;
@@ -903,6 +906,8 @@ mod tests {
         }
     }
 
+    // Test: Parse identical raw and authentication-prefixed signature lists.
+    // Expected: Both representations produce the same signature identities.
     #[test]
     fn authenticated_and_raw_signature_payloads_parse_identically() {
         let raw = x509_variable(&[b"cert1"]);
@@ -915,6 +920,8 @@ mod tests {
         );
     }
 
+    // Test: Compare a baseline signature set with overlapping and extra loaded keys.
+    // Expected: Only the absent baseline key is counted as missing.
     #[test]
     fn signature_set_difference_ignores_extra_loaded_signatures() {
         let base = collect_signature_set(&x509_variable(&[b"cert1", b"cert2"])).unwrap();
@@ -923,6 +930,8 @@ mod tests {
         assert_eq!(base.difference(&loaded).count(), 1);
     }
 
+    // Test: Format the secure-boot report with maximum-sized counters.
+    // Expected: The complete report fits the existing trace message limit.
     #[test]
     fn secure_boot_variable_report_fits_get_trace_limit() {
         const GET_TRACE_MESSAGE_MAX_BYTES: usize = 256;
@@ -945,6 +954,8 @@ mod tests {
         );
     }
 
+    // Test: Validate lengths at, above and far above the NVRAM allocation cap.
+    // Expected: Only the permitted boundary yields a host buffer length.
     #[test]
     fn nvram_command_buffer_size_is_bounded() {
         assert_eq!(
@@ -964,6 +975,8 @@ mod tests {
     /// (~4 GiB) and only then try to read guest memory. A missing check either OOMs
     /// or reports [`EfiStatus::DEVICE_ERROR`] after that read fails. The length gate
     /// returns [`EfiStatus::INVALID_PARAMETER`] without allocating.
+    // Test: Submit oversized guest NVRAM lengths, then a legal write.
+    // Expected: Oversized requests are rejected before allocation and legal data persists.
     #[async_test]
     async fn oversized_guest_nvram_buffers_are_rejected() {
         use std::mem::size_of;
@@ -1106,8 +1119,20 @@ mod tests {
             .await,
             EfiStatus::SUCCESS
         );
+        assert_eq!(
+            nvram.services
+                .get_variable_ucs2(
+                    Guid::default(),
+                    Ucs2LeSlice::from_slice_with_nul(name.as_bytes()).unwrap(),
+                )
+                .await
+                .unwrap(),
+            (EfiVariableAttributes::DEFAULT_ATTRIBUTES.into(), data.to_vec())
+        );
     }
 
+    // Test: Report a secure-boot variable absent from RAM-backed storage.
+    // Expected: All baseline keys are missing and absence/custom provenance are exact.
     #[async_test]
     async fn missing_secure_boot_variable_is_reported_as_not_present() {
         let mut nvram = nvram_services(InMemoryNvram::new());
@@ -1128,6 +1153,8 @@ mod tests {
         assert_eq!(report.missing_entries, 1);
     }
 
+    // Test: Report a present but empty secure-boot variable.
+    // Expected: Presence is distinct from absence and all baseline keys are missing.
     #[async_test]
     async fn empty_secure_boot_variable_reports_all_entries_missing() {
         let (vendor, name) = vars::DB();
@@ -1155,6 +1182,8 @@ mod tests {
         assert_eq!(report.missing_entries, 2);
     }
 
+    // Test: Report loaded secure-boot keys with one overlap and one extra key.
+    // Expected: Byte and key counts are exact and only the baseline gap is missing.
     #[async_test]
     async fn populated_secure_boot_variable_reports_signature_counts() {
         use uefi_specs::hyperv::nvram::vars::MSFT_SECURE_BOOT_PRODUCTION_GUID;
@@ -1191,6 +1220,8 @@ mod tests {
         assert_eq!(report.missing_entries, 1);
     }
 
+    // Test: Reopen populated NVRAM with invalid templates and secure boot disabled.
+    // Expected: Templates are not reapplied and the existing variable survives.
     #[async_test]
     async fn invalid_templates_are_ignored_after_first_boot_without_secure_boot() {
         let mut storage = InMemoryNvram::new();
@@ -1200,7 +1231,7 @@ mod tests {
             .await
             .unwrap();
 
-        NvramServices::new(
+        let mut nvram = NvramServices::new(
             Box::new(storage),
             Some(invalid_base_template()),
             Some(b"not json".to_vec().into()),
@@ -1210,8 +1241,14 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(
+            nvram.services.get_variable_ucs2(Guid::default(), name).await.unwrap(),
+            (0, vec![1])
+        );
     }
 
+    // Test: Reopen populated NVRAM with an invalid baseline and secure boot enabled.
+    // Expected: Reporting failure does not erase the existing variable.
     #[async_test]
     async fn invalid_base_template_is_ignored_after_first_boot_with_secure_boot() {
         let mut storage = InMemoryNvram::new();
@@ -1221,7 +1258,7 @@ mod tests {
             .await
             .unwrap();
 
-        NvramServices::new(
+        let mut nvram = NvramServices::new(
             Box::new(storage),
             Some(invalid_base_template()),
             None,
@@ -1231,8 +1268,14 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(
+            nvram.services.get_variable_ucs2(Guid::default(), name).await.unwrap(),
+            (0, vec![1])
+        );
     }
 
+    // Test: Initialize empty NVRAM using an invalid baseline template.
+    // Expected: Construction returns the typed baseline loading error.
     #[async_test]
     async fn invalid_base_template_fails_on_first_boot() {
         assert!(matches!(
@@ -1249,6 +1292,8 @@ mod tests {
         ));
     }
 
+    // Test: Apply an append-only custom template without a baseline.
+    // Expected: Injection returns the typed AppendWithoutBase error.
     #[async_test]
     async fn invalid_delta_fails_on_first_boot() {
         let mut nvram = nvram_services(InMemoryNvram::new());
@@ -1263,6 +1308,8 @@ mod tests {
         ));
     }
 
+    // Test: Inject malformed custom JSON into empty NVRAM.
+    // Expected: The typed custom JSON loading error is returned.
     #[async_test]
     async fn malformed_json_fails_on_first_boot() {
         let mut nvram = nvram_services(InMemoryNvram::new());
@@ -1275,6 +1322,8 @@ mod tests {
         ));
     }
 
+    // Test: Parse and inject the deferred Windows baseline on first boot.
+    // Expected: The platform key is present in the resulting NVRAM.
     #[async_test]
     async fn deferred_base_template_parses_on_first_boot() {
         let mut nvram = nvram_services(InMemoryNvram::new());
@@ -1292,6 +1341,8 @@ mod tests {
         assert!(nvram.services.get_variable_ucs2(vendor, name).await.is_ok());
     }
 
+    // Test: Inject a replacement template omitting dbx on first boot.
+    // Expected: PK is present and dbx is absent rather than synthesized.
     #[async_test]
     async fn omitted_dbx_is_not_injected_on_first_boot() {
         let custom_vars = br#"{

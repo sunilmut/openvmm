@@ -815,6 +815,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
     use std::task::Wake;
+    use test_with_tracing::test;
     use ucs2::Ucs2LeSlice;
     use uefi_nvram_storage::EFI_TIME;
     use uefi_nvram_storage::NextVariable;
@@ -912,9 +913,11 @@ mod tests {
         }
     }
 
-    struct TestLogger;
+    struct TestLogger(Arc<Mutex<Vec<UefiEvent>>>);
     impl UefiLogger for TestLogger {
-        fn log_event(&self, _event: UefiEvent) {}
+        fn log_event(&self, event: UefiEvent) {
+            self.0.lock().push(event);
+        }
     }
 
     struct TestWatchdog;
@@ -945,6 +948,7 @@ mod tests {
         gm: GuestMemory,
         permits: mesh::Sender<()>,
         writes: Arc<Mutex<Vec<Vec<u8>>>>,
+        events: Arc<Mutex<Vec<UefiEvent>>>,
         _keeper: VmTimeKeeper,
     }
 
@@ -956,6 +960,7 @@ mod tests {
         let (_watchdog_send, watchdog_recv) = mesh::channel();
         let (permits, permits_recv) = mesh::channel();
         let writes = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
         let storage: Box<dyn VmmNvramStorage> = Box::new(GatedNvram {
             inner: InMemoryNvram::new(),
             permits: permits_recv,
@@ -976,7 +981,9 @@ mod tests {
                         .await
                         .unwrap(),
                 ),
-                event_log: service::event_log::EventLogServices::new(Box::new(TestLogger)),
+                event_log: service::event_log::EventLogServices::new(Box::new(TestLogger(
+                    events.clone(),
+                ))),
                 uefi_watchdog: service::uefi_watchdog::UefiWatchdogServices::new(
                     vmtime.access("uefi-watchdog"),
                     Box::new(TestWatchdog),
@@ -1005,6 +1012,7 @@ mod tests {
             gm,
             permits,
             writes,
+            events,
             _keeper: keeper,
         }
     }
@@ -1068,8 +1076,8 @@ mod tests {
         .unwrap();
     }
 
-    /// The I/O handler must not wait for the backing store: the store can
-    /// depend on a thread that is itself waiting for this device's lock.
+    // Test: Issue an NVRAM write whose backing store waits for a permit.
+    // Expected: I/O defers, wakes its poller, and completes only after persistence.
     #[async_test]
     async fn nvram_command_defers_instead_of_blocking(driver: DefaultDriver) {
         let TestDevice {
@@ -1078,6 +1086,7 @@ mod tests {
             permits,
             writes,
             _keeper,
+            ..
         } = test_device(&driver, false).await;
         let waker = Arc::new(CountingWaker::default());
         dev.poll_device(&mut Context::from_waker(&waker.clone().into()));
@@ -1107,8 +1116,8 @@ mod tests {
         assert_eq!(*writes.lock(), [vec![1, 2, 3]]);
     }
 
-    /// Commands issued while another runs are queued, not dropped, and all
-    /// complete in order.
+    // Test: Issue three NVRAM writes and release their persistence permits in order.
+    // Expected: Each token and exact payload completes in FIFO order without loss.
     #[async_test]
     async fn concurrent_nvram_commands_complete_in_order(driver: DefaultDriver) {
         let TestDevice {
@@ -1117,6 +1126,7 @@ mod tests {
             permits,
             writes,
             _keeper,
+            ..
         } = test_device(&driver, false).await;
         dev.poll_device(&mut Context::from_waker(Waker::noop()));
 
@@ -1162,7 +1172,8 @@ mod tests {
         assert_eq!(*writes.lock(), [vec![1], vec![2], vec![3]]);
     }
 
-    /// The MMIO register pair (used on aarch64) defers the same way.
+    // Test: Issue a gated NVRAM command through the MMIO register pair.
+    // Expected: Status, token and persistence remain pending until the permit.
     #[async_test]
     async fn nvram_command_over_mmio_defers(driver: DefaultDriver) {
         let TestDevice {
@@ -1171,6 +1182,7 @@ mod tests {
             permits,
             writes,
             _keeper,
+            ..
         } = test_device(&driver, true).await;
         dev.poll_device(&mut Context::from_waker(Waker::noop()));
 
@@ -1205,8 +1217,8 @@ mod tests {
         assert_eq!(*writes.lock(), [vec![3, 4]]);
     }
 
-    /// Stopping the device finishes a running command, so saved state never
-    /// has one in flight.
+    // Test: Stop with both a running NVRAM write and a queued write.
+    // Expected: Stop drains both in order and waits for their persistence.
     #[async_test]
     async fn stop_finishes_a_running_nvram_command(driver: DefaultDriver) {
         let TestDevice {
@@ -1215,6 +1227,7 @@ mod tests {
             permits,
             writes,
             _keeper,
+            ..
         } = test_device(&driver, false).await;
         dev.poll_device(&mut Context::from_waker(Waker::noop()));
 
