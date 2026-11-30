@@ -836,10 +836,13 @@ mod tests {
     use crate::report::IgvmAttestRequestBase;
     use clap::Parser;
     use serde_json::json;
+    use test_with_tracing::test;
     use zerocopy::IntoBytes;
 
     mod behavior_tests;
 
+    // Test: Decode version-one claims containing the guest configuration schema.
+    // Expected: Guest identity and user data survive decoding unchanged.
     #[test]
     fn runtime_claims_json_parses_version1() {
         let runtime_json = serde_json::to_vec(&json!({
@@ -878,6 +881,8 @@ mod tests {
         assert_eq!(parsed["user-data"], "deadbeef");
     }
 
+    // Test: Decode an unsupported request version with malformed JSON.
+    // Expected: The unsupported request is rejected before claims are accepted.
     #[test]
     fn runtime_claims_json_parses_unsupported_version() {
         let mut runtime_json = serde_json::to_vec(&json!({
@@ -909,14 +914,28 @@ mod tests {
         let mut buffer = Vec::from(request.as_bytes());
         buffer.extend_from_slice(&runtime_json);
 
-        runtime_claims_json(&buffer).expect_err("parsing unsupported version should fail");
+        let error =
+            runtime_claims_json(&buffer).expect_err("parsing unsupported version should fail");
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("unexpected attestation request version 2")
+        );
     }
 
+    // Test: Parse a command line without an action.
+    // Expected: The CLI rejects the invocation before any TPM access.
     #[test]
     fn cli_requires_action() {
         assert!(Cli::try_parse_from(["tpm_guest_tests"]).is_err());
     }
 
+    // Test: Request certificate retries without expected certificate bytes.
+    // Expected: Configuration rejects the incomplete comparison request.
     #[test]
     fn cli_retry_requires_expected_data() {
         let cli =
@@ -925,6 +944,8 @@ mod tests {
         assert!(err.contains("--retry"));
     }
 
+    // Test: Configure expected certificate bytes using prefixed hex.
+    // Expected: Configuration retains the decoded binary comparison bytes.
     #[test]
     fn cli_expected_data_hex_parses() {
         let cli = Cli::try_parse_from([
@@ -938,6 +959,8 @@ mod tests {
         assert_eq!(config.ak_cert_expected.as_deref(), Some(&b"AB"[..]));
     }
 
+    // Test: Configure certificate output without a comparison.
+    // Expected: The output path is retained and comparison remains optional.
     #[test]
     fn cli_ak_cert_output_file_parses() {
         let cli =

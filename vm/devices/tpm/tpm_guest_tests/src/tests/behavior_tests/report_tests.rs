@@ -74,11 +74,38 @@ fn runtime_report_validation_distinguishes_each_wire_contract() {
             io::ErrorKind::InvalidData
         );
     }
+
     for length in [0, IGVM_REQUEST_BASE_SIZE - 1] {
         let error = runtime_claims_json(&vec![0; length]).unwrap_err();
         assert!(error.to_string().contains("smaller than base request size"));
     }
     let error = runtime_claims_json(&report(b"{", |_| {})).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("failed to parse runtime claims JSON")
+    );
+}
+
+// Test: Decode claims from an NV buffer containing bytes past the declared report.
+// Expected: Padding cannot alter valid claims or complete truncated claims JSON.
+#[test]
+fn runtime_claims_respect_declared_report_boundary_with_nv_padding() {
+    let mut buffer = report(br#"{"guest":"original"}"#, |_| {});
+    buffer.extend_from_slice(br#"{"guest":"replacement"}"#);
+    buffer.extend_from_slice(&[0; 32]);
+    assert_eq!(
+        runtime_claims_json(&buffer).unwrap(),
+        Some(json!({"guest": "original"}))
+    );
+
+    let mut truncated = report(br#"{"guest":1"#, |_| {});
+    truncated.extend_from_slice(b"}");
+    let error = runtime_claims_json(&truncated).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::InvalidData
+    );
     assert!(
         error
             .to_string()

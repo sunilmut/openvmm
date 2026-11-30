@@ -283,3 +283,77 @@ fn ak_certificate_comparison_limits_and_retry_are_observable() {
     );
     assert_consumed(&state);
 }
+
+// Test: Read distinct binary chunks spanning two full TPM transfers and a tail.
+// Expected: Owner/index/session/size/offset bytes match the wire contract, and
+//       the caller receives every byte in order without padding or duplication.
+#[test]
+fn nv_multichunk_read_preserves_full_wire_requests_and_data_order() {
+    let chunk = tpm_protocol::tpm20proto::MAX_DIGEST_BUFFER_SIZE;
+    let bytes: Vec<u8> = (0..2 * chunk + 3)
+        .map(|offset| ((offset * 37 + offset / chunk) % 256) as u8)
+        .collect();
+    let (mut helper, state) = helper(reads(INDEX, &bytes));
+    assert_eq!(read_nv_index(&mut helper, INDEX).unwrap(), bytes);
+    assert_consumed(&state);
+    let state = state.lock();
+    assert_eq!(state.commands.len(), 4);
+    assert_eq!(
+        state.commands[0],
+        [0x80, 1, 0, 0, 0, 14, 0, 0, 1, 0x69, 1, 0x50, 0, 0x16]
+    );
+    for (command, (size, offset)) in state.commands[1..].iter().zip([
+        (chunk as u16, 0u16),
+        (chunk as u16, chunk as u16),
+        (3, (2 * chunk) as u16),
+    ]) {
+        let expected = [
+            // Header, owner, NV handle, authorization size and password session.
+            &[0x80, 2, 0, 0, 0, 35, 0, 0, 1, 0x4e][..],
+            &[0x40, 0, 0, 1, 1, 0x50, 0, 0x16],
+            &[0, 0, 0, 9, 0x40, 0, 0, 9, 0, 0, 0, 0, 0],
+            &size.to_be_bytes(),
+            &offset.to_be_bytes(),
+        ]
+        .concat();
+        assert_eq!(*command, expected);
+    }
+}
+
+// Test: Fail each report operation after the preceding mock operations succeed.
+// Expected: The original TPM error or missing-index context reaches the caller;
+//       no later operation runs and no partial report is returned as success.
+#[test]
+fn report_failures_stop_at_each_protocol_stage() {
+    let payload = [0x91; 64];
+    let stages = [
+        (READ_PUBLIC, public(NV_INDEX_GUEST_INPUT, 64)),
+        (WRITE, success()),
+        (READ_PUBLIC, public(NV_INDEX_GUEST_INPUT, 64)),
+        (READ, data(&payload)),
+        (READ_PUBLIC, public(NV_INDEX_ATTESTATION_REPORT, 4)),
+        (READ, data(b"done")),
+    ];
+    for failed in 1..stages.len() {
+        let mut steps = stages[..failed].to_vec();
+        steps.push((stages[failed].0, failure()));
+        let (mut helper, state) = helper(steps);
+        let error = handle_report(&mut helper, &payload).unwrap_err();
+        if stages[failed].0 == READ_PUBLIC {
+            let index = if failed == 2 {
+                NV_INDEX_GUEST_INPUT
+            } else {
+                NV_INDEX_ATTESTATION_REPORT
+            };
+            assert_eq!(error.to_string(), format!("NV index {index:#x} not found"));
+        } else {
+            assert_tpm_failure(error);
+        }
+        assert_consumed(&state);
+        assert_eq!(state.lock().commands.len(), failed + 1);
+    }
+    let (mut helper, state) = helper(vec![(READ_PUBLIC, failure()), (DEFINE, failure())]);
+    assert_tpm_failure(handle_report(&mut helper, &payload).unwrap_err());
+    assert_consumed(&state);
+    assert_eq!(state.lock().commands.len(), 2);
+}
