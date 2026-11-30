@@ -4,8 +4,10 @@
 use super::*;
 use test_with_tracing::test;
 
-// Test: Serialize power/reset/event/IPMI notifications and version/time/boot request-response messages with nonzero values and both boolean states.
-// Expected: IDs, categories, canonical booleans, multibyte values and reserved zero bytes match independent wire fixtures; every fixed-message truncation is rejected.
+// Test: Serialize power/reset/event/IPMI notifications and version/time/boot
+//       messages with nonzero values and both boolean states.
+// Expected: IDs, categories, canonical booleans, multibyte values and padding
+//       match independent wire fixtures; every fixed truncation is rejected.
 #[test]
 fn boot_time_and_power_messages_match_wire_layouts() {
     for flag in [false, true] {
@@ -50,8 +52,10 @@ fn boot_time_and_power_messages_match_wire_layouts() {
     }
 }
 
-// Test: Serialize VTL crash/triple-fault and maximum-array attestation requests with distinctive registers, pages and binary data.
-// Expected: Field offsets, lengths, reserved bytes and all array elements survive exactly, without mixing agent/report buffers or crash control/parameters.
+// Test: Serialize VTL crash/triple-fault and maximum-array attestation requests
+//       with distinctive registers, pages and binary data.
+// Expected: Offsets, lengths, padding and all array elements survive exactly,
+//       without mixing agent/report buffers or crash control/parameters.
 #[test]
 fn crash_and_attestation_messages_preserve_binary_fields() {
     let parameters = [1u64, 0x102, 0x30405, 0x6070809, 0xa0b0c0d0e];
@@ -68,6 +72,16 @@ fn crash_and_attestation_messages_preserve_binary_fields() {
         TripleFaultNotification::new(0x44332211, TripleFaultType::UNRECOVERABLE_EXCEPTION, 5),
         &[1, 1, 9, 0, 0x11, 0x22, 0x33, 0x44, 1, 0, 0, 0, 5, 0, 0, 0],
     );
+    let register = std::array::from_fn(|i| (i as u8).wrapping_mul(17));
+    let mut expected = 0x88776655u32.to_le_bytes().to_vec();
+    expected.extend_from_slice(&register);
+    wire(
+        RegisterState {
+            name: 0x88776655,
+            value: register,
+        },
+        &expected,
+    );
     let pages = std::array::from_fn(|index| 0x12345000u64 + index as u64 * 4096);
     let agent = std::array::from_fn(|index| index.wrapping_mul(17) as u8);
     let report = std::array::from_fn(|index| index.wrapping_mul(31) as u8);
@@ -83,8 +97,10 @@ fn crash_and_attestation_messages_preserve_binary_fields() {
     wire(request, &packet(2, 8, &body));
 }
 
-// Test: Serialize VMGS geometry/read/write/flush messages with nonzero flags, 64-bit sector offsets and every defined I/O status.
-// Expected: Each operation has its own request/response ID, exact sector/count/geometry values and zero padding, while status codes round-trip unchanged.
+// Test: Serialize VMGS geometry/read/write/flush messages with nonzero flags,
+//       64-bit sector offsets and every defined I/O status.
+// Expected: Each operation has its own request/response ID, exact geometry,
+//       offsets/counts and zero padding; status codes round-trip unchanged.
 #[test]
 fn vmgs_messages_preserve_geometry_ranges_flags_and_status() {
     wire(VmgsGetDeviceInfoRequest::new(), &[1, 2, 4, 0]);

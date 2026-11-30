@@ -4,7 +4,10 @@
 use super::*;
 use test_with_tracing::test;
 
+mod crash_tests;
+mod dps_tests;
 mod message_tests;
+mod payload_tests;
 mod service_tests;
 
 fn packet(kind: u8, id: u16, body: &[u8]) -> Vec<u8> {
@@ -26,10 +29,15 @@ fn wire<Message: IntoBytes + FromBytes + Immutable + KnownLayout>(
     for len in 0..expected.len() {
         assert!(Message::read_from_bytes(&expected[..len]).is_err());
     }
+    let mut oversized = expected.to_vec();
+    oversized.push(0xa5);
+    assert!(Message::read_from_bytes(&oversized).is_err());
 }
 
-// Test: Construct each typed header and convert raw headers with every message category, including unknown version/ID values.
-// Expected: Header bytes are exact, a category mismatch fails, and matching headers preserve unknown version/ID values without panicking or coercing them.
+// Test: Construct each typed header and convert raw headers with every message
+//       category, including unknown version/ID values.
+// Expected: Header bytes are exact, a category mismatch fails, and matching
+//       headers preserve unknown version/ID values without coercion.
 #[test]
 fn typed_headers_validate_category_and_preserve_wire_identity() {
     let request = HeaderHostRequest::new(HostRequests(0x1234));

@@ -305,20 +305,70 @@ pub struct HclDevicePlatformSettingsV2DynamicSmbios {
 #[cfg(test)]
 mod test {
     use super::*;
+    use test_with_tracing::test;
 
+    // Test: Decode the legacy sample, including its unknown SMBIOS field.
+    // Expected: GUIDs, defaults, binary CPU strings and settings remain usable.
     #[test]
     fn smoke_test_sample() {
-        serde_json::from_slice::<DevicePlatformSettingsV2Json>(include_bytes!(
+        let settings = serde_json::from_slice::<DevicePlatformSettingsV2Json>(include_bytes!(
             "dps_test_json.json"
         ))
         .unwrap();
+        assert!(settings.v1.secure_boot_enabled);
+        assert!(settings.v1.enable_tpm);
+        assert!(matches!(
+            settings.v1.secure_boot_template_id,
+            HclSecureBootTemplateId::MicrosoftWindows
+        ));
+        assert_eq!(
+            settings.v1.bios_guid,
+            guid::guid!("ffdbb77b-5760-4bc4-887c-cea7d5acc551")
+        );
+        assert!(!settings.v1.enable_battery);
+        assert!(!settings.v1.com1.enable_port);
+        assert_eq!(
+            settings.v2.dynamic.smbios.processor_manufacturer,
+            b"Intel            \0"
+        );
+        assert_eq!(settings.v2.dynamic.generation_id_low, 9815980333326143000);
+        assert_eq!(settings.v2.dynamic.generation_id_high, 12244943675700015000);
+        assert_eq!(settings.v2.dynamic.smbios.max_speed, 4000);
+        assert!(settings.v2.r#static.measure_additional_pcrs);
+        assert_eq!(
+            settings.v2.r#static.smbios.bios_lock_string,
+            "12345678901234567890123456789012"
+        );
     }
 
+    // Test: Decode the sample's base64 VTL2 document and optional fields.
+    // Expected: The nested document retains its version and VMBus switches;
+    //       omitted optional settings retain their compatibility defaults.
     #[test]
     fn smoke_test_sample_with_vtl2settings() {
-        serde_json::from_slice::<DevicePlatformSettingsV2Json>(include_bytes!(
+        let settings = serde_json::from_slice::<DevicePlatformSettingsV2Json>(include_bytes!(
             "dps_test_json_with_vtl2settings.json"
         ))
         .unwrap();
+        let document: serde_json::Value =
+            serde_json::from_slice(settings.v2.r#static.vtl2_settings.as_deref().unwrap()).unwrap();
+        assert_eq!(document["version"], "V1");
+        assert_eq!(document["fixed"]["with_vmbus"], true);
+        assert_eq!(document["fixed"]["with_vmbus_relay"], true);
+        assert!(settings.v2.r#static.vpci_instance_filter.is_none());
+        assert!(settings.v2.dynamic.acpi_tables.is_empty());
+        assert!(!settings.v2.r#static.default_boot_always_attempt);
+        assert!(matches!(
+            settings.v2.r#static.guest_state_lifetime,
+            GuestStateLifetime::Default
+        ));
+        assert!(matches!(
+            settings.v2.r#static.guest_state_encryption_policy,
+            GuestStateEncryptionPolicy::Auto
+        ));
+        assert!(matches!(
+            settings.v2.r#static.hardware_sealing_policy_id,
+            HardwareSealingPolicy::None
+        ));
     }
 }

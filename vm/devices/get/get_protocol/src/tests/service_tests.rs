@@ -9,8 +9,10 @@ const GUID_BYTES: [u8; 16] = [
     0x33, 0x22, 0x11, 0, 0x55, 0x44, 0x77, 0x66, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
 ];
 
-// Test: Serialize save/restore state fragments and completion notifications for all statuses plus unknown open-enum values, preserving document sizes and generation IDs.
-// Expected: Request/response/notification categories and IDs differ as specified, packed length fields are exact, and unknown statuses survive unchanged.
+// Test: Serialize save/restore fragments and completion notifications for all
+//       statuses plus unknown values, retaining document sizes/generation IDs.
+// Expected: Request/response/notification categories and IDs differ correctly,
+//       packed length fields are exact and unknown statuses survive unchanged.
 #[test]
 fn state_and_settings_messages_keep_statuses_sizes_and_ids() {
     wire(DevicePlatformSettingsRequestV2::new(), &[1, 2, 18, 0]);
@@ -60,8 +62,10 @@ fn state_and_settings_messages_keep_statuses_sizes_and_ids() {
     }
 }
 
-// Test: Construct guest-state protection messages with two distinct encrypted buffers, full cleartext bytes and extended status capabilities.
-// Expected: The protocol's fixed cleartext length, both encrypted buffer lengths/content and capability bits occupy exact non-overlapping wire positions.
+// Test: Construct guest-state protection messages with two distinct encrypted
+//       buffers, full cleartext bytes and extended status capabilities.
+// Expected: Fixed cleartext length, both encrypted buffers' lengths/content
+//       and capability bits occupy exact non-overlapping wire positions.
 #[test]
 fn guest_state_protection_preserves_both_encrypted_blobs() {
     wire(GuestStateProtectionByIdRequest::new(), &[1, 2, 9, 0]);
@@ -90,8 +94,10 @@ fn guest_state_protection_preserves_both_encrypted_blobs() {
     wire(message, &packet(2, 17, &body));
 }
 
-// Test: Serialize PCI control/binding and VGA proxy messages using a GUID with nonuniform fields and nonzero register offsets/values.
-// Expected: GUID endianness and category/operation IDs are exact, binding booleans are canonical, packed register fields are ordered correctly, and status values are unchanged.
+// Test: Serialize PCI control/binding and VGA proxy messages using a GUID with
+//       nonuniform fields and nonzero register offsets/values.
+// Expected: GUID endianness and operation IDs are exact, bindings canonical,
+//       packed registers ordered correctly and status values unchanged.
 #[test]
 fn pci_binding_and_vga_messages_preserve_identity_and_registers() {
     for code in 0u32..=3 {
@@ -137,8 +143,10 @@ fn pci_binding_and_vga_messages_preserve_identity_and_registers() {
     wire(VgaProxyPciWriteResponse::new(), &[1, 3, 24, 0]);
 }
 
-// Test: Serialize framebuffer, RAM-range and firmware operations, varying statuses and preserving large addresses/offsets and ROM semantics; include battery flags/capacities.
-// Expected: Experimental operation IDs remain distinct, all 64-bit values retain their bits, ROM occupies bit 1, reserved fields are zero, and status/address fields do not overlap.
+// Test: Serialize framebuffer, RAM-range and firmware operations, varying
+//       statuses, large addresses/offsets and ROM semantics; include battery.
+// Expected: Experimental IDs remain distinct, 64-bit values retain their bits,
+//       ROM occupies bit 1, padding is zero and statuses/addresses do not mix.
 #[test]
 fn memory_firmware_and_battery_messages_match_wire_layouts() {
     wire(
@@ -210,8 +218,10 @@ fn memory_firmware_and_battery_messages_match_wire_layouts() {
     );
 }
 
-// Test: Decode future host settings with reserved high feature bits, then toggle known firmware support and serialize the complete DPS document.
-// Expected: Unknown fields do not break compatibility, all 64 feature bits retain exact integer precision, and changing a known flag leaves reserved bits intact.
+// Test: Decode future host settings with reserved high feature bits, then
+//       toggle known firmware support and serialize the complete DPS document.
+// Expected: Unknown fields do not break compatibility, all 64 feature bits
+//       retain exact precision and changing a known flag leaves others intact.
 #[test]
 fn platform_settings_preserve_future_feature_bits_without_numeric_rounding() {
     use crate::dps_json::DevicePlatformSettingsV2Json;
