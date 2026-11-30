@@ -4,8 +4,10 @@
 use super::*;
 use test_with_tracing::test;
 
-// Test: Reject malformed tables and a second-region mapping failure while a queue is active, re-enable to read the old backing, then fail and retry a valid replacement restart.
-// Expected: Rejected tables never stop or replace the live backing, old bytes survive partial construction, and a later valid replacement and retry expose only the committed new bytes.
+// Test: Reject malformed tables and a second-region mapping failure while
+//       active, read the old backing, then fail and retry a valid replacement.
+// Expected: Rejection never stops or replaces live backing, old bytes survive
+//       partial construction, and valid replacement/retry exposes new bytes.
 #[async_test]
 async fn rejected_tables_and_failed_restart_preserve_recoverable_queue_state(
     driver: DefaultDriver,
@@ -63,14 +65,16 @@ async fn rejected_tables_and_failed_restart_preserve_recoverable_queue_state(
             }
             .as_bytes(),
         );
-        let directory = std::fs::File::open(".").unwrap();
+        let read_only_backing = tempfile::NamedTempFile::new().unwrap();
+        read_only_backing.as_file().set_len(4096).unwrap();
+        let read_only = std::fs::File::open(read_only_backing.path()).unwrap();
         assert_eq!(
             exchange_fds(
                 &frontend,
                 VhostUserRequestCode::SET_MEM_TABLE,
                 &payload,
                 true,
-                &[replacement.into(), directory.into()],
+                &[replacement.into(), read_only.into()],
             )
             .await,
             1u64.to_le_bytes()
@@ -144,8 +148,9 @@ async fn rejected_tables_and_failed_restart_preserve_recoverable_queue_state(
     assert_eq!(calls.starts[3].cursors, (0, 0));
 }
 
-// Test: Send an invalid protocol version and invalid queue indices followed by valid feature and cursor queries.
-// Expected: Invalid-version messages emit no reply or mutate negotiation, out-of-range queue setup does not start a device queue, and subsequent valid requests retain exact reply framing/data.
+// Test: Send an invalid version and queue indices, then valid queries.
+// Expected: Invalid versions emit no reply, invalid queue setup starts nothing,
+//       and subsequent requests retain exact reply framing and data.
 #[async_test]
 async fn invalid_version_and_queue_indices_do_not_poison_connection(driver: DefaultDriver) {
     let calls = Arc::new(Mutex::new(Calls::default()));

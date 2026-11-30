@@ -86,7 +86,7 @@ async fn exchange_fds(
         .recv_message(&mut ScmReceiver::new(VHOST_USER_MAX_FDS))
         .await
         .unwrap();
-    assert!(reply.is_reply() && reply.version_valid());
+    assert_eq!(reply.flags, VHOST_USER_FLAG_VERSION | VHOST_USER_FLAG_REPLY);
     assert_eq!(reply.request, hdr.request);
     assert_eq!(reply.size as usize, data.len());
     assert!(fds.is_empty());
@@ -111,8 +111,10 @@ async fn enable_ack(frontend: &VhostUserSocket) {
     );
 }
 
-// Test: Exchange config reads and writes against a nonzero recording device, then send out-of-range/truncated requests followed by valid reads.
-// Expected: Replies preserve the config header and exact little-endian bytes, writes use the requested offsets/values, invalid requests NACK without device I/O, and later valid requests still succeed; disconnect resets once.
+// Test: Read and write a nonzero config, including a partial final register,
+//       then send overflowing/truncated requests followed by valid reads.
+// Expected: Exact little-endian replies preserve headers, partial writes are
+//       zero-padded, invalid requests NACK without I/O, and recovery succeeds.
 #[async_test]
 async fn config_wire_preserves_data_bounds_and_nack_recovery(driver: DefaultDriver) {
     let calls = Arc::new(Mutex::new(RegisterCalls::default()));
@@ -154,19 +156,61 @@ async fn config_wire_preserves_data_bounds_and_nack_recovery(driver: DefaultDriv
             exchange(&frontend, VhostUserRequestCode::SET_CONFIG, &payload, true).await,
             0u64.to_le_bytes()
         );
+        let tail = VhostUserConfigHeader {
+            offset: 4,
+            size: 2,
+            flags: 1,
+        };
+        assert_eq!(
+            exchange(
+                &frontend,
+                VhostUserRequestCode::SET_CONFIG,
+                &[tail.as_bytes(), &[0xa1, 0xb2]].concat(),
+                true
+            )
+            .await,
+            0u64.to_le_bytes()
+        );
+        let empty = VhostUserConfigHeader {
+            offset: 8,
+            size: 0,
+            flags: 0x73,
+        };
+        assert_eq!(
+            exchange(
+                &frontend,
+                VhostUserRequestCode::GET_CONFIG,
+                empty.as_bytes(),
+                false
+            )
+            .await,
+            empty.as_bytes()
+        );
+        assert_eq!(
+            exchange(
+                &frontend,
+                VhostUserRequestCode::SET_CONFIG,
+                empty.as_bytes(),
+                true
+            )
+            .await,
+            0u64.to_le_bytes()
+        );
         for code in [
             VhostUserRequestCode::GET_CONFIG,
             VhostUserRequestCode::SET_CONFIG,
         ] {
-            let invalid = VhostUserConfigHeader {
-                offset: 4,
-                size: 5,
-                flags: 0,
-            };
-            assert_eq!(
-                exchange(&frontend, code, invalid.as_bytes(), true).await,
-                1u64.to_le_bytes()
-            );
+            for (offset, size) in [(4, 5), (u32::MAX, 1), (0, u32::MAX)] {
+                let invalid = VhostUserConfigHeader {
+                    offset,
+                    size,
+                    flags: 0,
+                };
+                assert_eq!(
+                    exchange(&frontend, code, invalid.as_bytes(), true).await,
+                    1u64.to_le_bytes()
+                );
+            }
         }
         let header = VhostUserConfigHeader {
             offset: 0,
@@ -206,6 +250,9 @@ async fn config_wire_preserves_data_bounds_and_nack_recovery(driver: DefaultDriv
     result.unwrap();
     let calls = calls.lock();
     assert_eq!(calls.reads, [0, 4, 0]);
-    assert_eq!(calls.writes, [(0, 0x64738291), (4, 0x28374655)]);
+    assert_eq!(
+        calls.writes,
+        [(0, 0x64738291), (4, 0x28374655), (4, 0xb2a1)]
+    );
     assert_eq!(calls.resets, 1);
 }

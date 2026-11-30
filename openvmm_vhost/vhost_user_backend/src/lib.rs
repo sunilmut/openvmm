@@ -828,14 +828,21 @@ mod tests {
     ) -> Vec<u8> {
         send_msg(socket, code, payload, &[] as &[OwnedFd]).await;
         let mut receiver = ScmReceiver::new(VHOST_USER_MAX_FDS);
-        let (hdr, reply_payload, _fds) = socket
+        let (hdr, reply_payload, fds) = socket
             .recv_message(&mut receiver)
             .await
             .expect("recv reply failed");
-        assert!(hdr.is_reply(), "expected reply flag");
+        assert_eq!(hdr.flags, VHOST_USER_FLAG_VERSION | VHOST_USER_FLAG_REPLY);
+        assert_eq!(hdr.request, code.0);
+        assert_eq!(hdr.size as usize, reply_payload.len());
+        assert!(fds.is_empty());
         reply_payload
     }
 
+    // Test: Negotiate features, protocol features, queue count and ownership
+    //       using the public connection server and a task-owned socketpair.
+    // Expected: Exact capability replies and framing survive negotiation;
+    //       client disconnect terminates the connection cleanly.
     #[async_test]
     async fn test_protocol_handshake(driver: DefaultDriver) {
         let (frontend_stream, backend_stream) = socket_pair();
@@ -853,6 +860,7 @@ mod tests {
             // GET_FEATURES
             let reply = send_and_recv(&frontend, VhostUserRequestCode::GET_FEATURES, &[]).await;
             let features_msg = VhostUserU64Msg::read_from_bytes(&reply).unwrap();
+            assert_eq!(reply, (1u64 << 30).to_le_bytes());
             assert!(
                 VirtioDeviceFeatures::from_bits(features_msg.value).vhost_user_protocol_features(),
                 "should advertise PROTOCOL_FEATURES"
@@ -876,6 +884,7 @@ mod tests {
             let reply =
                 send_and_recv(&frontend, VhostUserRequestCode::GET_PROTOCOL_FEATURES, &[]).await;
             let pf_msg = VhostUserU64Msg::read_from_bytes(&reply).unwrap();
+            assert_eq!(reply, 0x2209u64.to_le_bytes());
             let pf = VhostUserProtocolFeatures::from_bits(pf_msg.value);
             assert!(pf.mq());
             assert!(pf.config());
@@ -1082,8 +1091,9 @@ mod tests {
         .await;
     }
 
-    /// Verify that sending SET_MEM_TABLE while a queue is active causes
-    /// the backend to stop and restart the queue (not leave it stopped).
+    // Test: Replace the memory table while a queue is active.
+    // Expected: The backend stops and restarts the queue before replying to
+    //       the following request, rather than leaving the queue stopped.
     #[async_test]
     async fn test_set_mem_table_restarts_active_queues(driver: DefaultDriver) {
         use std::sync::Arc;

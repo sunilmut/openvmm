@@ -178,6 +178,8 @@ mod tests {
         GuestMemory::allocate(4096)
     }
 
+    // Test: Attempt activation as the required queue fields arrive.
+    // Expected: No resources are produced until size, addresses and kick exist.
     #[test]
     fn incomplete_queue_returns_none() {
         let mut q = QueueSetup::new();
@@ -191,13 +193,17 @@ mod tests {
         assert!(q.try_activate(test_mem()).is_none());
     }
 
+    // Test: Activate with nonzero addresses, base and both notification events.
+    // Expected: Resources preserve all fields and deliver the supplied signals.
     #[test]
     fn complete_queue_activates() {
         let mut q = QueueSetup::new();
+        let kick = Event::new();
+        let call = Event::new();
         q.set_num(256);
         q.set_addr(0x1000, 0x2000, 0x3000);
-        q.set_kick(Event::new());
-        q.set_call(Interrupt::from_event(Event::new()));
+        q.set_kick(kick.clone());
+        q.set_call(Interrupt::from_event(call.clone()));
         q.set_base(42);
 
         let (resources, raw_base) = q.try_activate(test_mem()).unwrap();
@@ -207,8 +213,16 @@ mod tests {
         assert_eq!(resources.params.used_addr, 0x3000);
         assert!(resources.params.enable);
         assert_eq!(raw_base, 42);
+        kick.signal();
+        assert!(resources.event.try_wait());
+        assert!(!kick.try_wait());
+        resources.notify.deliver();
+        assert!(call.try_wait());
+        assert!(!call.try_wait());
     }
 
+    // Test: Activate without installing a call event.
+    // Expected: The resulting null interrupt can be delivered without signaling.
     #[test]
     fn activate_without_call_uses_null_interrupt() {
         let mut q = QueueSetup::new();
@@ -219,34 +233,73 @@ mod tests {
 
         let (resources, _raw_base) = q.try_activate(test_mem()).unwrap();
         assert_eq!(resources.params.size, 128);
+        resources.notify.deliver();
+        assert!(!resources.notify.event().unwrap().try_wait());
     }
 
+    // Test: Reset a configured queue with a saved stop cursor and call event.
+    // Expected: Readiness, saved cursor, base, active state and old call are
+    //       cleared; every required field must be provided again.
     #[test]
     fn reset_clears_state() {
         let mut q = QueueSetup::new();
+        let old_call = Event::new();
         q.set_num(256);
         q.set_addr(0x1000, 0x2000, 0x3000);
         q.set_kick(Event::new());
+        q.set_call(Interrupt::from_event(old_call.clone()));
         q.set_base(10);
+        q.set_inactive_with_state(QueueState {
+            avail_index: 23,
+            used_index: 45,
+        });
         q.set_active();
         assert!(q.is_active());
 
         q.reset();
         assert!(!q.is_active());
+        assert!(q.take_saved_state().is_none());
         assert!(q.try_activate(test_mem()).is_none());
+        q.set_kick(Event::new());
+        assert!(q.try_activate(test_mem()).is_none());
+        q.set_addr(0, 0x100, 0x200);
+        assert!(q.try_activate(test_mem()).is_none());
+        q.set_num(64);
+        let (resources, base) = q.try_activate(test_mem()).unwrap();
+        assert_eq!(base, 0);
+        resources.notify.deliver();
+        assert!(!old_call.try_wait());
     }
 
+    // Test: Reactivate with a different guest memory and a full packed base.
+    // Expected: Both activations retain the same kick/call endpoints and all
+    //       base bits, but resources refer to their respective memory backings.
     #[test]
     fn try_activate_retains_kick_and_call() {
         let mut q = QueueSetup::new();
+        let kick = Event::new();
+        let call = Event::new();
         q.set_num(64);
         q.set_addr(0x1000, 0x2000, 0x3000);
-        q.set_kick(Event::new());
-        q.set_call(Interrupt::from_event(Event::new()));
+        q.set_kick(kick.clone());
+        q.set_call(Interrupt::from_event(call.clone()));
+        q.set_base(0x80458023);
 
-        // First activation succeeds.
-        assert!(q.try_activate(test_mem()).is_some());
-        // Second activation also succeeds — kick/call are cloned, not consumed.
-        assert!(q.try_activate(test_mem()).is_some());
+        let first = test_mem();
+        first.write_plain(0, &0x12345678u32).unwrap();
+        let second = test_mem();
+        second.write_plain(0, &0xabcdef01u32).unwrap();
+        for (memory, expected) in [(first, 0x12345678u32), (second, 0xabcdef01u32)] {
+            let (resources, base) = q.try_activate(memory).unwrap();
+            assert_eq!(base, 0x80458023);
+            assert_eq!(
+                resources.guest_memory.read_plain::<u32>(0).unwrap(),
+                expected
+            );
+            kick.signal();
+            assert!(resources.event.try_wait());
+            resources.notify.deliver();
+            assert!(call.try_wait());
+        }
     }
 }

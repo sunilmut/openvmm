@@ -4,8 +4,10 @@
 use super::*;
 use test_with_tracing::test;
 
-// Test: Run the public pathname listener over a stale file and terminate its client cleanly or halfway through a protocol header.
-// Expected: The stale pathname is replaced by a usable socket, valid requests receive exact replies, and either disconnect path returns from run and resets the device once.
+// Test: Listen over a task-owned stale file, then disconnect a client cleanly
+//       or halfway through a protocol header.
+// Expected: The pathname becomes usable, replies have exact framing/data,
+//       and either disconnect path returns from run and resets once.
 #[async_test]
 async fn public_listener_replaces_stale_path_and_cleans_up_disconnects(driver: DefaultDriver) {
     for malformed in [false, true] {

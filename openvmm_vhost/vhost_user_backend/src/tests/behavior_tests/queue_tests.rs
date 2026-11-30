@@ -6,6 +6,7 @@ use std::os::unix::fs::FileExt;
 use test_with_tracing::test;
 
 mod error_tests;
+mod event_tests;
 
 #[derive(Debug)]
 struct Start {
@@ -99,8 +100,11 @@ async fn install_memory(frontend: &VhostUserSocket, marker: u32) {
     );
 }
 
-// Test: Activate split and packed queues, replace their memory backing while active, disable them and consume their saved cursor reply, then reset and attempt activation without setup.
-// Expected: Restart sees the new backing and exact stopped cursors, device feature bits exclude the control-only protocol bit, GET_VRING_BASE encodes the correct cursors once, and reset clears queue readiness while preserving reply-ACK negotiation.
+// Test: Activate split/packed queues, replace their memory while active,
+//       disable and consume saved cursors, then reset and enable without setup.
+// Expected: Restarts use new backing and stopped cursors, device features omit
+//       the protocol bit, cursor replies are one-shot, and reset clears queue
+//       readiness but preserves reply-ACK negotiation.
 #[async_test]
 async fn memory_restart_and_saved_cursors_preserve_split_and_packed_contracts(
     driver: DefaultDriver,
