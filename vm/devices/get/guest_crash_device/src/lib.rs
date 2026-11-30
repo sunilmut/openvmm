@@ -440,6 +440,8 @@ mod tests {
         response
     }
 
+    // Test: Stop with two queued requests and restart the same channel.
+    // Expected: One exact reply precedes stop and the unread request survives.
     #[async_test]
     async fn stop_bounds_ready_messages_and_restart_preserves_unread_request(
         driver: DefaultDriver,
@@ -464,6 +466,7 @@ mod tests {
             { response.header.message_type },
             crash::MessageType::RESPONSE_GET_CAPABILITIES_V1
         );
+        assert_eq!({ response.header.activity_id }, activity_id);
         let capabilities = response.capabilities;
         assert!(capabilities.linux_config_v1());
         let mut buffer = [0; 256];
@@ -479,6 +482,8 @@ mod tests {
         assert!(guest.recv(&mut buffer).now_or_never().is_none());
     }
 
+    // Test: Stop during the file RPC and resume after the host supplies a file.
+    // Expected: The original request completes once without reopening the file.
     #[async_test]
     async fn stop_while_opening_dump_does_not_repeat_request_on_restart(driver: DefaultDriver) {
         let (_thread, worker_driver) = pal_async::DefaultPool::spawn_on_thread("crash-open-stop");
@@ -525,75 +530,93 @@ mod tests {
         assert!(matches!(&task.task().channel.state, ProtocolState::Init));
     }
 
+    // Test: Stop after accepting a write header, then resume with its payload.
+    // Expected: Existing bytes survive stop; only the declared range changes,
+    //       and completion remains pending until the complete message arrives.
     #[async_test]
     async fn stop_after_write_header_preserves_payload_and_completion(driver: DefaultDriver) {
-        let (_thread, worker_driver) =
-            pal_async::DefaultPool::spawn_on_thread("crash-payload-stop");
-        let (host, guest, gate) = gated_channels(16384);
-        let mut guest = MessagePipe::new(guest).unwrap();
-        let activity_id = Guid::from_slice(&[3; 16]);
-        guest
-            .try_send(header(crash::MessageType::REQUEST_NIX_DUMP_START_V1, activity_id).as_bytes())
-            .unwrap();
-        let (send, mut requests) = mesh::channel();
-        let mut task = TaskControl::new(worker(host, send));
-        task.insert(&worker_driver, "crash", ());
-        assert!(task.start());
-        gate.resume();
-        let request = with_timeout(&driver, requests.next()).await.unwrap();
-        let (done, response) = request.split();
-        let mut file = tempfile::tempfile().unwrap();
-        response.complete(Ok(file.try_clone().unwrap()));
-        let response = receive(&mut guest, &driver).await;
-        assert_eq!(
-            {
-                crash::DumpStartResponseV1::read_from_prefix(&response)
-                    .unwrap()
-                    .0
-                    .status
-            },
-            0
-        );
-
-        gate.rearm();
-        let write = crash::DumpWriteRequestV1 {
-            header: header(crash::MessageType::REQUEST_NIX_DUMP_WRITE_V1, activity_id),
-            offset: 11,
-            size: 5,
-        };
-        guest.try_send(write.as_bytes()).unwrap();
-        gate.stop(&mut task, &driver).await;
-        assert!(matches!(
-            &task.task().channel.state,
-            ProtocolState::DumpRequested {
-                state: DumpState::Writing {
-                    payload: Some((11, 5)),
-                    ..
-                },
-                ..
-            }
-        ));
-        assert_eq!(file.metadata().unwrap().len(), 0);
-        assert!(requests.next().now_or_never().is_none());
-
-        guest.try_send(b"crash").unwrap();
-        guest
-            .try_send(
-                header(
-                    crash::MessageType::REQUEST_NIX_DUMP_COMPLETE_V1,
-                    activity_id,
+        for (initial, expected) in [
+            (b"".as_slice(), [vec![0; 11], b"crash".to_vec()].concat()),
+            (
+                b"original backing bytes".as_slice(),
+                b"original bacrash bytes".to_vec(),
+            ),
+        ] {
+            let (_thread, worker_driver) =
+                pal_async::DefaultPool::spawn_on_thread("crash-payload-stop");
+            let (host, guest, gate) = gated_channels(16384);
+            let mut guest = MessagePipe::new(guest).unwrap();
+            let activity_id = Guid::from_slice(&[3; 16]);
+            guest
+                .try_send(
+                    header(crash::MessageType::REQUEST_NIX_DUMP_START_V1, activity_id).as_bytes(),
                 )
-                .as_bytes(),
-            )
-            .unwrap();
-        assert!(task.start());
-        with_timeout(&driver, done).await.unwrap();
-        stop_with_timeout(&mut task, &driver).await;
-        let mut payload = [0; 5];
-        file.seek(SeekFrom::Start(11)).unwrap();
-        file.read_exact(&mut payload).unwrap();
-        assert_eq!(&payload, b"crash");
-        assert_eq!(file.metadata().unwrap().len(), 16);
-        assert!(matches!(&task.task().channel.state, ProtocolState::Init));
+                .unwrap();
+            let (send, mut requests) = mesh::channel();
+            let mut task = TaskControl::new(worker(host, send));
+            task.insert(&worker_driver, "crash", ());
+            assert!(task.start());
+            gate.resume();
+            let request = with_timeout(&driver, requests.next()).await.unwrap();
+            let (mut done, response) = request.split();
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(initial).unwrap();
+            response.complete(Ok(file.try_clone().unwrap()));
+            let response = receive(&mut guest, &driver).await;
+            assert_eq!(
+                {
+                    crash::DumpStartResponseV1::read_from_prefix(&response)
+                        .unwrap()
+                        .0
+                        .status
+                },
+                0
+            );
+
+            gate.rearm();
+            let write = crash::DumpWriteRequestV1 {
+                header: header(crash::MessageType::REQUEST_NIX_DUMP_WRITE_V1, activity_id),
+                offset: 11,
+                size: 5,
+            };
+            guest.try_send(write.as_bytes()).unwrap();
+            gate.stop(&mut task, &driver).await;
+            assert!(matches!(
+                &task.task().channel.state,
+                ProtocolState::DumpRequested {
+                    state: DumpState::Writing {
+                        payload: Some((11, 5)),
+                        ..
+                    },
+                    ..
+                }
+            ));
+            file.seek(SeekFrom::Start(0)).unwrap();
+            let mut original = Vec::new();
+            file.read_to_end(&mut original).unwrap();
+            assert_eq!(original, initial);
+            assert!(requests.next().now_or_never().is_none());
+            assert!((&mut done).now_or_never().is_none());
+
+            guest.try_send(b"crash").unwrap();
+            guest
+                .try_send(
+                    header(
+                        crash::MessageType::REQUEST_NIX_DUMP_COMPLETE_V1,
+                        activity_id,
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            assert!(task.start());
+            with_timeout(&driver, done).await.unwrap();
+            stop_with_timeout(&mut task, &driver).await;
+            file.seek(SeekFrom::Start(0)).unwrap();
+            let mut payload = Vec::new();
+            file.read_to_end(&mut payload).unwrap();
+            assert_eq!(payload, expected);
+            assert_eq!(file.metadata().unwrap().len(), expected.len() as u64);
+            assert!(matches!(&task.task().channel.state, ProtocolState::Init));
+        }
     }
 }

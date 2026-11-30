@@ -104,7 +104,10 @@ async fn file_write_failure_returns_error_and_preserves_backing(driver: DefaultD
 async fn payload_size_and_range_rejection_preserve_file_bytes(driver: DefaultDriver) {
     for (offset, declared, payload, expected) in [
         (0, 4, b"bad".as_slice(), "size mismatch"),
+        (0, 4, b"extra".as_slice(), "size mismatch"),
         (61, 4, b"four".as_slice(), "dump file out of range"),
+        (64, 1, b"x".as_slice(), "dump file out of range"),
+        (65, 1, b"x".as_slice(), "dump file out of range"),
         (u64::MAX, 4, b"four".as_slice(), "dump file out of range"),
     ] {
         let mut file = tempfile::tempfile().unwrap();
@@ -145,5 +148,6 @@ async fn payload_size_and_range_rejection_preserve_file_bytes(driver: DefaultDri
         assert_eq!(bytes, b"original bytes");
         assert!(done.now_or_never().is_none());
         assert!(requests.next().now_or_never().is_none());
+        assert!(guest.recv(&mut [0; 256]).now_or_never().is_none());
     }
 }

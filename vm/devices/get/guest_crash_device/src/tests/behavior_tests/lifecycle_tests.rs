@@ -14,10 +14,22 @@ fn pair() -> (
     RawAsyncChannel<GpadlRingMem>,
     MessagePipe<GpadlRingMem>,
 ) {
-    let memory = GuestMemory::allocate(10 * 4096);
+    pair_with_pages(5)
+}
+
+fn pair_with_pages(
+    pages: u64,
+) -> (
+    GuestMemory,
+    RawAsyncChannel<GpadlRingMem>,
+    MessagePipe<GpadlRingMem>,
+) {
+    let memory = GuestMemory::allocate((2 * pages * 4096) as usize);
     let map = GpadlMap::new();
-    for (id, first) in [(1, 0), (2, 5)] {
-        let range = std::iter::once(5 * 4096).chain(first..first + 5).collect();
+    for (id, first) in [(1, 0), (2, pages)] {
+        let range = std::iter::once(pages * 4096)
+            .chain(first..first + pages)
+            .collect();
         map.add(
             GpadlId(id),
             MultiPagedRangeBuf::from_range_buffer(1, range).unwrap(),
@@ -155,9 +167,15 @@ async fn public_gpadl_worker_transfers_exact_boundary_dump(driver: DefaultDriver
 async fn malformed_headers_and_wrong_state_requests_are_rejected(driver: DefaultDriver) {
     for message in (0..size_of::<crash::Header>())
         .map(|length| vec![0; length])
-        .chain([header(crash::MessageType(u64::MAX), Guid::ZERO)
-            .as_bytes()
-            .to_vec()])
+        .chain(
+            [
+                crash::MessageType(u64::MAX),
+                crash::MessageType::REQUEST_NIX_DUMP_WRITE_V1,
+                crash::MessageType::REQUEST_NIX_DUMP_COMPLETE_V1,
+                crash::MessageType::REQUEST_GET_WINDOWS_DUMP_CONFIG_V1,
+            ]
+            .map(|kind| header(kind, Guid::ZERO).as_bytes().to_vec()),
+        )
     {
         let (host, guest) = connected_async_channels(16384);
         let mut guest = MessagePipe::new(guest).unwrap();
@@ -216,4 +234,127 @@ async fn malformed_headers_and_wrong_state_requests_are_rejected(driver: Default
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).unwrap();
     assert_eq!(bytes, b"original");
+}
+
+// Test: Complete two dumps on one public GPADL channel, first with a full
+//       16-KiB payload and then with a distinct file, activity ID and payload.
+// Expected: The maximum payload is not truncated, offsets preserve surrounding
+//       bytes, and the next dump gets a fresh RPC and completion receiver
+//       without modifying the first file or emitting successful write replies.
+#[async_test]
+async fn maximum_payload_then_fresh_dump_preserve_independent_files(driver: DefaultDriver) {
+    let (sender, mut requests) = mesh::channel();
+    let maximum = crash::MAX_DUMP_PAYLOAD_SIZE + 7;
+    let mut device = GuestCrashDevice::new(sender, maximum as u64);
+    let (memory, host, mut guest) = pair_with_pages(9);
+    let channel = device.open(host, memory).unwrap();
+    let mut task = TaskControl::new(PublicWorker { device, channel });
+    task.insert(&driver, "crash-repeated", ());
+    assert!(task.start());
+
+    let first_payload: Vec<u8> = (0..crash::MAX_DUMP_PAYLOAD_SIZE)
+        .map(|index| (index as u8).wrapping_mul(37).wrapping_add(11))
+        .collect();
+    let mut files = Vec::new();
+    for (activity, offset, payload, fill) in [
+        (
+            Guid::from_slice(&[0x41; 16]),
+            7,
+            first_payload.as_slice(),
+            0xcc,
+        ),
+        (
+            Guid::from_slice(&[0x92; 16]),
+            3,
+            b"second\0dump".as_slice(),
+            0x5a,
+        ),
+    ] {
+        guest
+            .try_send(header(crash::MessageType::REQUEST_NIX_DUMP_START_V1, activity).as_bytes())
+            .unwrap();
+        let (mut done, response) = with_timeout(&driver, requests.next())
+            .await
+            .unwrap()
+            .split();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&vec![fill; maximum]).unwrap();
+        response.complete(Ok(file.try_clone().unwrap()));
+        let expected = crash::DumpStartResponseV1 {
+            header: header(crash::MessageType::RESPONSE_NIX_DUMP_START_V1, activity),
+            status: 0,
+        };
+        assert_eq!(receive(&mut guest, &driver).await, expected.as_bytes());
+        assert!((&mut done).now_or_never().is_none());
+        let write = crash::DumpWriteRequestV1 {
+            header: header(crash::MessageType::REQUEST_NIX_DUMP_WRITE_V1, activity),
+            offset,
+            size: payload.len() as u32,
+        };
+        guest.try_send(write.as_bytes()).unwrap();
+        guest.try_send(payload).unwrap();
+        guest
+            .try_send(header(crash::MessageType::REQUEST_NIX_DUMP_COMPLETE_V1, activity).as_bytes())
+            .unwrap();
+        with_timeout(&driver, done).await.unwrap();
+        let expected = [
+            vec![fill; offset as usize],
+            payload.to_vec(),
+            vec![fill; maximum - offset as usize - payload.len()],
+        ]
+        .concat();
+        files.push((file, expected));
+        for (file, expected) in &mut files {
+            file.seek(SeekFrom::Start(0)).unwrap();
+            let mut actual = Vec::new();
+            file.read_to_end(&mut actual).unwrap();
+            assert_eq!(&actual, expected);
+        }
+        assert!(requests.next().now_or_never().is_none());
+        assert!(guest.recv(&mut [0; 256]).now_or_never().is_none());
+    }
+    stop_with_timeout(&mut task, &driver).await;
+}
+
+// Test: Submit every incomplete write structure after accepting a dump.
+// Expected: Truncation does not modify the file, request another file, send a
+//       write reply or signal completion, including partially supplied offsets.
+#[async_test]
+async fn every_truncated_write_preserves_accepted_dump(driver: DefaultDriver) {
+    let request = crash::DumpWriteRequestV1 {
+        header: header(
+            crash::MessageType::REQUEST_NIX_DUMP_WRITE_V1,
+            Guid::from_slice(&[0x31; 16]),
+        ),
+        offset: 2,
+        size: 4,
+    };
+    for length in size_of::<crash::Header>()..size_of::<crash::DumpWriteRequestV1>() {
+        let (host, guest) = connected_async_channels(16384);
+        let mut guest = MessagePipe::new(guest).unwrap();
+        let (sender, mut requests) = mesh::channel();
+        let mut worker = worker(host, sender);
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"unchanged backing").unwrap();
+        let done = open_dump(
+            &mut worker,
+            &mut guest,
+            &mut requests,
+            file.try_clone().unwrap(),
+            &driver,
+        )
+        .await;
+        guest.try_send(&request.as_bytes()[..length]).unwrap();
+        assert_eq!(
+            advance(&mut worker, &driver).await.unwrap_err().to_string(),
+            "truncated message"
+        );
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"unchanged backing");
+        assert!(done.now_or_never().is_none());
+        assert!(requests.next().now_or_never().is_none());
+        assert!(guest.recv(&mut [0; 256]).now_or_never().is_none());
+    }
 }
