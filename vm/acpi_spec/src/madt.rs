@@ -348,12 +348,14 @@ pub struct MadtGiccFlags {
 pub struct MadtParser<'a>(&'a [u8]);
 
 impl<'a> MadtParser<'a> {
-    /// Partially an MADT table.
+    /// Parse the declared MADT extent, requiring its complete fixed header.
+    ///
+    /// Signature, checksum and individual entries are not validated here.
     pub fn new(table: &'a [u8]) -> Result<Self, ParserError> {
         let header = crate::Header::read_from_prefix(table)
             .map_err(|_| ParserError)?
             .0; // TODO: zerocopy: map_err (https://github.com/microsoft/openvmm/issues/759)
-        if (header.length.get() as usize) < size_of::<Madt>() {
+        if (header.length.get() as usize) < size_of::<crate::Header>() + size_of::<Madt>() {
             return Err(ParserError);
         }
         let off = size_of_val(&header);
@@ -482,8 +484,10 @@ mod test {
     #[cfg(feature = "alloc")]
     use alloc::vec;
     use std::vec::Vec;
+    use test_with_tracing::test;
 
-    // test sparse madt with not sequential processors enabled
+    // Test: Parse a MADT with sparse, non-sequential enabled processor UIDs.
+    // Expected: UID gaps remain None and each enabled APIC retains its ID.
     #[test]
     #[cfg(feature = "alloc")]
     fn sparse_madt() {
@@ -540,6 +544,8 @@ mod test {
         );
     }
 
+    // Test: Decode the processor record from a single-APIC MADT fixture.
+    // Expected: Type, length, UID, APIC ID and enabled flags match the record.
     #[test]
     fn single_apic() {
         // single APIC
@@ -568,6 +574,8 @@ mod test {
         );
     }
 
+    // Test: Parse a 50-processor MADT spanning gaps in APIC IDs.
+    // Expected: All records and the exact enabled-ID sequence are preserved.
     #[test]
     #[cfg(feature = "alloc")]
     fn madt_50_vps() {
@@ -672,6 +680,8 @@ mod test {
         );
     }
 
+    // Test: Parse a 256-processor MADT crossing from APIC to x2APIC records.
+    // Expected: UID 256 maps to x2APIC ID 255 without truncation or lost CPUs.
     #[test]
     #[cfg(feature = "alloc")]
     fn madt_256() {

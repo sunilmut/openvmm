@@ -319,8 +319,11 @@ mod tests {
 
     use super::*;
     use alloc::vec::Vec;
+    use test_with_tracing::test;
     use zerocopy::IntoBytes;
 
+    // Test: Construct the IVRS fixed header with nonzero IVinfo.
+    // Expected: IVinfo is preserved and all eight reserved bytes are zero.
     #[test]
     fn test_ivrs_header() {
         let ivrs = Ivrs::new(0x0040_3000);
@@ -330,6 +333,8 @@ mod tests {
         assert_eq!(bytes.len(), 12);
     }
 
+    // Test: Set EFR support and physical/virtual address sizes together.
+    // Expected: Each value occupies its independent AMD IVinfo bit range.
     #[test]
     fn test_iv_info_bitfield() {
         let iv_info = IvInfo::new()
@@ -342,11 +347,15 @@ mod tests {
         assert_eq!((raw >> 15) & 0x7F, 48); // VAsize = bits 21:15
     }
 
+    // Test: Identify the table represented by the IVRS fixed header.
+    // Expected: Its ACPI signature is IVRS.
     #[test]
     fn test_ivrs_signature() {
         assert_eq!(Ivrs::SIGNATURE, *b"IVRS");
     }
 
+    // Test: Construct an extended IVHD unit with its register image.
+    // Expected: Device/address fields survive and optional fields start zero.
     #[test]
     fn test_ivhd_type11_defaults() {
         let ivhd = IvhdType11::new(0x0002, 0x40, 0xFD00_0000, 0, 0xC0);
@@ -363,12 +372,16 @@ mod tests {
         assert_eq!(ivhd.efr_register2.get(), 0);
     }
 
+    // Test: Extend an IVHD header's advertised length for trailing entries.
+    // Expected: The advertised total is the supplied 48 bytes.
     #[test]
     fn test_ivhd_type11_with_length() {
         let ivhd = IvhdType11::new(0x0002, 0x40, 0xFD00_0000, 0, 0).with_length(48);
         assert_eq!(ivhd.length.get(), 48);
     }
 
+    // Test: Construct an all-devices IVHD entry.
+    // Expected: It selects all devices with zero device ID and DTE settings.
     #[test]
     fn test_ivhd_device_entry_all() {
         let entry = IvhdDeviceEntry4::all(0);
@@ -377,6 +390,8 @@ mod tests {
         assert_eq!(entry.dte_setting, 0);
     }
 
+    // Test: Select a specific PCI device with interrupt-passthrough settings.
+    // Expected: Entry type, full device ID and DTE settings are preserved.
     #[test]
     fn test_ivhd_device_entry_select() {
         let entry = IvhdDeviceEntry4::select(0x0108, 0x07);
@@ -385,6 +400,8 @@ mod tests {
         assert_eq!(entry.dte_setting, 0x07);
     }
 
+    // Test: Delimit an inclusive IVHD device-ID range.
+    // Expected: Start/end entry types and both endpoint IDs remain distinct.
     #[test]
     fn test_ivhd_device_entry_range() {
         let start = IvhdDeviceEntry4::range_start(0x0001, 0);
@@ -395,11 +412,15 @@ mod tests {
         assert_eq!(end.device_id.get(), 0xFFFF);
     }
 
+    // Test: Check the fixed-width IVHD PCI device-entry representation.
+    // Expected: A serialized entry occupies four bytes.
     #[test]
     fn test_ivhd_device_entry_size() {
         assert_eq!(size_of::<IvhdDeviceEntry4>(), 4);
     }
 
+    // Test: Assemble an IVRS header, IVHD unit and two range entries.
+    // Expected: The 60-byte image places unit and range types at ABI offsets.
     #[test]
     fn test_ivrs_round_trip() {
         // Build a minimal IVRS: header + IVHD + two device entries

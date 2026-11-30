@@ -156,6 +156,7 @@ fn srat_parser_preserves_records_and_rejects_malformed_tables() {
 
 // Test: Change only the declared length of otherwise valid SRAT CPU and memory records, with a successful full-record control.
 // Expected: Invalid declared lengths fail before delivering that record to a topology callback, rather than treating available bytes as a valid affinity entry.
+// IGNORED: Confirmed SRAT declared-length defect; not the MADT header fix.
 #[test]
 #[ignore = "Confirmed product bug: SRAT parser accepts a zero declared APIC length and invokes its callback"]
 fn known_bug_srat_parser_rejects_invalid_declared_record_lengths() {

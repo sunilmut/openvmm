@@ -5,6 +5,100 @@ use crate::madt::*;
 use test_with_tracing::test;
 use zerocopy::IntoBytes;
 
+// Test: Parse an empty MADT and every truncation of its fixed header.
+// Expected: The complete table has no entries; incomplete headers are rejected
+//       before a caller can obtain a parser with an unusable fixed header.
+#[test]
+fn madt_rejects_truncated_fixed_header() {
+    let mut complete = std::vec![0; 44];
+    complete[..4].copy_from_slice(b"APIC");
+    complete[4..8].copy_from_slice(&44u32.to_le_bytes());
+    let parser = MadtParser::new(&complete).unwrap();
+    assert!(parser.entries().next().is_none());
+
+    for len in 0..44 {
+        let mut truncated = complete[..len].to_vec();
+        if len >= 8 {
+            truncated[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        }
+        assert!(
+            MadtParser::new(&truncated).is_err(),
+            "accepted a {len}-byte table without the complete fixed MADT header"
+        );
+    }
+}
+
+// Test: Vary the declared MADT size independently of its backing buffer.
+// Expected: Lengths below 44 reject even with spare backing; a declared
+//       44-byte table rejects every short backing and accepts all 44 bytes.
+#[test]
+fn madt_declared_length_and_backing_bounds_are_independent() {
+    let mut raw = std::vec![0; 44];
+    raw[..4].copy_from_slice(b"APIC");
+    for declared in 0u32..44 {
+        raw[4..8].copy_from_slice(&declared.to_le_bytes());
+        assert!(
+            MadtParser::new(&raw).is_err(),
+            "accepted declared length {declared} with spare backing"
+        );
+    }
+
+    raw[4..8].copy_from_slice(&44u32.to_le_bytes());
+    for len in 0..44 {
+        assert!(
+            MadtParser::new(&raw[..len]).is_err(),
+            "accepted {len} backing bytes for a declared 44-byte table"
+        );
+    }
+    assert!(MadtParser::new(&raw).unwrap().entries().next().is_none());
+}
+
+// Test: Decode APIC/x2APIC records around an unknown entry with extra backing.
+// Expected: IDs and UIDs retain their full widths, unknown entries are skipped,
+//       and valid-looking trailing bytes outside the declared table are ignored.
+#[test]
+fn madt_records_and_trailing_buffer_preserve_declared_table_bounds() {
+    let mut raw = std::vec![0; 44];
+    raw[..4].copy_from_slice(b"APIC");
+    raw.extend_from_slice(&[0, 8, 2, 0xa5, 1, 0, 0, 0]);
+    raw.extend_from_slice(&[0xfe, 4, 0xaa, 0xbb]);
+    raw.extend_from_slice(&[9, 16, 0, 0, 0x78, 0x56, 0x34, 0x12, 1, 0, 0, 0, 4, 0, 0, 0]);
+    raw[4..8].copy_from_slice(&72u32.to_le_bytes());
+    raw.extend_from_slice(&[0, 8, 1, 0xee, 1, 0, 0, 0]);
+    let parser = MadtParser::new(&raw).unwrap();
+    assert_eq!(
+        parser
+            .entries()
+            .collect::<Result<std::vec::Vec<_>, _>>()
+            .unwrap(),
+        std::vec![
+            MadtEntry::Apic(MadtApic {
+                typ: MadtType::APIC,
+                length: 8,
+                acpi_processor_uid: 2,
+                apic_id: 0xa5,
+                flags: 1,
+            }),
+            MadtEntry::X2Apic(MadtX2Apic {
+                typ: MadtType::X2APIC,
+                length: 16,
+                reserved: 0,
+                x2_apic_id: 0x12345678,
+                flags: 1,
+                acpi_processor_uid: 4,
+            }),
+        ]
+    );
+    #[cfg(feature = "alloc")]
+    assert_eq!(
+        parser.parse_apic_ids().unwrap(),
+        std::vec![None, Some(0xa5), None, Some(0x12345678)]
+    );
+
+    raw[4..8].copy_from_slice(&44u32.to_le_bytes());
+    assert!(MadtParser::new(&raw).unwrap().entries().next().is_none());
+}
+
 // Test: Serialize x86 interrupt controller defaults and all polarity/trigger combinations.
 // Expected: Type/length/reserved/default fields follow ACPI, and interrupt overrides encode polarity in bits 1:0 and trigger in bits 3:2 without changing source/GSI.
 #[test]
