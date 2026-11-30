@@ -5,8 +5,10 @@ use crate::tpm20proto::*;
 use test_with_tracing::test;
 use zerocopy::IntoBytes;
 
-// Test: Decode the defined TPM command-code range including reserved holes, round-trip recognized values through the wire wrapper, and reject unknown codes.
-// Expected: Each assigned command retains its numeric identity and big-endian bytes; reserved/unknown codes never alias a neighboring command.
+// Test: Decode the TPM command-code range including reserved holes, round-trip
+//       recognized values through wire wrappers, and reject unknown codes.
+// Expected: Commands retain numeric identity and big-endian bytes; reserved
+//       and unknown codes never alias neighboring commands.
 #[test]
 fn command_codes_preserve_assigned_values_and_reject_reserved_holes() {
     for raw in 0..=0x200 {
@@ -25,8 +27,10 @@ fn command_codes_preserve_assigned_values_and_reject_reserved_holes() {
     assert!(CommandCodeEnum::from_u32(u32::MAX).is_none());
 }
 
-// Test: Decode every 16-bit session tag and known TPM failure/warning/hash identifiers, preserving their wire identities.
-// Expected: Exactly the assigned session tags are accepted, known response/hash codes round-trip, and unknown identifiers do not become valid values.
+// Test: Decode every 16-bit session tag and known TPM failure/warning/hash
+//       identifier, preserving wire identities.
+// Expected: Exactly assigned tags are accepted, response/hash codes round-trip,
+//       and unknown identifiers do not become valid values.
 #[test]
 fn session_response_and_hash_code_tables_do_not_alias_values() {
     let tags = [
@@ -63,8 +67,9 @@ fn session_response_and_hash_code_tables_do_not_alias_values() {
     assert!(AlgIdEnum::from_u16(u16::MAX).is_none());
 }
 
-// Test: Build the documented provisioned AK and platform-created AK certificate attribute masks.
-// Expected: Only the required TPM specification bits are set, including restricted signing/no-DA for AK and platform-created owner/auth read access for its certificate.
+// Test: Build provisioned AK and platform-created AK certificate attributes.
+// Expected: Only required TPM bits are set: restricted signing/no-DA for AK,
+//       platform creation and owner/auth read access for its certificate.
 #[test]
 fn provisioned_key_and_certificate_masks_match_required_bits() {
     assert_eq!(

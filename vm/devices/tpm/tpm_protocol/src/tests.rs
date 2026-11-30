@@ -10,8 +10,10 @@ mod code_tests;
 mod command_tests;
 mod object_tests;
 
-// Test: Decode independent NV-read commands with variable authorization sizes and truncate each field boundary, then update the decoded range.
-// Expected: The NV index, size and offset are exact big-endian values regardless of skipped auth bytes; incomplete or wrong-opcode commands are rejected, and range updates preserve the index.
+// Test: Decode NV-read commands with variable authorization sizes, truncate
+//       each field boundary, then update the decoded range.
+// Expected: Index, size and offset retain big-endian values regardless of auth
+//       bytes; incomplete or wrong-opcode commands fail, and updates keep index.
 #[test]
 fn nv_read_command_decodes_authorization_boundaries_and_updates_range() {
     for auth_len in [0usize, 9, 13] {

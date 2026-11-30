@@ -1166,41 +1166,6 @@ pub mod protocol {
         }
     }
 
-    #[cfg(test)]
-    mod sensitive_tests {
-        use super::Tpm2bBuffer;
-        use super::TpmtSensitive;
-        use crate::tpm20proto::AlgIdEnum;
-        use test_with_tracing::test;
-
-        #[test]
-        fn tpmt_sensitive_has_one_size_prefix_per_buffer() {
-            let sensitive = TpmtSensitive {
-                sensitive_type: AlgIdEnum::RSA.into(),
-                auth_value: Tpm2bBuffer::new(&[]).unwrap(),
-                seed_value: Tpm2bBuffer::new(&[]).unwrap(),
-                sensitive: Tpm2bBuffer::new(&[1, 2, 3]).unwrap(),
-            };
-
-            assert_eq!(sensitive.serialize(), [0, 1, 0, 0, 0, 0, 0, 3, 1, 2, 3]);
-        }
-
-        #[test]
-        fn tpmt_sensitive_serializes_auth_and_seed_values() {
-            let sensitive = TpmtSensitive {
-                sensitive_type: AlgIdEnum::RSA.into(),
-                auth_value: Tpm2bBuffer::new(&[1]).unwrap(),
-                seed_value: Tpm2bBuffer::new(&[2, 3]).unwrap(),
-                sensitive: Tpm2bBuffer::new(&[4, 5, 6]).unwrap(),
-            };
-
-            assert_eq!(
-                sensitive.serialize(),
-                [0, 1, 0, 1, 1, 0, 2, 2, 3, 0, 3, 4, 5, 6]
-            );
-        }
-    }
-
     /// `TPMS_SENSITIVE_CREATE`
     #[repr(C)]
     #[derive(Debug, Copy, Clone, FromBytes, IntoBytes, Immutable, KnownLayout)]
@@ -2852,6 +2817,10 @@ pub mod protocol {
             let mut start = 0;
             let mut end = size_of::<ReplyHeader>();
 
+            if bytes.len() < end {
+                return None;
+            }
+
             let header = ReplyHeader::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
 
             // Handle the command failure.
@@ -3846,6 +3815,45 @@ pub mod protocol {
             size
         }
     }
+
+    #[cfg(test)]
+    mod sensitive_tests {
+        use super::Tpm2bBuffer;
+        use super::TpmtSensitive;
+        use crate::tpm20proto::AlgIdEnum;
+        use test_with_tracing::test;
+
+        // Test: Serialize sensitive RSA data with empty authorization and seed.
+        // Expected: Each component has exactly one big-endian size prefix.
+        #[test]
+        fn tpmt_sensitive_has_one_size_prefix_per_buffer() {
+            let sensitive = TpmtSensitive {
+                sensitive_type: AlgIdEnum::RSA.into(),
+                auth_value: Tpm2bBuffer::new(&[]).unwrap(),
+                seed_value: Tpm2bBuffer::new(&[]).unwrap(),
+                sensitive: Tpm2bBuffer::new(&[1, 2, 3]).unwrap(),
+            };
+
+            assert_eq!(sensitive.serialize(), [0, 1, 0, 0, 0, 0, 0, 3, 1, 2, 3]);
+        }
+
+        // Test: Serialize distinct nonempty authorization, seed and private data.
+        // Expected: All bytes and lengths remain in TPMT_SENSITIVE field order.
+        #[test]
+        fn tpmt_sensitive_serializes_auth_and_seed_values() {
+            let sensitive = TpmtSensitive {
+                sensitive_type: AlgIdEnum::RSA.into(),
+                auth_value: Tpm2bBuffer::new(&[1]).unwrap(),
+                seed_value: Tpm2bBuffer::new(&[2, 3]).unwrap(),
+                sensitive: Tpm2bBuffer::new(&[4, 5, 6]).unwrap(),
+            };
+
+            assert_eq!(
+                sensitive.serialize(),
+                [0, 1, 0, 1, 1, 0, 2, 2, 3, 0, 3, 4, 5, 6]
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3854,12 +3862,17 @@ mod tests {
     use super::protocol::*;
     use super::*;
     use crate::platform_akcert_attributes;
+    use test_with_tracing::test;
 
+    // Test: Decode a buffer whose length prefix exceeds the supplied payload.
+    // Expected: The incomplete TPM2B value is rejected.
     #[test]
     fn tpm2b_buffer_rejects_truncated_payload() {
         assert!(Tpm2bBuffer::deserialize(&[0, 3, 1, 2]).is_none());
     }
 
+    // Test: Decode an RSA public area ending partway through AES parameters.
+    // Expected: Missing symmetric key bits prevent successful decoding.
     #[test]
     fn tpm2b_public_rejects_truncated_symmetric_parameters() {
         let bytes = [
@@ -3875,6 +3888,8 @@ mod tests {
         assert!(Tpm2bPublic::deserialize(&bytes).is_none());
     }
 
+    // Test: Decode an RSA public area ending partway through RSASSA parameters.
+    // Expected: A missing hash identifier prevents successful decoding.
     #[test]
     fn tpm2b_public_rejects_truncated_scheme_parameters() {
         let bytes = [
@@ -3891,6 +3906,9 @@ mod tests {
         assert!(Tpm2bPublic::deserialize(&bytes).is_none());
     }
 
+    // Test: Encode AK creation and decode independent AK/EK primary replies.
+    // Expected: The entire command matches the reference wire vector and
+    //       replies preserve success codes and allocated object handles.
     #[test]
     fn test_create_primary() {
         const AK_PUB_EXPECTED_CMD: [u8; 321] = [
@@ -4079,6 +4097,16 @@ mod tests {
         let response = response.unwrap();
         assert_eq!(response.header.response_code.get(), 0x0);
         assert_eq!(response.object_handle.0.get(), 0x80000000);
+        assert_eq!(
+            response.out_public.serialize(),
+            AK_PUB_REPLY_SUCCEED[18..300]
+        );
+        assert_eq!(response.payload_size(), AK_PUB_REPLY_SUCCEED.len());
+        assert!(
+            response
+                .base_validation(SessionTagEnum::Sessions.into())
+                .unwrap()
+        );
 
         reply[..REPLY_FAIL.len()].copy_from_slice(&REPLY_FAIL);
 
@@ -4144,8 +4172,20 @@ mod tests {
         let response = response.unwrap();
         assert_eq!(response.header.response_code.get(), 0x0);
         assert_eq!(response.object_handle.0.get(), 0x80000000);
+        assert_eq!(
+            response.out_public.serialize(),
+            EK_PUB_REPLY_SUCCEED[18..334]
+        );
+        assert_eq!(response.payload_size(), EK_PUB_REPLY_SUCCEED.len());
+        assert!(
+            response
+                .base_validation(SessionTagEnum::Sessions.into())
+                .unwrap()
+        );
     }
 
+    // Test: Decode independent successful and failed read-public reply vectors.
+    // Expected: Padded transport buffers preserve success and TPM error 0x18b.
     #[test]
     fn test_read_public() {
         const REPLY_SUCCEED: [u8; 364] = [
@@ -4186,6 +4226,13 @@ mod tests {
         assert!(response.is_some());
         let response = response.unwrap();
         assert_eq!(response.header.response_code.get(), 0x0);
+        assert_eq!(response.out_public.serialize(), REPLY_SUCCEED[10..292]);
+        assert_eq!(response.payload_size(), REPLY_SUCCEED.len());
+        assert!(
+            response
+                .base_validation(SessionTagEnum::NoSessions.into())
+                .unwrap()
+        );
 
         reply[..REPLY_FAIL.len()].copy_from_slice(&REPLY_FAIL);
 
@@ -4195,6 +4242,8 @@ mod tests {
         assert_eq!(response.header.response_code.get(), 0x18b);
     }
 
+    // Test: Decode independent successful and failed NV-read-public vectors.
+    // Expected: Padded transport buffers preserve success and TPM error 0x18b.
     #[test]
     fn test_nv_read_public() {
         const REPLY_SUCCEED: [u8; 62] = [
@@ -4214,6 +4263,13 @@ mod tests {
         assert!(response.is_some());
         let response = response.unwrap();
         assert_eq!(response.header.response_code.get(), 0x0);
+        assert_eq!(response.nv_public.serialize(), REPLY_SUCCEED[10..26]);
+        assert_eq!(response.payload_size(), REPLY_SUCCEED.len());
+        assert!(
+            response
+                .base_validation(SessionTagEnum::NoSessions.into())
+                .unwrap()
+        );
 
         reply[..REPLY_FAIL.len()].copy_from_slice(&REPLY_FAIL);
 
@@ -4223,6 +4279,8 @@ mod tests {
         assert_eq!(response.header.response_code.get(), 0x18b);
     }
 
+    // Test: Define the AK certificate index with nonzero password authorization.
+    // Expected: The entire command matches the reference NV definition vector.
     #[test]
     fn test_define_space() {
         const EXPECTED_CMD: [u8; 53] = [
@@ -4258,6 +4316,8 @@ mod tests {
         assert_eq!(bytes, EXPECTED_CMD);
     }
 
+    // Test: Write an NV index using its nonzero password authorization.
+    // Expected: The full reference command includes the password and payload.
     #[test]
     fn test_nv_write_authwrite() {
         const EXPECTED_CMD: [u8; 171] = [
@@ -4293,6 +4353,8 @@ mod tests {
         assert_eq!(bytes, EXPECTED_CMD);
     }
 
+    // Test: Write an NV index using the owner hierarchy.
+    // Expected: The full reference command omits index-password bytes.
     #[test]
     fn test_nv_write_ownerwrite() {
         const EXPECTED_CMD: [u8; 163] = [
@@ -4326,6 +4388,8 @@ mod tests {
         assert_eq!(bytes, EXPECTED_CMD);
     }
 
+    // Test: Decode an independently encoded NV-read response in a padded buffer.
+    // Expected: The complete nonzero data prefix and zero tail are preserved.
     #[test]
     fn test_nv_read() {
         const REPLY_SUCCEED: [u8; 85] = [

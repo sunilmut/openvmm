@@ -47,8 +47,10 @@ fn fixed_reply<Command: TpmCommand>(size: usize) {
     ));
 }
 
-// Test: Serialize startup/self-test/clear/change-seed/NV-undefine commands and validate their complete fixed replies plus every truncation.
-// Expected: Opcode, hierarchy, authorization bytes and boolean/startup parameters are exact, and fixed reply validation rejects short, wrong-tag and undersized-success headers.
+// Test: Serialize startup/self-test/clear/change-seed/NV-undefine commands and
+//       validate fixed replies plus every truncation.
+// Expected: Opcode, hierarchy, auth and boolean/startup parameters are exact;
+//       short, wrong-tag and undersized-success reply headers are rejected.
 #[test]
 fn fixed_commands_and_replies_match_wire_contracts() {
     let common = [0x40, 0, 0, 1, 0, 0, 0, 9, 0x40, 0, 0, 9, 0, 0, 1, 0, 0];
@@ -116,8 +118,10 @@ fn fixed_commands_and_replies_match_wire_contracts() {
     fixed_reply::<PcrAllocateCmd>(32);
 }
 
-// Test: Encode/decode PCR banks with every bitmap length, list counts zero through five, over-limit lists and truncated list elements.
-// Expected: Bank IDs/bitmaps/counts are preserved without padding leakage; invalid counts/bitmap sizes and incomplete encodings fail, and allocation commands contain exactly the requested selection list.
+// Test: Encode/decode PCR banks with every bitmap length, list counts zero
+//       through five, over-limit lists and truncated list elements.
+// Expected: IDs/bitmaps/counts survive without padding leakage; invalid counts,
+//       bitmap sizes and truncation fail; commands contain the requested list.
 #[test]
 fn pcr_selection_lists_enforce_limits_and_preserve_wire_data() {
     let selections: Vec<_> = (0..5)
@@ -190,4 +194,77 @@ fn pcr_selection_lists_enforce_limits_and_preserve_wire_data() {
         ))
     ));
     assert!(TpmlPcrSelection::deserialize(&[0, 0, 0, 6]).is_none());
+}
+
+fn header_only_reply<Command: TpmCommand>() {
+    let mut wire = [0x80, 1, 0, 0, 0, 10, 0, 0, 0, 0];
+    for len in 0..wire.len() {
+        assert!(matches!(
+            Command::base_validate_reply(&wire[..len], SessionTagEnum::NoSessions),
+            Err(ResponseValidationError::ResponseSizeTooSmall)
+        ));
+    }
+    let (reply, succeeded) =
+        Command::base_validate_reply(&wire, SessionTagEnum::NoSessions).unwrap();
+    assert!(succeeded);
+    assert_eq!(reply.as_bytes(), wire);
+    wire[8..].copy_from_slice(&[1, 0x8b]);
+    let (reply, succeeded) =
+        Command::base_validate_reply(&wire, SessionTagEnum::NoSessions).unwrap();
+    assert!(!succeeded);
+    assert_eq!(reply.as_bytes(), wire);
+}
+
+// Test: Build context flush/eviction and public/NV read commands using distinct
+//       handles and nonzero ranges, and validate context success/failure replies.
+// Expected: Opcodes, hierarchy/object/index ordering, authorization length and
+//       read range match independent wire vectors; short replies return errors.
+#[test]
+fn context_and_public_commands_preserve_handles_and_reply_errors() {
+    let object = ReservedHandle(0x80112233.into());
+    assert_eq!(
+        FlushContextCmd::new(object).as_bytes(),
+        [0x80, 1, 0, 0, 0, 14, 0, 0, 1, 0x65, 0x80, 0x11, 0x22, 0x33]
+    );
+    assert_eq!(
+        ReadPublicCmd::new(SessionTagEnum::NoSessions.into(), object).as_bytes(),
+        [0x80, 1, 0, 0, 0, 14, 0, 0, 1, 0x73, 0x80, 0x11, 0x22, 0x33]
+    );
+    assert_eq!(
+        NvReadPublicCmd::new(SessionTagEnum::NoSessions.into(), 0x01401234).as_bytes(),
+        [0x80, 1, 0, 0, 0, 14, 0, 0, 1, 0x69, 1, 0x40, 0x12, 0x34]
+    );
+    let evict_body = [
+        0x40, 0, 0, 1, 0x80, 0x11, 0x22, 0x33, 0, 0, 0, 9, 0x40, 0, 0, 9, 0, 0, 1, 0, 0, 0x81,
+        0x55, 0x66, 0x77,
+    ];
+    assert_eq!(
+        EvictControlCmd::new(
+            SessionTagEnum::Sessions.into(),
+            TPM20_RH_OWNER,
+            object,
+            auth(),
+            ReservedHandle(0x81556677.into()),
+        )
+        .as_bytes(),
+        expected_command(0x120, &evict_body)
+    );
+    let read_body = [
+        0x40, 0, 0, 1, 1, 0x40, 0x12, 0x34, 0, 0, 0, 9, 0x40, 0, 0, 9, 0, 0, 1, 0, 0, 0x12, 0x34,
+        0xab, 0xcd,
+    ];
+    assert_eq!(
+        NvReadCmd::new(
+            SessionTagEnum::Sessions.into(),
+            TPM20_RH_OWNER,
+            0x01401234,
+            auth(),
+            0x1234,
+            0xabcd,
+        )
+        .as_bytes(),
+        expected_command(0x14e, &read_body)
+    );
+    header_only_reply::<FlushContextCmd>();
+    header_only_reply::<EvictControlCmd>();
 }
