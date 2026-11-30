@@ -30,7 +30,9 @@ impl DeviceTestDmaClientCallbacks for Callbacks {
         }
         let buffer = allocator.allocate_dma_buffer(4096)?;
         buffer.write_at(0, b"callback buffer");
-        Ok(vec![buffer])
+        let second = allocator.allocate_dma_buffer(4096)?;
+        second.write_at(0, b"second response");
+        Ok(vec![buffer, second])
     }
 }
 
@@ -58,10 +60,25 @@ fn dma_callbacks_preserve_requests_buffers_and_errors() {
         *b"shared bytes"
     );
     let attached = client.attach_pending_buffers().unwrap();
-    assert_eq!(attached.len(), 1);
+    assert_eq!(attached.len(), 2);
     let mut bytes = [0; 15];
     attached[0].read_at(0, &mut bytes);
     assert_eq!(&bytes, b"callback buffer");
+    attached[1].read_at(0, &mut bytes);
+    assert_eq!(&bytes, b"second response");
+    assert_ne!(attached[0].pfns(), attached[1].pfns());
+    for (block, expected) in attached
+        .iter()
+        .zip([*b"callback buffer", *b"second response"])
+    {
+        assert_eq!(
+            memory
+                .guest_memory()
+                .read_plain::<[u8; 15]>(block.pfns()[0] * PAGE_SIZE64)
+                .unwrap(),
+            expected
+        );
+    }
     assert_eq!(*calls.lock(), [5000, 0]);
     let failures = DeviceTestDmaClient::new(
         memory.dma_client(),
