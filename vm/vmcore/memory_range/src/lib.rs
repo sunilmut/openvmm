@@ -654,6 +654,7 @@ mod tests {
     use crate::subtract_ranges;
     use alloc::vec;
     use alloc::vec::Vec;
+    use test_with_tracing::test;
 
     const KB: u64 = 1024;
     const MB: u64 = 1024 * KB;
@@ -933,3 +934,6 @@ mod tests {
 
 #[cfg(test)]
 mod behavior_tests;
+
+#[cfg(test)]
+mod compliance_tests;

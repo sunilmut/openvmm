@@ -13,6 +13,7 @@ use test_with_tracing::test;
 
 // Test: Align the final representable 4KB page inward to a 2MB boundary.
 // Expected: No aligned subrange fits, so the result is empty without overflowing address arithmetic.
+// IGNORED: Confirmed pre-existing overflow; production fixes are outside this review.
 #[test]
 #[ignore = "product bug: aligned_subrange overflows rounding up near MAX_ADDRESS"]
 fn highest_address_inward_alignment_returns_empty() {
