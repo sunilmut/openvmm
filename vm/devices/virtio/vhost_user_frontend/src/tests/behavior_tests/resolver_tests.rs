@@ -20,8 +20,10 @@ fn peer(driver: &DefaultDriver) -> (OwnedFd, pal_async::task::Task<()>) {
     (client.into(), task)
 }
 
-// Test: Resolve FS, BLK, and generic handles over connected backend sockets and read the resulting guest-visible traits/config.
-// Expected: FS accepts an exact maximum-length tag and exposes it plus one request queue across two 1024-entry queues; BLK defaults to one 128-entry queue and patches its queue-count register; generic device ID and per-queue sizes are preserved without exposing the vhost-only feature bit.
+// Test: Resolve FS/BLK/generic handles over isolated connected backend sockets.
+// Expected: FS exposes the maximum-length tag and one request queue across
+//       two 1024-entry queues. BLK defaults to one patched 128-entry queue.
+//       Generic identity and per-queue sizes survive without the vhost-only bit.
 #[async_test]
 async fn resolved_handles_preserve_device_queue_and_config_contracts(driver: DefaultDriver) {
     let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
@@ -118,8 +120,9 @@ async fn resolved_handles_preserve_device_queue_and_config_contracts(driver: Def
     }
 }
 
-// Test: Resolve empty generic queues, a 37-byte FS tag, and a non-socket BLK descriptor.
-// Expected: Invalid geometry/tag inputs are rejected with specific context before socket use, and socket registration failures retain both BLK setup and registration context.
+// Test: Resolve empty generic queues, a 37-byte tag and a non-socket BLK FD.
+// Expected: Geometry/tag errors occur before socket use. Registration failure
+//       retains both BLK setup and socket registration error context.
 #[async_test]
 async fn invalid_resources_are_rejected_with_actionable_context(driver: DefaultDriver) {
     let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));

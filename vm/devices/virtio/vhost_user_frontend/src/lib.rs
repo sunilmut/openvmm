@@ -1271,6 +1271,8 @@ mod tests {
         }
     }
 
+    // Test: Connect the frontend to an isolated in-process device and reset.
+    // Expected: Device identity, queue count and save/restore remain available.
     #[async_test]
     async fn frontend_backend_dogfood(driver: DefaultDriver) {
         let (mut frontend, _guest_memory, backend_task) = setup_frontend_backend(&driver).await;
@@ -1288,9 +1290,8 @@ mod tests {
         backend_task.await;
     }
 
-    /// Test start_queue + stop_queue with an event-backed interrupt.
-    /// When the interrupt is event-backed, the event is passed directly
-    /// to SET_VRING_CALL with no proxy task needed.
+    // Test: Start and stop a queue with an event-backed interrupt.
+    // Expected: No proxy is allocated and a second stop returns no state.
     #[async_test]
     async fn start_stop_queue_event_interrupt(driver: DefaultDriver) {
         let (mut frontend, guest_memory, backend_task) = setup_frontend_backend(&driver).await;
@@ -1319,8 +1320,8 @@ mod tests {
         backend_task.await;
     }
 
-    /// Test start_queue + stop_queue with a function-backed interrupt.
-    /// Verifies the proxy works with non-event interrupts (e.g., MSI-X).
+    // Test: Start and stop a queue with a function-backed interrupt.
+    // Expected: The backend accepts its event descriptor and returns stop state.
     #[async_test]
     async fn start_stop_queue_fn_interrupt(driver: DefaultDriver) {
         let (mut frontend, guest_memory, backend_task) = setup_frontend_backend(&driver).await;
@@ -1351,9 +1352,10 @@ mod tests {
         backend_task.await;
     }
 
-    /// Test that the interrupt proxy actually forwards signals.
+    // Test: Start and stop a queue requiring a function-backed interrupt proxy.
+    // Expected: The proxy exists while active and is released on stop.
     #[async_test]
-    async fn interrupt_proxy_delivers(driver: DefaultDriver) {
+    async fn interrupt_proxy_lifetime_follows_queue(driver: DefaultDriver) {
         let (mut frontend, guest_memory, backend_task) = setup_frontend_backend(&driver).await;
 
         let features = VirtioDeviceFeatures::new();
@@ -1371,12 +1373,6 @@ mod tests {
             .await
             .expect("start_queue failed");
 
-        // The proxy task is waiting on the event we sent via SET_VRING_CALL.
-        // The backend holds a clone of that event. When the backend signals it,
-        // the proxy should call our counter fn.
-        //
-        // We can't directly poke the backend's event from here, but we can
-        // verify the proxy was set up since the interrupt is fn-backed.
         assert!(frontend.queues[0]._event_proxy.is_some());
 
         let state = frontend.stop_queue(0).await;
@@ -1389,7 +1385,8 @@ mod tests {
         backend_task.await;
     }
 
-    /// Test that reset clears the guest_features_sent flag and stops queues.
+    // Test: Reset an active queue and start it again.
+    // Expected: Reset stops it, clears negotiation state and allows restart.
     #[async_test]
     async fn reset_clears_state(driver: DefaultDriver) {
         let (mut frontend, guest_memory, backend_task) = setup_frontend_backend(&driver).await;
@@ -1548,8 +1545,8 @@ mod tests {
         }
     }
 
-    /// Split ring: stop_queue returns avail_index from GET_VRING_BASE,
-    /// used_index from the guest-visible used ring (not from the backend).
+    // Test: Stop a split queue with different backend and guest used indices.
+    // Expected: Avail comes from the backend and used comes from guest memory.
     #[async_test]
     async fn stop_queue_split_ring_state(driver: DefaultDriver) {
         let device = SaveRestoreMockDevice::new(
@@ -1589,8 +1586,8 @@ mod tests {
         backend_task.await;
     }
 
-    /// Packed ring: stop_queue returns both avail and used state from
-    /// GET_VRING_BASE (the used ring in guest memory is not used).
+    // Test: Stop a packed queue whose backend returns distinct indices.
+    // Expected: Both avail and used indices come from the backend reply.
     #[async_test]
     async fn stop_queue_packed_ring_state(driver: DefaultDriver) {
         let device = SaveRestoreMockDevice::new(
@@ -1624,9 +1621,9 @@ mod tests {
         backend_task.await;
     }
 
-    /// When `use_backend_config` is false with a full config patch, the
-    /// frontend serves config reads from the patch and does not negotiate
-    /// VHOST_USER_PROTOCOL_F_CONFIG.
+    // Test: Disable backend config and supply a complete local FS config.
+    // Expected: Reads expose the tag/padding/queue count without CONFIG.
+    //       Writes leave the frontend-owned config unchanged.
     #[async_test]
     async fn frontend_owned_config_space(driver: DefaultDriver) {
         use virtio::spec::fs as virtio_fs;
@@ -1691,13 +1688,17 @@ mod tests {
 
         // write_registers_u32 should be a no-op (no panic, no backend call).
         frontend.write_registers_u32(0, 0xdeadbeef).await;
+        assert_eq!(
+            frontend.read_registers_u32(0).await,
+            u32::from_le_bytes(*b"myfs")
+        );
 
         drop(frontend);
         backend_task.await;
     }
 
-    /// FS with num_request_queues=2: 3 total queues (1 hiprio + 2 request),
-    /// queue_size returns 1024 for all, config reads back num_request_queues=2.
+    // Test: Configure two FS request queues in addition to the hiprio queue.
+    // Expected: Three queues expose size 1024 and config reports two requests.
     #[async_test]
     async fn fs_multi_queue_config(driver: DefaultDriver) {
         use virtio::spec::fs as virtio_fs;
@@ -1744,8 +1745,8 @@ mod tests {
         backend_task.await;
     }
 
-    /// BLK with num_queues=2, queue_size=512: 2 queues, queue_size returns
-    /// 512 for all, config patch overrides num_queues.
+    // Test: Configure two BLK queues with a backend config overlay.
+    // Expected: Both sizes are 512 and the guest sees the patched queue count.
     #[async_test]
     async fn blk_multi_queue_config(driver: DefaultDriver) {
         use virtio::spec::blk;
@@ -1786,7 +1787,8 @@ mod tests {
         backend_task.await;
     }
 
-    /// Generic with queue_sizes=[256, 512]: 2 queues with per-queue sizes.
+    // Test: Configure a generic device with distinct per-queue sizes.
+    // Expected: Queue order and sizes 256 and 512 are preserved.
     #[async_test]
     async fn generic_per_queue_sizes(driver: DefaultDriver) {
         let queue_sizes = vec![256u16, 512u16];
@@ -1812,7 +1814,8 @@ mod tests {
         backend_task.await;
     }
 
-    /// Requesting more queues than the backend supports should fail.
+    // Test: Request four queues from a backend advertising at most two.
+    // Expected: Construction fails with the requested queue count in context.
     #[async_test]
     async fn queue_count_exceeds_backend(driver: DefaultDriver) {
         // MockBackendDevice supports max_queues=2.

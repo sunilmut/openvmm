@@ -47,8 +47,11 @@ impl VirtioDevice for ConfigDevice {
     }
 }
 
-// Test: Read/write real backend config registers with a patch spanning two DWORDs, then disable backend config and repeat.
-// Expected: Reads apply only overlapping patch bytes in little-endian order; enabled writes reach backend registers unchanged despite patches, while disabled reads start at zero and writes have no backend effect.
+// Test: Read/write backend config with a patch spanning two DWORDs, then
+//       disable backend config and repeat.
+// Expected: Reads overlay only overlapping bytes in little-endian order.
+//       Enabled writes reach the backend unchanged despite patches; disabled
+//       reads start at zero and writes have no backend effect.
 #[async_test]
 async fn config_forwarding_and_cross_dword_patches_preserve_unpatched_data(driver: DefaultDriver) {
     for enabled in [true, false] {
