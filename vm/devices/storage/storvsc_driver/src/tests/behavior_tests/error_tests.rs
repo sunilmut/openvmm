@@ -4,13 +4,14 @@
 use super::*;
 use test_with_tracing::test;
 
-fn version() -> storvsp_protocol::ProtocolVersion {
+pub(super) fn version() -> storvsp_protocol::ProtocolVersion {
     storvsp_protocol::ProtocolVersion {
         major_minor: storvsp_protocol::VERSION_BLUE,
         reserved: 0,
     }
 }
 
+// IGNORED: Existing confirmed regression: run unwraps failed negotiation.
 // Test: Disconnect the peer before initializing the public storage driver.
 // Expected: Public run returns an error without panicking on the channel error.
 #[async_test]
@@ -23,8 +24,9 @@ async fn known_bug_public_run_returns_error_when_peer_disconnects(driver: Defaul
     assert!(storvsc.run(guest, 0).await.is_err());
 }
 
-// Test: Drop the host channel only after a submitted SCSI request is observed, then submit another request after stopping the driver.
-// Expected: The in-flight request completes with Cancelled rather than hanging or reporting success; the later request reports a closed completion channel instead of reaching a dead worker.
+// Test: Close the channel after observing a request, then submit after stop.
+// Expected: The pending request is Cancelled; the subsequent request reports
+//       a closed completion channel instead of reaching a dead worker.
 #[async_test]
 async fn channel_close_cancels_pending_request_and_stopped_requests_fail(driver: DefaultDriver) {
     let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
@@ -71,8 +73,9 @@ async fn channel_close_cancels_pending_request_and_stopped_requests_fail(driver:
     futures::join!(server, client);
 }
 
-// Test: Return a wrong transaction, failed storage status, or in-band data instead of a completion during initialization.
-// Expected: Negotiation returns the precise transaction/status/packet-type error, never marks initialization complete, and rejects an unsupported version with its dedicated error.
+// Test: Negotiate with a wrong transaction, failed status or in-band reply.
+// Expected: Return the precise transaction/status/type error, and map version
+//       rejection to UnsupportedProtocolVersion, without completing negotiation.
 #[async_test]
 async fn negotiation_rejects_mismatched_completions_and_unsupported_version(
     _driver: DefaultDriver,

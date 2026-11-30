@@ -573,6 +573,11 @@ impl StorvscInner {
         gpa_start: u64,
         byte_len: usize,
     ) -> Result<(), StorvscError> {
+        // GPA-direct packets require nonempty ranges, even for no-data SCSI commands.
+        if byte_len == 0 {
+            return self.send_packet(writer, operation, status, transaction_id, payload);
+        }
+
         let payload_bytes = payload.as_bytes();
         let start_page: u64 = gpa_start / PAGE_SIZE as u64;
         let end_page: u64 = (gpa_start + (byte_len + PAGE_SIZE - 1) as u64) / PAGE_SIZE as u64;
@@ -759,7 +764,6 @@ mod tests {
     use guestmem::GuestMemory;
     use pal_async::DefaultDriver;
     use pal_async::async_test;
-    use pal_async::timer::PolledTimer;
     use scsi_defs::ScsiOp;
     use test_with_tracing::test;
     use vmbus_async::queue::Queue;
@@ -827,6 +831,9 @@ mod tests {
         scsi_req
     }
 
+    // Test: Negotiate the worker against the in-memory protocol peer.
+    // Expected: A queued request completes only after initialization, with the
+    //       mock peer's zero-filled response rather than an echoed request.
     #[async_test]
     async fn test_negotiation(driver: DefaultDriver) {
         let (guest, host) = connected_async_channels(16 * 1024);
@@ -842,20 +849,23 @@ mod tests {
         let mut storvsc = TestStorvscWorker::new();
         storvsc.start(driver.clone(), guest);
 
-        // Wait for negotiation or panic.
-        let mut timer = PolledTimer::new(&driver);
-        let negotiation_timeout_millis = 1000;
-        storvsc
-            .wait_for_negotiation(&mut timer, negotiation_timeout_millis)
-            .await;
-
+        let response = storvsc
+            .send_request(&generate_read_packet(1, 2, 3, 7, 512), 4096, 512)
+            .await
+            .unwrap();
+        assert_eq!(
+            response.as_bytes(),
+            &[0; size_of::<storvsp_protocol::ScsiRequest>()]
+        );
         storvsc.stop().await;
-        assert!(storvsc.get_mut().has_negotiated);
 
         storvsc.teardown().await;
         storvsp.teardown().await;
     }
 
+    // Test: Exchange read/write requests with the RAM-only mock storage peer.
+    // Expected: Both requests complete with the mock's exact zero-filled
+    //       response; neither request changes any byte of guest memory.
     #[async_test]
     async fn test_request_response(driver: DefaultDriver) {
         let (guest, host) = connected_async_channels(16 * 1024);
@@ -871,73 +881,43 @@ mod tests {
         let mut storvsc = TestStorvscWorker::new();
         storvsc.start(driver.clone(), guest);
 
-        // Wait for negotiation or panic.
-        let mut timer = PolledTimer::new(&driver);
-        let negotiation_timeout_millis = 1000;
-        storvsc
-            .wait_for_negotiation(&mut timer, negotiation_timeout_millis)
-            .await;
-
-        storvsc.stop().await;
-        assert!(storvsc.get_mut().has_negotiated);
-        storvsc.resume().await;
-
-        // Send SCSI write request
-        let write_buf = [7u8; 4096];
-        test_guest_mem.write_at(4096, &write_buf).unwrap();
-        storvsc
+        let mut expected = vec![0xa5; 16384];
+        expected[4096..8192].fill(7);
+        test_guest_mem.write_at(0, &expected).unwrap();
+        let write_response = storvsc
             .send_request(&generate_write_packet(0, 1, 2, 4096, 4096), 4096, 4096)
             .await
             .unwrap();
+        assert_eq!(
+            write_response.as_bytes(),
+            &[0; size_of::<storvsp_protocol::ScsiRequest>()]
+        );
+        let mut actual = vec![0; expected.len()];
+        test_guest_mem.read_at(0, &mut actual).unwrap();
+        assert_eq!(actual, expected);
 
-        // Send SCSI read request
-        let write_buf = [7u8; 4096];
-        test_guest_mem.write_at(4096, &write_buf).unwrap();
-        storvsc
+        storvsc.stop().await;
+        storvsc.resume().await;
+        let read_response = storvsc
             .send_request(&generate_read_packet(0, 1, 2, 4096, 4096), 4096, 4096)
             .await
             .unwrap();
+        assert_eq!(
+            read_response.as_bytes(),
+            &[0; size_of::<storvsp_protocol::ScsiRequest>()]
+        );
+        test_guest_mem.read_at(0, &mut actual).unwrap();
+        assert_eq!(actual, expected);
 
         storvsc.teardown().await;
         storvsp.teardown().await;
     }
 
+    // Test: Receive ENUMERATE_BUS between two requests on the same connection.
+    // Expected: No notification reply is emitted, and a distinct subsequent
+    //       request still receives its own exact completion.
     #[async_test]
     async fn test_enumerate_bus(driver: DefaultDriver) {
-        let (guest, host) = connected_async_channels(16 * 1024);
-        let host_queue = Queue::new(host).unwrap();
-        let test_guest_mem = GuestMemory::allocate(16384);
-
-        let mut storvsp = TestStorvspWorker::start(
-            driver.clone(),
-            test_guest_mem.clone(),
-            host_queue,
-            Vec::new(),
-        );
-        let mut storvsc = TestStorvscWorker::new();
-        storvsc.start(driver.clone(), guest);
-
-        // Wait for negotiation or panic.
-        let mut timer = PolledTimer::new(&driver);
-        let negotiation_timeout_millis = 1000;
-        storvsc
-            .wait_for_negotiation(&mut timer, negotiation_timeout_millis)
-            .await;
-
-        storvsc.stop().await;
-        assert!(storvsc.get_mut().has_negotiated);
-        storvsc.resume().await;
-
-        // Inject an ENUMERATE_BUS command on the VMBus ring
-        let enumerate_bus_packet = storvsp_protocol::Packet {
-            operation: storvsp_protocol::Operation::ENUMERATE_BUS,
-            flags: 0,
-            status: storvsp_protocol::NtStatus::SUCCESS,
-        };
-        storvsp.send_vmbus_data_packet_no_completion(enumerate_bus_packet, 10, &());
-        // Nothing to evaluate here since this is a no-op without a completion for the time being.
-
-        storvsc.teardown().await;
-        storvsp.teardown().await;
+        behavior_tests::enumerate_bus_preserves_request_processing(driver).await;
     }
 }
