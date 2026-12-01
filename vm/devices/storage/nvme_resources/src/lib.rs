@@ -79,3 +79,6 @@ pub struct NamespaceDefinition {
     /// The backing disk resource.
     pub disk: Resource<DiskHandleKind>,
 }
+
+#[cfg(test)]
+mod compliance_tests;
