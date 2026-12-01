@@ -377,8 +377,9 @@ mod tests {
     recording_registrar!(RegisterMmioIntercept, ControlMmioIntercept, u64, "mmio");
     recording_registrar!(RegisterPortIoIntercept, ControlPortIoIntercept, u16, "pio");
 
-    // Test: Read and write the default missing device at low and high MMIO/PIO addresses.
-    // Expected: Reads return only 0xff, writes succeed without changing later reads, and PCI is unavailable.
+    // Test: Read and write the default device at low and high MMIO/PIO addresses.
+    // Expected: Reads return only 0xff, writes do not affect later reads,
+    //       and PCI is unavailable.
     #[test]
     fn missing_io_reads_all_ones_and_ignores_writes() {
         let mut device = MissingDev::default();
@@ -405,8 +406,10 @@ mod tests {
         assert!(matches!(device.save(), Err(SaveError::NotSupported)));
     }
 
-    // Test: Instantiate named inclusive PIO/MMIO ranges, including one-byte and highest-address regions.
-    // Expected: Each range registers exactly its inclusive length/base and every intercept remains alive until device drop.
+    // Test: Instantiate named inclusive PIO/MMIO ranges, including one-byte
+    //       and highest-address regions.
+    // Expected: Each range registers its inclusive length/base and every
+    //       intercept remains alive until device drop.
     #[test]
     fn manifest_maps_inclusive_regions_and_retains_intercepts() {
         let mut registrar = Registrar::default();
@@ -446,8 +449,9 @@ mod tests {
         }
     }
 
-    // Test: Claim a PCI stub twice, read its identity and zero BARs, and write its configuration.
-    // Expected: The final claim supplies the BDF/IDs, disabled byte lanes stay intact, and writes or lifecycle changes never alter the advertised configuration.
+    // Test: Claim PCI twice and write identity, BARs, command, and timing config.
+    // Expected: The final claim supplies the BDF/IDs, disabled lanes stay intact,
+    //       and writes or lifecycle changes never alter the advertised config.
     #[test]
     fn pci_stub_preserves_identity_and_ignores_configuration_writes() {
         fn read(device: &mut MissingDev, offset: u16, enable: PciConfigByteEnable) -> u32 {
@@ -471,7 +475,15 @@ mod tests {
             read(&mut device, 0, PciConfigByteEnable::HIGH_WORD),
             0xabcd_5678
         );
-        for (offset, expected) in [(0, 0xabcd_1234), (8, 0), (0x10, 0), (0x2c, 0)] {
+        for (offset, expected) in [
+            (0, 0xabcd_1234),
+            (4, 0),
+            (8, 0),
+            (0xc, 0),
+            (0x10, 0),
+            (0x2c, 0),
+            (0x3c, 0),
+        ] {
             assert_eq!(
                 read(&mut device, offset, PciConfigByteEnable::FULL),
                 expected
@@ -504,8 +516,9 @@ mod tests {
         assert_eq!(read(&mut device, 0, PciConfigByteEnable::FULL), 0xabcd_1234);
     }
 
-    // Test: Resolve a resource with inclusive port and memory ranges through the normal device resolver.
-    // Expected: Resolution omits saved state exactly once, retains the requested mappings, and exposes only ignored MMIO/PIO accesses.
+    // Test: Resolve inclusive port and memory ranges through the device resolver.
+    // Expected: Resolution omits saved state exactly once, retains the mappings,
+    //       and exposes only ignored MMIO/PIO accesses.
     #[pal_async::async_test]
     async fn resolver_preserves_ranges_and_omits_saved_state(driver: pal_async::DefaultDriver) {
         use chipset_device_resources::ConfigureChipsetDevice;
@@ -591,5 +604,180 @@ mod tests {
             IoResult::Ok
         ));
         assert_eq!(bytes, [0xff; 2]);
+    }
+
+    // Test: Inspect named ranges through the public device diagnostics API.
+    // Expected: PIO uses four hex digits, MMIO uses sixteen, inclusive endpoints
+    //       and Unicode labels are intact, and an empty device has no ranges.
+    #[test]
+    fn inspection_reports_named_inclusive_ranges() {
+        fn ranges(device: &mut MissingDev, path: &str) -> Vec<(String, inspect::Node)> {
+            let inspect::Node::Dir(entries) = inspect::inspect(path, device).results() else {
+                panic!("expected an inspect directory");
+            };
+            entries
+                .into_iter()
+                .map(|entry| (entry.name, entry.node))
+                .collect()
+        }
+
+        let mut device = MissingDev::from_manifest(
+            MissingDevManifest::new()
+                .claim_pio("low ports", 0..=1)
+                .claim_pio("終端", 0xffff..=0xffff)
+                .claim_mmio("above 4G", 0x1_0000_0010..=0x1_0000_001f)
+                .claim_mmio("last byte", u64::MAX..=u64::MAX),
+            &mut chipset_device::mmio::ExternallyManagedMmioIntercepts,
+            &mut chipset_device::pio::ExternallyManagedPortIoIntercepts,
+        );
+        assert_eq!(
+            ranges(&mut device, "pio"),
+            [
+                (
+                    "0x0000-0x0001".into(),
+                    inspect::Node::Value("low ports".into()),
+                ),
+                ("0xffff-0xffff".into(), inspect::Node::Value("終端".into()),),
+            ]
+        );
+        assert_eq!(
+            ranges(&mut device, "mmio"),
+            [
+                (
+                    "0x0000000100000010-0x000000010000001f".into(),
+                    inspect::Node::Value("above 4G".into()),
+                ),
+                (
+                    "0xffffffffffffffff-0xffffffffffffffff".into(),
+                    inspect::Node::Value("last byte".into()),
+                ),
+            ]
+        );
+        let mut empty = MissingDev::default();
+        assert!(ranges(&mut empty, "pio").is_empty());
+        assert!(ranges(&mut empty, "mmio").is_empty());
+    }
+
+    // Test: Access malformed PCI offsets, then read each identity byte lane.
+    // Expected: Unaligned/out-of-range reads return the precise error without
+    //       changing the destination; writes are swallowed and identity is intact.
+    #[test]
+    fn pci_read_errors_preserve_destination_and_later_identity() {
+        use chipset_device::io::IoError;
+
+        let mut device = MissingDev::from_manifest(
+            MissingDevManifest::new().claim_pci((2, 3, 1), 0x1234, 0xabcd),
+            &mut chipset_device::mmio::ExternallyManagedMmioIntercepts,
+            &mut chipset_device::pio::ExternallyManagedPortIoIntercepts,
+        );
+        let pci = device.supports_pci().unwrap();
+        for (offset, expected) in [
+            (1, IoError::UnalignedAccess),
+            (2, IoError::UnalignedAccess),
+            (3, IoError::UnalignedAccess),
+            (0x1000, IoError::InvalidRegister),
+            (0xfffc, IoError::InvalidRegister),
+        ] {
+            let mut value = 0x7654_3210;
+            let IoResult::Err(error) = pci.pci_cfg_read(
+                offset,
+                ByteEnabledDwordRead::with_all_bytes_enabled(&mut value),
+            ) else {
+                panic!("expected PCI read error");
+            };
+            assert_eq!(
+                std::mem::discriminant(&error),
+                std::mem::discriminant(&expected),
+                "offset {offset:#x}"
+            );
+            assert_eq!(value, 0x7654_3210, "offset {offset:#x}");
+            assert!(matches!(
+                pci.pci_cfg_write(
+                    offset,
+                    ByteEnabledDwordWrite::new(u32::MAX, PciConfigByteEnable::BYTE1),
+                ),
+                IoResult::Ok
+            ));
+        }
+        for (enable, expected) in [
+            (PciConfigByteEnable::BYTE0, 0x7654_3234),
+            (PciConfigByteEnable::BYTE1, 0x7654_1210),
+            (PciConfigByteEnable::BYTE2, 0x76cd_3210),
+            (PciConfigByteEnable::BYTE3, 0xab54_3210),
+            (PciConfigByteEnable::LOW_WORD, 0x7654_1234),
+        ] {
+            let mut value = 0x7654_3210;
+            assert!(matches!(
+                pci.pci_cfg_read(0, ByteEnabledDwordRead::new(&mut value, enable)),
+                IoResult::Ok
+            ));
+            assert_eq!(value, expected, "byte enable {enable:?}");
+        }
+    }
+
+    // Test: Stop/reset a mapped device, then construct an empty replacement.
+    // Expected: Lifecycle transitions retain every original intercept without
+    //       remapping, drop releases them, and the replacement inherits no claims.
+    #[test]
+    fn lifecycle_preserves_mappings_and_fresh_manifest_is_independent() {
+        fn finish(future: impl Future<Output = ()>) {
+            let mut future = std::pin::pin!(future);
+            assert!(
+                future
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                    .is_ready()
+            );
+        }
+
+        let mut mmio = Registrar::default();
+        let mut pio = Registrar(mmio.0.clone());
+        let mut device = MissingDev::from_manifest(
+            MissingDevManifest::new()
+                .claim_pio("ports", 0x80..=0x83)
+                .claim_mmio("memory", 0x1_0000_0000..=0x1_0000_0007)
+                .claim_pci((1, 2, 3), 0x1234, 0xabcd),
+            &mut mmio,
+            &mut pio,
+        );
+        let mappings = [
+            Registration::Created("pio", "ports".into(), 4),
+            Registration::Mapped("pio", "ports".into(), 0x80),
+            Registration::Created("mmio", "memory".into(), 8),
+            Registration::Mapped("mmio", "memory".into(), 0x1_0000_0000),
+        ];
+        assert_eq!(*mmio.0.lock(), mappings);
+        device.start();
+        finish(device.stop());
+        finish(device.reset());
+        device.start();
+        assert_eq!(*mmio.0.lock(), mappings);
+        assert_eq!(
+            device.supports_pci().unwrap().suggested_bdf(),
+            Some((1, 2, 3))
+        );
+        drop(device);
+        {
+            let log = mmio.0.lock();
+            assert_eq!(&log[..4], mappings);
+            assert_eq!(log.len(), 6);
+            assert!(log[4..].contains(&Registration::Dropped("pio", "ports".into())));
+            assert!(log[4..].contains(&Registration::Dropped("mmio", "memory".into())));
+        }
+        let mut empty =
+            MissingDev::from_manifest(MissingDevManifest::default(), &mut mmio, &mut pio);
+        assert_eq!(mmio.0.lock().len(), 6);
+        assert!(empty.supports_pci().is_none());
+        let mut bytes = [0x12, 0x34];
+        assert!(matches!(
+            empty
+                .supports_mmio()
+                .unwrap()
+                .mmio_read(0x1_0000_0000, &mut bytes),
+            IoResult::Ok
+        ));
+        assert_eq!(bytes, [0xff, 0xff]);
+        drop(empty);
+        assert_eq!(mmio.0.lock().len(), 6);
     }
 }
