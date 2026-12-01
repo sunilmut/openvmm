@@ -209,9 +209,11 @@ impl<'a, T: Cpu> Emulator<'a, T> {
         }
     }
 
-    /// Gets the linear IP of the CPU, taking into account the code segment.
+    /// Gets the linear IP at `offset` bytes from the current IP, taking into
+    /// account the code segment.
     ///
-    /// Returns None if IP/EIP does not fit into the code segment.
+    /// Returns None if the target IP/EIP does not fit into the code segment.
+    /// Only the target byte is checked, not an entire instruction.
     pub fn linear_ip(&mut self, offset: u64) -> Option<u64> {
         let rip = self.cpu.rip().wrapping_add(offset);
         let cr0 = self.cpu.cr0();
@@ -221,13 +223,11 @@ impl<'a, T: Cpu> Emulator<'a, T> {
         match bitness(cr0, efer, cs) {
             Bitness::Bit64 => Some(rip),
             Bitness::Bit32 | Bitness::Bit16 => {
-                self.verify_segment_access(
-                    Segment::CS,
-                    OperationKind::AddressComputation,
-                    offset,
-                    1,
-                )
-                .ok()?;
+                // A single code byte only needs a limit check. Avoid the
+                // range helper's intermediate addition for a u64::MAX IP.
+                if rip > u64::from(cs.limit) {
+                    return None;
+                }
                 Some(cs.base.wrapping_add(rip))
             }
         }

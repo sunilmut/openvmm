@@ -3,6 +3,7 @@
 
 use crate::tests::common::run_test;
 use iced_x86::code_asm::*;
+use test_with_tracing::test;
 use x86defs::RFlags;
 use x86emu::Cpu;
 use x86emu::Gp;
@@ -50,11 +51,8 @@ fn setcc() {
                 },
             );
 
-            if flag_val {
-                assert_eq!(cpu.mem_val == 1, true_value);
-            } else {
-                assert_eq!(cpu.mem_val == 1, false_value);
-            }
+            let expected = if flag_val { true_value } else { false_value };
+            assert_eq!(cpu.mem_val, u64::from(expected));
         }
     }
 }
@@ -103,11 +101,11 @@ fn cmovcc() {
                 },
             );
 
-            if flag_val {
-                assert_eq!(cpu.gp(Gp::RAX.into()) == 84, true_value);
-            } else {
-                assert_eq!(cpu.gp(Gp::RAX.into()) == 84, false_value);
-            }
+            let selected = if flag_val { true_value } else { false_value };
+            assert_eq!(
+                cpu.gp(Gp::RAX.into()),
+                if selected { 84 } else { 0xbadc0ffee0ddf00d }
+            );
         }
     }
 }
@@ -128,4 +126,41 @@ fn cmov_false_truncation() {
     );
 
     assert_eq!(cpu.gp(Gp::R8.into()), 0x90abcdef);
+}
+
+// Test: Evaluate signed conditions with independently known comparison flags
+//       whose sign and overflow bits differ, including signed extremes.
+// Expected: Each condition writes exactly its mathematical comparison result
+//       without changing adjacent bytes or flags.
+#[test]
+fn signed_conditions_distinguish_sign_and_overflow() {
+    for (left, right, flags) in [
+        (i64::MIN, 1, 0x814),
+        (i64::MAX, -1, 0x885),
+        (-1, 1, 0x80),
+        (1, -1, 0x11),
+        (0, 0, 0x44),
+    ] {
+        let cases: [(
+            bool,
+            fn(&mut CodeAssembler, AsmMemoryOperand) -> Result<(), IcedError>,
+        ); 4] = [
+            (left > right, CodeAssembler::setg),
+            (left >= right, CodeAssembler::setge),
+            (left < right, CodeAssembler::setl),
+            (left <= right, CodeAssembler::setle),
+        ];
+        for (expected, instruction) in cases {
+            let cpu = run_test(
+                RFlags::new(),
+                |asm| instruction(asm, byte_ptr(0x200)),
+                |cpu| {
+                    cpu.valid_gva = 0x200;
+                    cpu.mem_val = 0x8172_6354_4536_27ff;
+                    cpu.set_rflags(flags.into());
+                },
+            );
+            assert_eq!(cpu.mem_val, 0x8172_6354_4536_2700 | u64::from(expected));
+        }
+    }
 }

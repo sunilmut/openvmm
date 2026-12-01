@@ -7,6 +7,7 @@ use crate::tests::common::TestCpu;
 use crate::tests::common::run_wide_test;
 use futures::FutureExt;
 use iced_x86::code_asm::*;
+use test_with_tracing::test;
 use x86defs::cpuid::Vendor;
 use x86emu::Cpu;
 use x86emu::Emulator;
@@ -115,11 +116,25 @@ fn rep_scas_unchanging_rflags() {
         let mut assembler = CodeAssembler::new(64).unwrap();
         rep(&mut assembler).scasb().unwrap();
         let bytes = assembler.assemble(0).unwrap();
-        let _might_fail = Emulator::new(&mut cpu, Vendor::INTEL, &bytes)
+        let result = Emulator::new(&mut cpu, Vendor::INTEL, &bytes)
             .run()
             .now_or_never()
             .unwrap();
 
+        if len == 0 {
+            result.unwrap();
+            assert_eq!(cpu.rip(), bytes.len() as u64);
+            assert_eq!(cpu.gp(Gp::RDI.into()), 0);
+            assert_eq!(cpu.gp(Gp::RCX.into()), 0);
+        } else {
+            assert!(matches!(
+                *result.unwrap_err(),
+                x86emu::Error::MemoryAccess(2, _, super::super::common::TestCpuError::BadLength)
+            ));
+            assert_eq!(cpu.rip(), 0);
+            assert_eq!(cpu.gp(Gp::RDI.into()), 2);
+            assert_eq!(cpu.gp(Gp::RCX.into()), 1);
+        }
         assert_eq!(cpu.rflags(), 0.into()); // rflags should not change on fault or count of 0
     }
 }

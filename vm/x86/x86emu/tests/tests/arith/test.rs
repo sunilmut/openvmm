@@ -4,6 +4,7 @@
 use crate::tests::common::RFLAGS_LOGIC_MASK;
 use crate::tests::common::run_test;
 use iced_x86::code_asm::*;
+use test_with_tracing::test;
 use x86emu::Cpu;
 use x86emu::Gp;
 
@@ -31,16 +32,32 @@ fn test_regvalue_to_memory() {
     ];
 
     for (left, right, rflags) in variations {
-        let mut cpu = run_test(
-            RFLAGS_LOGIC_MASK,
-            |asm| asm.and(eax, dword_ptr(0x100)),
-            |cpu| {
-                cpu.set_gp(Gp::RAX.into(), left);
-                cpu.valid_gva = 0x100;
-                cpu.mem_val = right;
-            },
-        );
-
-        assert_eq!(cpu.rflags() & RFLAGS_LOGIC_MASK, rflags.into());
+        for test_only in [false, true] {
+            let mut cpu = run_test(
+                RFLAGS_LOGIC_MASK,
+                |asm| {
+                    if test_only {
+                        asm.test(dword_ptr(0x100), eax)
+                    } else {
+                        asm.and(eax, dword_ptr(0x100))
+                    }
+                },
+                |cpu| {
+                    cpu.set_gp(Gp::RAX.into(), left);
+                    cpu.valid_gva = 0x100;
+                    cpu.mem_val = right;
+                },
+            );
+            assert_eq!(cpu.rflags() & RFLAGS_LOGIC_MASK, rflags.into());
+            assert_eq!(cpu.mem_val, right);
+            assert_eq!(
+                cpu.gp(Gp::RAX.into()),
+                if test_only {
+                    left
+                } else {
+                    (left & right) as u32 as u64
+                }
+            );
+        }
     }
 }

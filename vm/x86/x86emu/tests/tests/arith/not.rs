@@ -4,6 +4,7 @@
 use crate::tests::common::LockTestBehavior;
 use crate::tests::common::run_lockable_test;
 use iced_x86::code_asm::*;
+use test_with_tracing::test;
 use x86defs::RFlags;
 
 #[test]

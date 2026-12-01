@@ -3,6 +3,7 @@
 
 use crate::tests::common::run_test;
 use iced_x86::code_asm::*;
+use test_with_tracing::test;
 use x86defs::RFlags;
 use x86emu::Cpu;
 use x86emu::Gp;
@@ -95,7 +96,7 @@ fn divide_regvalue_by_word_memory() {
 #[should_panic(expected = "DivideOverflow")]
 fn divide_regvalue_by_word_overflow() {
     let variations = [(Some(0xffffffffffffffff), 0xffff, 0xffffffff, 0x0, 0x0)];
-    divide_regvalue_by_memory(&variations, CodeAssembler::div, byte_ptr);
+    divide_regvalue_by_memory(&variations, CodeAssembler::div, word_ptr);
 }
 
 #[test]
@@ -134,7 +135,7 @@ fn divide_regvalue_by_dword_memory() {
 #[should_panic(expected = "DivideOverflow")]
 fn divide_regvalue_by_dword_overflow() {
     let variations = [(Some(0xffffffff), 0xffffffff, 0xffffffff, 0x0, 0x0)];
-    divide_regvalue_by_memory(&variations, CodeAssembler::div, byte_ptr);
+    divide_regvalue_by_memory(&variations, CodeAssembler::div, dword_ptr);
 }
 
 #[test]
@@ -177,7 +178,7 @@ fn divide_regvalue_by_qword_overflow() {
         0x0,
         0x0,
     )];
-    divide_regvalue_by_memory(&variations, CodeAssembler::div, byte_ptr);
+    divide_regvalue_by_memory(&variations, CodeAssembler::div, qword_ptr);
 }
 
 #[test]

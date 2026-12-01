@@ -4,6 +4,7 @@
 use crate::tests::common::RFLAGS_ARITH_MASK;
 use crate::tests::common::run_test;
 use iced_x86::code_asm::*;
+use test_with_tracing::test;
 use x86emu::Cpu;
 use x86emu::Gp;
 

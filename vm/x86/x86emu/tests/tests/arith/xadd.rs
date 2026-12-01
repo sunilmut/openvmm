@@ -5,6 +5,7 @@ use crate::tests::common::LockTestBehavior;
 use crate::tests::common::RFLAGS_ARITH_MASK;
 use crate::tests::common::run_lockable_test;
 use iced_x86::code_asm::*;
+use test_with_tracing::test;
 use x86emu::Cpu;
 use x86emu::Gp;
 
@@ -51,7 +52,7 @@ fn xadd_regvalue_to_memory() {
 
 #[test]
 fn xadd_to_same_reg() {
-    run_lockable_test(
+    let mut cpu = run_lockable_test(
         RFLAGS_ARITH_MASK,
         LockTestBehavior::Fail,
         |asm| asm.xadd(dword_ptr(rax), eax),
@@ -61,6 +62,6 @@ fn xadd_to_same_reg() {
             cpu.mem_val = 0x200u64;
         },
     );
-    // The entirety of this test is making sure that we don't attempt to access a different second gva,
-    // no asserts are needed.
+    assert_eq!(cpu.mem_val, 0x300);
+    assert_eq!(cpu.gp(Gp::RAX.into()), 0x200);
 }

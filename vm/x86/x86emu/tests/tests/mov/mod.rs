@@ -4,6 +4,7 @@
 use crate::tests::common::TestCpu;
 use crate::tests::common::run_test;
 use iced_x86::code_asm::*;
+use test_with_tracing::test;
 use x86defs::RFlags;
 use x86emu::Cpu;
 use x86emu::Gp;

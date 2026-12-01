@@ -6,6 +6,8 @@ mod bt;
 mod cmpxchg816;
 mod common;
 mod cond;
+mod contracts;
+mod fast_path;
 mod mov;
 mod muldiv;
 mod rep;

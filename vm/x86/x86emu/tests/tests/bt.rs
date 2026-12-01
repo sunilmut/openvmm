@@ -5,6 +5,7 @@ use super::common::run_lockable_test;
 use crate::tests::common::LockTestBehavior;
 use iced_x86::code_asm::asm_traits::*;
 use iced_x86::code_asm::*;
+use test_with_tracing::test;
 use x86defs::RFlags;
 use x86emu::Cpu;
 use x86emu::Gp;
