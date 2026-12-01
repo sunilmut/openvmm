@@ -655,24 +655,55 @@ mod tests {
         .await
     }
 
+    struct WakeSignal(std::sync::mpsc::Sender<()>);
+
+    impl std::task::Wake for WakeSignal {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &std::sync::Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+
+    fn wake_channel() -> (std::task::Waker, std::sync::mpsc::Receiver<()>) {
+        let (send, recv) = std::sync::mpsc::channel();
+        (
+            std::task::Waker::from(std::sync::Arc::new(WakeSignal(send))),
+            recv,
+        )
+    }
+
+    // Test: Run a callback and synchronize a single registered reader.
+    // Expected: The callback's owned result survives the completed section.
     #[async_test]
     async fn test_rcu_single(driver: DefaultDriver) {
         define_rcu_domain!(test_rcu);
 
-        test_rcu().run(|| {});
+        assert_eq!(
+            test_rcu().run(|| String::from("reader result")),
+            "reader result"
+        );
         sync(&driver, test_rcu()).await;
     }
 
+    // Test: Return an owned value through nested read-side sections.
+    // Expected: Both sections finish and synchronization remains usable.
     #[async_test]
     async fn test_rcu_nested(driver: DefaultDriver) {
         define_rcu_domain!(test_rcu);
 
-        test_rcu().run(|| {
-            test_rcu().run(|| {});
-        });
+        assert_eq!(
+            test_rcu().run(|| test_rcu().run(|| vec![3, 5, 8])),
+            [3, 5, 8]
+        );
         sync(&driver, test_rcu()).await;
     }
 
+    // Test: Quiesce and unwind inside readers from cold and quiesced states.
+    // Expected: Neither operation releases the outer reader; existing and new
+    //       grace periods still wait for it.
     #[async_test]
     async fn nested_unwind_keeps_outer_reader_busy(driver: DefaultDriver) {
         define_rcu_domain!(test_rcu);
@@ -691,9 +722,13 @@ mod tests {
                     entered_send.send(()).unwrap();
                     nested_recv.recv().unwrap();
                     let result = std::panic::catch_unwind(|| {
-                        test_rcu().run(|| panic!("nested reader unwind"));
+                        test_rcu().run(|| {
+                            test_rcu().quiesce();
+                            panic!("nested reader unwind");
+                        });
                     });
                     assert!(result.is_err());
+                    test_rcu().quiesce();
                     nested_done_send.send(()).unwrap();
                     release_recv.recv().unwrap();
                 });
@@ -708,15 +743,20 @@ mod tests {
             nested_done_recv
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap();
-            test_rcu().data.event.notify(!0usize);
+            let mut later =
+                std::pin::pin!(test_rcu().synchronize(async |_| std::future::pending().await));
+            assert!(later.as_mut().poll(&mut cx).is_pending());
             assert!(drain.as_mut().poll(&mut cx).is_pending());
             release_send.send(()).unwrap();
             drain.await;
+            later.await;
             reader.join().unwrap();
             sync(&driver, test_rcu()).await;
         }
     }
 
+    // Test: Pause the original transitional cold-reader fixture across a writer.
+    // Expected: Reader exit completes its public future before thread teardown.
     #[async_test]
     async fn cold_reader_exit_wakes_an_existing_synchronizer(driver: DefaultDriver) {
         define_rcu_domain!(test_rcu);
@@ -757,6 +797,8 @@ mod tests {
         assert!(ready, "reader exit did not notify the waiting synchronizer");
     }
 
+    // Test: Synchronize after a reader completes on a separate executor thread.
+    // Expected: The original diagnostic verifies one required broadcast barrier.
     #[async_test]
     async fn test_rcu_multi(driver: DefaultDriver) {
         define_rcu_domain!(test_rcu);
@@ -774,6 +816,8 @@ mod tests {
         thread.join().unwrap();
     }
 
+    // Test: Run the quiescing adapter on a separate executor thread.
+    // Expected: The original diagnostic verifies no unnecessary broadcast.
     #[async_test]
     async fn test_rcu_multi_quiesce(driver: DefaultDriver) {
         define_rcu_domain!(test_rcu);
@@ -840,49 +884,55 @@ mod tests {
         sync(&driver, test_rcu()).await;
     }
 
-    // Test: Release a read-side critical section while keeping its thread alive.
-    // Expected: Synchronization waits for section exit, not thread teardown,
-    //       remains pending beyond its first timeout while the reader is active,
-    //       and remains reusable after quiescence.
-    #[async_test]
-    async fn blocking_grace_period_waits_and_wakes_after_reader_exit(driver: DefaultDriver) {
+    // Test: Poll a grace period with an active reader and a blocking writer.
+    // Expected: The future stays pending, then reader exit wakes and completes it;
+    //       the blocking adapter completes while the reader thread stays alive.
+    #[test]
+    fn blocking_grace_period_waits_and_wakes_after_reader_exit() {
         define_rcu_domain!(test_rcu);
 
         test_rcu().synchronize_blocking();
         let (entered_send, entered_recv) = std::sync::mpsc::channel();
         let (release_send, release_recv) = std::sync::mpsc::channel();
+        let (exited_send, exited_recv) = std::sync::mpsc::channel();
         let (finish_reader_send, finish_reader_recv) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
             test_rcu().run(|| {
                 entered_send.send(()).unwrap();
                 release_recv.recv().unwrap();
             });
+            exited_send.send(()).unwrap();
             // Thread teardown must not provide the synchronizer's wakeup.
             finish_reader_recv.recv().unwrap();
         });
         entered_recv
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
-        let initial_seq = test_rcu().data.seq.load(Ordering::SeqCst);
+        let (waker, wakes) = wake_channel();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut drain =
+            std::pin::pin!(test_rcu().synchronize(async |_| std::future::pending().await));
+        assert!(drain.as_mut().poll(&mut cx).is_pending());
+        assert!(wakes.try_recv().is_err());
+        let (starting_send, starting_recv) = std::sync::mpsc::channel();
         let (finished_send, finished_recv) = std::sync::mpsc::channel();
         let writer = std::thread::spawn(move || {
+            starting_send.send(()).unwrap();
             test_rcu().synchronize_blocking();
             finished_send.send(()).unwrap();
         });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut timer = PolledTimer::new(&driver);
-        while test_rcu().data.seq.load(Ordering::SeqCst) == initial_seq {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "writer did not enter synchronization"
-            );
-            timer.sleep(std::time::Duration::from_millis(1)).await;
-        }
-        assert_eq!(
-            finished_recv.recv_timeout(std::time::Duration::from_millis(50)),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-        );
+        starting_recv
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(drain.as_mut().poll(&mut cx).is_pending());
         release_send.send(()).unwrap();
+        exited_recv
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        wakes
+            .try_recv()
+            .expect("reader exit did not wake the future");
+        assert!(drain.as_mut().poll(&mut cx).is_ready());
         let finished = finished_recv.recv_timeout(std::time::Duration::from_secs(5));
         finish_reader_send.send(()).unwrap();
         reader.join().unwrap();
@@ -986,5 +1036,135 @@ mod tests {
         reader.join().unwrap();
         assert!(second_ready, "newer synchronization did not complete");
         assert!(first_ready, "older synchronization lost reader progress");
+    }
+
+    // Test: Unwind an outer read-side section, then reuse the same domain.
+    // Expected: The panic releases the reader and later synchronization completes.
+    #[test]
+    fn outer_unwind_releases_reader_and_allows_reuse() {
+        define_rcu_domain!(test_rcu);
+
+        let panic = std::panic::catch_unwind(|| {
+            test_rcu().run(|| panic!("outer reader unwind"));
+        });
+        assert!(panic.is_err());
+        assert_eq!(test_rcu().run(|| 37), 37);
+        let mut drain =
+            std::pin::pin!(test_rcu().synchronize(async |_| std::future::pending().await));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(drain.as_mut().poll(&mut cx).is_ready());
+    }
+
+    // Test: Attempt each synchronization API from an active read-side section.
+    // Expected: Both reject the misuse with the documented panic and release
+    //       their unwound reader, leaving the domain usable.
+    #[test]
+    fn synchronization_inside_reader_panics_without_stranding_domain() {
+        define_rcu_domain!(test_rcu);
+
+        for blocking in [false, true] {
+            let panic = std::panic::catch_unwind(|| {
+                test_rcu().run(|| {
+                    if blocking {
+                        test_rcu().synchronize_blocking();
+                    } else {
+                        let mut drain = std::pin::pin!(
+                            test_rcu().synchronize(async |_| std::future::pending().await)
+                        );
+                        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                        let _ = drain.as_mut().poll(&mut cx);
+                    }
+                });
+            })
+            .expect_err("synchronization inside a reader must panic");
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap();
+            assert!(message.contains("called synchronize() inside a critical section"));
+            let mut drain =
+                std::pin::pin!(test_rcu().synchronize(async |_| std::future::pending().await));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(drain.as_mut().poll(&mut cx).is_ready());
+        }
+    }
+
+    // Test: Suspend and resume a stateful future through the quiescing adapter.
+    // Expected: Pending and its wake are forwarded, synchronization can intervene,
+    //       and the original future resumes once with its owned output intact.
+    #[test]
+    fn quiesce_on_pending_preserves_progress_wakes_and_output() {
+        define_rcu_domain!(test_rcu);
+
+        let polls = std::cell::Cell::new(0);
+        let inner = std::future::poll_fn(|cx| {
+            polls.set(polls.get() + 1);
+            test_rcu().run(|| match polls.get() {
+                1 => {
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }
+                2 => std::task::Poll::Ready(String::from("resumed reader")),
+                _ => panic!("completed future polled again"),
+            })
+        });
+        let mut adapted = std::pin::pin!(test_rcu().quiesce_on_pending(inner));
+        let (waker, wakes) = wake_channel();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(adapted.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(polls.get(), 1);
+        wakes.try_recv().expect("inner future's wake was lost");
+        let mut drain =
+            std::pin::pin!(test_rcu().synchronize(async |_| std::future::pending().await));
+        assert!(drain.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(
+            adapted.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(String::from("resumed reader"))
+        );
+        assert_eq!(polls.get(), 2);
+    }
+
+    // Test: Cancel a pending synchronizer while its reader is still active.
+    // Expected: A replacement remains pending until reader exit, receives a wake,
+    //       and completes without relying on reader thread teardown.
+    #[test]
+    fn cancelled_synchronizer_does_not_strand_a_later_waiter() {
+        define_rcu_domain!(test_rcu);
+
+        let (entered_send, entered_recv) = std::sync::mpsc::channel();
+        let (release_send, release_recv) = std::sync::mpsc::channel();
+        let (exited_send, exited_recv) = std::sync::mpsc::channel();
+        let (finish_send, finish_recv) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            test_rcu().run(|| {
+                entered_send.send(()).unwrap();
+                release_recv.recv().unwrap();
+            });
+            exited_send.send(()).unwrap();
+            finish_recv.recv().unwrap();
+        });
+        entered_recv
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let (waker, wakes) = wake_channel();
+        let mut cx = std::task::Context::from_waker(&waker);
+        {
+            let mut cancelled =
+                std::pin::pin!(test_rcu().synchronize(async |_| std::future::pending().await));
+            assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+        }
+        let mut replacement =
+            std::pin::pin!(test_rcu().synchronize(async |_| std::future::pending().await));
+        assert!(replacement.as_mut().poll(&mut cx).is_pending());
+        release_send.send(()).unwrap();
+        exited_recv
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        wakes.try_recv().expect("replacement waiter was not woken");
+        let ready = replacement.as_mut().poll(&mut cx).is_ready();
+        finish_send.send(()).unwrap();
+        reader.join().unwrap();
+        assert!(ready, "cancelled waiter stranded later synchronization");
     }
 }
