@@ -1139,23 +1139,6 @@ impl<F: AsyncFile> VhdxFile<F> {
 
         Ok(())
     }
-
-    /// Compute the cache [`PageKey`] for the BAT page containing the given
-    /// payload block's entry.
-    ///
-    /// Used by crash-consistency tests to inspect `pre_log_fsn` on BAT pages.
-    #[cfg(test)]
-    pub(crate) fn bat_page_key_for_block(&self, block_number: u32) -> crate::cache::PageKey {
-        use crate::bat::BAT_TAG;
-        use crate::format::CACHE_PAGE_SIZE;
-
-        let entry_index = self.bat.payload_entry_index(block_number);
-        let page_offset = (entry_index as u64 * 8) & !(CACHE_PAGE_SIZE - 1);
-        crate::cache::PageKey {
-            tag: BAT_TAG,
-            offset: page_offset,
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1206,6 +1189,7 @@ mod tests {
     use super::*;
     use crate::bat::BlockMapping;
     use crate::format::BatEntryState;
+    use test_with_tracing::test;
 
     #[test]
     fn deferred_releases_drain_committed_generations() {

@@ -20,6 +20,7 @@ use crate::trim::TrimRequest;
 use futures::FutureExt;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
+use test_with_tracing::test;
 
 async fn disk(
     driver: &DefaultDriver,
@@ -92,6 +93,7 @@ async fn write(disk: &VhdxFile<YieldingCrashFile>, offset: u64, length: u32, val
         .resolve_write(offset, length, &mut ranges)
         .await
         .unwrap();
+    super::support::assert_write_coverage(&ranges, offset, length);
     write_ranges(disk, &ranges, value).await;
     guard.complete().await.unwrap();
 }
@@ -111,6 +113,7 @@ async fn read<F: AsyncFile>(disk: &VhdxFile<F>, offset: u64, length: u32) -> Vec
         .resolve_read(offset, length, &mut ranges)
         .await
         .unwrap();
+    super::support::assert_read_coverage(&ranges, offset, length);
     for range in ranges {
         match range {
             ReadRange::Data {

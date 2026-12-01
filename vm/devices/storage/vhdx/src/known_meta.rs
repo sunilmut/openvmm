@@ -237,6 +237,7 @@ mod tests {
     use crate::tests::support::InMemoryFile;
     use pal_async::async_test;
     use std::sync::Arc;
+    use test_with_tracing::test;
     use zerocopy::IntoBytes;
 
     fn metadata_cache(file: InMemoryFile, metadata_offset: u64) -> PageCache<InMemoryFile> {

@@ -15,6 +15,7 @@ use crate::tests::support::InMemoryFile;
 use crate::trim::{TrimMode, TrimRequest};
 use pal_async::DefaultDriver;
 use pal_async::async_test;
+use test_with_tracing::test;
 
 /// Helper to create a disk and write a full block, returning the VhdxFile.
 async fn create_and_write_block(

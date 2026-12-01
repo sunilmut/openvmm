@@ -115,7 +115,9 @@ impl LogPermits {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::support::WakeCounter;
     use pal_async::async_test;
+    use test_with_tracing::test;
 
     #[async_test]
     async fn acquire_and_release() {
@@ -135,48 +137,34 @@ mod tests {
         assert_eq!(permits.available(), 5);
     }
 
+    // Test: Exhaust permits before polling a second acquisition.
+    // Expected: It waits until a release, then consumes exactly one permit.
     #[async_test]
     async fn acquire_blocks_then_unblocks() {
-        let permits = std::sync::Arc::new(LogPermits::new(2));
+        let permits = LogPermits::new(2);
         permits.acquire(2).await.unwrap();
         assert_eq!(permits.available(), 0);
-
-        let p = permits.clone();
-        let (acquired_tx, acquired_rx) = mesh::oneshot();
-        let handle = std::thread::spawn(move || {
-            futures::executor::block_on(async {
-                p.acquire(1).await.unwrap();
-                acquired_tx.send(());
-            });
-        });
-
-        // Give the thread time to block on acquire.
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        // Should still be blocked (0 available).
+        let mut acquire = Box::pin(permits.acquire(1));
+        let wakes = std::sync::Arc::new(WakeCounter::default());
+        wakes.assert_pending(acquire.as_mut());
         assert_eq!(permits.available(), 0);
-
-        // Release one permit — unblocks the waiter.
         permits.release(1);
-        acquired_rx.await.unwrap();
-        handle.join().unwrap();
+        wakes.assert_woken();
+        acquire.await.unwrap();
+        assert_eq!(permits.available(), 0);
     }
 
+    // Test: Poison a semaphore with an acquisition already waiting.
+    // Expected: The waiter receives the original pipeline failure.
     #[async_test]
     async fn poison_fails_pending_acquire() {
-        let permits = std::sync::Arc::new(LogPermits::new(0));
-
-        let p = permits.clone();
-        let handle = std::thread::spawn(move || {
-            futures::executor::block_on(async {
-                let result = p.acquire(1).await;
-                assert!(result.is_err());
-            });
-        });
-
-        // Give the thread time to block.
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        let permits = LogPermits::new(0);
+        let mut acquire = Box::pin(permits.acquire(1));
+        let wakes = std::sync::Arc::new(WakeCounter::default());
+        wakes.assert_pending(acquire.as_mut());
         permits.fail("log write failed".into());
-        handle.join().unwrap();
+        wakes.assert_woken();
+        assert_eq!(acquire.await.unwrap_err().0, "log write failed");
     }
 
     #[async_test]

@@ -246,6 +246,7 @@ mod tests {
     use crate::tests::support::InMemoryFile;
     use pal_async::DefaultDriver;
     use pal_async::async_test;
+    use test_with_tracing::test;
     use zerocopy::IntoBytes;
 
     /// Create a differencing VHDX with block 0 set to PartiallyPresent and

@@ -113,7 +113,9 @@ impl LsnWatermark {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::support::WakeCounter;
     use pal_async::async_test;
+    use test_with_tracing::test;
 
     #[async_test]
     async fn starts_at_zero() {
@@ -160,24 +162,20 @@ mod tests {
         assert_eq!(fsn, Fsn::new(42));
     }
 
+    // Test: Wait for an LSN before advancing its watermark.
+    // Expected: Progress below the target does not complete the waiter.
     #[async_test]
     async fn wait_for_blocks_then_completes() {
-        let wm = std::sync::Arc::new(LsnWatermark::new());
-
-        let w = wm.clone();
-        let (done_tx, done_rx) = mesh::oneshot();
-        let handle = std::thread::spawn(move || {
-            futures::executor::block_on(async {
-                let fsn = w.wait_for(Lsn::new(5)).await.unwrap();
-                done_tx.send(fsn);
-            });
-        });
-
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        let wm = LsnWatermark::new();
+        let mut wait = Box::pin(wm.wait_for(Lsn::new(5)));
+        let wakes = std::sync::Arc::new(WakeCounter::default());
+        wakes.assert_pending(wait.as_mut());
+        wm.advance(Lsn::new(4), Fsn::new(76));
+        wakes.assert_woken();
+        wakes.assert_pending(wait.as_mut());
         wm.advance(Lsn::new(5), Fsn::new(77));
-        let fsn = done_rx.await.unwrap();
-        assert_eq!(fsn, Fsn::new(77));
-        handle.join().unwrap();
+        wakes.assert_woken();
+        assert_eq!(wait.await.unwrap(), Fsn::new(77));
     }
 
     #[async_test]
@@ -194,24 +192,17 @@ mod tests {
         assert!(wm.wait_for(Lsn::new(1)).await.is_err());
     }
 
+    // Test: Poison a watermark after registering a waiting future.
+    // Expected: The waiter receives the producer's failure text.
     #[async_test]
     async fn poison_fails_pending_wait() {
-        let wm = std::sync::Arc::new(LsnWatermark::new());
-
-        let w = wm.clone();
-        let (done_tx, done_rx) = mesh::oneshot();
-        let handle = std::thread::spawn(move || {
-            futures::executor::block_on(async {
-                let result = w.wait_for(Lsn::new(5)).await;
-                assert!(result.is_err());
-                done_tx.send(());
-            });
-        });
-
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        let wm = LsnWatermark::new();
+        let mut wait = Box::pin(wm.wait_for(Lsn::new(5)));
+        let wakes = std::sync::Arc::new(WakeCounter::default());
+        wakes.assert_pending(wait.as_mut());
         wm.fail("task died".into());
-        done_rx.await.unwrap();
-        handle.join().unwrap();
+        wakes.assert_woken();
+        assert_eq!(wait.await.unwrap_err().0, "task died");
     }
 
     #[async_test]

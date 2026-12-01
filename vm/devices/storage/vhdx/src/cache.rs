@@ -813,18 +813,6 @@ impl<F: AsyncFile> PageCache<F> {
         self.state_event.notify(usize::MAX);
     }
 
-    /// Get the pre-log FSN for a specific page, if set.
-    #[cfg(test)]
-    pub fn get_pre_log_fsn(&self, key: PageKey) -> Option<Fsn> {
-        let pages = self.pages.lock();
-        if let Some(entry) = pages.map.get(&key) {
-            let page = entry.page.lock();
-            page.pre_log_fsn
-        } else {
-            None
-        }
-    }
-
     /// Commit all dirty pages to the log task (fire-and-forget).
     ///
     /// Returns the current LSN. If there were dirty pages, they are sent
@@ -1034,8 +1022,10 @@ mod tests {
     use crate::AsyncFileExt;
     use crate::log_task::LogRequest;
     use crate::tests::support::{FailingInterceptor, InMemoryFile};
+    use crate::tests::support::{IoEvent, RecordingInterceptor};
     use pal_async::async_test;
     use std::sync::Arc;
+    use test_with_tracing::test;
 
     /// Helper to create a writable cache with log sender + permits.
     fn writable_cache(
@@ -1053,6 +1043,15 @@ mod tests {
             0,
         );
         (cache, rx)
+    }
+
+    fn recording_file(pages: usize) -> (Arc<InMemoryFile>, Arc<RecordingInterceptor>) {
+        let recorder = Arc::new(RecordingInterceptor::default());
+        let file = Arc::new(InMemoryFile::with_interceptor(
+            (pages * PAGE_SIZE) as u64,
+            recorder.clone(),
+        ));
+        (file, recorder)
     }
 
     #[async_test]
@@ -1077,21 +1076,7 @@ mod tests {
         let pattern: Vec<u8> = (0..PAGE_SIZE).map(|i| (i & 0xFF) as u8).collect();
         file.write_at(0, &pattern).await.unwrap();
 
-        let (_cache, _rx) = writable_cache(InMemoryFile::new(PAGE_SIZE as u64));
-        // Re-create with the patterned file.
-        let file = InMemoryFile::new(PAGE_SIZE as u64);
-        file.write_at(0, &pattern).await.unwrap();
-        let (tx, _rx) = mesh::channel::<LogRequest<Vec<u8>>>();
-        let permits = Arc::new(LogPermits::new(1000));
-        let mut cache = PageCache::new(
-            Arc::new(file),
-            Some(LogClient::new(tx)),
-            Some(CacheLogState {
-                permits,
-                applied_lsn: Arc::new(LsnWatermark::new()),
-            }),
-            0,
-        );
+        let (mut cache, _rx) = writable_cache(file);
         cache.register_tag(0, 0);
 
         {
@@ -1404,9 +1389,11 @@ mod tests {
         }
     }
 
+    // Test: Commit a dirty page twice without another modification.
+    // Expected: The second commit returns the published LSN without a new batch.
     #[async_test]
     async fn commit_sets_committed_lsn() {
-        let (tx, _rx) = mesh::channel::<LogRequest<Vec<u8>>>();
+        let (tx, mut rx) = mesh::channel::<LogRequest<Vec<u8>>>();
         let permits = Arc::new(LogPermits::new(1000));
         let mut cache = PageCache::new(
             Arc::new(InMemoryFile::new(PAGE_SIZE as u64)),
@@ -1426,9 +1413,13 @@ mod tests {
         }
         let lsn = cache.commit().unwrap();
 
-        let pages = cache.pages.lock();
-        let entry = pages.map.get(&key).unwrap();
-        assert_eq!(entry.committed_lsn, lsn);
+        let LogRequest::Commit(txn) = rx.recv().await.unwrap() else {
+            panic!("expected commit");
+        };
+        assert_eq!(txn.lsn, lsn);
+        assert!(txn.data[0].data().iter().all(|&b| b == 0xAA));
+        assert_eq!(cache.commit().unwrap(), lsn);
+        assert!(rx.try_recv().is_err());
     }
 
     async fn dirty_pages<F: AsyncFile>(cache: &PageCache<F>, count: usize) {
@@ -1516,7 +1507,19 @@ mod tests {
             "re-dirtying an already-dirty page must not trigger batch-full commit"
         );
 
-        assert_eq!(cache.pages.lock().dirty_count, MAX_COMMIT_PAGES);
+        drop(g);
+        cache.commit().unwrap();
+        let LogRequest::Commit(txn) = rx.recv().await.unwrap() else {
+            panic!("expected commit");
+        };
+        assert_eq!(txn.data.len(), MAX_COMMIT_PAGES);
+        assert_eq!(
+            txn.data
+                .iter()
+                .filter(|page| page.data()[0] == 0xDD)
+                .count(),
+            1
+        );
     }
 
     #[async_test]
@@ -1577,23 +1580,32 @@ mod tests {
 
     // ---- Eviction tests ----
 
+    // Test: Complete a load, add cache pressure, and reacquire that page.
+    // Expected: Handoff needs no second read; later pressure can evict it.
     #[async_test]
     async fn loaded_page_stays_pinned_until_reacquired() {
-        let file = InMemoryFile::new(PAGE_SIZE as u64 * 3);
+        let (file, recorder) = recording_file(3);
         file.write_at(0, &[0xAA; PAGE_SIZE]).await.unwrap();
-        let (mut cache, _rx) = writable_cache(file);
-        cache.quota = 1;
+        let (tx, _rx) = mesh::channel();
+        let permits = Arc::new(LogPermits::new(1));
+        let mut cache = PageCache::new(
+            file,
+            Some(LogClient::new(tx)),
+            Some(CacheLogState {
+                permits: permits.clone(),
+                applied_lsn: Arc::new(LsnWatermark::new()),
+            }),
+            1,
+        );
         cache.register_tag(0, 0);
         let key = PageKey { tag: 0, offset: 0 };
         // A cancelled first write leaves a clean, data-less entry on the
         // LRU list. Its subsequent read load must stay pinned at handoff.
-        let permits = cache.log_state.as_ref().unwrap().permits.clone();
-        let held = permits.available();
-        permits.acquire(held).await.unwrap();
+        permits.acquire(1).await.unwrap();
         let mut pending = Box::pin(cache.acquire_write(key, WriteMode::Overwrite));
         assert!(futures::poll!(&mut pending).is_pending());
         drop(pending);
-        permits.release(held);
+        permits.release(1);
         let Err(PendingAction::Load(_, entry)) = cache.try_acquire_read(key) else {
             panic!("expected an uncached page load");
         };
@@ -1607,12 +1619,10 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        assert!(
-            cache.pages.lock().map.contains_key(&key),
-            "completed load lost its pin before reacquisition"
-        );
+        recorder.clear();
         let guard = cache.acquire_read(key).await.unwrap();
         assert_eq!(guard[0], 0xAA);
+        assert!(recorder.events().is_empty(), "handoff reloaded the page");
         drop(guard);
         drop(
             cache
@@ -1623,22 +1633,28 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        assert!(
-            !cache.pages.lock().map.contains_key(&key),
+        recorder.clear();
+        let guard = cache.acquire_read(key).await.unwrap();
+        assert_eq!(guard[0], 0xAA);
+        assert_eq!(
+            recorder.events(),
+            vec![IoEvent::Read(0, PAGE_SIZE)],
             "reacquired page retained its load pin"
         );
     }
 
+    // Test: Load two clean pages with a one-page quota, then revisit the first.
+    // Expected: The first page is reloaded from the file.
     #[async_test]
     async fn eviction_removes_clean_page() {
-        let file = InMemoryFile::new(PAGE_SIZE as u64 * 4);
+        let (file, recorder) = recording_file(4);
         let pattern_a = [0xAA; PAGE_SIZE];
         let pattern_b = [0xBB; PAGE_SIZE];
         file.write_at(0, &pattern_a).await.unwrap();
         file.write_at(PAGE_SIZE as u64, &pattern_b).await.unwrap();
 
         // Quota of 1 page.
-        let mut cache = PageCache::new(Arc::new(file), None, None, 1);
+        let mut cache = PageCache::new(file, None, None, 1);
         cache.register_tag(0, 0);
 
         // Load page A.
@@ -1660,8 +1676,13 @@ mod tests {
         assert_eq!(g[0], 0xBB);
         drop(g);
 
-        // Page A was evicted — cache should have 1 entry.
-        assert_eq!(cache.pages.lock().map.len(), 1);
+        recorder.clear();
+        let g = cache
+            .acquire_read(PageKey { tag: 0, offset: 0 })
+            .await
+            .unwrap();
+        assert_eq!(&g[..], &pattern_a);
+        assert_eq!(recorder.events(), vec![IoEvent::Read(0, PAGE_SIZE)]);
     }
 
     #[async_test]
@@ -1745,9 +1766,6 @@ mod tests {
         assert_eq!(g[0], 0xBB);
         drop(g);
 
-        // Both pages present.
-        assert_eq!(cache.pages.lock().map.len(), 2);
-
         // Verify page A is still readable (not evicted).
         let g = cache
             .acquire_read(PageKey { tag: 0, offset: 0 })
@@ -1756,10 +1774,12 @@ mod tests {
         assert_eq!(g[0], 0xAA);
     }
 
+    // Test: Add quota pressure before and after a committed page is applied.
+    // Expected: Unapplied bytes stay readable; applied bytes may be reloaded.
     #[async_test]
     async fn eviction_skips_uncommitted_page() {
-        let file = InMemoryFile::new(PAGE_SIZE as u64 * 4);
-        file.write_at(0, &[0xAA; PAGE_SIZE]).await.unwrap();
+        let (file, recorder) = recording_file(4);
+        file.write_at(0, &[0x11; PAGE_SIZE]).await.unwrap();
         file.write_at(PAGE_SIZE as u64, &[0xBB; PAGE_SIZE])
             .await
             .unwrap();
@@ -1770,7 +1790,7 @@ mod tests {
         let (tx, _rx) = mesh::channel::<LogRequest<Vec<u8>>>();
         let permits = Arc::new(LogPermits::new(1000));
         let mut cache = PageCache::new(
-            Arc::new(file),
+            file.clone(),
             Some(LogClient::new(tx)),
             Some(CacheLogState {
                 permits,
@@ -1802,18 +1822,22 @@ mod tests {
         assert_eq!(g[0], 0xBB);
         drop(g);
 
-        // Both pages present (A is not evictable).
-        assert_eq!(cache.pages.lock().map.len(), 2);
+        recorder.clear();
+        let g = cache
+            .acquire_read(PageKey { tag: 0, offset: 0 })
+            .await
+            .unwrap();
+        assert!(g.iter().all(|&b| b == 0xAA));
+        assert!(recorder.events().is_empty());
+        drop(g);
 
         // Now advance applied_lsn past the committed_lsn.
+        file.write_at(0, &[0xAA; PAGE_SIZE]).await.unwrap();
         applied.advance(Lsn::new(1), Fsn::ZERO);
 
         // Load another page — now A is evictable.
-        let _file_size = PAGE_SIZE as u64 * 4;
         // Load page at offset 2*PAGE_SIZE (need data there).
-        cache
-            .file
-            .write_at(PAGE_SIZE as u64 * 2, &[0xCC; PAGE_SIZE])
+        file.write_at(PAGE_SIZE as u64 * 2, &[0xCC; PAGE_SIZE])
             .await
             .unwrap();
         let g = cache
@@ -1826,8 +1850,13 @@ mod tests {
         assert_eq!(g[0], 0xCC);
         drop(g);
 
-        // Should have evicted one of the old pages (A or B).
-        assert!(cache.pages.lock().map.len() <= 2);
+        recorder.clear();
+        let g = cache
+            .acquire_read(PageKey { tag: 0, offset: 0 })
+            .await
+            .unwrap();
+        assert!(g.iter().all(|&b| b == 0xAA));
+        assert_eq!(recorder.events(), vec![IoEvent::Read(0, PAGE_SIZE)]);
     }
 
     #[async_test]
@@ -1862,7 +1891,16 @@ mod tests {
                 .unwrap();
             g.fill(i as u8);
         }
-        // If we get here without hanging, no deadlock.
+        for i in 0..5u64 {
+            let g = cache
+                .acquire_read(PageKey {
+                    tag: 0,
+                    offset: i * PAGE_SIZE as u64,
+                })
+                .await
+                .unwrap();
+            assert!(g.iter().all(|&b| b == i as u8));
+        }
     }
 
     #[async_test]
@@ -1961,9 +1999,11 @@ mod tests {
         assert_eq!(g[0], 0xBB);
     }
 
+    // Test: Load A, B and C in order with room for two clean pages.
+    // Expected: B and C remain cached; only A needs a new file read.
     #[async_test]
     async fn lru_evicts_oldest_first() {
-        let file = InMemoryFile::new(PAGE_SIZE as u64 * 4);
+        let (file, recorder) = recording_file(4);
         for i in 0..4 {
             file.write_at(i * PAGE_SIZE as u64, &[(i as u8) + 0xA0; PAGE_SIZE])
                 .await
@@ -1971,7 +2011,7 @@ mod tests {
         }
 
         // Quota of 2.
-        let mut cache = PageCache::new(Arc::new(file), None, None, 2);
+        let mut cache = PageCache::new(file, None, None, 2);
         cache.register_tag(0, 0);
 
         let key_a = PageKey { tag: 0, offset: 0 };
@@ -1998,18 +2038,19 @@ mod tests {
         assert_eq!(g[0], 0xA2);
         drop(g);
 
-        let pages = cache.pages.lock();
-        assert!(
-            !pages.map.contains_key(&key_a),
-            "A should have been evicted"
-        );
-        assert!(pages.map.contains_key(&key_b), "B should still be cached");
-        assert!(pages.map.contains_key(&key_c), "C should be cached");
+        recorder.clear();
+        assert_eq!(cache.acquire_read(key_b).await.unwrap()[0], 0xA1);
+        assert_eq!(cache.acquire_read(key_c).await.unwrap()[0], 0xA2);
+        assert!(recorder.events().is_empty());
+        assert_eq!(cache.acquire_read(key_a).await.unwrap()[0], 0xA0);
+        assert_eq!(recorder.events(), vec![IoEvent::Read(0, PAGE_SIZE)]);
     }
 
+    // Test: Demote a dirty page, then commit and apply it under quota pressure.
+    // Expected: The demoted page reloads, while the other cached page does not.
     #[async_test]
     async fn write_demote_defers_to_commit() {
-        let file = InMemoryFile::new(PAGE_SIZE as u64 * 4);
+        let (file, recorder) = recording_file(4);
         for i in 0..3 {
             file.write_at(i * PAGE_SIZE as u64, &[(i as u8) + 0xC0; PAGE_SIZE])
                 .await
@@ -2020,7 +2061,7 @@ mod tests {
         let permits = Arc::new(LogPermits::new(1000));
         let applied = Arc::new(LsnWatermark::new());
         let mut cache = PageCache::new(
-            Arc::new(file),
+            file.clone(),
             Some(LogClient::new(tx)),
             Some(CacheLogState {
                 permits,
@@ -2056,6 +2097,7 @@ mod tests {
 
         // Commit A (dirty→clean). Since demoted, it should go to LRU end.
         let lsn = cache.commit().unwrap();
+        file.write_at(0, &[0xDD; PAGE_SIZE]).await.unwrap();
         applied.advance(lsn, Fsn::ZERO);
 
         // Now load C. Should evict A (demoted at LRU end) not B.
@@ -2063,12 +2105,11 @@ mod tests {
         assert_eq!(g[0], 0xC2);
         drop(g);
 
-        let pages = cache.pages.lock();
-        assert!(
-            !pages.map.contains_key(&key_a),
-            "demoted A should be evicted after commit"
-        );
-        assert!(pages.map.contains_key(&key_b), "B should still be cached");
+        recorder.clear();
+        assert_eq!(cache.acquire_read(key_b).await.unwrap()[0], 0xC1);
+        assert!(recorder.events().is_empty());
+        assert_eq!(cache.acquire_read(key_a).await.unwrap()[0], 0xDD);
+        assert_eq!(recorder.events(), vec![IoEvent::Read(0, PAGE_SIZE)]);
     }
 
     /// Regression test: a failed permit acquisition must not release a
@@ -2076,10 +2117,12 @@ mod tests {
     /// was never incremented. Previously the failure path tripped the
     /// over-release assert / underflowed `dirty_count`, turning a
     /// recoverable log-I/O error into a panic.
+    // Test: Fail a permit acquisition and then retry it.
+    // Expected: Reads still work, retries fail normally, and no batch is sent.
     #[async_test]
     async fn failed_permit_acquire_does_not_panic() {
         let file = InMemoryFile::new(PAGE_SIZE as u64 * 4);
-        let (tx, _rx) = mesh::channel::<LogRequest<Vec<u8>>>();
+        let (tx, mut rx) = mesh::channel::<LogRequest<Vec<u8>>>();
         let permits = Arc::new(LogPermits::new(4));
         let mut cache = PageCache::new(
             Arc::new(file),
@@ -2106,11 +2149,19 @@ mod tests {
         // was acquired (available unchanged) and dirty_count was never
         // bumped. Either being wrong previously caused a panic.
         assert_eq!(permits.available(), 4);
-        assert_eq!(cache.pages.lock().dirty_count, 0);
-
-        // The page must be reverted to Clean so a later acquire can retry.
-        let pages = cache.pages.lock();
-        let entry = pages.map.get(&key).expect("entry should still exist");
-        assert_eq!(entry.page.lock().state, PageState::Clean);
+        assert!(
+            cache
+                .acquire_read(key)
+                .await
+                .unwrap()
+                .iter()
+                .all(|&b| b == 0)
+        );
+        assert!(matches!(
+            cache.acquire_write(key, WriteMode::Modify).await,
+            Err(CacheError::PipelineFailed(_))
+        ));
+        assert_eq!(cache.commit().unwrap(), Lsn::ZERO);
+        assert!(rx.try_recv().is_err());
     }
 }

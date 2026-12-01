@@ -227,6 +227,7 @@ pub(crate) enum CacheError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     #[test]
     fn classifies_metadata_cache_failures() {

@@ -795,6 +795,7 @@ mod tests {
     use crate::AsyncFileExt;
     use crate::tests::support::InMemoryFile;
     use pal_async::async_test;
+    use test_with_tracing::test;
 
     /// Helpers for tests.
     const TEST_LOG_SIZE: u32 = 64 * SECTOR; // 256 KiB

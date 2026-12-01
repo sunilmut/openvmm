@@ -233,6 +233,7 @@ mod tests {
     use crate::tests::support::InMemoryFile;
     use pal_async::DefaultDriver;
     use pal_async::async_test;
+    use test_with_tracing::test;
     use zerocopy::IntoBytes;
 
     #[async_test]

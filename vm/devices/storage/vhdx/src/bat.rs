@@ -894,6 +894,7 @@ mod tests {
     use crate::format;
     use pal_async::async_test;
     use std::sync::Arc;
+    use test_with_tracing::test;
 
     #[test]
     fn chunk_ratio_default_params() {

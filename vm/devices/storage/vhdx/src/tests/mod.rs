@@ -3,6 +3,8 @@
 
 pub mod support;
 
+mod contracts;
+
 #[cfg(test)]
 mod crash_tests;
 #[cfg(test)]
@@ -27,6 +29,7 @@ mod integration {
     use guid::Guid;
     use pal_async::async_test;
     use std::sync::Arc;
+    use test_with_tracing::test;
 
     fn metadata_cache(file: InMemoryFile, metadata_offset: u64) -> PageCache<InMemoryFile> {
         let mut cache = PageCache::new(Arc::new(file), None, None, 0);
@@ -118,6 +121,7 @@ mod log_task_integration {
     use crate::{AsyncFile, AsyncFileExt};
     use pal_async::DefaultDriver;
     use pal_async::async_test;
+    use test_with_tracing::test;
     use zerocopy::FromBytes;
 
     /// Helper: create a test VHDX file with default parameters.
@@ -134,6 +138,7 @@ mod log_task_integration {
             .resolve_write(offset, len as u32, &mut ranges)
             .await
             .unwrap();
+        super::support::assert_write_coverage(&ranges, offset, len as u32);
         for range in &ranges {
             match range {
                 crate::WriteRange::Data {
@@ -166,6 +171,7 @@ mod log_task_integration {
             .resolve_read(offset, len as u32, &mut ranges)
             .await
             .unwrap();
+        super::support::assert_read_coverage(&ranges, offset, len as u32);
         for range in &ranges {
             match range {
                 crate::ReadRange::Data {
@@ -200,8 +206,9 @@ mod log_task_integration {
         let vhdx = VhdxFile::open(file).writable(&driver).await.unwrap();
 
         // Verify the file is opened in writable mode with a log task.
-        assert!(!vhdx.read_only);
-        assert!(vhdx.log_state.is_some());
+        assert!(!vhdx.is_read_only());
+        write_pattern(&vhdx, 0, 512, 0x61).await;
+        assert_eq!(read_pattern(&vhdx, 0, 512).await, vec![0x61; 512]);
 
         // Close should succeed cleanly.
         vhdx.close().await.unwrap();
@@ -312,31 +319,95 @@ mod log_task_integration {
             .read_only()
             .await
             .unwrap();
-        assert!(vhdx.read_only);
+        assert!(vhdx.is_read_only());
     }
 
+    // Test: Open read-only without supplying a task spawner.
+    // Expected: Reads work and writes are rejected by the public API.
     #[async_test]
     async fn open_read_only_no_spawner() {
         let file = create_test_vhdx_file(format::GB1).await;
         let vhdx = VhdxFile::open(file).read_only().await.unwrap();
-        assert!(vhdx.read_only);
-        assert!(vhdx.log_state.is_none());
+        assert!(vhdx.is_read_only());
+        assert_eq!(read_pattern(&vhdx, 0, 512).await, vec![0; 512]);
+        let mut ranges = Vec::new();
+        let error = vhdx.resolve_write(0, 512, &mut ranges).await.err().unwrap();
+        assert!(matches!(error.kind(), crate::VhdxIoErrorKind::ReadOnly));
     }
 
+    // Test: Flush a write, then reopen the durable image without clean close.
+    // Expected: Replay recovers the written payload without losing metadata.
     #[async_test]
     async fn flush_returns_fsn(driver: DefaultDriver) {
         let file = create_test_vhdx_file(format::GB1).await;
+        let file = crate::tests::support::CrashTestFile::from_durable(file.snapshot());
         let vhdx = VhdxFile::open(file).writable(&driver).await.unwrap();
 
         // Write data to dirty some cache pages.
         write_pattern(&vhdx, 0, 4096, 0xEE).await;
 
-        // Commit should return a valid FSN via the cache.
-        let _fsn = vhdx.cache.commit().unwrap();
-        // FSN can be 0 if no dirty pages (BAT may or may not be dirty depending
-        // on cache state). Just verify no errors.
+        let before = vhdx.file.flush_count();
+        vhdx.flush().await.unwrap();
+        assert!(vhdx.file.flush_count() > before);
+        let durable = vhdx.file.durable_snapshot();
+        vhdx.abort().await;
+        let reopened = VhdxFile::open(InMemoryFile::from_snapshot(durable))
+            .allow_replay(true)
+            .read_only()
+            .await
+            .unwrap();
+        assert_eq!(read_pattern(&reopened, 0, 4096).await, vec![0xEE; 4096]);
+    }
 
-        vhdx.close().await.unwrap();
+    mod async_file_contracts {
+        use crate::tests::support::{InMemoryFile, IoInterceptor};
+        use crate::{AsyncFile, AsyncFileExt};
+        use pal_async::async_test;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use test_with_tracing::test;
+
+        // Test: Zero ranges straddling the default writer's 64 KiB boundary.
+        // Expected: Only the requested bytes change, including the final short write.
+        #[async_test]
+        async fn zero_range_preserves_neighbors_and_exact_length() {
+            for len in [0, 1, 65_535, 65_536, 65_537, 131_079] {
+                let original = vec![0xA7; len + 64];
+                let file = InMemoryFile::from_snapshot(original.clone());
+                file.zero_range(17, len as u64).await.unwrap();
+                let mut expected = original;
+                expected[17..17 + len].fill(0);
+                assert_eq!(file.snapshot(), expected, "zero length {len}");
+                assert_eq!(file.file_size().await.unwrap(), (len + 64) as u64);
+            }
+        }
+
+        // Test: Fail the short second write of a multi-chunk zero operation.
+        // Expected: The error is returned; completed bytes and all other bytes persist.
+        #[async_test]
+        async fn zero_range_stops_at_first_write_error() {
+            struct FailSecondWrite(AtomicUsize);
+            impl IoInterceptor for FailSecondWrite {
+                fn before_write(&self, _: u64, _: &[u8]) -> std::io::Result<()> {
+                    if self.0.fetch_add(1, Ordering::SeqCst) == 1 {
+                        return Err(std::io::Error::other("second zero write failed"));
+                    }
+                    Ok(())
+                }
+            }
+            let interceptor = Arc::new(FailSecondWrite(AtomicUsize::new(0)));
+            let file = InMemoryFile::with_interceptor(0, interceptor.clone());
+            let original = vec![0xA7; 131_103];
+            file.write_at(0, &original).await.unwrap();
+            interceptor.0.store(0, Ordering::SeqCst);
+            let error = file.zero_range(7, 65_537).await.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::Other);
+            assert_eq!(error.to_string(), "second zero write failed");
+            assert_eq!(interceptor.0.load(Ordering::SeqCst), 2);
+            let mut expected = original;
+            expected[7..65_543].fill(0);
+            assert_eq!(file.snapshot(), expected);
+        }
     }
 
     #[async_test]

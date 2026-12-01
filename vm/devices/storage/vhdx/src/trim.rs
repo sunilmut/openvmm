@@ -418,6 +418,7 @@ impl<F: AsyncFile> VhdxFile<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     // ---- included_blocks unit tests ----
 

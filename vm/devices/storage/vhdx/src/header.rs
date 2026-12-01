@@ -418,6 +418,7 @@ mod tests {
     use crate::AsyncFileExt;
     use crate::tests::support::InMemoryFile;
     use pal_async::async_test;
+    use test_with_tracing::test;
 
     #[async_test]
     async fn parse_valid_dual_headers() {

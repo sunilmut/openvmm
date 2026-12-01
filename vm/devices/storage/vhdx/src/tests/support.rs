@@ -8,6 +8,76 @@ use parking_lot::Mutex;
 use std::borrow::Borrow;
 use std::sync::Arc;
 
+pub fn assert_read_coverage(ranges: &[crate::ReadRange], offset: u64, length: u32) {
+    let mut next = offset;
+    for range in ranges {
+        let (guest, len) = match *range {
+            crate::ReadRange::Data {
+                guest_offset,
+                length,
+                ..
+            }
+            | crate::ReadRange::Zero {
+                guest_offset,
+                length,
+            }
+            | crate::ReadRange::Unmapped {
+                guest_offset,
+                length,
+            } => (guest_offset, length),
+        };
+        assert_eq!(guest, next, "read ranges must be contiguous and ordered");
+        assert_ne!(len, 0);
+        next += u64::from(len);
+    }
+    assert_eq!(next, offset + u64::from(length), "incomplete read mapping");
+}
+
+pub fn assert_write_coverage(ranges: &[crate::WriteRange], offset: u64, length: u32) {
+    let mut next = offset;
+    for range in ranges {
+        if let crate::WriteRange::Data {
+            guest_offset,
+            length,
+            ..
+        } = *range
+        {
+            assert_eq!(
+                guest_offset, next,
+                "data ranges must be contiguous and ordered"
+            );
+            assert_ne!(length, 0);
+            next += u64::from(length);
+        }
+    }
+    assert_eq!(next, offset + u64::from(length), "incomplete write mapping");
+}
+
+#[derive(Default)]
+pub struct WakeCounter(std::sync::atomic::AtomicUsize);
+
+impl std::task::Wake for WakeCounter {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl WakeCounter {
+    pub fn assert_pending(self: &Arc<Self>, future: std::pin::Pin<&mut impl Future>) {
+        self.0.store(0, std::sync::atomic::Ordering::SeqCst);
+        let waker = std::task::Waker::from(self.clone());
+        assert!(
+            future
+                .poll(&mut std::task::Context::from_waker(&waker))
+                .is_pending()
+        );
+    }
+
+    pub fn assert_woken(&self) {
+        assert!(self.0.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    }
+}
+
 /// Trait for intercepting I/O operations in tests.
 ///
 /// Default implementations return `Ok(())` (no interception).
@@ -40,6 +110,45 @@ pub trait IoInterceptor: Send + Sync {
     fn should_discard_write(&self, offset: u64, data: &[u8]) -> bool {
         let _ = (offset, data);
         false
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IoEvent {
+    Read(u64, usize),
+    Write(u64, usize),
+    Flush,
+}
+
+#[derive(Default)]
+pub struct RecordingInterceptor {
+    events: Mutex<Vec<IoEvent>>,
+}
+
+impl RecordingInterceptor {
+    pub fn events(&self) -> Vec<IoEvent> {
+        self.events.lock().clone()
+    }
+
+    pub fn clear(&self) {
+        self.events.lock().clear();
+    }
+}
+
+impl IoInterceptor for RecordingInterceptor {
+    fn before_read(&self, offset: u64, len: usize) -> Result<(), std::io::Error> {
+        self.events.lock().push(IoEvent::Read(offset, len));
+        Ok(())
+    }
+
+    fn before_write(&self, offset: u64, data: &[u8]) -> Result<(), std::io::Error> {
+        self.events.lock().push(IoEvent::Write(offset, data.len()));
+        Ok(())
+    }
+
+    fn before_flush(&self) -> Result<(), std::io::Error> {
+        self.events.lock().push(IoEvent::Flush);
+        Ok(())
     }
 }
 
@@ -740,6 +849,7 @@ impl AsyncFile for CrashTestFile {
 mod tests {
     use super::*;
     use pal_async::async_test;
+    use test_with_tracing::test;
 
     #[async_test]
     async fn write_then_read() {
@@ -913,9 +1023,15 @@ mod tests {
         assert!(buf.iter().all(|&b| b == 0));
     }
 
+    // Test: Flush an in-memory file after writing nonzero data.
+    // Expected: Flush preserves every byte and the file length.
     #[async_test]
     async fn flush_is_noop() {
         let file = InMemoryFile::new(64);
+        file.write_at(17, &[0x51; 31]).await.unwrap();
+        let before = file.snapshot();
         file.flush().await.unwrap();
+        assert_eq!(file.snapshot(), before);
+        assert_eq!(file.file_size().await.unwrap(), 64);
     }
 }

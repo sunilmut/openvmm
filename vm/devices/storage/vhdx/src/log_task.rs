@@ -429,6 +429,7 @@ mod tests {
     use crate::tests::support::InMemoryFile;
     use pal_async::async_test;
     use pal_async::task::Spawn;
+    use test_with_tracing::test;
 
     const LOG_SIZE: u32 = 64 * 4096; // 256 KiB — deliberately small
     const LOG_OFFSET: u64 = 1024 * 1024; // 1 MiB into the file
@@ -557,13 +558,28 @@ mod tests {
         tx.send(LogRequest::Commit(make_txn(lsn, page_count)));
     }
 
+    async fn verify_applied(file: &InMemoryFile, last_lsn: u8, pages: usize) {
+        for page in 0..pages {
+            let mut actual = vec![0; 4096];
+            file.read_at(2 * 1024 * 1024 + page as u64 * 4096, &mut actual)
+                .await
+                .unwrap();
+            assert_eq!(actual, vec![last_lsn; 4096], "applied page {page}");
+        }
+    }
+
+    // Test: Publish a single transaction through the log and apply tasks.
+    // Expected: Its LSN is published and its exact bytes reach the target page.
     #[async_test]
     async fn single_commit_publishes_lsn(driver: pal_async::DefaultDriver) {
-        let (tx, _file, permits, logged_lsn, _applied_lsn, _log_task, _apply_task) =
+        let (tx, file, permits, logged_lsn, applied_lsn, _log_task, _apply_task) =
             setup_pipeline(&driver, LOG_SIZE, 100).await;
 
         send_commit(&tx, &permits, Lsn(1), 1).await;
         logged_lsn.wait_for(Lsn(1)).await.unwrap();
+        assert_eq!(logged_lsn.get(), Lsn(1));
+        applied_lsn.wait_for(Lsn(1)).await.unwrap();
+        verify_applied(&file, 1, 1).await;
     }
 
     #[async_test]
@@ -584,9 +600,11 @@ mod tests {
         assert_eq!(permits.available(), permit_count);
     }
 
+    // Test: Submit ten sequential commits that overwrite the same target page.
+    // Expected: The final LSN and applied bytes belong to the tenth transaction.
     #[async_test]
     async fn multiple_commits_sequential(driver: pal_async::DefaultDriver) {
-        let (tx, _file, permits, logged_lsn, _applied_lsn, _log_task, _apply_task) =
+        let (tx, file, permits, logged_lsn, applied_lsn, _log_task, _apply_task) =
             setup_pipeline(&driver, LOG_SIZE, 100).await;
 
         for lsn in 1..=10u64 {
@@ -595,13 +613,18 @@ mod tests {
 
         // All 10 should be logged.
         logged_lsn.wait_for(Lsn(10)).await.unwrap();
+        assert_eq!(logged_lsn.get(), Lsn(10));
+        applied_lsn.wait_for(Lsn(10)).await.unwrap();
+        verify_applied(&file, 10, 1).await;
     }
 
+    // Test: Submit more single-page transactions than the circular log can hold.
+    // Expected: Retrying a full log preserves the final transaction's data.
     #[async_test]
     async fn log_full_retry_makes_progress(driver: pal_async::DefaultDriver) {
         // Use a small log (256 KiB). Each page + entry overhead ~ 8 KiB.
         // With ~30 entries the log will fill up, forcing the retry path.
-        let (tx, _file, permits, logged_lsn, _applied_lsn, _log_task, _apply_task) =
+        let (tx, file, permits, logged_lsn, applied_lsn, _log_task, _apply_task) =
             setup_pipeline(&driver, LOG_SIZE, 500).await;
 
         // Send 50 single-page commits. This will exceed the 256 KiB log
@@ -612,14 +635,19 @@ mod tests {
 
         // If LogFull retry works, all 50 will eventually be logged.
         logged_lsn.wait_for(Lsn(50)).await.unwrap();
+        assert_eq!(logged_lsn.get(), Lsn(50));
+        applied_lsn.wait_for(Lsn(50)).await.unwrap();
+        verify_applied(&file, 50, 1).await;
     }
 
+    // Test: Wrap a small circular log repeatedly with five-page transactions.
+    // Expected: Every page in the final batch is applied without stale data.
     #[async_test]
     async fn large_batches_through_small_log(driver: pal_async::DefaultDriver) {
         // Each batch has 5 pages (~24 KiB with overhead). 256 KiB log
         // fits maybe 10 batches. Send 30 — forces multiple cycles of
         // LogFull → drain → retry.
-        let (tx, _file, permits, logged_lsn, _applied_lsn, _log_task, _apply_task) =
+        let (tx, file, permits, logged_lsn, applied_lsn, _log_task, _apply_task) =
             setup_pipeline(&driver, LOG_SIZE, 500).await;
 
         for lsn in 1..=30u64 {
@@ -627,6 +655,9 @@ mod tests {
         }
 
         logged_lsn.wait_for(Lsn(30)).await.unwrap();
+        assert_eq!(logged_lsn.get(), Lsn(30));
+        applied_lsn.wait_for(Lsn(30)).await.unwrap();
+        verify_applied(&file, 30, 5).await;
     }
 
     #[async_test]

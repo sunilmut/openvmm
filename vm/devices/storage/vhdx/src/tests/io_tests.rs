@@ -25,6 +25,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use test_with_tracing::test;
 use zerocopy::IntoBytes;
 
 #[async_test]
@@ -1476,6 +1477,7 @@ async fn write_block<F: AsyncFile>(
         .resolve_write(guest_offset, length, &mut ranges)
         .await
         .unwrap();
+    super::support::assert_write_coverage(&ranges, guest_offset, length);
 
     // Write pattern data at each Data range, zero at each Zero range.
     for wr in &ranges {
@@ -1513,6 +1515,7 @@ async fn verify_block_pattern<F: AsyncFile>(
         .resolve_read(guest_offset, length, &mut ranges)
         .await
         .unwrap();
+    super::support::assert_read_coverage(&ranges, guest_offset, length);
 
     for rr in &ranges {
         match rr {
@@ -1737,6 +1740,8 @@ async fn concurrent_writes_same_block(driver: DefaultDriver) {
     assert!(!mapping.transitioning_to_fully_present());
 }
 
+// Test: Coalesce concurrent flush requests after a completed payload write.
+// Expected: Clean reopen maps every requested byte to the written data.
 #[async_test]
 async fn concurrent_flush_requests(driver: DefaultDriver) {
     let (file, _) = InMemoryFile::create_test_vhdx(format::GB1).await;
@@ -1757,6 +1762,13 @@ async fn concurrent_flush_requests(driver: DefaultDriver) {
         .collect();
 
     futures::future::join_all(futures).await;
+    let file = vhdx.file.clone();
+    Arc::into_inner(vhdx).unwrap().close().await.unwrap();
+    let reopened = VhdxFile::open(InMemoryFile::from_snapshot(file.snapshot()))
+        .read_only()
+        .await
+        .unwrap();
+    verify_block_pattern(&reopened, 0, block_size, 0xBB).await;
 }
 
 #[async_test]
@@ -2614,6 +2626,8 @@ async fn aborted_reclaimed_allocation_preserves_deferred_release(driver: Default
     }
 }
 
+// Test: Abort full and partial allocations reclaiming a soft anchor.
+// Expected: Abort restores the anchor; removing it leaves an unrelated block intact.
 #[async_test]
 async fn aborted_reclaimed_allocation_restores_soft_anchor(driver: DefaultDriver) {
     for full_block in [false, true] {
@@ -2621,6 +2635,8 @@ async fn aborted_reclaimed_allocation_restores_soft_anchor(driver: DefaultDriver
         let vhdx = VhdxFile::open(file).writable(&driver).await.unwrap();
         let block_size = vhdx.block_size();
         write_block(&vhdx, 0, block_size, 0xAA).await;
+        write_block(&vhdx, u64::from(block_size), block_size, 0x51).await;
+        let original_offset = vhdx.bat.get_block_mapping(0).file_offset();
         vhdx.trim(TrimRequest::new(TrimMode::FileSpace, 0, block_size as u64))
             .await
             .unwrap();
@@ -2630,6 +2646,11 @@ async fn aborted_reclaimed_allocation_restores_soft_anchor(driver: DefaultDriver
         let length = if full_block { block_size } else { 4096 };
         let aborted = vhdx.resolve_write(0, length, &mut ranges).await.unwrap();
         drop(aborted);
+        assert_eq!(
+            vhdx.bat.get_block_mapping(0).bat_state(),
+            BatEntryState::Unmapped
+        );
+        assert_eq!(vhdx.bat.get_block_mapping(0).file_offset(), original_offset);
 
         vhdx.trim(TrimRequest::new(
             TrimMode::MakeTransparent,
@@ -2638,6 +2659,8 @@ async fn aborted_reclaimed_allocation_restores_soft_anchor(driver: DefaultDriver
         ))
         .await
         .unwrap();
+        verify_block_pattern(&vhdx, 0, block_size, 0).await;
+        verify_block_pattern(&vhdx, u64::from(block_size), block_size, 0x51).await;
         vhdx.close().await.unwrap();
     }
 }

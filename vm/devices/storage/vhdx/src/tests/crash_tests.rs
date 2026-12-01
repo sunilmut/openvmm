@@ -4,8 +4,8 @@
 //! Crash consistency tests for the VHDX write path.
 //!
 //! Tests are organized into three categories:
-//! 1. **Structural tests** — verify `pre_log_fsn` values on BAT pages
-//!    after allocation decisions.
+//! 1. **Allocation tests** — observe file I/O ordering after different
+//!    allocation decisions, without reading cache bookkeeping.
 //! 2. **Ordering tests** — verify flush barriers between data writes and
 //!    WAL writes via the write log.
 //! 3. **End-to-end crash recovery tests** — simulate crashes with
@@ -17,8 +17,58 @@ use crate::format;
 use crate::open::VhdxFile;
 use crate::tests::support::CrashTestFile;
 use crate::tests::support::InMemoryFile;
+use crate::tests::support::{IoEvent, RecordingInterceptor};
 use pal_async::DefaultDriver;
 use pal_async::async_test;
+use std::sync::Arc;
+use test_with_tracing::test;
+
+async fn recording_vhdx() -> (InMemoryFile, Arc<RecordingInterceptor>) {
+    let recorder = Arc::new(RecordingInterceptor::default());
+    let file = InMemoryFile::with_interceptor(0, recorder.clone());
+    crate::create(
+        &file,
+        &mut crate::CreateParams {
+            disk_size: format::GB1,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    (file, recorder)
+}
+
+async fn assert_data_wal_barrier(
+    vhdx: &VhdxFile<InMemoryFile>,
+    recorder: &RecordingInterceptor,
+    required: bool,
+) {
+    vhdx.flush().await.unwrap();
+    let events = recorder.events();
+    // The creation fixture has its 1 MiB log at file offset 1 MiB.
+    // Payload is outside the 4 MiB header/log/metadata/BAT prefix.
+    let wal = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event, IoEvent::Write(offset, _) if (format::MB1..2 * format::MB1).contains(offset)
+            )
+        })
+        .expect("no WAL write observed");
+    let data = events[..wal]
+        .iter()
+        .rposition(|event| {
+            matches!(
+                event, IoEvent::Write(offset, _) if *offset >= 4 * format::MB1
+            )
+        })
+        .expect("no payload write before WAL");
+    assert_eq!(
+        events[data + 1..wal].contains(&IoEvent::Flush),
+        required,
+        "unexpected payload-to-WAL flush ordering: {events:?}"
+    );
+}
 
 /// Helper: write a data pattern via the write path.
 async fn write_pattern<F: AsyncFile>(vhdx: &VhdxFile<F>, offset: u64, len: usize, value: u8) {
@@ -28,6 +78,7 @@ async fn write_pattern<F: AsyncFile>(vhdx: &VhdxFile<F>, offset: u64, len: usize
         .resolve_write(offset, len as u32, &mut ranges)
         .await
         .unwrap();
+    super::support::assert_write_coverage(&ranges, offset, len as u32);
     for range in &ranges {
         match range {
             crate::WriteRange::Data {
@@ -60,6 +111,7 @@ async fn read_pattern<F: AsyncFile>(vhdx: &VhdxFile<F>, offset: u64, len: usize)
         .resolve_read(offset, len as u32, &mut ranges)
         .await
         .unwrap();
+    super::support::assert_read_coverage(&ranges, offset, len as u32);
     for range in &ranges {
         match range {
             crate::ReadRange::Data {
@@ -96,22 +148,19 @@ async fn read_pattern<F: AsyncFile>(vhdx: &VhdxFile<F>, offset: u64, len: usize)
 ///
 /// First write to a new VHDX allocates from near-EOF space, which is
 /// already zeroed (durable zeros). No flush barrier is needed.
+// Test: Allocate a full block from zeroed near-EOF space.
+// Expected: Publishing it needs no payload flush before its WAL record.
 #[async_test]
 async fn bat_page_no_fsn_safe_near_eof(driver: DefaultDriver) {
-    let (file, _) = InMemoryFile::create_test_vhdx(format::GB1).await;
+    let (file, recorder) = recording_vhdx().await;
     let vhdx = VhdxFile::open(file).writable(&driver).await.unwrap();
+    recorder.clear();
 
     // Write one full block (block_size is 1 MiB by default).
     let block_size = vhdx.block_size as usize;
     write_pattern(&vhdx, 0, block_size, 0xAA).await;
 
-    // Check that the BAT page for block 0 has NO pre_log_fsn.
-    let page_key = vhdx.bat_page_key_for_block(0);
-    let fsn = vhdx.cache.get_pre_log_fsn(page_key);
-    assert_eq!(
-        fsn, None,
-        "near-EOF allocation should NOT set pre_log_fsn (SpaceState::Zero)"
-    );
+    assert_data_wal_barrier(&vhdx, &recorder, false).await;
 
     vhdx.close().await.unwrap();
 }
@@ -121,9 +170,11 @@ async fn bat_page_no_fsn_safe_near_eof(driver: DefaultDriver) {
 /// Allocate a block, trim it (release to free pool), then allocate again.
 /// The second allocation reuses free-pool space, which is NOT safe (contains
 /// old data from the previously trimmed block).
+// Test: Reuse another block's freed payload space.
+// Expected: Payload writes are flushed before their WAL record is written.
 #[async_test]
 async fn bat_page_has_fsn_unsafe_free_pool(driver: DefaultDriver) {
-    let (file, _) = InMemoryFile::create_test_vhdx(format::GB1).await;
+    let (file, recorder) = recording_vhdx().await;
     let vhdx = VhdxFile::open(file).writable(&driver).await.unwrap();
     let block_size = vhdx.block_size as u64;
 
@@ -138,17 +189,10 @@ async fn bat_page_has_fsn_unsafe_free_pool(driver: DefaultDriver) {
     vhdx.flush().await.unwrap();
 
     // Now write to block 1 — space should come from free pool.
+    recorder.clear();
     write_pattern(&vhdx, block_size, block_size as usize, 0xBB).await;
 
-    // The BAT page for block 1 should have a pre_log_fsn set because
-    // the allocation reused free-pool space (SpaceState::CrossStale (unsafe)).
-    let page_key = vhdx.bat_page_key_for_block(1);
-    let fsn = vhdx.cache.get_pre_log_fsn(page_key);
-
-    assert!(
-        fsn.is_some(),
-        "free-pool reuse should set pre_log_fsn (SpaceState::CrossStale)"
-    );
+    assert_data_wal_barrier(&vhdx, &recorder, true).await;
 
     vhdx.close().await.unwrap();
 }
@@ -157,9 +201,11 @@ async fn bat_page_has_fsn_unsafe_free_pool(driver: DefaultDriver) {
 ///
 /// Writing to an already-allocated block should not set any FSN constraint
 /// because the BAT entry doesn't change.
+// Test: Overwrite a fully present block without allocating.
+// Expected: Data changes immediately and completion emits no metadata WAL.
 #[async_test]
 async fn bat_page_no_fsn_existing_block(driver: DefaultDriver) {
-    let (file, _) = InMemoryFile::create_test_vhdx(format::GB1).await;
+    let (file, recorder) = recording_vhdx().await;
     let vhdx = VhdxFile::open(file).writable(&driver).await.unwrap();
     let block_size = vhdx.block_size as usize;
 
@@ -168,14 +214,15 @@ async fn bat_page_no_fsn_existing_block(driver: DefaultDriver) {
     vhdx.flush().await.unwrap();
 
     // Second write overwrites the same block — no new allocation.
+    recorder.clear();
     write_pattern(&vhdx, 0, block_size, 0xBB).await;
-
-    // BAT page should have no pre_log_fsn (no allocation happened).
-    let page_key = vhdx.bat_page_key_for_block(0);
-    let fsn = vhdx.cache.get_pre_log_fsn(page_key);
+    vhdx.flush().await.unwrap();
+    assert!(!recorder.events().iter().any(|event| matches!(
+        event, IoEvent::Write(offset, _) if (format::MB1..2 * format::MB1).contains(offset)
+    )));
     assert_eq!(
-        fsn, None,
-        "overwrite of existing block should NOT set pre_log_fsn"
+        read_pattern(&vhdx, 0, block_size).await,
+        vec![0xBB; block_size]
     );
 
     vhdx.close().await.unwrap();
@@ -186,9 +233,11 @@ async fn bat_page_no_fsn_existing_block(driver: DefaultDriver) {
 /// Trim a block with FileSpace mode (creates soft anchor), then write the
 /// same block again. The allocation reclaims the soft-anchored space, which
 /// is the block's own old data — SpaceState::OwnStale (safe).
+// Test: Reclaim the same block's soft-anchored payload space.
+// Expected: Its replacement WAL needs no cross-block data flush barrier.
 #[async_test]
 async fn bat_page_no_fsn_safe_soft_anchor(driver: DefaultDriver) {
-    let (file, _) = InMemoryFile::create_test_vhdx(format::GB1).await;
+    let (file, recorder) = recording_vhdx().await;
     let vhdx = VhdxFile::open(file).writable(&driver).await.unwrap();
     let block_size = vhdx.block_size as u64;
 
@@ -203,16 +252,10 @@ async fn bat_page_no_fsn_safe_soft_anchor(driver: DefaultDriver) {
     vhdx.flush().await.unwrap();
 
     // Write to block 0 again — should reclaim the soft-anchored space.
+    recorder.clear();
     write_pattern(&vhdx, 0, block_size as usize, 0xBB).await;
 
-    // The BAT page for block 0 should have NO pre_log_fsn because the
-    // allocation reused the block's own old space (SpaceState::OwnStale (safe)).
-    let page_key = vhdx.bat_page_key_for_block(0);
-    let fsn = vhdx.cache.get_pre_log_fsn(page_key);
-    assert_eq!(
-        fsn, None,
-        "soft-anchor reclaim should NOT set pre_log_fsn (SpaceState::Zero)"
-    );
+    assert_data_wal_barrier(&vhdx, &recorder, false).await;
 
     vhdx.close().await.unwrap();
 }
@@ -222,9 +265,11 @@ async fn bat_page_no_fsn_safe_soft_anchor(driver: DefaultDriver) {
 /// Write a partial block (less than full block) where the allocation
 /// comes from the free pool. Since the space contains stale data from
 /// another block, SpaceState::CrossStale (unsafe) → completion sets pre_log_fsn.
+// Test: Partially overwrite space freed from a different block.
+// Expected: Initialized payload reaches a flush barrier before its WAL.
 #[async_test]
 async fn bat_page_has_fsn_partial_unsafe(driver: DefaultDriver) {
-    let (file, _) = InMemoryFile::create_test_vhdx(format::GB1).await;
+    let (file, recorder) = recording_vhdx().await;
     let vhdx = VhdxFile::open(file).writable(&driver).await.unwrap();
     let block_size = vhdx.block_size as u64;
 
@@ -242,14 +287,13 @@ async fn bat_page_has_fsn_partial_unsafe(driver: DefaultDriver) {
     // Space comes from the free pool → SpaceState::CrossStale (unsafe).
     // Publication is deferred until complete(), which stamps pre_log_fsn.
     let partial_size = 4096;
+    recorder.clear();
     write_pattern(&vhdx, block_size, partial_size, 0xCC).await;
 
-    // The BAT page for block 1 should have pre_log_fsn set.
-    let page_key = vhdx.bat_page_key_for_block(1);
-    let fsn = vhdx.cache.get_pre_log_fsn(page_key);
-    assert!(
-        fsn.is_some(),
-        "partial write with unsafe free-pool space should set pre_log_fsn"
+    assert_data_wal_barrier(&vhdx, &recorder, true).await;
+    assert_eq!(
+        read_pattern(&vhdx, block_size + 4096, 512).await,
+        vec![0; 512]
     );
 
     vhdx.close().await.unwrap();
@@ -259,10 +303,13 @@ async fn bat_page_has_fsn_partial_unsafe(driver: DefaultDriver) {
 ///
 /// A partial write to a new block allocated from near-EOF (safe) space
 /// should NOT set pre_log_fsn, because near-EOF space contains durable zeros.
+// Test: Partially write a new block in zeroed near-EOF space.
+// Expected: Its WAL needs no data barrier and unwritten bytes stay zero.
 #[async_test]
 async fn bat_page_no_fsn_partial_safe(driver: DefaultDriver) {
-    let (file, _) = InMemoryFile::create_test_vhdx(format::GB1).await;
+    let (file, recorder) = recording_vhdx().await;
     let vhdx = VhdxFile::open(file).writable(&driver).await.unwrap();
+    recorder.clear();
 
     // Partial write to block 0 (less than full block). Space comes from
     // near-EOF → SpaceState::Zero (safe). Publication waits for complete(),
@@ -270,13 +317,8 @@ async fn bat_page_no_fsn_partial_safe(driver: DefaultDriver) {
     let partial_size = 4096;
     write_pattern(&vhdx, 0, partial_size, 0xDD).await;
 
-    // The BAT page for block 0 should have NO pre_log_fsn.
-    let page_key = vhdx.bat_page_key_for_block(0);
-    let fsn = vhdx.cache.get_pre_log_fsn(page_key);
-    assert_eq!(
-        fsn, None,
-        "partial write with safe near-EOF space should NOT set pre_log_fsn"
-    );
+    assert_data_wal_barrier(&vhdx, &recorder, false).await;
+    assert_eq!(read_pattern(&vhdx, 4096, 512).await, vec![0; 512]);
 
     vhdx.close().await.unwrap();
 }
@@ -707,13 +749,12 @@ async fn drop_without_close_triggers_replay(driver: DefaultDriver) {
 ///
 /// We verify that after a free-pool reuse allocation, the write log
 /// contains a Flush entry between the data writes and subsequent WAL writes.
+// Test: Flush after allocating a block in another block's former space.
+// Expected: A file flush separates payload writes from the first WAL write.
 #[async_test]
 async fn flush_between_data_and_wal_unsafe(driver: DefaultDriver) {
-    let (mem_file, _) = InMemoryFile::create_test_vhdx(format::GB1).await;
-    let snapshot = mem_file.snapshot();
-
-    let crash_file = CrashTestFile::from_durable(snapshot);
-    let vhdx = VhdxFile::open(crash_file).writable(&driver).await.unwrap();
+    let (file, recorder) = recording_vhdx().await;
+    let vhdx = VhdxFile::open(file).writable(&driver).await.unwrap();
     let block_size = vhdx.block_size as u64;
 
     // Allocate block 0 (near-EOF, safe).
@@ -726,23 +767,12 @@ async fn flush_between_data_and_wal_unsafe(driver: DefaultDriver) {
     vhdx.trim(trim_request).await.unwrap();
     vhdx.flush().await.unwrap();
 
-    // Record the flush count before the unsafe allocation.
-    let pre_flush_count = vhdx.file.flush_count();
+    recorder.clear();
 
     // Write block 1 — should reuse free-pool space (unsafe).
     write_pattern(&vhdx, block_size, block_size as usize, 0xBB).await;
 
-    // Flush — this triggers the log path.
-    vhdx.flush().await.unwrap();
-
-    // Post-flush count should be greater (at least one flush for data + one for WAL).
-    let post_flush_count = vhdx.file.flush_count();
-    assert!(
-        post_flush_count > pre_flush_count,
-        "should have flushed after unsafe allocation: pre={}, post={}",
-        pre_flush_count,
-        post_flush_count
-    );
+    assert_data_wal_barrier(&vhdx, &recorder, true).await;
 
     vhdx.close().await.unwrap();
 }
@@ -751,25 +781,19 @@ async fn flush_between_data_and_wal_unsafe(driver: DefaultDriver) {
 ///
 /// Near-EOF allocations produce SpaceState::Zero, so no pre_log_fsn
 /// is set. The number of flushes should be minimal.
+// Test: Allocate successive full blocks from zeroed near-EOF space.
+// Expected: Neither allocation inserts a payload-to-WAL flush barrier.
 #[async_test]
 async fn no_extra_flush_safe_allocation(driver: DefaultDriver) {
-    let (mem_file, _) = InMemoryFile::create_test_vhdx(format::GB1).await;
-    let snapshot = mem_file.snapshot();
-
-    let crash_file = CrashTestFile::from_durable(snapshot);
-    let vhdx = VhdxFile::open(crash_file).writable(&driver).await.unwrap();
+    let (file, recorder) = recording_vhdx().await;
+    let vhdx = VhdxFile::open(file).writable(&driver).await.unwrap();
     let block_size = vhdx.block_size as u64;
 
-    // All allocations are near-EOF (safe). No extra flushes needed.
-    write_pattern(&vhdx, 0, block_size as usize, 0xAA).await;
-
-    // The BAT page should have no pre_log_fsn constraint.
-    let page_key = vhdx.bat_page_key_for_block(0);
-    let fsn = vhdx.cache.get_pre_log_fsn(page_key);
-    assert_eq!(
-        fsn, None,
-        "safe near-EOF allocation should not set pre_log_fsn"
-    );
+    for offset in [0, block_size] {
+        recorder.clear();
+        write_pattern(&vhdx, offset, block_size as usize, 0xAA).await;
+        assert_data_wal_barrier(&vhdx, &recorder, false).await;
+    }
 
     vhdx.close().await.unwrap();
 }
@@ -780,9 +804,11 @@ async fn no_extra_flush_safe_allocation(driver: DefaultDriver) {
 /// Allocate block 0 (safe), trim it to free pool, then write a spanning
 /// write covering block 1 (unsafe, from free pool) and block 2 (safe,
 /// near-EOF). The unsafe block should have pre_log_fsn set.
+// Test: Span a recycled payload block and a fresh zeroed block in one write.
+// Expected: The shared WAL commit has a barrier after the payload writes.
 #[async_test]
 async fn mixed_safe_unsafe_has_barrier(driver: DefaultDriver) {
-    let (file, _) = InMemoryFile::create_test_vhdx(format::GB1).await;
+    let (file, recorder) = recording_vhdx().await;
     let vhdx = VhdxFile::open(file).writable(&driver).await.unwrap();
     let block_size = vhdx.block_size as u64;
 
@@ -800,24 +826,10 @@ async fn mixed_safe_unsafe_has_barrier(driver: DefaultDriver) {
     // Block 1's space may come from the free pool (unsafe).
     // Block 2's space comes from near-EOF (safe).
     let total_len = (block_size * 2) as usize;
+    recorder.clear();
     write_pattern(&vhdx, block_size, total_len, 0xCC).await;
 
-    // At least one of the BAT pages should have pre_log_fsn set (the
-    // unsafe block). Check that the write_guard's needs_flush_before_log
-    // was set by verifying the BAT page for the unsafe block has FSN.
-    let page_key_1 = vhdx.bat_page_key_for_block(1);
-    let page_key_2 = vhdx.bat_page_key_for_block(2);
-    let fsn_1 = vhdx.cache.get_pre_log_fsn(page_key_1);
-    let fsn_2 = vhdx.cache.get_pre_log_fsn(page_key_2);
-
-    // At least one block should have FSN (the one allocated from free pool).
-    // Both blocks share the TFP path, so needs_flush_before_log is set for
-    // the entire WriteIoGuard. The FSN is applied to all TFP blocks in
-    // complete_write_inner.
-    assert!(
-        fsn_1.is_some() || fsn_2.is_some(),
-        "mixed safe/unsafe spanning write should set pre_log_fsn on at least one BAT page"
-    );
+    assert_data_wal_barrier(&vhdx, &recorder, true).await;
 
     vhdx.close().await.unwrap();
 }
