@@ -196,3 +196,35 @@ impl AsFd for Event {
 
 #[cfg(feature = "mesh")]
 mesh_protobuf::os_resource!(Event, OwnedFd);
+
+#[cfg(test)]
+mod tests {
+    use super::while_eintr;
+    use test_with_tracing::test;
+
+    // Test: Retry multiple interrupted operations, then return either a
+    //       successful result or a distinct terminal error.
+    // Expected: EINTR is retried, but success and non-EINTR errors stop the
+    //       operation immediately without changing the result.
+    #[test]
+    fn interrupted_operations_retry_without_swallowing_terminal_results() {
+        for succeeds in [true, false] {
+            let mut calls = 0;
+            let result = while_eintr(|| {
+                calls += 1;
+                match calls {
+                    1 | 2 => Err(std::io::Error::from_raw_os_error(libc::EINTR)),
+                    3 if succeeds => Ok(37),
+                    3 => Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
+                    _ => panic!("retried a terminal result"),
+                }
+            });
+            assert_eq!(calls, 3);
+            if succeeds {
+                assert_eq!(result.unwrap(), 37);
+            } else {
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EAGAIN));
+            }
+        }
+    }
+}
