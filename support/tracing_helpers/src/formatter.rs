@@ -310,4 +310,185 @@ mod tests {
         assert_eq!(writer.inner.bytes, b"\r\n");
         assert_eq!(writer.inner.flushes, 2);
     }
+
+    // Test: Format boundary scalars and log metadata in a real event.
+    // Expected: Numbers retain their signed/hex formats, text is escaped,
+    //       absent fields stay absent, and log metadata is not repeated.
+    #[test]
+    fn event_boundaries_and_metadata_filtering() {
+        let output = Arc::new(Mutex::new(String::new()));
+        let subscriber = tracing_subscriber::Registry::default().with(Capture(output.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(
+                maximum = u64::MAX,
+                zero = 0u64,
+                minimum = i64::MIN,
+                disabled = false,
+                text = "\t\r\n\\雪",
+                missing = tracing::field::Empty,
+                log.target = "hidden target",
+                log.file = "hidden file",
+                "limits"
+            );
+        });
+        assert_eq!(
+            output.lock().trim_end(),
+            " limits maximum=0xffffffffffffffff zero=0x0 minimum=-9223372036854775808 disabled=false text=\"\\t\\r\\n\\\\雪\""
+        );
+    }
+
+    // Test: Trace typed errors and multiple anyhow context layers.
+    // Expected: Typed errors remain recordable and every context/source
+    //       appears in outer-to-inner order, including an empty root message.
+    #[test]
+    fn error_adapters_record_nested_contexts_and_typed_errors() {
+        use crate::ErrorValueExt;
+
+        let output = Arc::new(Mutex::new(String::new()));
+        let subscriber = tracing_subscriber::Registry::default().with(Capture(output.clone()));
+        let typed = io::Error::new(io::ErrorKind::PermissionDenied, "access denied");
+        let contextual = anyhow::anyhow!("")
+            .context("read header")
+            .context("open packet");
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(typed = typed.as_error(), contextual = contextual.as_error());
+        });
+        assert_eq!(
+            &*output.lock(),
+            " typed=access denied contextual=open packet: read header: "
+        );
+    }
+
+    #[derive(Clone)]
+    struct MemoryWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for MemoryWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Test: Record a deferred span field through the standard fmt subscriber.
+    // Expected: Existing hex-formatted fields survive the update, the absent
+    //       field appears only after recording, and events retain their span.
+    #[test]
+    fn span_field_updates_preserve_existing_fields() {
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let captured = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .fmt_fields(FieldFormatter)
+            .with_writer(move || MemoryWriter(captured.clone()))
+            .without_time()
+            .with_level(false)
+            .with_target(false)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("request", id = 16u64, status = tracing::field::Empty);
+            let _entered = span.enter();
+            tracing::info!("before");
+            span.record("status", "ready");
+            tracing::info!("after");
+        });
+        let output = String::from_utf8(output.lock().clone()).unwrap();
+        let lines: Vec<_> = output.lines().collect();
+        assert_eq!(lines.len(), 2);
+        for line in &lines {
+            assert!(line.starts_with("request{"));
+            assert_eq!(line.matches("id=0x10").count(), 1);
+        }
+        assert!(!lines[0].contains("status"));
+        assert!(lines[0].ends_with(":  before"));
+        assert_eq!(lines[1].matches("status=\"ready\"").count(), 1);
+        assert!(lines[1].ends_with(":  after"));
+    }
+
+    // Test: Feed a short-writing CRLF adapter in chunks, including an empty
+    //       write while an LF is pending and consecutive newline boundaries.
+    // Expected: Return counts describe input bytes, pending LF precedes later
+    //       input, and flushing an empty stream never manufactures bytes.
+    #[test]
+    fn crlf_chunk_boundaries_and_empty_writes() {
+        struct ByteWriter(MemoryWriter);
+
+        impl Write for ByteWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.write(&bytes[..bytes.len().min(1)])
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.flush()
+            }
+        }
+
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let mut writer = CrlfWriter::new(ByteWriter(MemoryWriter(output.clone())));
+        writer.flush().unwrap();
+        assert!(output.lock().is_empty());
+        assert_eq!(writer.write(b"ab\ncd").unwrap(), 1);
+        assert_eq!(writer.write(b"b\ncd").unwrap(), 1);
+        assert_eq!(writer.write(b"\ncd").unwrap(), 1);
+        assert_eq!(&*output.lock(), b"ab\r");
+        assert_eq!(writer.write(b"").unwrap(), 0);
+        assert_eq!(&*output.lock(), b"ab\r\n");
+        writer.write_all(b"cd\r").unwrap();
+        writer.write_all(b"\n\nend").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(&*output.lock(), b"ab\r\ncd\r\r\n\r\nend");
+    }
+
+    // Test: Reject initial writes and a downstream flush, then retry.
+    // Expected: Write errors consume no input; flush errors propagate without
+    //       losing output or duplicating the pending LF on the next flush.
+    #[test]
+    fn crlf_propagates_initial_write_and_downstream_flush_errors() {
+        struct FallibleWriter {
+            output: MemoryWriter,
+            reject_write: bool,
+            reject_flush: bool,
+        }
+
+        impl Write for FallibleWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if std::mem::take(&mut self.reject_write) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.output.write(&bytes[..bytes.len().min(1)])
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                if std::mem::take(&mut self.reject_flush) {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                self.output.flush()
+            }
+        }
+
+        for input in [b"x".as_slice(), b"\n"] {
+            let output = Arc::new(Mutex::new(Vec::new()));
+            let mut writer = CrlfWriter::new(FallibleWriter {
+                output: MemoryWriter(output.clone()),
+                reject_write: true,
+                reject_flush: true,
+            });
+            assert_eq!(
+                writer.write(input).unwrap_err().kind(),
+                io::ErrorKind::Interrupted
+            );
+            assert!(output.lock().is_empty());
+            assert_eq!(writer.write(input).unwrap(), 1);
+            assert_eq!(
+                writer.flush().unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+            writer.flush().unwrap();
+            let expected: &[u8] = if input == b"\n" { b"\r\n" } else { b"x" };
+            assert_eq!(&*output.lock(), expected);
+        }
+    }
 }
