@@ -260,7 +260,6 @@ impl<'a, const INLINE_CAPACITY: usize> LockedRange<'a> for LockedIoVecs<INLINE_C
 /// correct results. Specifically, it always returns a `ReadOnly` error
 /// when attempting to write to it.
 struct PermissionedMemoryWriter<'a> {
-    range: PagedRange<'a>,
     writer: PagedRangeWriter<'a>,
     is_write: bool,
 }
@@ -275,7 +274,6 @@ impl PermissionedMemoryWriter<'_> {
         // Simply create an empty range here to avoid branching on hot paths (`write`, `fill`, etc.)
         let range = if is_write { range } else { PagedRange::empty() };
         PermissionedMemoryWriter {
-            range,
             writer: range.writer(guest_memory),
             is_write,
         }
@@ -304,7 +302,7 @@ impl MemoryWrite for PermissionedMemoryWriter<'_> {
     }
 
     fn len(&self) -> usize {
-        self.range.len()
+        self.writer.len()
     }
 }
 
@@ -584,6 +582,9 @@ mod tests {
 
     const SIZE_1MB: usize = 1048576;
 
+    // Test: Allocate empty, partial-page, and multi-page bounce buffers.
+    // Expected: Storage is zeroed and aligned; byte and IO views share the
+    //       requested length and preserve writes without reallocating.
     #[test]
     fn bounce_buffer_byte_view_preserves_length_and_storage() {
         for size in [
@@ -632,6 +633,8 @@ mod tests {
             let length = page_count * PAGE_SIZE - 9;
             let owned = OwnedRequestBuffers::new_unaligned(&gpns, 3, length);
             let buffers = owned.buffer(&memory);
+            let mut expected = vec![0xa7; 130 * PAGE_SIZE];
+            memory.write_at(0, &expected).unwrap();
 
             // Lock the same memory with the default and selected inline capacities.
             let default = buffers.lock(true).unwrap();
@@ -639,6 +642,7 @@ mod tests {
 
             // Check the number of ranges and the total bytes they cover.
             assert_eq!(default.io_vecs().len(), selected.io_vecs().len());
+            assert_eq!(selected.io_vecs().len(), page_count);
             assert_eq!(
                 selected
                     .io_vecs()
@@ -662,6 +666,25 @@ mod tests {
             let mut actual = vec![0; length];
             buffers.reader().read(&mut actual).unwrap();
             assert!(actual.iter().all(|&byte| byte == 0x5a));
+
+            for (index, selected) in selected.io_vecs().iter().enumerate() {
+                let start = if index == 0 { 3 } else { 0 };
+                let end = if index + 1 == page_count {
+                    PAGE_SIZE - 6
+                } else {
+                    PAGE_SIZE
+                };
+                assert_eq!(selected.len(), end - start);
+                let value = index as u8 + 1;
+                for byte in selected.iter() {
+                    byte.store(value, Ordering::Relaxed);
+                }
+                let page = index * 2 * PAGE_SIZE;
+                expected[page + start..page + end].fill(value);
+            }
+            let mut actual = vec![0; expected.len()];
+            memory.read_at(0, &mut actual).unwrap();
+            assert_eq!(actual, expected);
         }
     }
 
@@ -700,6 +723,8 @@ mod tests {
         );
     }
 
+    // Test: Attempt writes and fills through a read-only request.
+    // Expected: Both operations report ReadOnly, and the writer is empty.
     #[test]
     fn correct_read_only_behavior() {
         let mapping = SparseMapping::new(SIZE_1MB * 4).unwrap();
@@ -727,7 +752,9 @@ mod tests {
         );
     }
 
-    // Verifies buffer ranges and object sizes for different descriptor capacities.
+    // Test: Lock scattered partial pages using default and selected capacities.
+    // Expected: Descriptor boundaries, ordering, writes, and surrounding bytes
+    //       are correct; smaller inline capacity reduces the object's size.
     #[test]
     fn lock_with_capacity_matches_default_ranges() {
         check_lock_ranges::<1>();
@@ -740,7 +767,9 @@ mod tests {
         );
     }
 
-    // Verifies permissions, invalid-page errors, and empty ranges at each capacity.
+    // Test: Lock read-only, invalid-page, and empty requests at each capacity.
+    // Expected: Permissions and invalid-page failures are preserved; empty
+    //       requests lock successfully without producing IO descriptors.
     #[test]
     fn lock_with_capacity_preserves_access_checks() {
         check_lock_access::<1>();
@@ -748,8 +777,10 @@ mod tests {
         check_lock_access::<64>();
     }
 
-    // Test: Build valid two-byte linear ranges immediately before and across a guest page boundary.
-    // Expected: Both ranges construct successfully and their readers return the exact bytes, including both physical pages for the crossing range.
+    // IGNORED: Confirmed linear-range page underallocation; no fix authorized.
+    // Test: Build two-byte linear ranges before and across a page boundary.
+    // Expected: Both ranges construct and read exact bytes, including both
+    //       physical pages for the crossing range.
     #[test]
     #[ignore = "product bug: linear page count omits the starting offset and crossing buffer panics"]
     fn linear_unaligned_cross_page_range_preserves_both_bytes() {
@@ -766,8 +797,10 @@ mod tests {
         }
     }
 
-    // Test: Write a two-byte subrange spanning out-of-order guest pages and clone it as a read-only view.
-    // Expected: Bytes follow descriptor order, every byte outside the subrange is untouched, and subranges preserve read-only permissions and alignment.
+    // Test: Write a subrange across out-of-order guest pages and clone it as
+    //       a read-only view.
+    // Expected: Descriptor order, neighboring bytes, read-only permissions,
+    //       and alignment are preserved.
     #[test]
     fn scatter_subrange_preserves_order_permissions_and_byte_guards() {
         let memory = GuestMemory::allocate(3 * PAGE_SIZE);
@@ -804,8 +837,10 @@ mod tests {
         assert!(buffers.subrange(4, 0).is_empty());
     }
 
-    // Test: Exhaust a two-page bounce budget with a partial second page, wait for capacity, and release buffers on separate threads.
-    // Expected: Capacity rounds up by pages, threads stay independent, only the matching release wakes the waiter, and drop restores exactly the original budget.
+    // Test: Exhaust a two-page budget with a partial second page, wait for
+    //       capacity, and release buffers on separate tracker threads.
+    // Expected: Page rounding, per-thread independence, matching wakeups, and
+    //       exact budget restoration are preserved.
     #[test]
     fn bounce_budget_rounds_pages_and_reclaims_capacity_on_drop() {
         use std::future::Future;
@@ -824,6 +859,7 @@ mod tests {
                 self.0.store(true, Ordering::Relaxed);
             }
         }
+
         fn ready(
             tracker: &BounceBufferTracker,
             size: usize,
@@ -865,3 +901,6 @@ mod tests {
         assert!(excess.as_mut().poll(&mut context).is_ready());
     }
 }
+
+#[cfg(test)]
+mod contract_tests;
