@@ -208,6 +208,9 @@ impl AsyncProtobufSaveRestore for ErasedChipsetDevice {
 }
 
 #[cfg(test)]
+mod compliance_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use parking_lot::Mutex;
