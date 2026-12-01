@@ -24,6 +24,7 @@ windows.workspace = true
 win_etw_provider.workspace = true
 
 [dev-dependencies]
+inspect = { workspace = true, features = ["initiate"] }
 test_with_tracing.workspace = true
 
 [lints]

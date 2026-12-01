@@ -343,6 +343,8 @@ mod tests {
     use super::ParseError;
     use test_with_tracing::test;
 
+    // Test: Display a GUID whose fields contain distinct hexadecimal digits.
+    // Expected: The canonical string preserves field order and uses lowercase.
     #[test]
     fn test_display_guid() {
         let guid = Guid {
@@ -354,6 +356,8 @@ mod tests {
         assert_eq!(format!("{}", guid), "cf127acc-c960-41e4-9b1e-513e8a89147d");
     }
 
+    // Test: Parse bare and braced GUIDs at runtime and through the const macro.
+    // Expected: All four forms match the independently specified GUID fields.
     #[test]
     fn test_parse_guid() {
         let guid = Guid {
@@ -382,6 +386,8 @@ mod tests {
         assert_eq!(guid, TEST_BRACED_GUID);
     }
 
+    // Test: Construct a GUID from a literal Windows mixed-endian byte array.
+    // Expected: The fields match the independently specified textual GUID.
     #[test]
     fn test_from_slice() {
         let bytes = [
@@ -393,8 +399,9 @@ mod tests {
         assert_eq!(guid, TEST_GUID);
     }
 
-    // Test: Parse mixed-case GUID strings and convert the result to Windows mixed-endian bytes.
-    // Expected: Every format exposes the same literal fields/bytes, uppercase and lowercase output differ only in hex case, and only the null GUID is zero.
+    // Test: Parse mixed-case GUID strings and convert to mixed-endian bytes.
+    // Expected: Literal fields and bytes agree, formatting preserves hex case,
+    //       and only the null GUID is zero.
     #[test]
     fn textual_identity_and_mixed_endian_bytes_agree() {
         let expected = Guid {
@@ -434,8 +441,9 @@ mod tests {
         assert!(!expected.is_zero());
     }
 
-    // Test: Corrupt each digit/separator and each brace of otherwise valid GUIDs, and supply wrong lengths.
-    // Expected: Invalid digits, invalid structure, and invalid lengths are rejected with their distinct typed errors without panicking.
+    // Test: Corrupt every digit, separator and brace, and supply wrong lengths.
+    // Expected: Digits, structure and lengths have distinct typed errors
+    //       without panicking.
     #[test]
     fn malformed_guid_inputs_return_precise_errors() {
         let valid = *b"01234567-89ab-cdef-0123-456789abcdef";
@@ -469,7 +477,8 @@ mod tests {
     }
 
     // Test: Generate random GUIDs with the optional random source enabled.
-    // Expected: Every result encodes UUID version 4 and the RFC variant in the correct Windows-layout fields.
+    // Expected: Every result encodes UUID version 4 and the RFC variant in the
+    //       correct Windows-layout fields.
     #[cfg(feature = "getrandom")]
     #[test]
     fn random_guids_have_version_four_and_rfc_variant() {
@@ -483,3 +492,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod compliance_tests;
