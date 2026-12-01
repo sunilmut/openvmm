@@ -129,6 +129,7 @@ mod tests {
         assert_eq!(EFI_TIME::ZEROED.as_bytes(), [0; 16]);
     }
 
+    // IGNORED: Confirmed timezone endpoint bug; no production fix in this audit.
     // Test: Check both documented inclusive timezone endpoints after passing interior and unspecified controls.
     // Expected: UTC offsets of -1440 and +1440 minutes are valid under UEFI section 8.3.
     #[test]
@@ -166,6 +167,7 @@ mod tests {
         assert_eq!(time.to_string(), "2026-02-03T04:05:06");
     }
 
+    // IGNORED: Confirmed timezone sign bug; no production fix in this audit.
     // Test: Translate UEFI TimeZone into an ISO offset after verifying the UTC control.
     // Expected: Localtime = UTC - TimeZone, so a positive UEFI value yields a negative ISO offset and vice versa.
     #[test]
@@ -267,3 +269,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod audit_tests;
