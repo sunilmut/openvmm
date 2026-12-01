@@ -1189,8 +1189,15 @@ mod tests {
         executor.run_one();
 
         // poll_stop drives the task to stop, equivalent to stop().await.
-        let result = executor.stop(&mut t);
-        assert!(result); // was running
+        assert_eq!(
+            t.poll_stop(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        );
+        executor.run_one();
+        assert_eq!(
+            t.poll_stop(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(true)
+        );
         assert_eq!(t.task().0, 6);
 
         // poll_stop after already stopped returns Ready(false).

@@ -11,6 +11,8 @@ use pal_async::task::Spawn;
 use pal_async::task::TaskMetadata;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::pin;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
@@ -54,11 +56,12 @@ impl Executor {
         task: &mut TaskControl<T, S>,
     ) -> bool {
         let mut cx = Context::from_waker(Waker::noop());
-        match task.poll_stop(&mut cx) {
+        let mut stop = pin!(task.stop());
+        match stop.as_mut().poll(&mut cx) {
             Poll::Ready(stopped) => stopped,
             Poll::Pending => {
                 self.run_one();
-                match task.poll_stop(&mut cx) {
+                match stop.as_mut().poll(&mut cx) {
                     Poll::Ready(stopped) => stopped,
                     Poll::Pending => panic!("worker failed to return ownership"),
                 }
