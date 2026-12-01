@@ -11,9 +11,10 @@
 //!
 //! ```rust,ignore
 //! // build.rs
+//! // IGNORED: Requires protoc and caller-provided .proto files in a build script.
 //! fn main() {
 //!     prost_build::Config::new()
-//!         .service_generator(Box::new(mesh_build::MeshServiceGenerator))
+//!         .service_generator(Box::new(mesh_build::MeshServiceGenerator::new()))
 //!         .compile_protos(&["src/my_service.proto"], &["src/"])
 //!         .unwrap();
 //! }
@@ -367,3 +368,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod contract_tests;
