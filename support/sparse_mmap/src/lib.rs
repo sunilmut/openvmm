@@ -203,6 +203,8 @@ mod tests {
 
     static BUF: [u8; 65536] = [0xcc; 65536];
 
+    // Test: Read and write each supported scalar width at nonzero offsets.
+    // Expected: Typed access and native-endian bytes agree with the input values.
     #[test]
     fn test_typed_access_round_trip() {
         let page_size = SparseMapping::page_size();
@@ -251,6 +253,8 @@ mod tests {
         assert_eq!(bytes.as_slice(), expected);
     }
 
+    // Test: Read a nonscalar object spanning two allocated pages.
+    // Expected: Every byte matches the independently supplied sequence.
     #[test]
     fn test_read_plain_large_object_across_pages() {
         let page_size = SparseMapping::page_size();
@@ -264,6 +268,8 @@ mod tests {
         );
     }
 
+    // Test: Access invalid offsets and empty ranges at and past the reservation.
+    // Expected: Bounds errors leave contents intact; empty in-bounds access works.
     #[test]
     fn test_access_bounds_and_empty_ranges() {
         let mapping = SparseMapping::new(SparseMapping::page_size()).unwrap();
@@ -325,6 +331,8 @@ mod tests {
         assert_eq!(bytes, vec![0xa5; mapping.len()]);
     }
 
+    // Test: Use fault-aware access across and inside an unmapped page, then remap.
+    // Expected: Access returns memory errors and reallocation restores zero memory.
     #[test]
     fn test_unmapped_accesses_return_memory_errors() {
         let page_size = SparseMapping::page_size();
@@ -366,6 +374,8 @@ mod tests {
         assert_eq!(mapping.read_plain::<u16>(page_size).unwrap(), 0x1234);
     }
 
+    // Test: Mutate a nonzero-offset atomic slice and read the enclosing bytes.
+    // Expected: Atomic updates share mapped storage without changing neighbors.
     #[test]
     fn test_atomic_slice_shares_mapping_contents() {
         let page_size = SparseMapping::page_size();
@@ -382,6 +392,8 @@ mod tests {
         assert_eq!(bytes, [0, 0x12, 0xa6, 0]);
     }
 
+    // Test: Read and attempt fault-aware writes to a read-only zero mapping.
+    // Expected: Reads return zeros and failed writes leave all bytes unchanged.
     #[test]
     fn test_zero_mapping_rejects_writes() {
         let page_size = SparseMapping::page_size();
@@ -403,6 +415,8 @@ mod tests {
         assert_eq!(bytes, vec![0; page_size]);
     }
 
+    // Test: Remove and restore write permission on only the second page.
+    // Expected: Protection faults preserve data and the first page stays writable.
     #[cfg(unix)]
     #[test]
     fn test_set_writable_preserves_data_and_neighbors() {
@@ -425,6 +439,8 @@ mod tests {
         assert_eq!(mapping.read_plain::<u8>(0).unwrap(), 0x12);
     }
 
+    // Test: Map distinct file offsets, close source handles and update an alias.
+    // Expected: Views retain the selected bytes, sharing and read-only protection.
     #[test]
     fn test_shared_file_offsets_and_handle_lifetime() {
         // Windows section offsets must be aligned to its 64 KB allocation granularity.
@@ -474,6 +490,8 @@ mod tests {
         assert_eq!(&bytes[granularity..], expected);
     }
 
+    // Test: Reserve zero-sized, misaligned and overflowing address ranges.
+    // Expected: Every invalid reservation returns InvalidInput.
     #[cfg(unix)]
     #[test]
     fn test_reservation_rejects_invalid_size_and_alignment() {
@@ -493,6 +511,8 @@ mod tests {
         }
     }
 
+    // Test: Supply unaligned, overflowing and out-of-bounds mapping ranges.
+    // Expected: InvalidInput errors preserve every byte of the existing mapping.
     #[test]
     fn test_invalid_mapping_ranges_preserve_contents() {
         let page_size = SparseMapping::page_size();
@@ -541,6 +561,17 @@ mod tests {
                 mapping.set_writable(offset, len, false).unwrap_err().kind(),
                 invalid_input
             );
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(
+                    mapping.madvise_hugepage(offset, len).unwrap_err().kind(),
+                    invalid_input
+                );
+                assert_eq!(
+                    mapping.mbind_at(offset, len, 0).unwrap_err().kind(),
+                    invalid_input
+                );
+            }
         }
 
         for offset in [0, page_size, mapping.len()] {
@@ -558,6 +589,8 @@ mod tests {
         assert_eq!(bytes, vec![0xa5; mapping.len()]);
     }
 
+    // Test: Commit, decommit, advise and unmap empty Unix mapping ranges.
+    // Expected: Supported empty operations preserve contents; unmap rejects them.
     #[cfg(unix)]
     #[test]
     fn test_zero_length_mapping_operations_preserve_contents() {
@@ -581,6 +614,8 @@ mod tests {
         assert_eq!(bytes, vec![0xa5; mapping.len()]);
     }
 
+    // Test: Request hugetlb memory using non-power-of-two page sizes.
+    // Expected: Validation rejects them before allocating from any hugepage pool.
     #[cfg(target_os = "linux")]
     #[test]
     fn test_hugetlb_rejects_invalid_page_sizes() {
@@ -603,6 +638,7 @@ mod tests {
             std::slice::from_raw_parts_mut(mapping.as_ptr().add(page_size).cast::<u8>(), page_size)
         };
         slice.copy_from_slice(&BUF[..page_size]);
+        assert_eq!(slice, &BUF[..page_size]);
         mapping.unmap(page_size, page_size).unwrap();
 
         mapping.alloc(range_size - page_size, page_size).unwrap();
@@ -613,10 +649,13 @@ mod tests {
             )
         };
         slice.copy_from_slice(&BUF[..page_size]);
+        assert_eq!(slice, &BUF[..page_size]);
         mapping.unmap(range_size - page_size, page_size).unwrap();
         drop(mapping);
     }
 
+    // Test: Allocate and unmap pages near both ends of several sparse ranges.
+    // Expected: Low and high offsets remain usable across alignment thresholds.
     #[test]
     fn test_sparse_mapping() {
         test_with(0x100000);
@@ -626,6 +665,8 @@ mod tests {
         test_with(0x40000000 + SparseMapping::page_size());
     }
 
+    // Test: Reserve mappings with zero, small and large explicit alignments.
+    // Expected: Zero is rejected and valid minimum alignment requirements hold.
     #[test]
     fn test_sparse_mapping_minimum_alignment() {
         SparseMapping::new_with_minimum_alignment(SparseMapping::page_size(), 0).unwrap_err();
@@ -649,6 +690,8 @@ mod tests {
         assert_eq!(mapping.as_ptr() as usize % alignment, 0);
     }
 
+    // Test: Reserve mappings at the small-page, 2 MB and 1 GB size thresholds.
+    // Expected: Each reservation satisfies its documented default alignment.
     #[test]
     fn test_sparse_mapping_default_alignment() {
         // A small mapping only needs page alignment.
@@ -665,6 +708,8 @@ mod tests {
         assert_eq!(mapping.as_ptr() as usize % 0x40000000, 0);
     }
 
+    // Test: Allocate, unmap and file-map nested and overlapping address ranges.
+    // Expected: File offsets survive splits and unaffected anonymous pages survive.
     #[test]
     fn test_overlapping_mappings() {
         let page_size = SparseMapping::page_size();
@@ -673,6 +718,7 @@ mod tests {
         mapping.alloc(page_size, 0x2 * page_size).unwrap();
         mapping.alloc(0x2 * page_size, 0x3 * page_size).unwrap();
         mapping.alloc(0, 0x10 * page_size).unwrap();
+        mapping.fill_at(0, 0xa5, mapping.len()).unwrap();
         mapping.alloc(0x8 * page_size, 0x8 * page_size).unwrap();
         mapping.unmap(0xc * page_size, 0x2 * page_size).unwrap();
         mapping.alloc(0x9 * page_size, 0x4 * page_size).unwrap();
@@ -684,6 +730,15 @@ mod tests {
         mapping.alloc(0x4 * page_size, 0x3 * page_size).unwrap();
 
         let shmem = alloc_shared_memory(0x4 * page_size, "test").unwrap();
+        let backing_view = SparseMapping::new(4 * page_size).unwrap();
+        backing_view
+            .map_file(0, 4 * page_size, &shmem, 0, true)
+            .unwrap();
+        let backing_bytes = [0x11, 0x22, 0x33, 0x44]
+            .into_iter()
+            .flat_map(|byte| vec![byte; page_size])
+            .collect::<Vec<_>>();
+        backing_view.write_at(0, &backing_bytes).unwrap();
         mapping
             .map_file(0x5 * page_size, 0x4 * page_size, &shmem, 0, true)
             .unwrap();
@@ -697,9 +752,27 @@ mod tests {
             .map_file(0x4 * page_size, 0x3 * page_size, &shmem, 0, true)
             .unwrap();
 
+        let expected = [0x11, 0x22, 0x33, 0x22, 0x44]
+            .into_iter()
+            .flat_map(|byte| vec![byte; page_size])
+            .collect::<Vec<_>>();
+        let mut bytes = vec![0; 5 * page_size];
+        mapping.read_at(4 * page_size, &mut bytes).unwrap();
+        assert_eq!(bytes, expected);
+        bytes.resize(3 * page_size, 0);
+        mapping.read_at(0, &mut bytes).unwrap();
+        assert_eq!(bytes, vec![0xa5; 3 * page_size]);
+        bytes.resize(2 * page_size, 0xff);
+        mapping.read_at(14 * page_size, &mut bytes).unwrap();
+        assert_eq!(bytes, vec![0; 2 * page_size]);
+        let mut bytes = vec![0; 4 * page_size];
+        backing_view.read_at(0, &mut bytes).unwrap();
+        assert_eq!(bytes, backing_bytes);
         drop(mapping);
     }
 
+    // Test: Decommit the first of two written anonymous pages.
+    // Expected: Unix refaults zeros and the unaffected second page keeps its data.
     #[test]
     fn test_decommit_zeros_pages() {
         let page_size = SparseMapping::page_size();
@@ -737,6 +810,8 @@ mod tests {
         assert_eq!(buf2, pattern);
     }
 
+    // Test: Decommit and recommit a written anonymous page.
+    // Expected: The page becomes accessible again with fresh zero contents.
     #[test]
     fn test_commit_after_decommit() {
         let page_size = SparseMapping::page_size();
@@ -760,6 +835,8 @@ mod tests {
         );
     }
 
+    // Test: Recommit a written allocation and subranges of that allocation.
+    // Expected: All originally written bytes remain unchanged.
     #[test]
     fn test_commit_idempotent() {
         let page_size = SparseMapping::page_size();
@@ -780,6 +857,8 @@ mod tests {
         assert_eq!(buf, pattern);
     }
 
+    // Test: Advise a local anonymous range for THP, write it and decommit a page.
+    // Expected: Bytes round-trip and decommitted pages refault as zeros.
     #[test]
     #[cfg(target_os = "linux")]
     fn test_madvise_hugepage() {
@@ -810,6 +889,8 @@ mod tests {
         }
     }
 
+    // Test: Advise a task-owned shared-memory mapping for transparent huge pages.
+    // Expected: Its bytes remain writable and readable regardless of THP backing.
     #[test]
     #[cfg(target_os = "linux")]
     fn test_madvise_hugepage_shared() {
@@ -829,6 +910,8 @@ mod tests {
         assert_eq!(buf, pattern);
     }
 
+    // Test: Allocate private pages with a process-local NUMA node-zero policy.
+    // Expected: The allocated memory retains written bytes.
     #[test]
     #[cfg(any(target_os = "linux", windows))]
     fn test_alloc_numa_node0() {
@@ -853,6 +936,8 @@ mod tests {
         assert_eq!(buf, pattern);
     }
 
+    // Test: Map task-owned shared memory with a local NUMA node-zero policy.
+    // Expected: The mapped memory retains written bytes.
     #[test]
     #[cfg(any(target_os = "linux", windows))]
     fn test_map_file_numa_node0() {
@@ -880,6 +965,8 @@ mod tests {
         assert_eq!(buf, pattern);
     }
 
+    // Test: Request a NUMA node beyond the supported node-number range.
+    // Expected: Allocation policy reports an error instead of panicking.
     #[test]
     #[cfg(any(target_os = "linux", windows))]
     fn test_alloc_numa_invalid_node() {
@@ -895,5 +982,128 @@ mod tests {
             windows => mapping.alloc_numa(0, page_size, Some(99999)),
         };
         assert!(result.is_err());
+    }
+
+    // Test: Replace, zero-map, unmap and reallocate an anonymous middle page.
+    // Expected: Each replacement resets that page without changing its neighbors.
+    #[test]
+    fn replacing_anonymous_middle_page_preserves_neighbors() {
+        let page_size = SparseMapping::page_size();
+        let mapping = SparseMapping::new(3 * page_size).unwrap();
+        mapping.alloc(0, mapping.len()).unwrap();
+        let mut expected = [0x12, 0x34, 0x56]
+            .into_iter()
+            .flat_map(|byte| vec![byte; page_size])
+            .collect::<Vec<_>>();
+        mapping.write_at(0, &expected).unwrap();
+        let mut bytes = vec![0xff; mapping.len()];
+
+        mapping.alloc(page_size, page_size).unwrap();
+        expected[page_size..2 * page_size].fill(0);
+        mapping.read_at(0, &mut bytes).unwrap();
+        assert_eq!(bytes, expected);
+
+        mapping.fill_at(page_size, 0x78, page_size).unwrap();
+        mapping.map_zero(page_size, page_size).unwrap();
+        mapping.read_at(0, &mut bytes).unwrap();
+        assert_eq!(bytes, expected);
+        assert!(matches!(
+            mapping.write_at(page_size, &[1]),
+            Err(SparseMappingError::Memory(_))
+        ));
+
+        mapping.unmap(page_size, page_size).unwrap();
+        assert!(matches!(
+            mapping.read_at(page_size, &mut [0]),
+            Err(SparseMappingError::Memory(_))
+        ));
+        mapping.alloc(page_size, page_size).unwrap();
+        mapping.read_at(0, &mut bytes).unwrap();
+        assert_eq!(bytes, expected);
+        mapping.fill_at(page_size, 0x9a, page_size).unwrap();
+        expected[page_size..2 * page_size].fill(0x9a);
+        mapping.read_at(0, &mut bytes).unwrap();
+        assert_eq!(bytes, expected);
+    }
+
+    // Test: Replace one shared view with private memory, then restore its alias.
+    // Expected: The peer retains shared data and restoration sees its later writes,
+    //       not the discarded private page or a neighboring backing-file page.
+    #[test]
+    fn replacing_shared_view_does_not_reset_backing_or_peer() {
+        let granularity = SparseMapping::page_size().max(0x10000);
+        let backing = alloc_shared_memory(3 * granularity, "replace-view").unwrap();
+        let peer = SparseMapping::new(3 * granularity).unwrap();
+        peer.map_file(0, peer.len(), &backing, 0, true).unwrap();
+        let mut expected = [0x12, 0x34, 0x56]
+            .into_iter()
+            .flat_map(|byte| vec![byte; granularity])
+            .collect::<Vec<_>>();
+        peer.write_at(0, &expected).unwrap();
+        let view = SparseMapping::new(granularity).unwrap();
+        view.map_file(0, granularity, &backing, granularity as u64, true)
+            .unwrap();
+        view.alloc(0, granularity).unwrap();
+        let mut bytes = vec![0xff; granularity];
+        view.read_at(0, &mut bytes).unwrap();
+        assert_eq!(bytes, vec![0; granularity]);
+        view.fill_at(0, 0xa5, granularity).unwrap();
+        let mut peer_bytes = vec![0xff; peer.len()];
+        peer.read_at(0, &mut peer_bytes).unwrap();
+        assert_eq!(peer_bytes, expected);
+
+        peer.fill_at(granularity, 0x78, granularity).unwrap();
+        expected[granularity..2 * granularity].fill(0x78);
+        view.unmap(0, granularity).unwrap();
+        view.map_file(0, granularity, &backing, granularity as u64, true)
+            .unwrap();
+        drop(backing);
+        view.read_at(0, &mut bytes).unwrap();
+        assert_eq!(bytes, vec![0x78; granularity]);
+        view.write_at(granularity - 2, &[0xab, 0xcd]).unwrap();
+        expected[2 * granularity - 2..2 * granularity].copy_from_slice(&[0xab, 0xcd]);
+        drop(view);
+        peer.read_at(0, &mut peer_bytes).unwrap();
+        assert_eq!(peer_bytes, expected);
+    }
+
+    // Test: Attempt shared and private file mappings with invalid file offsets.
+    // Expected: Unix rejects each offset and retains every existing mapped byte.
+    #[cfg(unix)]
+    #[test]
+    fn invalid_file_offsets_preserve_existing_mapping() {
+        let page_size = SparseMapping::page_size();
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(page_size as u64).unwrap();
+        let shared = new_mappable_from_file(&file, true, false).unwrap();
+        let private = new_mappable_from_file_copy_on_write(&file).unwrap();
+        let mapping = SparseMapping::new(3 * page_size).unwrap();
+        mapping.alloc(0, mapping.len()).unwrap();
+        let expected = [0x12, 0x34, 0x56]
+            .into_iter()
+            .flat_map(|byte| vec![byte; page_size])
+            .collect::<Vec<_>>();
+        mapping.write_at(0, &expected).unwrap();
+        let mut bytes = vec![0; mapping.len()];
+        for offset in [1, u64::MAX] {
+            assert_eq!(
+                mapping
+                    .map_file(page_size, page_size, &shared, offset, true)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            mapping.read_at(0, &mut bytes).unwrap();
+            assert_eq!(bytes, expected);
+            assert_eq!(
+                mapping
+                    .map_file_copy_on_write(page_size, page_size, &private, offset, true)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            mapping.read_at(0, &mut bytes).unwrap();
+            assert_eq!(bytes, expected);
+        }
     }
 }

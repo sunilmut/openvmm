@@ -143,6 +143,8 @@ mod tests {
     use std::sync::atomic::Ordering;
     use test_with_tracing::test;
 
+    // Test: Move a written allocation into shared atomic storage and update it.
+    // Expected: Zero initialization, prior contents and atomic updates survive.
     #[test]
     fn test_allocation_contents_shared_through_atomic_view() {
         let mut allocation = Allocation::new(4096).unwrap();
@@ -157,11 +159,15 @@ mod tests {
         assert_eq!(shared[9].load(Ordering::Relaxed), 0);
     }
 
+    // Test: Allocate an empty memory region.
+    // Expected: The allocator reports an error.
     #[test]
     fn test_allocation_rejects_zero_size() {
         assert!(Allocation::new(0).is_err());
     }
 
+    // Test: Allocate and free a page through the platform allocation adapter.
+    // Expected: Both operations complete successfully.
     #[test]
     fn test_alloc_free() -> Result<(), Box<dyn std::error::Error>> {
         unsafe {

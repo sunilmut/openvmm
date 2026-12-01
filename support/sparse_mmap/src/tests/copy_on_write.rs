@@ -11,6 +11,8 @@ use std::io::Seek;
 use std::io::Write;
 use test_with_tracing::test;
 
+// Test: Attempt each fault-aware write operation on a read-only private view.
+// Expected: Writes return memory errors and preserve the original file bytes.
 #[test]
 fn copy_on_write_read_only_view_rejects_writes() {
     let page_size = SparseMapping::page_size();
@@ -42,6 +44,8 @@ fn copy_on_write_read_only_view_rejects_writes() {
     assert_eq!(bytes, original);
 }
 
+// Test: Write every private page through a view of a read-only file handle.
+// Expected: The file and a newly created view retain the original contents.
 #[test]
 fn copy_on_write_file_mapping_does_not_modify_file() {
     let page_size = SparseMapping::page_size();
@@ -81,6 +85,8 @@ fn copy_on_write_file_mapping_does_not_modify_file() {
     assert_eq!(remapped_bytes, original);
 }
 
+// Test: Pass a private-view file offset beyond the signed Unix offset range.
+// Expected: Mapping fails with InvalidInput.
 #[cfg(unix)]
 #[test]
 fn copy_on_write_file_mapping_rejects_out_of_range_file_offset() {
@@ -131,6 +137,8 @@ fn check_partial_result(result: std::io::Result<()>) {
     }
 }
 
+// Test: Unmap the middle of a private view containing written pages.
+// Expected: Unix removes it, Windows refuses, and the other private pages survive.
 #[test]
 fn copy_on_write_partial_unmap_keeps_private_writes() {
     let page_size = SparseMapping::page_size();
@@ -143,6 +151,8 @@ fn copy_on_write_partial_unmap_keeps_private_writes() {
     mapping.unmap(0, page_size * 3).unwrap();
 }
 
+// Test: Replace the first page of a written private view with anonymous memory.
+// Expected: Unix replaces it, Windows refuses, and the other private page survives.
 #[test]
 fn copy_on_write_partial_replace_keeps_private_writes() {
     let page_size = SparseMapping::page_size();
@@ -152,6 +162,8 @@ fn copy_on_write_partial_replace_keeps_private_writes() {
     assert_private_page(&mapping, page_size);
 }
 
+// Test: Split a read-only view, then raise part of a view to write-copy.
+// Expected: Only the read-only view may be split without losing private pages.
 #[cfg(windows)]
 #[test]
 fn copy_on_write_split_follows_write_copy_protection() {
@@ -180,8 +192,10 @@ fn copy_on_write_split_follows_write_copy_protection() {
     assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
 }
 
-// Test: Create two writable private views at a nonzero file offset, close every source handle, and mutate each view independently.
-// Expected: Views retain the selected page and independent private writes after handle/view drops, while the backing file remains unchanged.
+// Test: Create private views at a nonzero file offset, close source handles
+//       and mutate each view independently.
+// Expected: Both retain independent writes after handle/view drops while the
+//       complete backing file stays unchanged.
 #[test]
 fn nonzero_offset_private_views_outlive_handles_and_remain_independent() {
     let page_size = SparseMapping::page_size();
@@ -219,5 +233,51 @@ fn nonzero_offset_private_views_outlive_handles_and_remain_independent() {
         .unwrap()
         .read_to_end(&mut file_bytes)
         .unwrap();
+    assert_eq!(file_bytes, original);
+}
+
+// Test: Unmap and restore a whole private view after both views acquire writes.
+// Expected: The restored view reads original file bytes, the peer keeps its
+//       private writes, and the complete backing file stays unchanged.
+#[test]
+fn whole_view_remap_discards_only_its_private_writes() {
+    let granularity = SparseMapping::page_size().max(0x10000);
+    let original = [0x12, 0x34, 0x56]
+        .into_iter()
+        .flat_map(|byte| vec![byte; granularity])
+        .collect::<Vec<_>>();
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&original).unwrap();
+    let mappable = new_mappable_from_file_copy_on_write(&file).unwrap();
+    let first = SparseMapping::new(granularity).unwrap();
+    let peer = SparseMapping::new(granularity).unwrap();
+    for mapping in [&first, &peer] {
+        mapping
+            .map_file_copy_on_write(0, granularity, &mappable, granularity as u64, true)
+            .unwrap();
+    }
+    first.fill_at(0, 0xa5, granularity).unwrap();
+    peer.fill_at(0, 0x5a, granularity).unwrap();
+    first.unmap(0, granularity).unwrap();
+    first
+        .map_file_copy_on_write(0, granularity, &mappable, granularity as u64, true)
+        .unwrap();
+    drop(mappable);
+    let mut bytes = vec![0xff; granularity];
+    first.read_at(0, &mut bytes).unwrap();
+    assert_eq!(bytes, vec![0x34; granularity]);
+    first.write_at(granularity - 2, &[0xab, 0xcd]).unwrap();
+    let mut expected = vec![0x34; granularity];
+    expected[granularity - 2..].copy_from_slice(&[0xab, 0xcd]);
+    first.read_at(0, &mut bytes).unwrap();
+    assert_eq!(bytes, expected);
+    peer.read_at(0, &mut bytes).unwrap();
+    assert_eq!(bytes, vec![0x5a; granularity]);
+    drop(first);
+    peer.read_at(0, &mut bytes).unwrap();
+    assert_eq!(bytes, vec![0x5a; granularity]);
+    file.rewind().unwrap();
+    let mut file_bytes = Vec::new();
+    file.read_to_end(&mut file_bytes).unwrap();
     assert_eq!(file_bytes, original);
 }

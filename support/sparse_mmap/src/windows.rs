@@ -1299,9 +1299,12 @@ mod tests {
     use super::alloc_shared_memory;
     use super::alloc_shared_memory_hugetlb;
     use std::io;
+    use test_with_tracing::test;
     use trycopy::try_copy;
     use windows_sys::Win32::System::Memory::PAGE_READWRITE;
 
+    // Test: Split a shared section view at the middle, beginning and end.
+    // Expected: Surviving ranges retain their original file-relative contents.
     #[test]
     fn test_shared_mem_split() {
         trycopy::initialize_try_copy();
@@ -1338,6 +1341,8 @@ mod tests {
         check(0xef000);
     }
 
+    // Test: Map shared memory in task-created remote processes at chosen addresses.
+    // Expected: Both automatic and explicit remote reservations accept the views.
     #[test]
     fn test_remote() {
         let process = pal::windows::process::empty_process().unwrap();
@@ -1359,6 +1364,8 @@ mod tests {
     /// Rejects hugepage sizes and allocation sizes that are not the large-page
     /// minimum before any privileged allocation is attempted, so this needs no
     /// special privilege and runs in CI.
+    // Test: Request unsupported large-page and allocation sizes.
+    // Expected: InvalidInput is returned before any privileged allocation.
     #[test]
     fn test_large_page_rejects_bad_size() {
         // SAFETY: no preconditions.
@@ -1395,6 +1402,9 @@ mod tests {
     /// ```text
     /// cargo test -p sparse_mmap -- --ignored large_page_alloc
     /// ```
+    // IGNORED: Requires explicitly granted SeLockMemoryPrivilege and large pages.
+    // Test: Allocate and map a section backed by privileged large pages.
+    // Expected: Written values round-trip at both ends of the mapped section.
     #[test]
     #[ignore = "requires SeLockMemoryPrivilege; run manually"]
     fn test_large_page_alloc_and_map() {
