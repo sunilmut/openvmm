@@ -799,8 +799,6 @@ mod tests {
     use crate::StopTask;
     use crate::TaskControl;
     use futures::FutureExt;
-    use pal_async::DefaultDriver;
-    use pal_async::async_test;
     use parking_lot::Mutex;
     use std::future::Future;
     use std::pin::Pin;
@@ -813,6 +811,9 @@ mod tests {
     use std::task::Poll;
     use std::task::Wake;
     use std::task::Waker;
+    use test_with_tracing::test;
+
+    use self::control_fixture::Executor;
 
     #[derive(Default)]
     struct CheckSignal {
@@ -878,19 +879,26 @@ mod tests {
         f(&mut stop).await
     }
 
+    // Test: Check requests before and after ready work without awaiting a stop.
+    // Expected: Results survive unchanged and checks observe each request without
+    //       polling or registering the stop source.
     #[test]
     fn checks_observe_requests_without_polling_or_waker_registration() {
         let signal = Arc::new(CheckSignal::default());
         let result = run_with_signal(&signal, async |stop| {
             let check = stop.check_handle().unwrap();
-            for _ in 0..1000 {
+            for (input, expected) in [(0_u32, 1_u32), (17, 18), (u32::MAX, 0)] {
                 stop.check().unwrap();
                 check.check().unwrap();
-                stop.until_stopped(std::future::ready(())).await.unwrap();
+                assert_eq!(
+                    stop.until_stopped(std::future::ready(input.wrapping_add(1)))
+                        .await
+                        .unwrap(),
+                    expected
+                );
             }
             assert_eq!(signal.polls.load(Ordering::Relaxed), 0);
             assert!(signal.waker.lock().is_none());
-            assert!(stop.outer_waker.is_none());
 
             signal.notify();
             check.check().unwrap();
@@ -899,6 +907,7 @@ mod tests {
             signal.requested.store(true, Ordering::Relaxed);
             assert!(check.check().is_err());
             assert!(stop.check().is_err());
+            assert!(stop.check_handle().is_err());
             assert!(stop.check().is_err());
             assert_eq!(signal.polls.load(Ordering::Relaxed), 0);
             signal.requested.store(false, Ordering::Relaxed);
@@ -910,6 +919,8 @@ mod tests {
         assert!(result.is_some());
     }
 
+    // Test: Request stop while work is pending and again before ready work.
+    // Expected: Cancellation wins and ready work is never polled after a request.
     #[test]
     fn interruptible_wait_prioritizes_stop_and_handles_noop_wakers() {
         let signal = Arc::new(CheckSignal::default());
@@ -938,6 +949,8 @@ mod tests {
         assert!(result.is_some());
     }
 
+    // Test: Change executor wakers, then begin a fresh stop-check activation.
+    // Expected: The current waiter is woken and each activation can register.
     #[test]
     fn wait_caches_registration_and_tracks_executor_waker_changes() {
         let signal = Arc::new(CheckSignal::default());
@@ -960,9 +973,12 @@ mod tests {
             assert_eq!(count.0.load(Ordering::Relaxed), 1);
             assert_eq!(new_count.0.load(Ordering::Relaxed), 1);
             assert!(Pin::new(&mut *stop).poll(&mut cx).is_ready());
-            signal.requested.store(false, Ordering::Relaxed);
-            signal.waker.lock().take();
-            stop.outer_waker = None;
+        })
+        .now_or_never();
+        assert!(result.is_some());
+        signal.requested.store(false, Ordering::Relaxed);
+        let result = run_with_signal(&signal, async |stop| {
+            let mut cx = Context::from_waker(&waker);
             assert!(Pin::new(&mut *stop).poll(&mut cx).is_pending());
             assert_eq!(signal.polls.load(Ordering::Relaxed), 3);
         })
@@ -970,6 +986,9 @@ mod tests {
         assert!(result.is_some());
     }
 
+    // Test: Request cancellation during work after the waiter has registered.
+    // Expected: The wake reaches the executor and the next poll cancels without
+    //       polling unfinished work again.
     #[test]
     fn cached_wait_observes_stop_on_repoll_when_requested_during_work() {
         let signal = CheckSignal::default();
@@ -996,6 +1015,8 @@ mod tests {
         assert!(result.is_some());
     }
 
+    // Test: Request cancellation while the stop source registers its waiter.
+    // Expected: The same poll returns cancellation rather than missing the wake.
     #[test]
     fn wait_observes_request_arriving_during_registration() {
         let signal = CheckSignal {
@@ -1013,71 +1034,60 @@ mod tests {
         assert!(result.is_some());
     }
 
-    #[async_test]
-    async fn checks_interrupt_busy_workers_for_update_stop_and_restart(driver: DefaultDriver) {
-        struct Busy {
-            started: std::sync::mpsc::Sender<usize>,
-            updates: usize,
+    // Test: Cancel a wait after its future has accepted unfinished work.
+    // Expected: The wrapper drops that future without polling it again; progress
+    //       already recorded outside the future remains available to its owner.
+    #[test]
+    fn interruptible_wait_drops_pending_work_without_repolling() {
+        struct AcceptedWork<'a> {
+            progress: &'a Mutex<Vec<u32>>,
+            drops: &'a AtomicUsize,
         }
-        impl AsyncRun<()> for Busy {
-            async fn run(&mut self, stop: &mut StopTask<'_>, _: &mut ()) -> Result<(), Cancelled> {
-                self.started.send(self.updates).unwrap();
-                loop {
-                    stop.check()?;
-                    std::future::ready(()).await;
-                }
-            }
-        }
-        async fn stop_with_timeout(task: &mut TaskControl<Busy, ()>, driver: &DefaultDriver) {
-            let mut timer = pal_async::timer::PolledTimer::new(driver);
-            match futures::future::select(
-                pin!(task.stop()),
-                pin!(timer.sleep(std::time::Duration::from_secs(5))),
-            )
-            .await
-            {
-                futures::future::Either::Left((stopped, _)) => assert!(stopped),
-                futures::future::Either::Right(_) => panic!("busy worker did not stop"),
-            }
-        }
+        impl Future for AcceptedWork<'_> {
+            type Output = ();
 
-        let (_thread, worker_driver) = pal_async::DefaultPool::spawn_on_thread("busy-check-test");
-        let (started, recv_started) = std::sync::mpsc::channel();
-        let mut task = TaskControl::new(Busy {
-            started,
-            updates: 0,
-        });
-        task.insert(&worker_driver, "busy", ());
-        assert!(task.start());
-        recv_started
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
-        let (entered, recv_entered) = std::sync::mpsc::channel();
-        let (release, recv_release) = std::sync::mpsc::channel();
-        task.update_with(move |worker, _| {
-            worker.updates += 1;
-            entered.send(()).unwrap();
-            recv_release
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap();
-        });
-        recv_entered
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
-        task.update_with(|worker, _| worker.updates += 1);
-        release.send(()).unwrap();
-        let updates_at_restart = recv_started
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
-        stop_with_timeout(&mut task, &driver).await;
-        assert_eq!(updates_at_restart, 2);
-        assert_eq!(task.task().updates, 2);
-        assert!(task.start());
-        recv_started
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
-        stop_with_timeout(&mut task, &driver).await;
-        assert_eq!(task.task().updates, 2);
+            fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+                let mut progress = self.progress.lock();
+                assert!(progress.is_empty(), "pending work must not be polled again");
+                progress.push(37);
+                Poll::Pending
+            }
+        }
+        impl Drop for AcceptedWork<'_> {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let signal = CheckSignal::default();
+        let progress = Mutex::new(Vec::new());
+        let drops = AtomicUsize::new(0);
+        assert_eq!(
+            run_with_signal(&signal, async |stop| {
+                let mut wait = pin!(stop.until_stopped(AcceptedWork {
+                    progress: &progress,
+                    drops: &drops,
+                }));
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(wait.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(*progress.lock(), [37]);
+                assert_eq!(drops.load(Ordering::Relaxed), 0);
+                signal.requested.store(true, Ordering::Relaxed);
+                signal.notify();
+                assert!(matches!(wait.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+            })
+            .now_or_never(),
+            Some(())
+        );
+        assert_eq!(*progress.lock(), [37]);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    }
+
+    // Test: Interrupt ready work with updates, callback-enqueued work, and stop.
+    // Expected: Checks interrupt within the same poll, accepted results publish,
+    //       both updates reach restart, and explicit restart retains state.
+    #[test]
+    fn checks_interrupt_busy_workers_for_update_stop_and_restart() {
+        control_fixture::check_busy_interruptions();
     }
 
     struct Foo(u32);
@@ -1112,74 +1122,85 @@ mod tests {
         .await
     }
 
-    #[async_test]
-    async fn test(driver: DefaultDriver) {
+    // Test: Remove and reinsert state, cancel execution, then finish the task.
+    // Expected: Work runs once per activation and completion prevents restart.
+    #[test]
+    fn test() {
+        let executor = Executor::default();
         let mut t = TaskControl::new(Foo(5));
-        t.insert(&driver, "test", false);
+        t.insert(&executor, "test", false);
         t.remove();
-        t.insert(&driver, "test", false);
+        executor.run_one();
+        t.insert(&executor, "test", false);
         assert_eq!(t.task().0, 5);
         assert!(t.start());
-        yield_once().await;
-        assert!(t.stop().await);
+        executor.run_one();
+        assert!(executor.stop(&mut t));
         assert_eq!(t.task().0, 6);
         *t.state_mut().unwrap() = true;
         assert!(t.start());
-        yield_once().await;
-        assert!(!t.stop().await);
+        executor.run_one();
+        assert!(!executor.stop(&mut t));
         assert_eq!(t.task().0, 7);
         // The task has completed, so starting it again will not increment the counter.
         assert!(!t.start());
-        yield_once().await;
-        assert!(!t.stop().await);
+        assert!(!executor.stop(&mut t));
         assert_eq!(t.task().0, 7);
     }
 
-    #[async_test]
-    async fn test_cancelled_stop(driver: DefaultDriver) {
+    // Test: Drop a pending stop request, then enqueue another task update.
+    // Expected: A later stop drains both updates and returns the original state.
+    #[test]
+    fn test_cancelled_stop() {
+        let executor = Executor::default();
         let mut t = TaskControl::new(Foo(5));
-        t.insert(&driver, "test", false);
+        t.insert(&executor, "test", false);
         assert!(t.start());
-        yield_once().await;
+        executor.run_one();
         t.update_with(|t, _| t.0 += 1);
         assert!(t.stop().now_or_never().is_none());
         t.update_with(|t, _| t.0 += 1);
-        assert!(t.stop().await);
+        assert!(executor.stop(&mut t));
         assert_eq!(t.task_mut().0, 8);
     }
 
-    #[async_test]
-    async fn test_poll_stop(driver: DefaultDriver) {
+    // Test: Poll stop with absent, inserted, running, and already-stopped state.
+    // Expected: Only stopping a running unfinished task reports true.
+    #[test]
+    fn test_poll_stop() {
+        let executor = Executor::default();
         let mut t = TaskControl::new(Foo(5));
 
         // poll_stop on a task without state returns Ready(false).
         assert_eq!(
-            std::future::poll_fn(|cx| Poll::Ready(t.poll_stop(cx))).await,
+            t.poll_stop(&mut Context::from_waker(Waker::noop())),
             Poll::Ready(false)
         );
 
-        t.insert(&driver, "test", false);
+        t.insert(&executor, "test", false);
 
         // poll_stop on a stopped (not started) task returns Ready(false).
         assert_eq!(
-            std::future::poll_fn(|cx| Poll::Ready(t.poll_stop(cx))).await,
+            t.poll_stop(&mut Context::from_waker(Waker::noop())),
             Poll::Ready(false)
         );
 
         assert!(t.start());
-        yield_once().await;
+        executor.run_one();
 
         // poll_stop drives the task to stop, equivalent to stop().await.
-        let result = std::future::poll_fn(|cx| t.poll_stop(cx)).await;
+        let result = executor.stop(&mut t);
         assert!(result); // was running
         assert_eq!(t.task().0, 6);
 
         // poll_stop after already stopped returns Ready(false).
         assert_eq!(
-            std::future::poll_fn(|cx| Poll::Ready(t.poll_stop(cx))).await,
+            t.poll_stop(&mut Context::from_waker(Waker::noop())),
             Poll::Ready(false)
         );
     }
 
+    mod control_fixture;
+    mod inspection_tests;
     mod lifecycle_tests;
 }

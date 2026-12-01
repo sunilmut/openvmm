@@ -2,23 +2,24 @@
 // Licensed under the MIT License.
 
 use super::Foo;
+use super::control_fixture::Executor;
 use super::yield_once;
 use crate::StopTask;
 use crate::TaskControl;
-use pal_async::DefaultDriver;
 use pal_async::async_test;
 use test_with_tracing::test;
 
 // Test: Mutate an uninserted task, complete it, then remove and reinsert state.
 // Expected: Only reinsertion permits restart. Accessors and updates preserve
 //       the task and fresh state through both activations.
-#[async_test]
-async fn completed_task_reactivates_only_after_fresh_state_insertion(driver: DefaultDriver) {
+#[test]
+fn completed_task_reactivates_only_after_fresh_state_insertion() {
+    let executor = Executor::default();
     let mut task = TaskControl::new(Foo(10));
     assert!(!task.has_state());
     assert!(!task.is_running());
     assert!(!task.start());
-    assert!(!task.stop().await);
+    assert!(!executor.stop(&mut task));
     assert!(task.state().is_none());
     let (worker, state) = task.get_mut();
     worker.0 += 1;
@@ -29,26 +30,27 @@ async fn completed_task_reactivates_only_after_fresh_state_insertion(driver: Def
     });
     assert_eq!(task.get().0.0, 12);
 
-    assert!(*task.insert(&driver, "first completion", true));
+    assert!(*task.insert(&executor, "first completion", true));
     assert!(task.has_state());
     assert!(!task.is_running());
     assert!(task.start());
     assert!(task.is_running());
-    yield_once().await;
-    assert!(!task.stop().await);
+    executor.run_one();
+    assert!(!executor.stop(&mut task));
     assert!(!task.is_running());
     assert!(task.has_state());
     assert_eq!(task.task().0, 13);
     assert_eq!(task.state(), Some(&true));
     assert!(!task.start());
     assert!(task.remove());
+    executor.run_one();
     assert!(!task.has_state());
     assert!(!task.is_running());
     assert!(task.state_mut().is_none());
     assert!(!task.start());
 
     task.task_mut().0 = 40;
-    assert!(!*task.insert(&driver, "fresh completion", false));
+    assert!(!*task.insert(&executor, "fresh completion", false));
     task.update_with(|worker, state| {
         worker.0 += 1;
         let state = state.unwrap();
@@ -57,8 +59,8 @@ async fn completed_task_reactivates_only_after_fresh_state_insertion(driver: Def
     });
     assert_eq!(task.state(), Some(&true));
     assert!(task.start());
-    yield_once().await;
-    assert!(!task.stop().await);
+    executor.run_one();
+    assert!(!executor.stop(&mut task));
     assert!(!task.start());
     let (worker, state) = task.into_inner();
     assert_eq!(worker.0, 42);
@@ -68,10 +70,11 @@ async fn completed_task_reactivates_only_after_fresh_state_insertion(driver: Def
 // Test: Try shared and mutable access while the worker owns its task and state.
 // Expected: Both accesses panic without transferring ownership; the controller
 //       can still stop the task normally.
-#[async_test]
-async fn running_task_rejects_direct_borrows(driver: DefaultDriver) {
+#[test]
+fn running_task_rejects_direct_borrows() {
+    let executor = Executor::default();
     let mut task = TaskControl::new(Foo(0));
-    task.insert(&driver, "exclusive task ownership", false);
+    task.insert(&executor, "exclusive task ownership", false);
     assert!(task.start());
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -86,15 +89,16 @@ async fn running_task_rejects_direct_borrows(driver: DefaultDriver) {
         .is_err()
     );
     assert!(task.is_running());
-    assert!(task.stop().await);
+    assert!(executor.stop(&mut task));
 }
 
 // Test: Consume a controller while its task is running.
 // Expected: Extraction panics rather than handing out worker-owned state.
-#[async_test]
-async fn running_task_rejects_extraction(driver: DefaultDriver) {
+#[test]
+fn running_task_rejects_extraction() {
+    let executor = Executor::default();
     let mut task = TaskControl::new(Foo(0));
-    task.insert(&driver, "exclusive extraction", false);
+    task.insert(&executor, "exclusive extraction", false);
     assert!(task.start());
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -117,12 +121,13 @@ fn uninserted_task_extraction_preserves_absent_state() {
 // Test: Queue two updates after completion, before the controller observes it.
 // Expected: Stop drains both updates in order and preserves their exact task
 //       and state changes, without reactivating the completed worker.
-#[async_test]
-async fn completed_worker_drains_accepted_updates_before_handoff(driver: DefaultDriver) {
+#[test]
+fn completed_worker_drains_accepted_updates_before_handoff() {
+    let executor = Executor::default();
     let mut task = TaskControl::new(Foo(2));
-    task.insert(&driver, "completed update handoff", true);
+    task.insert(&executor, "completed update handoff", true);
     assert!(task.start());
-    yield_once().await;
+    executor.run_one();
     task.update_with(|worker, state| {
         assert_eq!(worker.0, 3);
         worker.0 *= 10;
@@ -137,7 +142,7 @@ async fn completed_worker_drains_accepted_updates_before_handoff(driver: Default
         assert!(!*state);
         *state = true;
     });
-    assert!(!task.stop().await);
+    assert!(!executor.stop(&mut task));
     assert_eq!(task.task().0, 37);
     assert_eq!(task.state(), Some(&true));
     assert!(!task.start());
