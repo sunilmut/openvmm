@@ -357,12 +357,18 @@ mod windows_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::VmAddress;
+    use super::VmListener;
     use super::VmSocket;
     use super::VmStream;
+    use mesh::payload::SerializedMessage;
     use socket2::SockAddr;
     use socket2::Socket;
+    use std::io::ErrorKind;
     use std::io::Read;
     use std::io::Write;
+    use std::net::Shutdown;
+    use std::net::TcpListener;
+    use std::net::TcpStream;
     use std::os::fd::AsFd;
     use std::os::fd::AsRawFd;
     use std::os::fd::OwnedFd;
@@ -376,6 +382,8 @@ mod tests {
     fn vsock_address_identity_and_family_validation() {
         for (cid, port, display) in [
             (0, 0, "0:0"),
+            (0, u32::MAX, "0:4294967295"),
+            (u32::MAX, 0, "4294967295:0"),
             (2, 1, "2:1"),
             (u32::MAX, u32::MAX, "4294967295:4294967295"),
             (0x1234_5678, 0x8765_4321, "305419896:2271560481"),
@@ -385,8 +393,13 @@ mod tests {
             assert_eq!(address.cid(), cid);
             assert_eq!(address.port(), port);
             let raw: SockAddr = address.into();
+            assert_eq!(raw.family(), libc::AF_VSOCK as _);
+            assert_eq!(raw.as_vsock_address(), Some((cid, port)));
             let restored = VmAddress::try_from_sock_addr(&raw).unwrap();
             assert_eq!((restored.cid(), restored.port()), (cid, port));
+            let imported = VmAddress::try_from_sock_addr(&SockAddr::vsock(cid, port)).unwrap();
+            assert_eq!((imported.cid(), imported.port()), (cid, port));
+            assert_eq!(imported.to_string(), display);
         }
         for port in [0, 42, u32::MAX] {
             let any = VmAddress::vsock_any(port);
@@ -459,7 +472,7 @@ mod tests {
                 .is_err()
         );
         let error = socket.set_connect_timeout(Duration::MAX).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert_eq!(socket.as_fd().as_raw_fd(), descriptor_number);
         let mut underlying: Socket = socket.into();
         underlying.write_all(&[0x7f]).unwrap();
@@ -469,8 +482,153 @@ mod tests {
         assert_eq!(received, [0x7f]);
     }
 
+    // Test: Read and write through owned and shared wrappers as a peer half-closes.
+    // Expected: Nonblocking reads report WouldBlock, queued bytes precede EOF,
+    //       and writes to a peer that stopped reading report BrokenPipe.
+    #[test]
+    fn stream_errors_and_half_close_preserve_io_contracts() {
+        let (local, mut peer) = UnixStream::pair().unwrap();
+        local.set_nonblocking(true).unwrap();
+        let mut stream = VmStream::from(Socket::from(local));
+        let mut received = [0; 4];
+        assert_eq!(
+            stream.read(&mut received).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            (&stream).read(&mut received).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+
+        peer.write_all(&[0x91, 0, 0xff, 0x37]).unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        (&stream).read_exact(&mut received).unwrap();
+        assert_eq!(received, [0x91, 0, 0xff, 0x37]);
+        assert_eq!(stream.read(&mut received).unwrap(), 0);
+        assert_eq!((&stream).read(&mut received).unwrap(), 0);
+
+        peer.shutdown(Shutdown::Read).unwrap();
+        assert_eq!(
+            stream.write(&[1]).unwrap_err().kind(),
+            ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            (&stream).write(&[2]).unwrap_err().kind(),
+            ErrorKind::BrokenPipe
+        );
+    }
+
+    // Test: Listen on an owned loopback socket and transfer listener ownership.
+    // Expected: Both accept APIs preserve WouldBlock, and descriptor, socket and
+    //       mesh transfers keep the same live endpoint after another owner drops.
+    #[test]
+    fn listener_transfers_preserve_readiness_and_bound_endpoint() {
+        let socket = Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        socket
+            .bind(&SockAddr::from(
+                "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .unwrap();
+        let address = socket.local_addr().unwrap().as_socket().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let listener = VmSocket::from(socket).listen(4).unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert_eq!(
+            pal_async::socket::Listener::accept(&listener)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::WouldBlock
+        );
+
+        let duplicate = VmListener::from(listener.as_fd().try_clone_to_owned().unwrap());
+        let descriptor_number = listener.as_fd().as_raw_fd();
+        let descriptor: OwnedFd = listener.into();
+        assert_eq!(descriptor.as_raw_fd(), descriptor_number);
+        let listener = VmListener::from(descriptor);
+        let socket: Socket = listener.into();
+        let message = SerializedMessage::<OwnedFd>::from_message((VmListener::from(socket),));
+        let (listener,): (VmListener,) = message.into_message().unwrap();
+        assert_eq!(listener.as_fd().as_raw_fd(), descriptor_number);
+        drop(duplicate);
+
+        let socket: Socket = listener.into();
+        assert_eq!(socket.local_addr().unwrap().as_socket(), Some(address));
+        socket.set_nonblocking(false).unwrap();
+        let listener = TcpListener::from(socket);
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (mut accepted, remote) = listener.accept().unwrap();
+        assert_eq!(remote, client.local_addr().unwrap());
+        accepted
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        drop(listener);
+        client.write_all(&[0, 0x7e, 0xff]).unwrap();
+        let mut received = [0; 3];
+        accepted.read_exact(&mut received).unwrap();
+        assert_eq!(received, [0, 0x7e, 0xff]);
+        accepted.write_all(&[0x82, 0, 0x16]).unwrap();
+        client.read_exact(&mut received).unwrap();
+        assert_eq!(received, [0x82, 0, 0x16]);
+    }
+
+    // Test: Attempt to listen on an already-connected anonymous Unix socket.
+    // Expected: The listen error propagates without closing a separate owner
+    //       of the connected endpoint or disturbing its buffered data.
+    #[test]
+    fn listen_error_preserves_another_endpoint_owner() {
+        let (mut local, mut peer) = UnixStream::pair().unwrap();
+        local
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let socket = VmSocket::from(Socket::from(local.try_clone().unwrap()));
+        peer.write_all(&[0x24, 0, 0xff]).unwrap();
+        assert_eq!(
+            socket.listen(4).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        let mut received = [0; 3];
+        local.read_exact(&mut received).unwrap();
+        assert_eq!(received, [0x24, 0, 0xff]);
+    }
+
+    // Test: Serialize live socket and stream wrappers through mesh OS resources.
+    // Expected: Decoding transfers the same owned descriptor and preserves exact
+    //       bidirectional bytes without retaining the original wrapper.
+    #[test]
+    fn mesh_socket_and_stream_transfers_preserve_live_descriptor() {
+        let (local, mut peer) = UnixStream::pair().unwrap();
+        local
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let socket = VmSocket::from(Socket::from(local));
+        let descriptor_number = socket.as_fd().as_raw_fd();
+        let message = SerializedMessage::<OwnedFd>::from_message((socket,));
+        let (socket,): (VmSocket,) = message.into_message().unwrap();
+        assert_eq!(socket.as_fd().as_raw_fd(), descriptor_number);
+        let socket: Socket = socket.into();
+        let message = SerializedMessage::<OwnedFd>::from_message((VmStream::from(socket),));
+        let (mut stream,): (VmStream,) = message.into_message().unwrap();
+        assert_eq!(stream.as_fd().as_raw_fd(), descriptor_number);
+
+        stream.write_all(&[0xa6, 0, 0xff]).unwrap();
+        let mut received = [0; 3];
+        peer.read_exact(&mut received).unwrap();
+        assert_eq!(received, [0xa6, 0, 0xff]);
+        peer.write_all(&[0x19, 0xff, 0]).unwrap();
+        stream.read_exact(&mut received).unwrap();
+        assert_eq!(received, [0x19, 0xff, 0]);
+        drop(stream);
+        assert_eq!(peer.read(&mut received).unwrap(), 0);
+    }
+
     // Test: Bind/listen on an ephemeral VSOCK port and round-trip listener descriptors without contacting a VM.
     // Expected: Local address identity survives descriptor ownership transfers, and connect timeout configuration accepts a representable duration.
+    // IGNORED: Requires real AF_VSOCK transport creation and binding, which are
+    //       outside the isolated unit-test environment.
     #[test]
     #[ignore = "requires an enabled Linux AF_VSOCK transport"]
     fn native_vsock_bind_and_listener_descriptor_ownership() {
