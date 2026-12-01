@@ -318,6 +318,8 @@ mod tests {
     use super::InterleaveGranularity;
     use super::InterleaveWays;
 
+    // Test: Encode individual CFMWS restriction flags.
+    // Expected: Each semantic restriction occupies its assigned ACPI bit.
     #[test]
     fn cfmws_window_restriction_bits() {
         assert_eq!(CfmwsWindowRestrictions::DEVICE_COHERENT.bits(), 1 << 0);
@@ -331,6 +333,8 @@ mod tests {
         assert_eq!(CfmwsWindowRestrictions::BI.bits(), 1 << 5);
     }
 
+    // Test: Combine coherent, volatile and BI window restrictions.
+    // Expected: Requested flags are present without adding persistence.
     #[test]
     fn cfmws_window_restriction_combine_and_contains() {
         let restrictions = CfmwsWindowRestrictions::DEVICE_COHERENT
@@ -343,6 +347,8 @@ mod tests {
         assert!(!restrictions.contains(CfmwsWindowRestrictions::PERSISTENT));
     }
 
+    // Test: Parse empty, complete and reserved-bit restriction words.
+    // Expected: Defined bits are accepted and reserved bits are rejected.
     #[test]
     fn cfmws_window_restriction_from_bits_checks_reserved_bits() {
         assert!(CfmwsWindowRestrictions::try_from_bits(0x003f).is_some());
@@ -351,6 +357,8 @@ mod tests {
         assert!(CfmwsWindowRestrictions::try_from_bits(0x8000).is_none());
     }
 
+    // Test: Map CFMWS interleave ways to wire encodings.
+    // Expected: Non-power-of-two ways use the separate 8, 9 and 10 codes.
     #[test]
     fn cfmws_interleave_way_encodings() {
         assert_eq!(InterleaveWays::WAY_1, 0x0);
@@ -363,6 +371,8 @@ mod tests {
         assert_eq!(InterleaveWays::WAY_12, 0xA);
     }
 
+    // Test: Map CFMWS granularity from 256 bytes through 16 KiB.
+    // Expected: Increasing powers of two use codes zero through six.
     #[test]
     fn cfmws_interleave_granularity_encodings() {
         assert_eq!(InterleaveGranularity::BYTES_256, 0x0);
@@ -374,18 +384,24 @@ mod tests {
         assert_eq!(InterleaveGranularity::BYTES_16384, 0x6);
     }
 
+    // Test: Identify modulo and XOR interleave arithmetic.
+    // Expected: Firmware receives the distinct zero and one codes.
     #[test]
     fn cfmws_interleave_arithmetic_encodings() {
         assert_eq!(InterleaveArithmetic::STANDARD_MODULO, 0x00);
         assert_eq!(InterleaveArithmetic::MODULO_XOR, 0x01);
     }
 
+    // Test: Identify host-bridge and fixed-memory CEDT structures.
+    // Expected: Structure dispatch distinguishes type zero from type one.
     #[test]
     fn cedt_structure_type_encodings() {
         assert_eq!(CEDT_STRUCTURE_TYPE_CHBS, 0);
         assert_eq!(CEDT_STRUCTURE_TYPE_CFMWS, 1);
     }
 
+    // Test: Resolve compatibility aliases for component register types.
+    // Expected: Aliases retain the same variants as the canonical names.
     #[test]
     fn cxl_component_register_type_aliases() {
         assert_eq!(
@@ -402,12 +418,16 @@ mod tests {
         );
     }
 
+    // Test: Encode a one-entry cache/mem capability array.
+    // Expected: The header contains the ID, both versions and entry count.
     #[test]
     fn cxl_cachemem_capability_header_encoding() {
         let encoded = CxlCacheMemCapabilityHeader::encode(1).expect("valid header");
         assert_eq!(encoded, 0x0111_0001);
     }
 
+    // Test: Encode the first unsupported capability-array count.
+    // Expected: The count is rejected rather than truncated to eight bits.
     #[test]
     fn cxl_cachemem_capability_header_rejects_large_array_size() {
         assert!(
@@ -416,6 +436,8 @@ mod tests {
         );
     }
 
+    // Test: Retain the historical capability-entry encoding example.
+    // Expected: Existing encoding stays stable pending the ignored bug fix.
     #[test]
     fn cxl_cachemem_capability_array_entry_encoding() {
         let encoded =
@@ -423,12 +445,16 @@ mod tests {
         assert_eq!(encoded, 0x0021_0020);
     }
 
+    // Test: Supply a version overflow and a misaligned capability pointer.
+    // Expected: Both invalid field combinations return no encoded entry.
     #[test]
     fn cxl_cachemem_capability_array_entry_rejects_invalid_fields() {
         assert!(CxlCacheMemCapabilityArrayEntry::encode(0x20, 0x10, 0x0008).is_none());
         assert!(CxlCacheMemCapabilityArrayEntry::encode(0x20, 1, 0x0002).is_none());
     }
 
+    // Test: Map each component-register region within the 64 KiB aperture.
+    // Expected: Region starts and lengths match the complete aperture layout.
     #[test]
     fn cxl_component_register_ranges_cover_full_aperture() {
         assert_eq!(CXL_COMPONENT_REG_RANGE_CXL_IO_RESERVED_OFFSET, 0x0000);
@@ -627,6 +653,7 @@ mod tests {
 
     // Test: Encode cache/mem capability pointers for consumers that add the extracted 12-bit field directly to the register-block base.
     // Expected: The field retains the byte offset rather than dividing it by four, with the capability ID and version unchanged.
+    // IGNORED: Historical pointer-offset defect; retained without changing production.
     #[test]
     #[ignore = "product bug: cache/mem capability pointer encodes one quarter of the byte offset"]
     fn cachemem_pointer_is_a_byte_offset_for_register_consumers() {
@@ -640,5 +667,368 @@ mod tests {
             assert_eq!(encoded, expected);
             assert_eq!(encoded >> 20, u32::from(pointer));
         }
+    }
+
+    // Test: Encode empty and full capability arrays and oversized host counts.
+    // Expected: The eight-bit count never wraps or changes the version fields.
+    #[test]
+    fn capability_header_count_boundaries() {
+        for (count, wire) in [(0, 0x0011_0001), (255, 0xff11_0001)] {
+            assert_eq!(CxlCacheMemCapabilityHeader::encode(count), Some(wire));
+        }
+        for count in [256, 257, 65536, usize::MAX] {
+            assert_eq!(CxlCacheMemCapabilityHeader::encode(count), None);
+        }
+    }
+
+    // Test: Supply reserved capability versions and misaligned byte pointers.
+    // Expected: Invalid fields are rejected even with maximal capability IDs.
+    #[test]
+    fn capability_entry_rejects_reserved_versions_and_misalignment() {
+        for version in [16, 17, 127, 255] {
+            assert_eq!(
+                CxlCacheMemCapabilityArrayEntry::encode(u16::MAX, version, 0),
+                None
+            );
+        }
+        for pointer in [1, 2, 3, 0x7f, 0x81, 0xfffd, 0xfffe, 0xffff] {
+            assert_eq!(
+                CxlCacheMemCapabilityArrayEntry::encode(u16::MAX, 15, pointer),
+                None
+            );
+        }
+    }
+
+    // Test: Decode an HDM control word and change writable fields in place.
+    // Expected: Status and reserved bits survive; only the declared fields move.
+    #[test]
+    fn hdm_control_preserves_status_and_reserved_bits() {
+        use crate::component_registers::hdm_decoder as hdm;
+
+        let control = hdm::CxlHdmDecoderControlRegister::from(0xfa98_dcba);
+        assert_eq!(control.interleave_granularity(), 10);
+        assert_eq!(control.interleave_ways(), 11);
+        assert!(!control.lock_on_commit());
+        assert!(!control.commit());
+        assert!(control.committed());
+        assert!(control.error_not_committed());
+        assert!(control.target_range_type());
+        assert!(!control.bi());
+        assert!(control.uio());
+        assert_eq!(control.upstream_interleave_granularity(), 8);
+        assert_eq!(control.upstream_interleave_ways(), 9);
+        assert_eq!(control.interleave_set_position(), 10);
+        assert_eq!(
+            control
+                .with_interleave_granularity(1)
+                .with_interleave_ways(2)
+                .with_lock_on_commit(true)
+                .with_commit(true)
+                .with_target_range_type(false)
+                .with_bi(true)
+                .with_uio(false)
+                .with_upstream_interleave_granularity(3)
+                .with_upstream_interleave_ways(4)
+                .with_interleave_set_position(5)
+                .into_bits(),
+            0xf543_af21
+        );
+        assert_eq!(hdm::CXL_HDM_DECODER_CONTROL_WRITABLE_MASK, 0x0fff_73ff);
+    }
+
+    // Test: Change HDM base, size and skip nibbles around reserved low bits.
+    // Expected: 256 MiB address granularity preserves all lower 28 bits.
+    #[test]
+    fn hdm_address_nibbles_preserve_alignment_bits() {
+        use crate::component_registers::hdm_decoder as hdm;
+
+        for value in [0, 1, 8, 15] {
+            let base =
+                hdm::CxlHdmDecoderBaseLowRegister::from(0x5abc_def0).with_memory_base_low(value);
+            let size =
+                hdm::CxlHdmDecoderSizeLowRegister::from(0x5abc_def0).with_memory_size_low(value);
+            let skip =
+                hdm::CxlHdmDecoderDpaSkipLowRegister::from(0x5abc_def0).with_dpa_skip_low(value);
+            let expected = 0x0abc_def0 | (u32::from(value) << 28);
+            assert_eq!(base.into_bits(), expected);
+            assert_eq!(size.into_bits(), expected);
+            assert_eq!(skip.into_bits(), expected);
+            assert_eq!(base.memory_base_low(), value);
+            assert_eq!(size.memory_size_low(), value);
+            assert_eq!(skip.dpa_skip_low(), value);
+        }
+    }
+
+    // Test: Decode device enable/status words and update cache controls.
+    // Expected: I/O enable and reserved bits are not in the writable mask.
+    #[test]
+    fn device_dvsec_control_and_status_wire_layout() {
+        use crate::pci_registers::cxl_device_dvsec as dev;
+
+        let control = dev::CxlDeviceDvsecControl::from(0xa002)
+            .with_cache_enable(true)
+            .with_mem_enable(true)
+            .with_cache_sf_coverage(21)
+            .with_cache_sf_granularity(5)
+            .with_cache_clean_eviction(true)
+            .with_direct_p2p_mem_enable(true)
+            .with_viral_enable(true);
+        assert_eq!(control.into_bits(), 0xfdaf);
+        assert!(control.io_enable());
+        assert_eq!(control.cache_sf_coverage(), 21);
+        assert_eq!(control.cache_sf_granularity(), 5);
+        assert_eq!(dev::CXL_DEVICE_DVSEC_CONTROL_WRITABLE_MASK, 0x5ffd);
+        assert_eq!(dev::CXL_DEVICE_DVSEC_CONTROL2_WRITABLE_MASK, 0x003f);
+        assert_eq!(dev::CXL_DEVICE_DVSEC_STATUS_RW1C_MASK, 0x4000);
+        assert_eq!(dev::CXL_DEVICE_DVSEC_STATUS2_RW1C_MASK, 0x0008);
+        let status = dev::CxlDeviceDvsecStatus2::from(0x800d);
+        assert!(status.cache_invalid());
+        assert!(!status.cxl_reset_complete());
+        assert!(status.cxl_reset_error());
+        assert!(status.volatile_hdm_preservation_error());
+        assert!(status.power_management_initialization_complete());
+    }
+
+    // Test: Decode a range size with independent size and media metadata.
+    // Expected: Changing the address nibble preserves timing and media flags.
+    #[test]
+    fn device_range_size_preserves_media_metadata() {
+        use crate::pci_registers::cxl_device_dvsec as dev;
+
+        let size = dev::CxlDeviceDvsecRangeSizeLow::from(0xa5a1_877b);
+        assert!(size.memory_info_valid());
+        assert!(size.memory_active());
+        assert_eq!(size.media_type(), 6);
+        assert_eq!(size.memory_class(), 3);
+        assert_eq!(size.desired_interleave(), 7);
+        assert_eq!(size.memory_active_timeout(), 4);
+        assert!(size.memory_active_degraded());
+        assert_eq!(size.memory_size_low(), 10);
+        assert_eq!(size.with_memory_size_low(15).into_bits(), 0xf5a1_877b);
+        assert_eq!(
+            dev::CxlDeviceDvsecRangeBaseLow::from(0xa5a1_877b)
+                .with_memory_base_low(0)
+                .into_bits(),
+            0x05a1_877b
+        );
+    }
+
+    // Test: Decode alternate memory windows and program an RCRB address.
+    // Expected: Window low nibbles and RCRB alignment bits remain untouched.
+    #[test]
+    fn port_memory_windows_and_rcrb_preserve_reserved_bits() {
+        use crate::pci_registers::cxl_port_dvsec as port;
+
+        let base = port::CxlPortDvsecAltMemoryBase::from(0x123a);
+        let limit = port::CxlPortDvsecAltMemoryLimit::from(0xfedb);
+        assert_eq!(base.alt_mem_base(), 0x123);
+        assert_eq!(limit.alt_mem_limit(), 0xfed);
+        assert_eq!(base.with_alt_mem_base(0xfff).into_bits(), 0xfffa);
+        assert_eq!(limit.with_alt_mem_limit(0).into_bits(), 0x000b);
+        let prefetch = port::CxlPortDvsecAltPrefetchableMemoryBase::from(0x456c);
+        let prefetch_limit = port::CxlPortDvsecAltPrefetchableMemoryLimit::from(0xabcd);
+        assert_eq!(prefetch.alt_prefetch_mem_base(), 0x456);
+        assert_eq!(prefetch_limit.alt_prefetch_mem_limit(), 0xabc);
+        assert_eq!(prefetch.with_alt_prefetch_mem_base(0).into_bits(), 0x000c);
+        assert_eq!(
+            prefetch_limit
+                .with_alt_prefetch_mem_limit(0xfff)
+                .into_bits(),
+            0xfffd
+        );
+        let rcrb = port::CxlPortDvsecRcrbBase::from(0x1234_5678);
+        assert_eq!(rcrb.cxl_rcrb_base_address_low(), 0x91a2);
+        assert_eq!(
+            rcrb.with_cxl_rcrb_enable(true)
+                .with_cxl_rcrb_base_address_low(0x7ffff)
+                .into_bits(),
+            0xffff_f679
+        );
+        assert_eq!(
+            port::CXL_PORT_DVSEC_CXL_RCRB_BASE_WRITABLE_MASK,
+            0xffff_e001
+        );
+    }
+
+    // Test: Decode flex-bus link negotiation, errors and training data.
+    // Expected: Error-clear bits exclude negotiated mode and throttle status.
+    #[test]
+    fn flex_bus_negotiation_and_training_wire_layout() {
+        use crate::pci_registers::flex_bus_port_dvsec as flex;
+
+        let status = flex::CxlFlexBusPortDvsecStatus::from(0xa185);
+        assert!(status.cache_enabled());
+        assert!(!status.io_enabled());
+        assert!(status.mem_enabled());
+        assert!(status.even_half_failed());
+        assert!(status.cxl_correctable_protocol_id_framing_error());
+        assert!(status.cxl_latency_optimized_256b_flit_enabled());
+        assert!(!status.cxl_pbr_flit_enabled());
+        assert!(status.cxl_io_throttle_required_at_64gt());
+        assert_eq!(flex::CXL_FLEX_BUS_PORT_DVSEC_STATUS_RW1CS_MASK, 0x1f80);
+        assert_eq!(flex::CXL_FLEX_BUS_PORT_DVSEC_CONTROL_WRITABLE_MASK, 0x63e5);
+        let training = flex::CxlFlexBusPortDvsecReceivedModifiedTsDataPhase1::from(0xab12_3456);
+        assert_eq!(training.received_flex_bus_data_phase1(), 0x12_3456);
+        assert_eq!(
+            training
+                .with_received_flex_bus_data_phase1(0xff_ffff)
+                .into_bits(),
+            0xabff_ffff
+        );
+    }
+
+    // Test: Decode and update a register locator containing a high BAR offset.
+    // Expected: BAR, block ID and offset retain their independent wire fields.
+    #[test]
+    fn register_locator_preserves_bar_and_high_offset_fields() {
+        use crate::pci_registers::register_locator_dvsec::CxlRegisterLocatorDvsecRegisterOffsetLow;
+
+        let locator = CxlRegisterLocatorDvsecRegisterOffsetLow::from(0xabcd_fffd);
+        assert_eq!(locator.register_bir(), 5);
+        assert_eq!(locator.register_block_identifier(), 255);
+        assert_eq!(locator.register_block_offset_low(), 0xabcd);
+        assert_eq!(
+            locator
+                .with_register_bir(0)
+                .with_register_block_identifier(1)
+                .with_register_block_offset_low(0xffff)
+                .into_bits(),
+            0xffff_01f8
+        );
+    }
+
+    // Test: Decode HDM capability flags around the reserved capability bits.
+    // Expected: Decoder counts, NXM and coherency occupy independent fields.
+    #[test]
+    fn hdm_capability_flags_decode_independently() {
+        use crate::component_registers::hdm_decoder::CxlHdmDecoderCapabilityRegister;
+
+        let capability = CxlHdmDecoderCapabilityRegister::from(0xffda_d5c5);
+        assert_eq!(capability.decoder_count(), 5);
+        assert_eq!(capability.target_count(), 12);
+        assert!(capability.a11to8_interleave_capable());
+        assert!(!capability.a14to12_interleave_capable());
+        assert!(capability.poison_on_decode_error_capable());
+        assert!(!capability.interleave_3_6_12_way_capable());
+        assert!(capability.interleave_16_way_capable());
+        assert!(!capability.uio_capable());
+        assert_eq!(capability.uio_capable_decoder_count(), 10);
+        assert!(capability.mem_data_nxm_capable());
+        assert_eq!(capability.supported_coherency_modes(), 2);
+    }
+
+    // Test: Decode device capability, cache sizing and reset-related words.
+    // Expected: Adjacent flags and reserved bits do not alias size or timeout.
+    #[test]
+    fn device_capabilities_and_reset_fields_decode_independently() {
+        use crate::pci_registers::cxl_device_dvsec as dev;
+
+        let capability = dev::CxlDeviceDvsecCapability::from(0xa5ad);
+        assert!(capability.cache_capable());
+        assert!(!capability.io_capable());
+        assert!(capability.mem_capable());
+        assert!(capability.mem_hwinit_mode());
+        assert_eq!(capability.hdm_count(), 2);
+        assert!(!capability.cache_writeback_and_invalidate_capable());
+        assert!(capability.cxl_reset_capable());
+        assert_eq!(capability.cxl_reset_timeout(), 5);
+        assert!(!capability.cxl_reset_mem_clr_capable());
+        assert!(!capability.tsp_capable());
+        assert!(capability.multiple_logical_device());
+        assert!(!capability.viral_capable());
+        assert!(capability.pm_init_completion_reporting_capable());
+        let cache = dev::CxlDeviceDvsecCapability2::from(0xabd2);
+        assert_eq!(cache.cache_size_unit(), 2);
+        assert_eq!(cache.fallback_capability(), 1);
+        assert!(cache.modified_completion_capable());
+        assert!(cache.no_clean_writeback());
+        assert_eq!(cache.cache_size(), 0xab);
+        let reset = dev::CxlDeviceDvsecControl2::from(0xffd5);
+        assert!(reset.disable_caching());
+        assert!(!reset.initiate_cache_writeback_and_invalidation());
+        assert!(reset.initiate_cxl_reset());
+        assert!(!reset.cxl_reset_mem_clr_enable());
+        assert!(reset.desired_volatile_hdm_state_after_hot_reset_configurable());
+        assert!(!reset.modified_completion_enable());
+        assert_eq!(reset.with_initiate_cxl_reset(false).into_bits(), 0xffd1);
+        let capability3 = dev::CxlDeviceDvsecCapability3::from(0xfff5);
+        assert!(capability3.default_volatile_hdm_state_after_cold_reset());
+        assert!(!capability3.default_volatile_hdm_state_after_warm_reset());
+        assert!(capability3.default_volatile_hdm_state_after_hot_reset());
+        assert!(!capability3.volatile_hdm_state_after_hot_reset_configurability());
+        assert!(capability3.direct_p2p_mem_capable());
+        assert_eq!(
+            dev::CxlDeviceDvsecLock::from(0xfffe)
+                .with_config_lock(true)
+                .into_bits(),
+            0xffff
+        );
+        assert!(dev::CxlDeviceDvsecStatus::from(0x4000).viral_status());
+        assert!(!dev::CxlDeviceDvsecStatus::from(0xbfff).viral_status());
+    }
+
+    // Test: Set alternate routing controls next to reserved and status bits.
+    // Expected: Control changes preserve reserved bits and status stays distinct.
+    #[test]
+    fn port_routing_controls_preserve_reserved_bits() {
+        use crate::pci_registers::cxl_port_dvsec as port;
+
+        let control = port::CxlPortDvsecControl::from(0xbfe0)
+            .with_unmask_sbr(true)
+            .with_unmask_link_disable(false)
+            .with_alt_memory_and_id_space_enable(true)
+            .with_alt_bme(false)
+            .with_uio_to_hdm_enable(true)
+            .with_viral_enable(true);
+        assert_eq!(control.into_bits(), 0xfff5);
+        assert_eq!(port::CXL_PORT_DVSEC_CONTROL_WRITABLE_MASK, 0x401f);
+        let status = port::CxlPortDvsecStatus::from(0xbfff);
+        assert!(status.port_power_management_initialization_complete());
+        assert!(!status.viral_status());
+        assert_eq!(status.with_viral_status(true).into_bits(), 0xffff);
+        assert_eq!(port::CXL_PORT_DVSEC_STATUS_RW1C_MASK, 0x4000);
+    }
+
+    // Test: Decode flex-bus capability and update negotiated-mode controls.
+    // Expected: Flit, retimer and NOP fields retain their documented positions.
+    #[test]
+    fn flex_bus_capability_and_control_preserve_reserved_fields() {
+        use crate::pci_registers::flex_bus_port_dvsec as flex;
+
+        let capability = flex::CxlFlexBusPortDvsecCapability::from(0xbfa5);
+        assert!(capability.cache_capable());
+        assert!(!capability.io_capable());
+        assert!(capability.mem_capable());
+        assert!(capability.cxl_68b_flit_and_vh_capable());
+        assert!(!capability.cxl_multi_logical_device_capable());
+        assert!(capability.cxl_latency_optimized_256b_flit_capable());
+        assert!(!capability.cxl_pbr_flit_capable());
+        let control = flex::CxlFlexBusPortDvsecControl::from(0x9c1a)
+            .with_cache_enable(true)
+            .with_mem_enable(true)
+            .with_cxl_68b_flit_and_vh_enable(true)
+            .with_cxl_multi_logical_device_enable(true)
+            .with_disable_rcd_training(true)
+            .with_retimer1_present(true)
+            .with_retimer2_present(true)
+            .with_cxl_latency_optimized_256b_flit_enable(true)
+            .with_cxl_pbr_flit_enable(true);
+        assert_eq!(control.into_bits(), 0xffff);
+        assert_eq!(
+            flex::CxlFlexBusPortDvsecCapability2::from(0xffff_fffd)
+                .with_streamlined_port(true)
+                .into_bits(),
+            0xffff_ffff
+        );
+        assert_eq!(
+            flex::CxlFlexBusPortDvsecControl2::from(0xffff_fffe)
+                .with_nop_hint_enable(true)
+                .into_bits(),
+            0xffff_ffff
+        );
+        let status = flex::CxlFlexBusPortDvsecStatus2::from(0xffff_fffe);
+        assert_eq!(status.nop_hint_info(), 2);
+        assert!(status.streamlined_port());
+        assert_eq!(status.with_nop_hint_info(1).into_bits(), 0xffff_fffd);
     }
 }
