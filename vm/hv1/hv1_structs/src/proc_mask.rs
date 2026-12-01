@@ -134,6 +134,56 @@ mod test {
         }
     }
 
+    // Test: Visit every processor in a full 4K set and sparse single-bank sets.
+    // Expected: IDs are ascending, complete, unique, and exhausted permanently.
+    #[test]
+    fn processor_set_full_width_and_each_sparse_bank() {
+        let masks = [u64::MAX; 64];
+        let set = ProcessorSet::from_processor_masks(u64::MAX, &masks).unwrap();
+        assert_eq!(set.count(), 4096);
+        assert!(!set.is_empty());
+        assert_eq!(
+            set.iter().collect::<Vec<_>>(),
+            (0..4096).collect::<Vec<_>>()
+        );
+        for bank in 0..64 {
+            let set =
+                ProcessorSet::from_processor_masks(1 << bank, &[0x8000_0000_0000_0001]).unwrap();
+            assert_eq!(set.count(), 2);
+            assert_eq!(set.iter().collect::<Vec<_>>(), [bank * 64, bank * 64 + 63]);
+            let mut iter = set.into_iter();
+            assert_eq!(iter.nth(1), Some(bank * 64 + 63));
+            assert_eq!(iter.next(), None);
+            assert_eq!(iter.next(), None);
+        }
+    }
+
+    // Test: Reject extra sparse-bank payloads and skip leading/trailing zero banks.
+    // Expected: Exact bank counts are mandatory; only processors 65 and 127 exist.
+    #[test]
+    fn processor_set_length_and_zero_bank_boundaries() {
+        for (valid, masks) in [(0, &[0][..]), (1, &[1, 2][..]), (3, &[1, 2, 3][..])] {
+            assert!(ProcessorSet::from_processor_masks(valid, masks).is_none());
+            let words: Vec<_> = [valid].into_iter().chain(masks.iter().copied()).collect();
+            assert!(
+                ProcessorSet::from_generic_set(hvdef::hypercall::HV_GENERIC_SET_SPARSE_4K, &words)
+                    .is_none()
+            );
+        }
+        let set = ProcessorSet::from_processor_masks(
+            0x8000_0000_0000_0003,
+            &[0, 0x8000_0000_0000_0002, 0],
+        )
+        .unwrap();
+        assert_eq!(set.count(), 2);
+        assert!(!set.is_empty());
+        assert_eq!(set.iter().collect::<Vec<_>>(), [65, 127]);
+        assert_eq!(
+            set.as_generic_set().collect::<Vec<_>>(),
+            [0x8000_0000_0000_0003, 0, 0x8000_0000_0000_0002, 0]
+        );
+    }
+
     // Test: Decode a sparse generic set with an empty interior bank and highest-bank processors, and reject malformed lengths/formats.
     // Expected: IDs/count/wire words are exact, empty masks stay empty, and malformed inputs return None without panicking.
     #[test]

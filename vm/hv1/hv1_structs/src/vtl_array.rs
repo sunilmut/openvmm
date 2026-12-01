@@ -302,6 +302,146 @@ mod tests {
         assert_eq!(defaults.into_inner(), ["first", ""]);
     }
 
+    // Test: Construct shorter arrays and consume non-Copy values through mapping.
+    // Expected: Closures see exactly the available VTLs; clones own separate slots.
+    #[test]
+    fn vtl_array_short_shapes_and_owned_mapping() {
+        let mut visited = Vec::new();
+        let one = VtlArray::<_, 1>::from_fn(|vtl| {
+            visited.push(vtl);
+            String::from("first")
+        });
+        assert_eq!(visited, [Vtl::Vtl0]);
+        assert_eq!(one.into_inner(), ["first"]);
+        visited.clear();
+        let mut two = VtlArray::<_, 2>::from_fn(|vtl| {
+            visited.push(vtl);
+            match vtl {
+                Vtl::Vtl0 => String::from("lower"),
+                Vtl::Vtl1 => String::from("upper"),
+                Vtl::Vtl2 => panic!("a two-slot array has no VTL2"),
+            }
+        });
+        assert_eq!(visited, [Vtl::Vtl0, Vtl::Vtl1]);
+        let original = two.clone();
+        two[Vtl::Vtl1].push('!');
+        assert_eq!(original.into_inner(), ["lower", "upper"]);
+        let mut mapped = Vec::new();
+        let lengths = two.map(|value| {
+            mapped.push(value.clone());
+            value.len()
+        });
+        assert_eq!(mapped, ["lower", "upper!"]);
+        assert_eq!(lengths.into_inner(), [5, 6]);
+    }
+
+    // Test: Inspect each array slot and update one through the public interface.
+    // Expected: Numeric paths retain VTL identity; bad values/paths change no slot.
+    #[test]
+    fn vtl_array_inspection_and_updates_preserve_other_slots() {
+        use std::future::Future;
+        use std::task::Context;
+        use std::task::Poll;
+        use std::task::Waker;
+
+        let mut values = VtlArray::from([11u32, 22, 33]);
+        let inspect::Node::Dir(entries) = inspect::inspect("", &values).results() else {
+            panic!("expected an array directory");
+        };
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["0", "1", "2"]
+        );
+        assert_eq!(
+            entries
+                .into_iter()
+                .map(|entry| entry.node)
+                .collect::<Vec<_>>(),
+            [11u64, 22, 33].map(|value| inspect::Node::Value(inspect::Value::new(value)))
+        );
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut update = std::pin::pin!(inspect::update("1", "99", &mut values));
+        assert_eq!(
+            update.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(inspect::Value::new(99u64)))
+        );
+        assert_eq!(values.clone().into_inner(), [11, 99, 33]);
+        assert_eq!(
+            inspect::inspect("1", &mut values).results(),
+            inspect::Node::Value(inspect::Value::new(99u64))
+        );
+        let mut update = std::pin::pin!(inspect::update("1", "invalid", &mut values));
+        assert!(matches!(
+            update.as_mut().poll(&mut cx),
+            Poll::Ready(Err(inspect::Error::Update(_)))
+        ));
+        let mut update = std::pin::pin!(inspect::update("3", "44", &mut values));
+        assert_eq!(
+            update.as_mut().poll(&mut cx),
+            Poll::Ready(Err(inspect::Error::NotFound))
+        );
+        assert_eq!(values.into_inner(), [11, 99, 33]);
+    }
+
+    // Test: Inspect a sparse VTL set, including the full raw storage width.
+    // Expected: All sixteen named bits are visible; raw reserved bits survive.
+    #[test]
+    fn vtl_set_inspection_preserves_raw_width() {
+        let set = VtlSet::from(0x8005);
+        let inspect::Node::Dir(entries) = inspect::inspect("", &set).results() else {
+            panic!("expected a bit directory");
+        };
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14",
+                "15"
+            ]
+        );
+        assert_eq!(
+            entries
+                .into_iter()
+                .map(|entry| entry.node)
+                .collect::<Vec<_>>(),
+            [
+                true, false, true, false, false, false, false, false, false, false, false, false,
+                false, false, false, true
+            ]
+            .map(|value| inspect::Node::Value(inspect::Value::new(value)))
+        );
+        assert_eq!(u16::from(set), 0x8005);
+    }
+
+    // Test: Reject array construction outside the documented one-to-three slots.
+    // Expected: Both constructors and Default panic before accepting invalid shapes.
+    #[test]
+    fn vtl_array_invalid_shapes_are_rejected() {
+        fn reject<const N: usize>() {
+            assert!(std::panic::catch_unwind(|| VtlArray::<u8, N>::new(0)).is_err());
+            assert!(std::panic::catch_unwind(VtlArray::<u8, N>::default).is_err());
+            let called = std::cell::Cell::new(false);
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    VtlArray::<u8, N>::from_fn(|_| {
+                        called.set(true);
+                        0
+                    })
+                }))
+                .is_err()
+            );
+            assert!(!called.get());
+        }
+        reject::<0>();
+        reject::<4>();
+    }
+
     // Test: Enumerate every valid three-VTL membership mask and clear each VTL independently.
     // Expected: Membership, highest-first order, higher-VTL queries, raw masks, and idempotent updates match the explicit state table.
     #[test]
