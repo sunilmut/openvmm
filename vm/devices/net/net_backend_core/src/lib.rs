@@ -541,4 +541,191 @@ mod tests {
         assert!(core::ptr::eq(second.as_ptr(), &segments[3]));
         assert!(rest.is_empty());
     }
+
+    // Test: Preserve independently varying checksum and GSO boundary fields.
+    // Expected: Start, offset, header length and MSS never alias; absent checksum
+    //       metadata stays absent, while TCP completion uses offset 16.
+    #[test]
+    fn receive_offload_boundary_fields_are_independent() {
+        let checksum = RxOffload::checksum(u16::MAX, 0);
+        assert_eq!(
+            checksum.checksum_metadata(),
+            Some(RxChecksumOffload {
+                start: 65535,
+                offset: 0,
+            })
+        );
+        assert_eq!(checksum.gso(), None);
+
+        for (offload, expected_gso, expected_checksum) in [
+            (
+                RxOffload::tcp_gso(RxGsoProtocol::TcpV4, u16::MAX, 0, None),
+                RxGso {
+                    protocol: RxGsoProtocol::TcpV4,
+                    header_len: 65535,
+                    max_segment_size: 0,
+                },
+                None,
+            ),
+            (
+                RxOffload::tcp_gso(RxGsoProtocol::TcpV6, 0, u16::MAX, None),
+                RxGso {
+                    protocol: RxGsoProtocol::TcpV6,
+                    header_len: 0,
+                    max_segment_size: 65535,
+                },
+                None,
+            ),
+            (
+                RxOffload::tcp_gso(RxGsoProtocol::TcpV4, 0, u16::MAX, Some(u16::MAX)),
+                RxGso {
+                    protocol: RxGsoProtocol::TcpV4,
+                    header_len: 0,
+                    max_segment_size: 65535,
+                },
+                Some(RxChecksumOffload {
+                    start: 65535,
+                    offset: 16,
+                }),
+            ),
+            (
+                RxOffload::tcp_gso(RxGsoProtocol::TcpV6, u16::MAX, 0, Some(0)),
+                RxGso {
+                    protocol: RxGsoProtocol::TcpV6,
+                    header_len: 65535,
+                    max_segment_size: 0,
+                },
+                Some(RxChecksumOffload {
+                    start: 0,
+                    offset: 16,
+                }),
+            ),
+        ] {
+            assert_eq!(offload.gso(), Some(expected_gso));
+            assert_eq!(offload.checksum_metadata(), expected_checksum);
+        }
+    }
+
+    // Test: Obtain capabilities before a frontend or backend enables offloads.
+    // Expected: Neither direction advertises checksum, segmentation or VLAN
+    //       stripping support by default.
+    #[test]
+    fn default_capabilities_do_not_enable_unnegotiated_offloads() {
+        let rx = RxOffloadSupport::default();
+        assert_eq!(
+            (rx.checksum, rx.tcpv4_gso, rx.tcpv6_gso, rx.vlan_strip),
+            (false, false, false, false)
+        );
+        let tx = TxOffloadSupport::default();
+        assert_eq!(
+            (tx.ipv4_header, tx.tcp, tx.udp, tx.tso, tx.uso),
+            (false, false, false, false, false)
+        );
+    }
+
+    // Test: Decode and update mixed and maximum-width VLAN metadata fields.
+    // Expected: The public packed representation preserves all three fields
+    //       independently; updating one does not overwrite its neighbors.
+    #[test]
+    fn vlan_metadata_packed_fields_remain_independent() {
+        let mut vlan = VlanMetadata::from(0xabcd);
+        assert_eq!(vlan.priority(), 5);
+        assert!(vlan.drop_eligible_indicator());
+        assert_eq!(vlan.vlan_id(), 0xabc);
+
+        vlan.set_priority(2);
+        assert_eq!(u16::from(vlan), 0xabca);
+        vlan.set_drop_eligible_indicator(false);
+        assert_eq!(u16::from(vlan), 0xabc2);
+        vlan.set_vlan_id(0x123);
+        assert_eq!(u16::from(vlan), 0x1232);
+
+        let maximum = VlanMetadata::new()
+            .with_priority(7)
+            .with_drop_eligible_indicator(true)
+            .with_vlan_id(4095);
+        assert_eq!(u16::from(maximum), 0xffff);
+        let cleared = maximum.with_priority(0).with_vlan_id(0);
+        assert_eq!(u16::from(cleared), 0x0008);
+    }
+
+    // Test: Decode IPv4 TCP and IPv6 UDP offload flags, then clear UDP offloads.
+    // Expected: Checksum, segmentation and protocol bits stay independent, and
+    //       disabling USO or UDP checksum does not lose the IPv6 designation.
+    #[test]
+    fn transmit_offload_flags_preserve_protocol_and_other_offloads() {
+        for (raw, expected) in [
+            (0x1b, (true, true, false, true, true, false, false)),
+            (0x64, (false, false, true, false, false, true, true)),
+        ] {
+            let flags = TxFlags::from(raw);
+            assert_eq!(
+                (
+                    flags.offload_ip_header_checksum(),
+                    flags.offload_tcp_checksum(),
+                    flags.offload_udp_checksum(),
+                    flags.offload_tcp_segmentation(),
+                    flags.is_ipv4(),
+                    flags.is_ipv6(),
+                    flags.offload_udp_segmentation(),
+                ),
+                expected
+            );
+        }
+
+        let without_uso = TxFlags::from(0x64).with_offload_udp_segmentation(false);
+        assert_eq!(u8::from(without_uso), 0x24);
+        let without_checksum = without_uso.with_offload_udp_checksum(false);
+        assert_eq!(u8::from(without_checksum), 0x20);
+    }
+
+    // Test: Walk a maximum-sized scatter packet followed by another packet.
+    // Expected: All 255 segments belong to the first packet, metadata is borrowed
+    //       from its head, and the next head remains a separate packet.
+    #[test]
+    fn packet_helpers_handle_maximum_segment_count_without_truncation() {
+        let mut segments: std::vec::Vec<_> = (0..255)
+            .map(|index| TxSegment {
+                ty: TxSegmentType::Tail,
+                gpa: 0x1000 + index * 0x1000,
+                len: 16,
+            })
+            .collect();
+        segments[0].ty = TxSegmentType::Head(TxMetadata {
+            id: TxId(u32::MAX),
+            segment_count: u8::MAX,
+            len: 4080,
+            ..Default::default()
+        });
+        segments.push(TxSegment {
+            ty: TxSegmentType::Head(TxMetadata {
+                id: TxId(0),
+                segment_count: 1,
+                len: 64,
+                ..Default::default()
+            }),
+            gpa: 0x200000,
+            len: 64,
+        });
+
+        assert_eq!(packet_count(&segments), 2);
+        let (metadata, first, rest) = next_packet(&segments);
+        let TxSegmentType::Head(expected_metadata) = &segments[0].ty else {
+            unreachable!();
+        };
+        assert!(core::ptr::eq(metadata, expected_metadata));
+        assert_eq!((metadata.id.0, metadata.len), (4294967295, 4080));
+        assert_eq!(first.len(), 255);
+        assert!(core::ptr::eq(first.as_ptr(), segments.as_ptr()));
+        assert_eq!(rest.len(), 1);
+        assert!(core::ptr::eq(rest.as_ptr(), &segments[255]));
+        assert_eq!(packet_count(first), 1);
+        assert_eq!(packet_count(rest), 1);
+
+        let (last_metadata, last, remaining) = next_packet(rest);
+        assert_eq!((last_metadata.id.0, last_metadata.len), (0, 64));
+        assert_eq!(last.len(), 1);
+        assert!(core::ptr::eq(last.as_ptr(), &segments[255]));
+        assert!(remaining.is_empty());
+    }
 }
