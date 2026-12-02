@@ -207,3 +207,199 @@ fn force_update_command_publishes_before_interrupt_without_inspect_oracle() {
     assert_eq!(memory(&notifications), expected);
     assert_eq!(notifications.events.lock().len(), 2);
 }
+
+// Test: Publish a nonuniform ID at zero, an unaligned address, and the RAM end.
+// Expected: All sixteen bytes retain their order, surrounding RAM is unchanged,
+//       and moving the pointer republishes the ID without another interrupt.
+#[test]
+fn publication_preserves_byte_order_at_memory_boundaries() {
+    let id = [
+        0x00, 0x13, 0x27, 0x3b, 0x4f, 0x53, 0x67, 0x7b, 0x8f, 0x93, 0xa7, 0xbb, 0xcf, 0xd3, 0xe7,
+        0xff,
+    ];
+    for address in [0, 129, 4080] {
+        let (mut device, send, notifications) = fixture();
+        device.write_generation_id_high(0);
+        device.write_generation_id_low(address);
+        send.send(id);
+        poll(&mut device);
+
+        let mut expected = [0xa5; 4096];
+        expected[address as usize..address as usize + 16].copy_from_slice(&id);
+        assert_eq!(memory(&notifications), expected);
+        let at_notification: [u8; 16] = expected[128..144].try_into().unwrap();
+        assert_eq!(
+            *notifications.events.lock(),
+            [(23, true, at_notification), (23, false, at_notification)]
+        );
+
+        device.write_generation_id_low(512);
+        expected[512..528].copy_from_slice(&id);
+        assert_eq!(memory(&notifications), expected);
+        assert_eq!(notifications.events.lock().len(), 2);
+    }
+}
+
+// Test: Reset a programmed device and then program the high half first.
+// Expected: Reset forgets the old low half, and only the completed new pointer
+//       publishes the retained ID; neither reset nor programming notifies.
+#[test]
+fn reset_forgets_low_half_before_high_first_reprogramming() {
+    let (mut device, send, notifications) = fixture();
+    device.write_generation_id_low(128);
+    device.write_generation_id_high(0);
+    send.send([0x72; 16]);
+    poll(&mut device);
+    notifications.events.lock().clear();
+    let mut expected = [0xa5; 4096];
+    expected[128..144].fill(0x72);
+    assert_eq!(memory(&notifications), expected);
+
+    device.reset();
+    notifications.gm.write_at(128, &[0xa5; 16]).unwrap();
+    device.write_generation_id_high(0);
+    assert_eq!(memory(&notifications), [0xa5; 4096]);
+    assert!(notifications.events.lock().is_empty());
+
+    device.write_generation_id_low(256);
+    let mut expected = [0xa5; 4096];
+    expected[256..272].fill(0x72);
+    assert_eq!(memory(&notifications), expected);
+    assert!(notifications.events.lock().is_empty());
+}
+
+// Test: Restore absent, low-only, high-only and complete pointers into fresh RAM.
+// Expected: Restore has no memory or IRQ effects; each saved half, including
+//       a zero high half, controls when the literal saved ID becomes visible.
+#[test]
+fn fresh_restore_preserves_each_pointer_completeness_state() {
+    let id = [
+        0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd,
+        0xef,
+    ];
+    for (low_set, high_set) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut source, send, _) = fixture();
+        send.send(id);
+        poll(&mut source);
+        if low_set {
+            source.write_generation_id_low(128);
+        }
+        if high_set {
+            source.write_generation_id_high(0);
+        }
+        let saved = source.save().unwrap();
+        let (mut restored, _send, notifications) = fixture();
+        restored.restore(saved).unwrap();
+        assert_eq!(memory(&notifications), [0xa5; 4096]);
+        assert!(notifications.events.lock().is_empty());
+
+        let mut expected = [0xa5; 4096];
+        if high_set {
+            restored.write_generation_id_low(128);
+        } else {
+            restored.write_generation_id_high(0);
+        }
+        if low_set || high_set {
+            expected[128..144].copy_from_slice(&id);
+        }
+        assert_eq!(memory(&notifications), expected);
+
+        restored.write_generation_id_low(128);
+        restored.write_generation_id_high(0);
+        expected[128..144].copy_from_slice(&id);
+        assert_eq!(memory(&notifications), expected);
+        assert!(notifications.events.lock().is_empty());
+    }
+}
+
+// Test: Restore a snapshot into a reset destination with an already queued ID.
+// Expected: Restore neither consumes the queue nor writes RAM; subsequent polls
+//       retain each device's own memory, receiver and interrupt target.
+#[test]
+fn restore_keeps_destination_runtime_and_queued_notification() {
+    let (mut source, source_send, source_notifications) = fixture();
+    source.write_generation_id_low(128);
+    source.write_generation_id_high(0);
+    source_send.send([0x35; 16]);
+    poll(&mut source);
+    let saved = source.save().unwrap();
+    source_notifications.events.lock().clear();
+    source_send.send([0x46; 16]);
+
+    let (mut destination, destination_send, notifications) = fixture();
+    destination.write_generation_id_low(256);
+    destination.write_generation_id_high(0);
+    destination.reset();
+    notifications.gm.write_at(0, &[0xa5; 4096]).unwrap();
+    destination_send.send([0x57; 16]);
+    destination.restore(saved).unwrap();
+    assert_eq!(memory(&notifications), [0xa5; 4096]);
+    assert!(notifications.events.lock().is_empty());
+
+    poll(&mut destination);
+    let mut expected_destination = [0xa5; 4096];
+    expected_destination[128..144].fill(0x57);
+    assert_eq!(memory(&notifications), expected_destination);
+    assert_eq!(
+        *notifications.events.lock(),
+        [(23, true, [0x57; 16]), (23, false, [0x57; 16])]
+    );
+    let mut expected_source = [0xa5; 4096];
+    expected_source[128..144].fill(0x35);
+    assert_eq!(memory(&source_notifications), expected_source);
+    assert!(source_notifications.events.lock().is_empty());
+
+    poll(&mut source);
+    expected_source[128..144].fill(0x46);
+    assert_eq!(memory(&source_notifications), expected_source);
+    assert_eq!(
+        *source_notifications.events.lock(),
+        [(23, true, [0x46; 16]), (23, false, [0x46; 16])]
+    );
+    assert_eq!(memory(&notifications), expected_destination);
+    assert_eq!(notifications.events.lock().len(), 2);
+}
+
+// Test: Poll an empty receiver with a counting waker, then send and close it.
+// Expected: Both transitions wake the registered consumer synchronously;
+//       only the received ID writes guest RAM and emits one complete IRQ pulse.
+#[test]
+fn pending_poll_registers_waker_for_update_and_close() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    struct WakeCount(AtomicUsize);
+
+    impl std::task::Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let (mut device, send, notifications) = fixture();
+    device.write_generation_id_low(128);
+    device.write_generation_id_high(0);
+    let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
+    let waker = std::task::Waker::from(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+    device.poll(&mut cx);
+    assert!(notifications.events.lock().is_empty());
+
+    send.send([0x83; 16]);
+    assert!(wakes.0.load(Ordering::SeqCst) > 0);
+    device.poll(&mut cx);
+    let mut expected = [0xa5; 4096];
+    expected[128..144].fill(0x83);
+    assert_eq!(memory(&notifications), expected);
+    assert_eq!(
+        *notifications.events.lock(),
+        [(23, true, [0x83; 16]), (23, false, [0x83; 16])]
+    );
+
+    wakes.0.store(0, Ordering::SeqCst);
+    drop(send);
+    assert!(wakes.0.load(Ordering::SeqCst) > 0);
+    device.poll(&mut cx);
+    assert_eq!(memory(&notifications), expected);
+    assert_eq!(notifications.events.lock().len(), 2);
+}
