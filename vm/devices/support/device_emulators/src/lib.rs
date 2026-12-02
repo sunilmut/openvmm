@@ -191,4 +191,180 @@ mod tests {
             panic!("aligned empty write accessed a register")
         });
     }
+
+    // Test: Read native register values above the 32-bit address range.
+    // Expected: Partial and full words yield literal native-endian bytes,
+    //       visit the three wide addresses in order, and preserve guards.
+    #[test]
+    fn reads_native_words_without_truncating_wide_addresses() {
+        let mut output = [0xcc; 10];
+        let mut reads = Vec::new();
+        read_as_u32_chunks(0x1_0000_0001u64, &mut output[1..9], |address| {
+            reads.push(address);
+            match address {
+                0x1_0000_0000 => 0x4433_2211,
+                0x1_0000_0004 => 0x8877_6655,
+                0x1_0000_0008 => 0xccbb_aa99,
+                _ => panic!("unexpected register address {address:#x}"),
+            }
+        });
+        let expected = if cfg!(target_endian = "little") {
+            [0xcc, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xcc]
+        } else {
+            [0xcc, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55, 0xcc, 0xcc]
+        };
+        assert_eq!(output, expected);
+        assert_eq!(reads, [0x1_0000_0000, 0x1_0000_0004, 0x1_0000_0008]);
+    }
+
+    // Test: Write literal bytes across partial and full wide-address words.
+    // Expected: Native numeric writes preserve both neighbor lanes, read only
+    //       partial words, and do not consume values returned by writes.
+    #[test]
+    fn writes_native_words_without_truncating_wide_addresses() {
+        let mut operations = Vec::new();
+        write_as_u32_chunks(
+            0x1_0000_0001u64,
+            &[0xde, 0xad, 0xbe, 0xef, 0x12, 0x34, 0x56, 0x78],
+            |address, request| match request {
+                ReadWriteRequestType::Read => {
+                    operations.push((address, None));
+                    Some(match address {
+                        0x1_0000_0000 => 0x4433_2211,
+                        0x1_0000_0008 => 0xccbb_aa99,
+                        _ => panic!("unexpected read address {address:#x}"),
+                    })
+                }
+                ReadWriteRequestType::Write(value) => {
+                    operations.push((address, Some(value)));
+                    Some(0xffff_ffff)
+                }
+            },
+        );
+        let values = if cfg!(target_endian = "little") {
+            [0xbead_de11, 0x5634_12ef, 0xccbb_aa78]
+        } else {
+            [0x44de_adbe, 0xef12_3456, 0x78bb_aa99]
+        };
+        assert_eq!(
+            operations,
+            [
+                (0x1_0000_0000, None),
+                (0x1_0000_0000, Some(values[0])),
+                (0x1_0000_0004, Some(values[1])),
+                (0x1_0000_0008, None),
+                (0x1_0000_0008, Some(values[2])),
+            ]
+        );
+    }
+
+    // Test: Read the last u16-addressable word, then request one byte beyond it.
+    // Expected: The exact word succeeds; the longer request rejects conversion
+    //       before a wrapped callback, leaving the unread byte untouched.
+    #[test]
+    fn reads_reject_address_wrap_after_the_last_narrow_word() {
+        let expected = if cfg!(target_endian = "little") {
+            [0x11, 0x22, 0x33, 0x44]
+        } else {
+            [0x44, 0x33, 0x22, 0x11]
+        };
+        let mut output = [0; 4];
+        read_as_u32_chunks(0xfffcu16, &mut output, |address| {
+            assert_eq!(address, 0xfffc);
+            0x4433_2211
+        });
+        assert_eq!(output, expected);
+
+        let mut output = [0xcc; 5];
+        let mut reads = Vec::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            read_as_u32_chunks(0xfffcu16, &mut output, |address| {
+                reads.push(address);
+                0x4433_2211
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(reads, [0xfffc]);
+        assert_eq!(&output[..4], &expected);
+        assert_eq!(output[4], 0xcc);
+    }
+
+    // Test: Write the last u16-addressable word, then extend beyond its range.
+    // Expected: The exact word succeeds without reads; the longer request
+    //       preserves its accepted write and rejects a wrapped next address.
+    #[test]
+    fn writes_reject_address_wrap_after_the_last_narrow_word() {
+        let expected = if cfg!(target_endian = "little") {
+            0xefbe_adde
+        } else {
+            0xdead_beef
+        };
+        let mut writes = Vec::new();
+        write_as_u32_chunks(0xfffcu16, &[0xde, 0xad, 0xbe, 0xef], |address, request| {
+            match request {
+                ReadWriteRequestType::Read => panic!("full word must not be read"),
+                ReadWriteRequestType::Write(value) => writes.push((address, value)),
+            }
+            None
+        });
+        assert_eq!(writes, [(0xfffc, expected)]);
+
+        let mut operations = Vec::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            write_as_u32_chunks(
+                0xfffcu16,
+                &[0xde, 0xad, 0xbe, 0xef, 0x12],
+                |address, request| {
+                    match request {
+                        ReadWriteRequestType::Read => operations.push((address, None)),
+                        ReadWriteRequestType::Write(value) => {
+                            operations.push((address, Some(value)))
+                        }
+                    }
+                    None
+                },
+            );
+        }));
+        assert!(result.is_err());
+        assert_eq!(operations, [(0xfffc, Some(expected))]);
+    }
+
+    // Test: A callback omits the required value for an initial partial write.
+    // Expected: The adapter reports its read precondition failure before
+    //       issuing any write, rather than inventing neighbor bytes.
+    #[test]
+    #[should_panic(expected = "Read for ReadWriteFn didn't return u32")]
+    fn partial_write_requires_the_initial_read_value() {
+        write_as_u32_chunks(5u16, &[0xde, 0xad], |address, request| {
+            assert_eq!(address, 4);
+            match request {
+                ReadWriteRequestType::Read => None,
+                ReadWriteRequestType::Write(_) => panic!("write preceded a required read"),
+            }
+        });
+    }
+
+    // Test: A callback omits the trailing read after accepting a full write.
+    // Expected: The full write remains accepted, then the adapter panics
+    //       without issuing a trailing write with invented neighbor bytes.
+    #[test]
+    fn partial_write_requires_the_trailing_read_value() {
+        let mut operations = Vec::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            write_as_u32_chunks(4u16, &[0xde, 0xad, 0xbe, 0xef, 0x12], |address, request| {
+                match request {
+                    ReadWriteRequestType::Read => operations.push((address, None)),
+                    ReadWriteRequestType::Write(value) => operations.push((address, Some(value))),
+                }
+                None
+            });
+        }));
+        assert!(result.is_err());
+        let expected = if cfg!(target_endian = "little") {
+            0xefbe_adde
+        } else {
+            0xdead_beef
+        };
+        assert_eq!(operations, [(4, Some(expected)), (8, None)]);
+    }
 }
