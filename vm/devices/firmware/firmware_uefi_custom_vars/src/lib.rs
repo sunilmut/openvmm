@@ -597,6 +597,7 @@ mod tests {
 
     // Test: Add the same variable name in a distinct vendor namespace after an exact-identity replacement control.
     // Expected: UEFI variable identity includes both name and GUID, so the two namespace values coexist.
+    // IGNORED: Existing product bug matches names without comparing vendor GUIDs.
     #[test]
     #[ignore = "product bug: delta replacement matches variable name without vendor GUID"]
     fn same_name_variables_in_distinct_vendor_namespaces_coexist() {
@@ -617,6 +618,8 @@ mod tests {
         assert_eq!(vars.non_signature_vars[1].1.value, [3]);
     }
 
+    // Test: Resolve with neither a base template nor a custom delta.
+    // Expected: No signatures or ordinary variables are synthesized.
     #[test]
     fn no_templates_resolve_to_empty_final_vars() {
         let vars = FinalVars::resolve(None, None).unwrap().into_uefi_vars();
@@ -625,6 +628,8 @@ mod tests {
         assert!(vars.non_signature_vars.is_empty());
     }
 
+    // Test: Request signature append without a base template.
+    // Expected: Resolution reports AppendWithoutBase rather than creating a base.
     #[test]
     fn append_without_base_fails() {
         let delta = UefiVarsDelta {
@@ -644,6 +649,8 @@ mod tests {
         ));
     }
 
+    // Test: Request default signatures without a base template.
+    // Expected: Resolution reports DefaultWithoutBase.
     #[test]
     fn default_without_base_fails() {
         let delta = UefiVarsDelta {
@@ -664,6 +671,8 @@ mod tests {
         ));
     }
 
+    // Test: Set dbDefault in the reserved global-variable namespace.
+    // Expected: Resolution reports the restricted name and vendor GUID.
     #[test]
     fn restricted_uefi_var_fails() {
         let base_template = UefiVars {
@@ -701,5 +710,289 @@ mod tests {
             Err(ApplyDeltaError::RestrictedUefiVar { name, guid })
                 if name == "dbDefault" && guid == EFI_GLOBAL_VARIABLE
         ));
+    }
+
+    fn assert_certificates(signature: &Signature, expected: &[&[u8]]) {
+        let Signature::X509(certificates) = signature else {
+            panic!("expected X509 certificates")
+        };
+        let actual: Vec<_> = certificates.iter().map(|cert| cert.0.as_slice()).collect();
+        assert_eq!(actual, expected);
+    }
+
+    // Test: Resolve a base without a delta, with and without signature data.
+    // Expected: Resolution retains opaque certificates, ordinary-variable order,
+    //       names, namespaces, attributes and empty values without normalization.
+    #[test]
+    fn base_only_resolution_preserves_signature_and_variable_payloads() {
+        for with_signatures in [false, true] {
+            let mut vars = base();
+            if with_signatures {
+                vars.signatures.as_mut().unwrap().pk =
+                    Signature::X509(vec![X509Cert(vec![0, 0x80, 0xff]), X509Cert(Vec::new())]);
+            } else {
+                vars.signatures = None;
+            }
+            vars.non_signature_vars = vec![
+                (
+                    "Café".into(),
+                    UefiVar {
+                        guid: Guid::ZERO,
+                        attr: 0x8000_0007,
+                        value: vec![0, 0xff, 0x80],
+                    },
+                ),
+                (
+                    "Empty".into(),
+                    UefiVar {
+                        guid: EFI_GLOBAL_VARIABLE,
+                        attr: 0,
+                        value: Vec::new(),
+                    },
+                ),
+            ];
+            let resolved = FinalVars::resolve(Some(vars.into()), None)
+                .unwrap()
+                .into_uefi_vars();
+            if with_signatures {
+                let signatures = resolved.signatures.unwrap();
+                assert_certificates(&signatures.pk, &[&[0, 0x80, 0xff], &[]]);
+                for (list, expected) in [
+                    (&signatures.kek, 1),
+                    (&signatures.db, 2),
+                    (&signatures.dbx, 3),
+                    (&signatures.moklist, 4),
+                    (&signatures.moklistx, 5),
+                ] {
+                    assert_eq!(markers(list), [expected]);
+                }
+            } else {
+                assert!(resolved.signatures.is_none());
+            }
+            let variables = resolved.non_signature_vars;
+            assert_eq!(variables.len(), 2);
+            assert_eq!(variables[0].0, "Café");
+            assert_eq!(variables[0].1.guid, Guid::ZERO);
+            assert_eq!(variables[0].1.attr, 0x8000_0007);
+            assert_eq!(variables[0].1.value, [0, 0xff, 0x80]);
+            assert_eq!(variables[1].0, "Empty");
+            assert_eq!(variables[1].1.guid, EFI_GLOBAL_VARIABLE);
+            assert_eq!(variables[1].1.attr, 0);
+            assert!(variables[1].1.value.is_empty());
+        }
+    }
+
+    // Test: Append mixed certificate/digest entries with absent and empty lists.
+    // Expected: Existing entries precede additions, opaque certificate bytes and
+    //       variant boundaries survive, and empty/absent appends clear nothing.
+    #[test]
+    fn append_preserves_mixed_signature_payloads_and_empty_collections() {
+        let mut vars = base();
+        vars.signatures.as_mut().unwrap().db =
+            vec![Signature::X509(vec![X509Cert(vec![0x30, 0, 0xff])])];
+        let vars = vars
+            .apply_delta(UefiVarsDelta {
+                signatures: SignaturesDelta::Append(SignaturesAppend {
+                    kek: None,
+                    db: Some(vec![
+                        signature(0x80),
+                        Signature::X509(vec![X509Cert(Vec::new()), X509Cert(vec![0x81, 0x82])]),
+                    ]),
+                    dbx: Some(Vec::new()),
+                    moklist: Some(Vec::new()),
+                    moklistx: None,
+                }),
+                non_signature_vars: Vec::new(),
+            })
+            .unwrap();
+        let signatures = vars.signatures.unwrap();
+        assert_eq!(markers(&[signatures.pk]), [0]);
+        assert_eq!(markers(&signatures.kek), [1]);
+        assert_eq!(signatures.db.len(), 3);
+        assert_certificates(&signatures.db[0], &[&[0x30, 0, 0xff]]);
+        assert_eq!(markers(&signatures.db[1..2]), [0x80]);
+        assert_certificates(&signatures.db[2], &[&[], &[0x81, 0x82]]);
+        assert_eq!(markers(&signatures.dbx), [3]);
+        assert_eq!(markers(&signatures.moklist), [4]);
+        assert_eq!(markers(&signatures.moklistx), [5]);
+    }
+
+    // Test: Request each default field in an otherwise explicit no-base replace.
+    // Expected: Every field, including optional MOK lists, rejects a nonexistent
+    //       fallback with DefaultWithoutBase instead of silently using empties.
+    #[test]
+    fn every_default_field_requires_a_base() {
+        for field in 0..6 {
+            let mut replace = SignaturesReplace {
+                pk: SignatureDelta::Sig(signature(0)),
+                kek: SignatureDeltaVec::Sigs(Vec::new()),
+                db: SignatureDeltaVec::Sigs(Vec::new()),
+                dbx: SignatureDeltaVec::Sigs(Vec::new()),
+                moklist: None,
+                moklistx: None,
+            };
+            match field {
+                0 => replace.pk = SignatureDelta::Default,
+                1 => replace.kek = SignatureDeltaVec::Default,
+                2 => replace.db = SignatureDeltaVec::Default,
+                3 => replace.dbx = SignatureDeltaVec::Default,
+                4 => replace.moklist = Some(SignatureDeltaVec::Default),
+                5 => replace.moklistx = Some(SignatureDeltaVec::Default),
+                _ => unreachable!(),
+            }
+            assert!(matches!(
+                FinalVars::resolve(
+                    None,
+                    Some(UefiVarsDelta {
+                        signatures: SignaturesDelta::Replace(replace),
+                        non_signature_vars: Vec::new(),
+                    })
+                ),
+                Err(ApplyDeltaError::DefaultWithoutBase)
+            ));
+        }
+    }
+
+    // Test: Supply opaque certificate signatures through a no-base replacement.
+    // Expected: The certificate payloads remain in their designated collections,
+    //       including empty certificate/list distinctions and mixed digest lists.
+    #[test]
+    fn replacement_preserves_certificate_payloads_and_signature_variants() {
+        let vars = FinalVars::resolve(
+            None,
+            Some(UefiVarsDelta {
+                signatures: SignaturesDelta::Replace(SignaturesReplace {
+                    pk: SignatureDelta::Sig(Signature::X509(vec![X509Cert(vec![0x30, 0xff])])),
+                    kek: SignatureDeltaVec::Sigs(vec![Signature::X509(vec![X509Cert(vec![1])])]),
+                    db: SignatureDeltaVec::Sigs(vec![
+                        signature(0x42),
+                        Signature::X509(vec![X509Cert(vec![2]), X509Cert(vec![3, 0])]),
+                    ]),
+                    dbx: SignatureDeltaVec::Sigs(Vec::new()),
+                    moklist: Some(SignatureDeltaVec::Sigs(vec![Signature::X509(vec![
+                        X509Cert(Vec::new()),
+                    ])])),
+                    moklistx: Some(SignatureDeltaVec::Sigs(vec![Signature::X509(Vec::new())])),
+                }),
+                non_signature_vars: Vec::new(),
+            }),
+        )
+        .unwrap()
+        .into_uefi_vars();
+        let signatures = vars.signatures.unwrap();
+        assert_certificates(&signatures.pk, &[&[0x30, 0xff]]);
+        assert_eq!(signatures.kek.len(), 1);
+        assert_certificates(&signatures.kek[0], &[&[1]]);
+        assert_eq!(signatures.db.len(), 2);
+        assert_eq!(markers(&signatures.db[..1]), [0x42]);
+        assert_certificates(&signatures.db[1], &[&[2], &[3, 0]]);
+        assert!(signatures.dbx.is_empty());
+        assert_eq!(signatures.moklist.len(), 1);
+        assert_certificates(&signatures.moklist[0], &[&[]]);
+        assert_eq!(signatures.moklistx.len(), 1);
+        assert_certificates(&signatures.moklistx[0], &[]);
+    }
+
+    // Test: Serialize and decode deferred JSON using an independent wire fixture.
+    // Expected: Template/delta envelopes use field-one opaque bytes, preserve
+    //       invalid JSON/UTF-8, and reject a truncated protobuf payload.
+    #[test]
+    fn deferred_json_wire_contract_preserves_bytes_and_rejects_truncation() {
+        #[derive(Protobuf)]
+        struct DeltaEnvelope {
+            json: UefiVarsDeltaJson,
+        }
+
+        let bytes = b"{\x00\xff";
+        let wire = b"\x0a\x03{\x00\xff";
+        assert_eq!(
+            mesh_protobuf::encode(BaseTemplate {
+                json: bytes.to_vec().into(),
+            }),
+            wire
+        );
+        assert_eq!(
+            mesh_protobuf::encode(DeltaEnvelope {
+                json: bytes.to_vec().into(),
+            }),
+            wire
+        );
+        let base: BaseTemplate = mesh_protobuf::decode(wire).unwrap();
+        let delta: DeltaEnvelope = mesh_protobuf::decode(wire).unwrap();
+        assert_eq!(base.json.as_bytes(), b"{\x00\xff");
+        assert_eq!(delta.json.as_bytes(), b"{\x00\xff");
+        for truncated in [&b"\x0a"[..], &b"\x0a\x03{"[..]] {
+            assert!(mesh_protobuf::decode::<BaseTemplate>(truncated).is_err());
+            assert!(mesh_protobuf::decode::<DeltaEnvelope>(truncated).is_err());
+        }
+    }
+
+    // Test: Format a certificate and a digest containing zero/high-bit bytes.
+    // Expected: Certificates omit payloads even in nested signature diagnostics;
+    //       digest diagnostics retain all 32 bytes as zero-padded lowercase hex.
+    #[test]
+    fn signature_diagnostics_redact_certificates_but_preserve_digest_bytes() {
+        let cert = X509Cert(b"do-not-log-this-certificate".to_vec());
+        assert_eq!(format!("{cert:?}"), "X509Cert(\"[..]\")");
+        assert_eq!(
+            format!("{:?}", Signature::X509(vec![cert])),
+            "X509([X509Cert(\"[..]\")])"
+        );
+        let digest = Sha256Digest([
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24, 25, 26, 27, 28, 29, 0x80, 0xff,
+        ]);
+        assert_eq!(
+            format!("{digest:?}"),
+            "Sha256Digest(\"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d80ff\")"
+        );
+    }
+
+    // Test: Update one variable repeatedly, preserving distinct case and Unicode.
+    // Expected: The last same-identity value/attributes win in the original slot;
+    //       empty data remains an entry and other names keep their order/data.
+    #[test]
+    fn sequential_variable_updates_preserve_order_and_explicit_empty_values() {
+        let mut vars = base();
+        vars.non_signature_vars = vec![
+            ("Name".into(), variable(Guid::ZERO, 1)),
+            ("name".into(), variable(Guid::ZERO, 2)),
+        ];
+        let vars = apply_variables(
+            vars,
+            vec![
+                (
+                    "Name".into(),
+                    UefiVar {
+                        guid: Guid::ZERO,
+                        attr: u32::MAX,
+                        value: vec![0xff, 0],
+                    },
+                ),
+                ("Café".into(), variable(EFI_GLOBAL_VARIABLE, 3)),
+                (
+                    "Name".into(),
+                    UefiVar {
+                        guid: Guid::ZERO,
+                        attr: 0x8000_0000,
+                        value: Vec::new(),
+                    },
+                ),
+            ],
+        );
+        let variables = vars.non_signature_vars;
+        assert_eq!(variables.len(), 3);
+        assert_eq!(variables[0].0, "Name");
+        assert_eq!(variables[0].1.guid, Guid::ZERO);
+        assert_eq!(variables[0].1.attr, 0x8000_0000);
+        assert!(variables[0].1.value.is_empty());
+        assert_eq!(variables[1].0, "name");
+        assert_eq!(variables[1].1.guid, Guid::ZERO);
+        assert_eq!(variables[1].1.attr, 7);
+        assert_eq!(variables[1].1.value, [2]);
+        assert_eq!(variables[2].0, "Café");
+        assert_eq!(variables[2].1.guid, EFI_GLOBAL_VARIABLE);
+        assert_eq!(variables[2].1.attr, 7);
+        assert_eq!(variables[2].1.value, [3]);
     }
 }
