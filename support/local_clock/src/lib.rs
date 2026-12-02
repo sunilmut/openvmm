@@ -270,8 +270,9 @@ impl From<std::time::SystemTime> for LocalClockTime {
             millis
         } else {
             let since_epoch = std::time::UNIX_EPOCH.duration_since(sys_time).unwrap();
-            let millis: i64 = since_epoch.as_millis().try_into().unwrap();
-            -millis
+            // Negate before narrowing so i64::MIN remains representable.
+            let millis: i128 = since_epoch.as_millis().try_into().unwrap();
+            (-millis).try_into().unwrap()
         };
 
         LocalClockTime::from_millis_since_unix_epoch(millis_since_epoch)
@@ -282,7 +283,7 @@ impl From<LocalClockTime> for std::time::SystemTime {
     fn from(clock_time: LocalClockTime) -> Self {
         let millis_since_epoch = clock_time.as_millis_since_unix_epoch();
         if millis_since_epoch.is_negative() {
-            let before_epoch = std::time::Duration::from_millis((-millis_since_epoch) as u64);
+            let before_epoch = std::time::Duration::from_millis(millis_since_epoch.unsigned_abs());
             std::time::UNIX_EPOCH.checked_sub(before_epoch).unwrap()
         } else {
             let after_epoch = std::time::Duration::from_millis(millis_since_epoch as u64);
@@ -449,3 +450,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod compliance_tests;
