@@ -2673,4 +2673,282 @@ mod tests {
             );
         }
     }
+
+    // Test: Decode read/write commands with distinct address and transfer widths.
+    // Expected: Each CDB uses its specified offsets and big-endian field widths,
+    //       including addresses and counts that cannot fit the shorter forms.
+    #[test]
+    fn block_commands_decode_wire_widths() {
+        let six = Cdb6ReadWrite::read_from_bytes(&[0x08, 0x12, 0x34, 0x56, 0, 0xa5]).unwrap();
+        assert_eq!(six.operation_code, 0x08);
+        assert_eq!(six.logical_block, [0x12, 0x34, 0x56]);
+        assert_eq!(six.transfer_blocks, 0);
+        assert_eq!(six.control, 0xa5);
+
+        let ten =
+            Cdb10::read_from_bytes(&[0x28, 0xb9, 0x89, 0xab, 0xcd, 0xef, 0x17, 0x12, 0x34, 0xa5])
+                .unwrap();
+        assert_eq!(ten.operation_code, ScsiOp::READ);
+        assert_eq!(ten.logical_block.get(), 0x89ab_cdef);
+        assert_eq!(ten.transfer_blocks.get(), 0x1234);
+        assert_eq!(u8::from(ten.flags), 0xb9);
+        assert_eq!((ten.reserved2, ten.control), (0x17, 0xa5));
+
+        let twelve = Cdb12::read_from_bytes(&[
+            0xaa, 0x18, 0x89, 0xab, 0xcd, 0xef, 0x12, 0x34, 0x56, 0x78, 0x17, 0xa5,
+        ])
+        .unwrap();
+        assert_eq!(twelve.operation_code, ScsiOp::WRITE12);
+        assert_eq!(twelve.logical_block.get(), 0x89ab_cdef);
+        assert_eq!(twelve.transfer_blocks.get(), 0x1234_5678);
+        assert_eq!(u8::from(twelve.flags), 0x18);
+        assert_eq!((twelve.reserved2, twelve.control), (0x17, 0xa5));
+
+        let sixteen = Cdb16::read_from_bytes(&[
+            0x88, 0x18, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x12, 0x34, 0x56, 0x78,
+            0x17, 0xa5,
+        ])
+        .unwrap();
+        assert_eq!(sixteen.operation_code, ScsiOp::READ16);
+        assert_eq!(sixteen.logical_block.get(), 0x0123_4567_89ab_cdef);
+        assert_eq!(sixteen.transfer_blocks.get(), 0x1234_5678);
+        assert_eq!(u8::from(sixteen.flags), 0x18);
+        assert_eq!((sixteen.reserved2, sixteen.control), (0x17, 0xa5));
+    }
+
+    // Test: Encode block commands from independently specified numeric fields.
+    // Expected: Wire bytes retain high address/count bits and control bytes,
+    //       with no native-endian serialization or field-width substitution.
+    #[test]
+    fn block_commands_encode_big_endian_fields() {
+        let ten = Cdb10 {
+            operation_code: ScsiOp::WRITE,
+            flags: CdbFlags::new().with_fua(true),
+            logical_block: 0x89ab_cdef.into(),
+            reserved2: 0x17,
+            transfer_blocks: 0xffff.into(),
+            control: 0xa5,
+        };
+        assert_eq!(
+            ten.as_bytes(),
+            &[0x2a, 0x08, 0x89, 0xab, 0xcd, 0xef, 0x17, 0xff, 0xff, 0xa5]
+        );
+        let twelve = Cdb12 {
+            operation_code: ScsiOp::READ12,
+            flags: CdbFlags::new().with_disable_page_out(true),
+            logical_block: 0xffff_ffff.into(),
+            transfer_blocks: 0x1234_5678.into(),
+            reserved2: 0x17,
+            control: 0xa5,
+        };
+        assert_eq!(
+            twelve.as_bytes(),
+            &[
+                0xa8, 0x10, 0xff, 0xff, 0xff, 0xff, 0x12, 0x34, 0x56, 0x78, 0x17, 0xa5
+            ]
+        );
+        let sixteen = Cdb16 {
+            operation_code: ScsiOp::WRITE16,
+            flags: Cdb16Flags::new().with_fua(true).with_disable_page_out(true),
+            logical_block: 0x0123_4567_89ab_cdef.into(),
+            transfer_blocks: 0xffff_ffff.into(),
+            reserved2: 0x17,
+            control: 0xa5,
+        };
+        assert_eq!(
+            sixteen.as_bytes(),
+            &[
+                0x8a, 0x18, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xff, 0xff, 0xff, 0xff,
+                0x17, 0xa5
+            ]
+        );
+    }
+
+    // Test: Decode capacity and deallocation records with high LBA/count bits.
+    // Expected: Capacity uses 32/64-bit addresses; UNMAP lengths, addresses,
+    //       counts, and reserved bytes occupy the exact independent wire slots.
+    #[test]
+    fn capacity_and_unmap_records_decode_network_order() {
+        let capacity =
+            ReadCapacityData::read_from_bytes(&[0xff, 0xff, 0xff, 0xff, 0, 0, 0x10, 0]).unwrap();
+        assert_eq!(capacity.logical_block_address.get(), 0xffff_ffff);
+        assert_eq!(capacity.bytes_per_block.get(), 4096);
+
+        let capacity = ReadCapacity16Data::read_from_bytes(&[
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0, 0, 0x10, 0, 0x07, 0x23, 0xc1, 0x02,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ])
+        .unwrap();
+        assert_eq!(
+            capacity.ex.logical_block_address.get(),
+            0x0123_4567_89ab_cdef
+        );
+        assert_eq!(capacity.ex.bytes_per_block.get(), 4096);
+        assert_eq!(capacity.flags, 0x07);
+        assert_eq!(capacity.exponents, 0x23);
+        assert_eq!(
+            (
+                capacity.lowest_aligned_block_msb,
+                capacity.lowest_aligned_block_lsb
+            ),
+            (0xc1, 0x02)
+        );
+        assert_eq!(capacity.reserved, [0; 16]);
+
+        let header = UnmapListHeader::read_from_bytes(&[0, 0x16, 0, 0x10, 1, 2, 3, 4]).unwrap();
+        assert_eq!(header.data_length.get(), 22);
+        assert_eq!(header.block_descriptor_data_length.get(), 16);
+        assert_eq!(header.reserved, [1, 2, 3, 4]);
+        let descriptor = UnmapBlockDescriptor::read_from_bytes(&[
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x89, 0xab, 0xcd, 0xef, 1, 2, 3, 4,
+        ])
+        .unwrap();
+        assert_eq!(descriptor.start_lba.get(), 0x0123_4567_89ab_cdef);
+        assert_eq!(descriptor.lba_count.get(), 0x89ab_cdef);
+        assert_eq!(descriptor.reserved, [1, 2, 3, 4]);
+    }
+
+    // Test: Decode reservation parameters and optical feature response records.
+    // Expected: Keys, lengths, and profiles are big-endian; independently set
+    //       flags and opaque reserved bytes remain in their specified slots.
+    #[test]
+    fn reservation_and_configuration_records_decode_wire_fields() {
+        let parameters = ProParameterList::read_from_bytes(&[
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10, 1, 2, 3, 4, 0x0d, 0xa5, 5, 6,
+        ])
+        .unwrap();
+        assert_eq!(parameters.reservation_key.get(), 0x0123_4567_89ab_cdef);
+        assert_eq!(
+            parameters.service_action_reservation_key.get(),
+            0xfedc_ba98_7654_3210
+        );
+        assert!(parameters.flags.aptpl());
+        assert!(parameters.flags.all_target_ports());
+        assert!(parameters.flags.specify_initiator_ports());
+        assert_eq!(parameters.obsolete, [1, 2, 3, 4]);
+        assert_eq!(parameters.reserved3, 0xa5);
+        assert_eq!(parameters.obsolete2, [5, 6]);
+
+        let configuration =
+            GetConfigurationHeader::read_from_bytes(&[0, 0, 0x12, 0x34, 0xa5, 0x5a, 0, 0x10])
+                .unwrap();
+        assert_eq!(configuration.data_length.get(), 0x1234);
+        assert_eq!(configuration.current_profile.get(), 0x0010);
+        assert_eq!(configuration.reserved, [0xa5, 0x5a]);
+        let feature = FeatureDataRandomReadable::read_from_bytes(&[
+            0, 0x10, 0x17, 8, 0, 0, 8, 0, 0x12, 0x34, 1, 0xa5,
+        ])
+        .unwrap();
+        assert_eq!(feature.header.feature_code.get(), 0x0010);
+        assert!(feature.header.flags.current());
+        assert!(feature.header.flags.persistent());
+        assert_eq!(feature.header.flags.version(), 5);
+        assert_eq!(feature.header.additional_length, 8);
+        assert_eq!(feature.logical_block_size.get(), 2048);
+        assert_eq!(feature.blocking.get(), 0x1234);
+        assert_eq!(
+            (feature.error_recovery_page_present, feature.reserved),
+            (1, 0xa5)
+        );
+    }
+
+    // Test: Clear packed protocol fields previously containing all low bits.
+    // Expected: Zero replacement clears stale bits without altering high scope,
+    //       reserved, queue-frozen, or autosense flags; getters see zero.
+    #[test]
+    fn packed_protocol_replacements_clear_stale_bits() {
+        let mut scope = PersistentReserveTypeScope::from(0xaf);
+        scope.set_reserve_type(ReservationType(0));
+        assert_eq!(u8::from(scope), 0xa0);
+        assert_eq!(scope.reserve_type(), ReservationType(0));
+        let input =
+            PersistentReserveServiceActionIn::from(0xbf).with_service_action(ServiceActionIn(0));
+        assert_eq!(u8::from(input), 0xa0);
+        assert_eq!(input.service_action(), ServiceActionIn(0));
+        let mut output = PersistentReserveServiceActionOut::from(0x5f);
+        output.set_service_action(ServiceActionOut(0));
+        assert_eq!(u8::from(output), 0x40);
+        assert_eq!(output.service_action(), ServiceActionOut(0));
+        let flags = GetConfigurationFlags::from(0xab).with_request_type(RequestType::ALL);
+        assert_eq!(u8::from(flags), 0xa8);
+        assert_eq!(flags.request_type(), RequestType::ALL);
+    }
+
+    // Test: Replace SRB completion statuses for all two-flag combinations.
+    // Expected: Pending, success, error, and unknown six-bit status values leave
+    //       both flags unchanged; clearing either flag preserves the status.
+    #[test]
+    fn srb_completion_flags_remain_independent_of_status() {
+        for (wire, frozen, autosense) in [
+            (0x3f, false, false),
+            (0x7f, true, false),
+            (0xbf, false, true),
+            (0xff, true, true),
+        ] {
+            for (status, expected) in [
+                (srb::SrbStatus::PENDING, wire - 0x3f),
+                (srb::SrbStatus::SUCCESS, wire - 0x3e),
+                (srb::SrbStatus::ERROR, wire - 0x3b),
+                (srb::SrbStatus(0x3f), wire),
+            ] {
+                let mut packed = srb::SrbStatusAndFlags::from(wire);
+                packed.set_status(status);
+                assert_eq!(u8::from(packed), expected);
+                assert_eq!(packed.status(), status);
+                assert_eq!(packed.frozen(), frozen);
+                assert_eq!(packed.autosense_valid(), autosense);
+            }
+        }
+        let mut packed = srb::SrbStatusAndFlags::from(0xff);
+        packed.set_frozen(false);
+        assert_eq!(u8::from(packed), 0xbf);
+        packed.set_autosense_valid(false);
+        assert_eq!(u8::from(packed), 0x3f);
+        assert_eq!(packed.status(), srb::SrbStatus(0x3f));
+    }
+
+    // Test: Decode and selectively clear command and feature flag wire bits.
+    // Expected: FUA/DPO/protection, page control, feature version, and optical
+    //       event flags have independent bit positions and preserve neighbors.
+    #[test]
+    fn command_and_feature_flags_preserve_wire_neighbors() {
+        let mut flags = CdbFlags::from(0xb9);
+        assert!(flags.relative_address());
+        assert!(flags.fua());
+        assert!(flags.disable_page_out());
+        assert_eq!(flags.protection(), 5);
+        flags.set_fua(false);
+        assert_eq!(u8::from(flags), 0xb1);
+        flags.set_disable_page_out(false);
+        assert_eq!(u8::from(flags), 0xa1);
+        let mut flags = Cdb16Flags::from(0xbf);
+        assert_eq!(flags.reserved1(), 7);
+        assert_eq!(flags.protection(), 5);
+        flags.set_fua(false);
+        assert_eq!(u8::from(flags), 0xb7);
+
+        let mut mode = ModeSenseFlags::from(0xbf);
+        assert_eq!(mode.page_code(), 0x3f);
+        assert_eq!(mode.pc(), 2);
+        mode.set_page_code(1);
+        assert_eq!(u8::from(mode), 0x81);
+        let mut feature = FeatureHeaderFlags::from(0xd7);
+        assert!(feature.current());
+        assert!(feature.persistent());
+        assert_eq!(feature.version(), 5);
+        assert_eq!(feature.reserved(), 3);
+        feature.set_version(0);
+        assert_eq!(u8::from(feature), 0xc3);
+        let mut event = EventStatusFlags::from(0xd4);
+        assert_eq!(event.notification_class(), 4);
+        assert!(event.nea());
+        event.set_notification_class(0);
+        assert_eq!(u8::from(event), 0xd0);
+        let mut media = MediaFlags::from(0xa3);
+        assert!(media.door_tray_open());
+        assert!(media.media_present());
+        media.set_media_present(false);
+        assert_eq!(u8::from(media), 0xa1);
+    }
 }
