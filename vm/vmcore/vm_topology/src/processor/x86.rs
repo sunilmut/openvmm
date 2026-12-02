@@ -316,3 +316,202 @@ pub enum ApicMode {
     #[cfg_attr(feature = "inspect", inspect(rename = "x2apic_enabled"))]
     X2ApicEnabled,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
+
+    // Test: Decode synthetic extended-topology leaves with SMT and socket levels.
+    // Expected: Leaf queries terminate at the invalid level and configure eight
+    //       VPs per socket with two threads per core, without cache fallback.
+    #[test]
+    fn cpuid_extended_topology_selects_socket_and_smt() {
+        let mut calls = Vec::new();
+        let builder = TopologyBuilder::from_cpuid(&mut |leaf, subleaf| {
+            calls.push((leaf, subleaf));
+            match (leaf, subleaf) {
+                (0, 0) => [0xb, 0x756e6547, 0x6c65746e, 0x49656e69],
+                (0xb, 0) => [1, 2, 0x100, 0],
+                (0xb, 1) => [3, 8, 0x201, 0],
+                (0xb, 2) => [0; 4],
+                _ => panic!("unexpected CPUID query {leaf:#x}/{subleaf}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, [(0, 0), (0xb, 0), (0xb, 1), (0xb, 2)]);
+        let topology = builder.build(9).unwrap();
+        assert!(topology.smt_enabled());
+        assert_eq!(topology.vps_per_socket(), 8);
+        assert_eq!(
+            topology.vps_arch().map(|vp| vp.apic_id).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        assert_eq!(
+            topology.vps().map(|vp| vp.vnode).collect::<Vec<_>>(),
+            [0, 0, 0, 0, 0, 0, 0, 0, 1]
+        );
+    }
+
+    // Test: Fall back to AMD extended leaves or Intel deterministic cache data.
+    // Expected: Independent register fixtures describe four non-SMT VPs per
+    //       socket, with AMD honoring both legacy NC and APIC-ID-width forms.
+    #[test]
+    fn cpuid_fallbacks_decode_socket_width() {
+        for amd_ecx in [3, 0x200f] {
+            let builder = TopologyBuilder::from_cpuid(&mut |leaf, subleaf| {
+                assert_eq!(subleaf, 0);
+                match leaf {
+                    0 => [0xb, 0x68747541, 0x444d4163, 0x69746e65],
+                    0xb => [0; 4],
+                    0x80000000 => [0x80000008, 0, 0, 0],
+                    0x80000008 => [0, 0, amd_ecx, 0],
+                    _ => panic!("unexpected AMD query {leaf:#x}"),
+                }
+            })
+            .unwrap();
+            let topology = builder.build(5).unwrap();
+            assert!(!topology.smt_enabled());
+            assert_eq!(topology.vps_per_socket(), 4);
+            assert_eq!(
+                topology.vps().map(|vp| vp.vnode).collect::<Vec<_>>(),
+                [0, 0, 0, 0, 1]
+            );
+        }
+        let mut calls = Vec::new();
+        let builder = TopologyBuilder::from_cpuid(&mut |leaf, subleaf| {
+            calls.push((leaf, subleaf));
+            match (leaf, subleaf) {
+                (0, 0) => [4, 0x756e6547, 0x6c65746e, 0x49656e69],
+                (4, 0) => [0x43, 0, 0, 0], // L2: keep looking for L1.
+                (4, 1) => [0x0c00_0021, 0, 0, 0],
+                _ => panic!("unexpected cache query {leaf:#x}/{subleaf}"),
+            }
+        })
+        .unwrap();
+        let topology = builder.build(4).unwrap();
+        assert_eq!(calls, [(0, 0), (4, 0), (4, 1)]);
+        assert_eq!(topology.vps_per_socket(), 4);
+        assert!(!topology.smt_enabled());
+    }
+
+    // Test: Supply absent topology data and an unsupported four-thread core.
+    // Expected: Errors distinguish missing topology from the exact unsupported
+    //       thread count instead of silently constructing a default topology.
+    #[test]
+    fn cpuid_errors_preserve_failure_kind() {
+        assert!(matches!(
+            TopologyBuilder::from_cpuid(&mut |_, _| [0; 4]),
+            Err(HostTopologyError::NotFound)
+        ));
+        let result = TopologyBuilder::from_cpuid(&mut |leaf, subleaf| match (leaf, subleaf) {
+            (0, 0) => [0xb, 0, 0, 0],
+            (0xb, 0) => [2, 4, 0x100, 0],
+            (0xb, 1) => [3, 8, 0x201, 0],
+            _ => [0; 4],
+        });
+        assert!(matches!(
+            result,
+            Err(HostTopologyError::UnsupportedThreadsPerCore(4))
+        ));
+    }
+
+    // Test: Build around the legacy APIC broadcast-ID boundary in every mode.
+    // Expected: ID 254 is addressable by xAPIC; ID 255 requires x2APIC or
+    //       returns the offending ID when x2APIC is disabled.
+    #[test]
+    fn apic_modes_respect_legacy_broadcast_boundary() {
+        for (state, id, expected) in [
+            (X2ApicState::Unsupported, 254, ApicMode::XApic),
+            (X2ApicState::Supported, 254, ApicMode::X2ApicSupported),
+            (X2ApicState::Supported, 255, ApicMode::X2ApicEnabled),
+            (X2ApicState::Enabled, 0, ApicMode::X2ApicEnabled),
+            (X2ApicState::Enabled, u32::MAX, ApicMode::X2ApicEnabled),
+        ] {
+            let topology = TopologyBuilder::new_x86()
+                .apic_id_offset(id)
+                .x2apic(state)
+                .build(1)
+                .unwrap();
+            assert_eq!(topology.max_apic_id(), id);
+            assert_eq!(topology.vp_arch(VpIndex::BSP).apic_id, id);
+            assert_eq!(topology.apic_mode(), expected);
+        }
+        assert!(matches!(
+            TopologyBuilder::new_x86()
+                .apic_id_offset(255)
+                .x2apic(X2ApicState::Unsupported)
+                .build(1),
+            Err(InvalidTopology::ApicIdLimitExceeded(255))
+        ));
+    }
+
+    // Test: Import explicit VP identities, including invalid index sequences.
+    // Expected: Empty, nonzero-first and gapped indices are rejected; a valid
+    //       sequence preserves caller APIC IDs and NUMA labels without sorting.
+    #[test]
+    fn explicit_vp_information_is_validated_without_reordering() {
+        let vp = |index, apic_id, vnode| X86VpInfo {
+            base: VpInfo {
+                vp_index: VpIndex::new(index),
+                vnode,
+            },
+            apic_id,
+        };
+        let mut builder = TopologyBuilder::new_x86();
+        builder.vps_per_socket(4);
+        assert!(matches!(builder.build(0), Err(InvalidTopology::NoVps)));
+        for vps in [
+            vec![vp(1, 0, 0)],
+            vec![vp(0, 0, 0), vp(2, 1, 0)],
+            vec![vp(1, 0, 0), vp(0, 1, 0)],
+        ] {
+            assert!(matches!(
+                builder.build_with_vp_info(vps),
+                Err(InvalidTopology::InvalidVpIndices)
+            ));
+        }
+        let topology = builder
+            .build_with_vp_info([vp(0, 254, 9), vp(1, 7, 3)])
+            .unwrap();
+        assert_eq!(topology.max_apic_id(), 254);
+        assert_eq!(
+            topology
+                .vps_arch()
+                .map(|vp| (vp.base.vp_index.index(), vp.apic_id, vp.base.vnode))
+                .collect::<Vec<_>>(),
+            [(0, 254, 9), (1, 7, 3)]
+        );
+        assert_eq!(
+            topology
+                .vps()
+                .map(|vp| {
+                    let coordinates = topology.vp_topology(vp.vp_index);
+                    (coordinates.socket, coordinates.core, coordinates.thread)
+                })
+                .collect::<Vec<_>>(),
+            [(63, 2, 0), (1, 3, 0)]
+        );
+    }
+
+    // Test: Request socket sizes outside the supported range with SMT enabled.
+    // Expected: Sizes clamp to 1..=32768 without changing the VP population,
+    //       and a one-VP socket cannot enable SMT.
+    #[test]
+    fn socket_size_clamping_preserves_population() {
+        for (requested, expected, smt, nodes) in
+            [(0, 1, false, [0, 1]), (u32::MAX, 32768, true, [0, 0])]
+        {
+            let topology = TopologyBuilder::new_x86()
+                .vps_per_socket(requested)
+                .smt_enabled(true)
+                .build(2)
+                .unwrap();
+            assert_eq!(topology.vp_count(), 2);
+            assert_eq!(topology.vps_per_socket(), expected);
+            assert_eq!(topology.reserved_vps_per_socket(), expected);
+            assert_eq!(topology.smt_enabled(), smt);
+            assert_eq!(topology.vps().map(|vp| vp.vnode).collect::<Vec<_>>(), nodes);
+        }
+    }
+}

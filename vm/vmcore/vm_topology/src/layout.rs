@@ -757,17 +757,22 @@ fn align_up(value: u64, alignment: u64) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * KIB;
     const GIB: u64 = 1024 * MIB;
 
+    // Test: Allocate with no requests.
+    // Expected: The reported address map is empty.
     #[test]
     fn empty_input() {
         let sorted = LayoutBuilder::new().allocate().unwrap();
         assert!(sorted.is_empty());
     }
 
+    // Test: Allocate a caller-supplied fixed range.
+    // Expected: Its address and fixed classification are retained.
     #[test]
     fn fixed_request_is_reported() {
         let mut builder = LayoutBuilder::new();
@@ -780,6 +785,8 @@ mod tests {
         assert_eq!(sorted[0].kind, PlacedRangeKind::Fixed);
     }
 
+    // Test: Supply overlapping fixed requests.
+    // Expected: Allocation reports a fixed-overlap error.
     #[test]
     fn fixed_overlap_rejected() {
         let mut builder = LayoutBuilder::new();
@@ -791,6 +798,8 @@ mod tests {
         assert!(matches!(error, AllocateError::FixedOverlap { .. }));
     }
 
+    // Test: Request zero bytes or sub-page alignment.
+    // Expected: Allocation distinguishes invalid size from invalid alignment.
     #[test]
     fn invalid_request_rejected() {
         let mut target = MemoryRange::EMPTY;
@@ -810,6 +819,8 @@ mod tests {
         ));
     }
 
+    // Test: Overlap a reserved range with a fixed request.
+    // Expected: Reserved space cannot be allocated by a fixed request.
     #[test]
     fn reserved_overlap_rejected() {
         let mut builder = LayoutBuilder::new();
@@ -824,6 +835,8 @@ mod tests {
         assert!(matches!(error, AllocateError::FixedOverlap { .. }));
     }
 
+    // Test: Place equal low-MMIO requests below an existing fixed window.
+    // Expected: They pack downward below 4 GiB in caller order.
     #[test]
     fn mmio32_uses_top_down_placement_below_4_gib() {
         let mut first = MemoryRange::EMPTY;
@@ -839,6 +852,8 @@ mod tests {
         assert_eq!(second, MemoryRange::new(0xFDE0_0000..0xFDF0_0000));
     }
 
+    // Test: Mix low-MMIO size and alignment requirements.
+    // Expected: Allocations satisfy alignment and size without overlap.
     #[test]
     fn mmio32_orders_by_alignment_then_size_then_request_order() {
         let mut small = MemoryRange::EMPTY;
@@ -859,6 +874,8 @@ mod tests {
         assert!(!large.overlaps(&small));
     }
 
+    // Test: Allocate RAM in an otherwise empty address space.
+    // Expected: A RAM extent starts at zero and has the requested size.
     #[test]
     fn ram_starts_at_zero() {
         let mut ram = Vec::new();
@@ -872,6 +889,8 @@ mod tests {
         assert_eq!(sorted[0].range, ram[0]);
     }
 
+    // Test: Allocate RAM across fixed and low-MMIO holes.
+    // Expected: Exact RAM extents skip both holes without losing requested RAM.
     #[test]
     fn ram_splits_around_fixed_ranges_and_mmio32() {
         let mut mmio32 = MemoryRange::EMPTY;
@@ -893,6 +912,8 @@ mod tests {
         );
     }
 
+    // Test: Split GiB-aligned RAM around a small fixed hole.
+    // Expected: Partial extents round down and resume at the next alignment.
     #[test]
     fn ram_split_chunks_round_down_to_alignment() {
         let mut ram = Vec::new();
@@ -908,6 +929,8 @@ mod tests {
         );
     }
 
+    // Test: Allocate two consecutive RAM requests.
+    // Expected: The second begins after the first in caller order.
     #[test]
     fn ram_requests_are_placed_in_order() {
         // Two RAM requests must not interleave: the second request starts at
@@ -925,6 +948,8 @@ mod tests {
         assert_eq!(second, [MemoryRange::new(2 * GIB..3 * GIB)]);
     }
 
+    // Test: Leave a fragment below a GiB-aligned RAM request's final extent.
+    // Expected: A later smaller request cannot backfill that earlier fragment.
     #[test]
     fn ram_request_does_not_backfill_earlier_fragments() {
         // A small fixed range below the first RAM request's end leaves an
@@ -961,6 +986,8 @@ mod tests {
         assert_eq!(second, [MemoryRange::new(3 * GIB..3 * GIB + 256 * MIB)]);
     }
 
+    // Test: Allocate multiple RAM requests around a fixed PCI-style hole.
+    // Expected: Flattened RAM remains address-sorted and non-overlapping.
     #[test]
     fn ram_in_order_keeps_flattened_list_sorted_with_mmio32() {
         // Reproduces the scenario that would have produced an unsorted RAM
@@ -1000,6 +1027,8 @@ mod tests {
         }
     }
 
+    // Test: Allocate high MMIO when RAM ends below 4 GiB.
+    // Expected: Equal requests pack upward starting at 4 GiB in caller order.
     #[test]
     fn mmio64_uses_bottom_up_placement_above_four_gib() {
         let mut ram = Vec::new();
@@ -1017,6 +1046,8 @@ mod tests {
         assert_eq!(second, MemoryRange::new(FOUR_GIB + MIB..FOUR_GIB + 2 * MIB));
     }
 
+    // Test: Allocate high MMIO after more than 4 GiB of RAM.
+    // Expected: High MMIO starts above the RAM end.
     #[test]
     fn mmio64_starts_above_ram_when_ram_exceeds_four_gib() {
         let mut ram = Vec::new();
@@ -1035,6 +1066,8 @@ mod tests {
         assert!(mmio64.start() >= FOUR_GIB);
     }
 
+    // Test: Put a fixed window at the high-MMIO floor.
+    // Expected: Dynamic high MMIO starts immediately after the fixed window.
     #[test]
     fn mmio64_skips_fixed_ranges_above_four_gib() {
         let mut ram = Vec::new();
@@ -1049,6 +1082,8 @@ mod tests {
         assert_eq!(mmio64, MemoryRange::new(FOUR_GIB + MIB..FOUR_GIB + 2 * MIB));
     }
 
+    // Test: Allocate private post-MMIO space with RAM and high MMIO.
+    // Expected: Post-MMIO space follows both guest-visible allocations.
     #[test]
     fn post_mmio_uses_bottom_up_placement_after_all_mmio() {
         let mut ram = Vec::new();
@@ -1068,6 +1103,8 @@ mod tests {
         );
     }
 
+    // Test: Request post-MMIO windows with different alignments.
+    // Expected: Caller order wins over alignment sorting in this phase.
     #[test]
     fn post_mmio_preserves_request_order() {
         let mut ram = Vec::new();
@@ -1084,6 +1121,8 @@ mod tests {
         assert_eq!(aligned, MemoryRange::new(3 * GIB..3 * GIB + MIB));
     }
 
+    // Test: Reserve a distant address window before allocating post-MMIO.
+    // Expected: The reservation neither raises placement nor trails the report.
     #[test]
     fn high_reserved_range_does_not_affect_post_mmio_placement() {
         let mut ram = Vec::new();
@@ -1106,6 +1145,8 @@ mod tests {
         );
     }
 
+    // Test: Reserve space between RAM and post-MMIO.
+    // Expected: Allocation skips the reservation and reports the interior hole.
     #[test]
     fn reserved_range_between_allocations_is_reported() {
         let mut ram = Vec::new();
@@ -1127,6 +1168,8 @@ mod tests {
         }));
     }
 
+    // Test: Add a high fixed HyperTransport hole.
+    // Expected: It is retained as the final fixed allocation.
     #[test]
     fn fixed_hypertransport_hole_is_regular_fixed_placement() {
         let mut ram = Vec::new();
@@ -1140,6 +1183,8 @@ mod tests {
         assert_eq!(sorted.last().unwrap().range, hypertransport);
     }
 
+    // Test: Exhaust low-MMIO, RAM and high-MMIO allocation independently.
+    // Expected: Each failure identifies its allocation phase.
     #[test]
     fn exhaustion_reports_phase() {
         let mut mmio32 = MemoryRange::EMPTY;
@@ -1192,6 +1237,8 @@ mod tests {
         ));
     }
 
+    // Test: Allocate RAM and both MMIO classes.
+    // Expected: Address-sorted results preserve the original tags and kinds.
     #[test]
     fn sorted_result_preserves_tags_and_kinds() {
         let mut ram = Vec::new();
@@ -1213,6 +1260,8 @@ mod tests {
         assert_eq!(sorted[2].kind, PlacedRangeKind::Mmio64);
     }
 
+    // Test: Repeat the same mixed device/RAM layout requests.
+    // Expected: Every allocation produces identical tagged ranges.
     #[test]
     fn deterministic() {
         let mut previous = None;
@@ -1255,5 +1304,93 @@ mod tests {
             }
             previous = Some(sorted);
         }
+    }
+
+    // Test: Mix unequal alignments and sizes in both MMIO placement classes.
+    // Expected: Alignment outranks size, larger equal-alignment requests go
+    //       first, and the address-sorted report retains each exact tag/kind.
+    #[test]
+    fn mixed_mmio_priorities_have_independent_literal_placements() {
+        let [mut low_small, mut low_aligned, mut low_large] = [MemoryRange::EMPTY; 3];
+        let [mut high_small, mut high_aligned, mut high_large] = [MemoryRange::EMPTY; 3];
+        let mut builder = LayoutBuilder::new();
+        builder.request("low-small", &mut low_small, MIB, MIB, Placement::Mmio32);
+        builder.request(
+            "low-aligned",
+            &mut low_aligned,
+            MIB,
+            256 * MIB,
+            Placement::Mmio32,
+        );
+        builder.request("low-large", &mut low_large, 4 * MIB, MIB, Placement::Mmio32);
+        builder.request("high-small", &mut high_small, MIB, MIB, Placement::Mmio64);
+        builder.request(
+            "high-aligned",
+            &mut high_aligned,
+            MIB,
+            256 * MIB,
+            Placement::Mmio64,
+        );
+        builder.request(
+            "high-large",
+            &mut high_large,
+            4 * MIB,
+            MIB,
+            Placement::Mmio64,
+        );
+        let sorted = builder.allocate().unwrap();
+        assert_eq!(low_aligned, MemoryRange::new(0xf000_0000..0xf010_0000));
+        assert_eq!(low_large, MemoryRange::new(0xffc0_0000..0x1_0000_0000));
+        assert_eq!(low_small, MemoryRange::new(0xffb0_0000..0xffc0_0000));
+        assert_eq!(high_aligned, MemoryRange::new(0x1_0000_0000..0x1_0010_0000));
+        assert_eq!(high_large, MemoryRange::new(0x1_0010_0000..0x1_0050_0000));
+        assert_eq!(high_small, MemoryRange::new(0x1_0050_0000..0x1_0060_0000));
+        assert_eq!(
+            sorted
+                .iter()
+                .map(|placed| (&*placed.tag, placed.kind, placed.range))
+                .collect::<Vec<_>>(),
+            [
+                ("low-aligned", PlacedRangeKind::Mmio32, low_aligned),
+                ("low-small", PlacedRangeKind::Mmio32, low_small),
+                ("low-large", PlacedRangeKind::Mmio32, low_large),
+                ("high-aligned", PlacedRangeKind::Mmio64, high_aligned),
+                ("high-large", PlacedRangeKind::Mmio64, high_large),
+                ("high-small", PlacedRangeKind::Mmio64, high_small),
+            ]
+        );
+    }
+
+    // Test: Exhaust fragmented low MMIO and post-MMIO space above a fixed range.
+    // Expected: Errors preserve tag/size/alignment/phase and count free bytes
+    //       only in that phase; an unsatisfied request leaves its target intact.
+    #[test]
+    fn exhaustion_diagnostics_distinguish_fragmentation_and_phase_floor() {
+        let sentinel = MemoryRange::new(0x10000..0x11000);
+        let mut target = sentinel;
+        let mut builder = LayoutBuilder::new();
+        builder.fixed("middle", MemoryRange::new(4096..8192));
+        builder.fixed("upper", MemoryRange::new(12288..0x1_0000_0000));
+        builder.request("fragmented", &mut target, 8192, 4096, Placement::Mmio32);
+        assert!(matches!(
+            builder.allocate(),
+            Err(AllocateError::Exhausted {
+                tag, size: 8192, alignment: 4096,
+                phase: AllocationPhase::Mmio32, free_space: 8192,
+            }) if &*tag == "fragmented"
+        ));
+        assert_eq!(target, sentinel);
+
+        let mut builder = LayoutBuilder::new();
+        builder.fixed("upper", MemoryRange::new(4096..MemoryRange::MAX_ADDRESS));
+        builder.request("post", &mut target, 8192, 4096, Placement::PostMmio);
+        assert!(matches!(
+            builder.allocate(),
+            Err(AllocateError::Exhausted {
+                tag, size: 8192, alignment: 4096,
+                phase: AllocationPhase::PostMmio, free_space: 0,
+            }) if &*tag == "post"
+        ));
+        assert_eq!(target, sentinel);
     }
 }

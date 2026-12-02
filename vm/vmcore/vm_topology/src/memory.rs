@@ -492,6 +492,8 @@ mod tests {
 
     // Test: Compare RAM ending one page below 4 GiB with RAM ending exactly at that exclusive boundary.
     // Expected: Every byte in both half-open ranges is below 4 GiB, so their reported ending addresses are retained.
+    // IGNORED: Confirmed pre-existing exclusive-end bug; production changes
+    //       require separate authorization. Passing coverage excludes this.
     #[test]
     #[ignore = "product bug: max_ram_below_4gb excludes RAM ending exactly at 4 GiB"]
     fn ram_ending_at_four_gib_is_still_ram_below_four_gib() {
@@ -510,6 +512,8 @@ mod tests {
         }
     }
 
+    // Test: Construct a large RAM layout from sizes and from explicit extents.
+    // Expected: Both constructors preserve exact RAM, MMIO and end addresses.
     #[test]
     fn layout() {
         let mmio = &[
@@ -578,6 +582,8 @@ mod tests {
         assert_eq!(layout.end_of_layout(), TB + 2 * GB);
     }
 
+    // Test: Supply misaligned sizes, unsorted ranges and cross-class overlaps.
+    // Expected: Constructors reject each invalid layout.
     #[test]
     fn bad_layout() {
         MemoryLayout::new(TB + 1, &[], &[], &[], None).unwrap_err();
@@ -624,6 +630,8 @@ mod tests {
         MemoryLayout::new(TB, &[], pci_ecam, pci_mmio, None).unwrap_err();
     }
 
+    // Test: Import resolved RAM, MMIO and PCI ranges with NUMA labels.
+    // Expected: RAM/MMIO survive unchanged and PCI probes retain their classes.
     #[test]
     fn resolved_ranges_constructor() {
         let ram = vec![
@@ -655,6 +663,8 @@ mod tests {
         assert_eq!(layout.probe_address(5 * GB), Some(AddressType::PciMmio));
     }
 
+    // Test: Resolve RAM overlapping an MMIO range.
+    // Expected: The combined layout is rejected.
     #[test]
     fn resolved_ranges_reject_overlap_with_fixed_ranges() {
         let ram = vec![MemoryRangeWithNode {
@@ -666,6 +676,8 @@ mod tests {
         assert!(MemoryLayout::new_from_resolved_ranges(ram, mmio, vec![], vec![], None).is_err());
     }
 
+    // Test: Place VTL2 in a gap below a later RAM extent.
+    // Expected: VTL2 must still be above the end of all ordinary RAM.
     #[test]
     fn resolved_ranges_validate_vtl2_against_ram_end() {
         let ram = vec![
@@ -687,6 +699,8 @@ mod tests {
         ));
     }
 
+    // Test: Allocate RAM around PCI ECAM and PCI MMIO ranges.
+    // Expected: Exact extents skip PCI space and probes classify PCI addresses.
     #[test]
     fn pci_ranges() {
         let mmio = &[MemoryRange::new(3 * GB..4 * GB)];
@@ -732,6 +746,8 @@ mod tests {
         );
     }
 
+    // Test: Probe RAM, MMIO and addresses outside a discontiguous memory map.
+    // Expected: Address classes match their containing half-open ranges.
     #[test]
     fn probe_address() {
         let mmio = &[
@@ -771,6 +787,8 @@ mod tests {
         assert_eq!(layout.probe_address(4 * TB), None);
     }
 
+    // Test: Place two equal NUMA budgets around a gap at the node boundary.
+    // Expected: Each exact extent retains the correct node and total size.
     #[test]
     fn numa_two_nodes_even_split() {
         // 4 GB total, 2 nodes of 2 GB each, MMIO gap at 2-3 GB.
@@ -792,6 +810,9 @@ mod tests {
         assert_eq!(layout.ram_size(), 4 * GB);
     }
 
+    // Test: Exhaust a NUMA budget inside an otherwise available RAM chunk.
+    // Expected: The next node splits at its budget boundary and resumes past
+    //       the MMIO gap without losing memory.
     #[test]
     fn numa_two_nodes_mid_chunk_split() {
         // 4 GB total, 2 nodes of 2 GB each, MMIO gap at 3-4 GB.
@@ -820,6 +841,8 @@ mod tests {
         assert_eq!(layout.ram_size(), 4 * GB);
     }
 
+    // Test: Allocate three equal NUMA nodes without fixed gaps.
+    // Expected: Adjacent extents retain distinct sequential node labels.
     #[test]
     fn numa_three_nodes() {
         // 3 GB total, 3 nodes of 1 GB each, no gaps.
@@ -843,6 +866,8 @@ mod tests {
         );
     }
 
+    // Test: Compare the single-node NUMA constructor with the legacy adapter.
+    // Expected: Both APIs produce the same RAM extents around multiple gaps.
     #[test]
     fn numa_single_node_matches_new() {
         // Single node should produce the same layout as new().
@@ -855,6 +880,8 @@ mod tests {
         assert_eq!(layout_new.ram(), layout_numa.ram());
     }
 
+    // Test: Supply missing, zero, misaligned and mixed-validity NUMA budgets.
+    // Expected: No invalid budget list produces a memory layout.
     #[test]
     fn numa_bad_inputs() {
         // Empty sizes.
@@ -865,5 +892,67 @@ mod tests {
         MemoryLayout::new_with_numa(&[0], &[], &[], &[], None).unwrap_err();
         // Mixed: one valid, one zero.
         MemoryLayout::new_with_numa(&[GB, 0], &[], &[], &[], None).unwrap_err();
+    }
+
+    // Test: Reject invalid total and per-node RAM sizes, including sum overflow.
+    // Expected: Error variants distinguish total size, empty NUMA configuration
+    //       and invalid node budgets before any address allocation.
+    #[test]
+    fn invalid_memory_sizes_preserve_error_categories() {
+        for size in [0, 1, 4095, 4097] {
+            assert!(matches!(
+                MemoryLayout::new(size, &[], &[], &[], None),
+                Err(Error::BadSize)
+            ));
+        }
+        assert!(matches!(
+            MemoryLayout::new_with_numa(&[], &[], &[], &[], None),
+            Err(Error::EmptyNumaSizes)
+        ));
+        for sizes in [&[0][..], &[4097][..], &[4096, 0][..]] {
+            assert!(matches!(
+                MemoryLayout::new_with_numa(sizes, &[], &[], &[], None),
+                Err(Error::BadNumaSize)
+            ));
+        }
+        assert!(matches!(
+            MemoryLayout::new_with_numa(&[0xffff_ffff_ffff_f000, 4096], &[], &[], &[], None),
+            Err(Error::BadSize)
+        ));
+    }
+
+    // Test: Resolve invalid RAM lists and colliding non-RAM address classes.
+    // Expected: Empty, unsorted or overlapping RAM and MMIO/ECAM/PCI MMIO/VTL2
+    //       collisions return BadMemoryRanges; empty MMIO placeholders cannot
+    //       conceal a collision.
+    #[test]
+    fn resolved_ranges_reject_invalid_lists_and_cross_class_collisions() {
+        let ram = |start, end| MemoryRangeWithNode {
+            range: MemoryRange::new(start..end),
+            vnode: 7,
+        };
+        for ranges in [
+            vec![],
+            vec![ram(0, 0)],
+            vec![ram(8192, 12288), ram(0, 4096)],
+            vec![ram(0, 8192), ram(4096, 12288)],
+        ] {
+            assert!(matches!(
+                MemoryLayout::new_from_resolved_ranges(ranges, vec![], vec![], vec![], None),
+                Err(Error::BadMemoryRanges)
+            ));
+        }
+        let fixed = MemoryRange::new(8192..12288);
+        for (mmio, ecam, pci, vtl2) in [
+            (vec![MemoryRange::EMPTY, fixed], vec![fixed], vec![], None),
+            (vec![], vec![fixed], vec![fixed], None),
+            (vec![fixed], vec![], vec![], Some(fixed)),
+            (vec![], vec![], vec![fixed], Some(fixed)),
+        ] {
+            assert!(matches!(
+                MemoryLayout::new_from_resolved_ranges(vec![ram(0, 4096)], mmio, ecam, pci, vtl2,),
+                Err(Error::BadMemoryRanges)
+            ));
+        }
     }
 }

@@ -335,6 +335,7 @@ impl ProcessorTopology<Aarch64Topology> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     fn platform() -> Aarch64PlatformConfig {
         Aarch64PlatformConfig {
@@ -371,6 +372,8 @@ mod tests {
 
     /// A socket of one has no sibling to pair with, so SMT is dropped rather
     /// than claiming a thread of a core that does not exist.
+    // Test: Request SMT for a single-VP socket.
+    // Expected: SMT is disabled and the sole MPIDR marks a uniprocessor.
     #[test]
     fn single_vp_ignores_smt() {
         let topology = builder().smt_enabled(true).build(1).unwrap();
@@ -383,6 +386,8 @@ mod tests {
 
     /// Aff0 holds 16 VPs, then rolls into Aff1. A GICv3 targeted SGI cannot
     /// reach an Aff0 above 15, which is what this boundary exists for.
+    // Test: Generate enough VPs to cross the 16-target affinity-group limit.
+    // Expected: Aff0 rolls into Aff1 while logical core indices remain linear.
     #[test]
     fn seventeen_vps_roll_into_aff1() {
         let topology = builder().vps_per_socket(17).build(17).unwrap();
@@ -397,6 +402,8 @@ mod tests {
 
     /// Logical topology follows `vps_per_socket`; MPIDRs keep packing linearly
     /// and say nothing about sockets.
+    // Test: Build two non-SMT sockets.
+    // Expected: MPIDRs remain linear while socket coordinates and nodes split.
     #[test]
     fn multiple_sockets_without_smt() {
         let topology = builder().vps_per_socket(4).build(8).unwrap();
@@ -411,6 +418,8 @@ mod tests {
 
     /// The exact register values a guest sees, RES1 and MT bits included,
     /// rather than just the affinity fields.
+    // Test: Encode SMT and non-SMT VP identities at affinity boundaries.
+    // Expected: Complete register values match independent literal bit layouts.
     #[test]
     fn mpidr_register_values() {
         for (vp, expected) in [
@@ -443,6 +452,8 @@ mod tests {
 
     /// Sockets do not appear in the MPIDR: the core index keeps packing past
     /// the socket boundary, and only the logical topology splits there.
+    // Test: Build multiple two-thread sockets.
+    // Expected: Affinities pair threads globally while logical sockets split.
     #[test]
     fn smt_sockets_do_not_change_affinity() {
         let topology = builder()
@@ -471,6 +482,8 @@ mod tests {
     /// MPIDR pairs threads across the whole VM while the logical topology pairs
     /// them within a socket, so the two disagree once a socket holds an odd
     /// number of VPs. PPTT is what describes topology, so that is tolerable.
+    // Test: Enable SMT with an odd number of VPs per socket.
+    // Expected: The final logical core has only its first thread populated.
     #[test]
     fn odd_socket_size_under_smt() {
         let topology = builder()
@@ -489,6 +502,8 @@ mod tests {
 
     /// OpenHCL passes host MPIDRs through unmodified, including ones this code
     /// would never generate.
+    // Test: Import MPIDRs that do not encode the configured logical topology.
+    // Expected: Identities remain exact and coordinates follow VP index order.
     #[test]
     fn caller_supplied_mpidrs_are_preserved() {
         let mpidrs = [0x81, 0x40, 0x0];
@@ -522,6 +537,8 @@ mod tests {
         );
     }
 
+    // Test: Build at and above GICv2's eight-CPU limit.
+    // Expected: Eight succeeds and nine reports the rejected processor count.
     #[test]
     fn gicv2_vp_limit() {
         let gicv2 = || {
@@ -537,5 +554,140 @@ mod tests {
             gicv2().vps_per_socket(9).build(9),
             Err(InvalidTopology::TooManyCpusForGicV2(9))
         ));
+    }
+
+    // Test: Validate ARM PPI, interrupt-count and processor-count boundaries.
+    // Expected: Invalid values retain their typed payloads, while inclusive
+    //       PPI/IRQ endpoints and the maximum 255-VP GICv3 topology succeed.
+    #[test]
+    fn platform_validation_checks_inclusive_boundaries() {
+        for intid in [15, 32] {
+            for config in [
+                Aarch64PlatformConfig {
+                    virt_timer_ppi: intid,
+                    ..platform()
+                },
+                Aarch64PlatformConfig {
+                    pmu_gsiv: Some(intid),
+                    ..platform()
+                },
+            ] {
+                assert!(matches!(
+                    TopologyBuilder::new_aarch64(config).build(1),
+                    Err(InvalidTopology::InvalidPpiIntid(value)) if value == intid
+                ));
+            }
+        }
+        for nr in [63, 65, 993, 1024] {
+            assert!(matches!(
+                TopologyBuilder::new_aarch64(Aarch64PlatformConfig {
+                    gic_nr_irqs: nr,
+                    ..platform()
+                }).build(1),
+                Err(InvalidTopology::InvalidGicNrIrqs(value)) if value == nr
+            ));
+        }
+        for nr in [64, 992] {
+            let topology = TopologyBuilder::new_aarch64(Aarch64PlatformConfig {
+                virt_timer_ppi: 16,
+                pmu_gsiv: Some(31),
+                gic_nr_irqs: nr,
+                ..platform()
+            })
+            .build(255)
+            .unwrap();
+            assert_eq!(topology.vp_count(), 255);
+            assert_eq!(
+                u64::from(topology.vp_arch(VpIndex::new(254)).mpidr),
+                0x8000_0f0e
+            );
+        }
+        assert!(matches!(
+            builder().build(256),
+            Err(InvalidTopology::TooManyVps {
+                requested: 256,
+                max: 255
+            })
+        ));
+    }
+
+    // Test: Generate VP metadata for GICv2/v2m and GICv3/ITS configurations.
+    // Expected: Platform settings survive building; only GICv3 emits distinct
+    //       128-KiB-spaced redistributors, and every VP retains the PMU PPI.
+    #[test]
+    fn gic_platform_configuration_reaches_each_vp() {
+        for (version, msi, expected_gicr) in [
+            (
+                GicVersion::V2 {
+                    cpu_interface_base: 0x3000_0000,
+                },
+                GicMsiController::V2m(GicV2mInfo {
+                    frame_base: 0x4000_0000,
+                    spi_base: 64,
+                    spi_count: 32,
+                }),
+                [None, None, None],
+            ),
+            (
+                GicVersion::V3 {
+                    redistributors_base: 0x5000_0000,
+                },
+                GicMsiController::Its(GicItsInfo {
+                    its_base: 0x6000_0000,
+                }),
+                [Some(0x5000_0000), Some(0x5002_0000), Some(0x5004_0000)],
+            ),
+        ] {
+            let topology = TopologyBuilder::new_aarch64(Aarch64PlatformConfig {
+                gic_distributor_base: 0x2000_0000,
+                gic_version: version,
+                gic_msi: msi,
+                pmu_gsiv: Some(27),
+                virt_timer_ppi: 16,
+                gic_nr_irqs: 64,
+            })
+            .build(3)
+            .unwrap();
+            assert_eq!(topology.gic_distributor_base(), 0x2000_0000);
+            assert_eq!(topology.gic_version(), version);
+            assert_eq!(topology.gic_msi(), msi);
+            assert_eq!(topology.pmu_gsiv(), Some(27));
+            assert_eq!(topology.virt_timer_ppi(), 16);
+            assert_eq!(topology.gic_nr_irqs(), 64);
+            assert_eq!(
+                topology.vps_arch().map(|vp| vp.gicr).collect::<Vec<_>>(),
+                expected_gicr
+            );
+            assert_eq!(
+                topology
+                    .vps_arch()
+                    .map(|vp| vp.pmu_gsiv)
+                    .collect::<Vec<_>>(),
+                [Some(27), Some(27), Some(27)]
+            );
+        }
+    }
+
+    // Test: Import ARM VPs with a nonzero first index or a gap.
+    // Expected: Imported identities must use consecutive indices starting at
+    //       zero, independent of the MPIDR values.
+    #[test]
+    fn imported_vps_require_consecutive_indices() {
+        for indices in [vec![1], vec![0, 2], vec![1, 0]] {
+            assert!(matches!(
+                builder().build_with_vp_info(indices.into_iter().map(|index| {
+                    Aarch64VpInfo {
+                        base: VpInfo {
+                            vp_index: VpIndex::new(index),
+                            vnode: 7,
+                        },
+                        mpidr: MpidrEl1::from(0x8000_0010),
+                        gicr: None,
+                        pmu_gsiv: None,
+                    }
+                })),
+                Err(InvalidTopology::InvalidVpIndices)
+            ));
+        }
     }
 }
