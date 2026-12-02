@@ -1096,6 +1096,8 @@ mod tests {
         }
     }
 
+    // Test: Copy overlapping ranges that encounter an inaccessible source page.
+    // Expected: Both copies report the source fault at byte one, not a write.
     #[test]
     fn test_overlapping_copy_reports_source_fault() {
         let mapping = GuardedMapping::new();
@@ -1115,8 +1117,9 @@ mod tests {
         }
     }
 
-    // Test: Recover from real read/write access faults, inspect typed error causes, and immediately perform a valid copy on each thread.
-    // Expected: Both directions report access violations with a source error and zero offset; recovery state is thread-local and does not poison subsequent valid accesses.
+    // Test: Recover from read/write faults and copy valid bytes on two threads.
+    // Expected: Typed causes, directions and zero offsets survive independently;
+    //       neither thread's fault prevents its subsequent successful copy.
     #[test]
     fn fault_errors_preserve_causes_and_allow_subsequent_copies() {
         use std::error::Error;
@@ -1167,6 +1170,8 @@ mod tests {
         }
     }
 
+    // Test: Copy and fill typed elements within sentinel-surrounded arrays.
+    // Expected: Counts scale by element size and zero counts leave bytes intact.
     #[test]
     fn test_public_copy_and_fill_element_counts() {
         initialize_try_copy();
@@ -1189,6 +1194,8 @@ mod tests {
         }
     }
 
+    // Test: Read and write scalar widths and a larger aggregate through wrappers.
+    // Expected: Both the stored bytes and returned values match the input.
     #[test]
     fn test_public_volatile_access_sizes() {
         fn check<T: Copy + Default + PartialEq + std::fmt::Debug>(value: T) {
@@ -1209,6 +1216,9 @@ mod tests {
         check(std::array::from_fn::<_, 17, _>(|i| i as u8));
     }
 
+    // Test: Copy in both directions and fill across an owned inaccessible page.
+    // Expected: Errors identify the first inaccessible byte and access direction,
+    //       without requiring rollback of any partially modified bytes.
     #[test]
     fn test_copy_and_fill_fault_offsets() {
         let mapping = GuardedMapping::new();
@@ -1236,6 +1246,8 @@ mod tests {
         }
     }
 
+    // Test: Read, write and compare-exchange an owned inaccessible page.
+    // Expected: Scalar and aggregate errors identify offset zero and direction.
     #[test]
     fn test_public_volatile_and_atomic_faults() {
         let mapping = GuardedMapping::new();
@@ -1266,6 +1278,8 @@ mod tests {
         }
     }
 
+    // Test: Fault during backward overlapping copies on x86_64.
+    // Expected: Recovery clears the direction flag and preserves fault metadata.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn test_backward_copy_fault_restores_direction_flag() {
@@ -1289,6 +1303,9 @@ mod tests {
         }
     }
 
+    // Test: Compare-exchange every supported width, including high-half mismatch.
+    // Expected: Success replaces only the selected element; mismatch returns the
+    //       observed value, while unsupported widths leave all elements intact.
     #[test]
     fn test_public_compare_exchange_sizes() {
         fn check<T: Copy + IntoBytes + FromBytes + PartialEq + std::fmt::Debug>(
@@ -1340,6 +1357,9 @@ mod tests {
         check(u128::MAX, 0, 1);
     }
 
+    // Test: Compare-exchange at every misalignment for each multi-byte width.
+    // Expected: Supported accesses preserve neighbors and report mismatches;
+    //       rejected accesses identify their address and width without writing.
     #[test]
     fn test_public_compare_exchange_unaligned() {
         fn check<T: Copy + IntoBytes + FromBytes + PartialEq + std::fmt::Debug>(
@@ -1420,7 +1440,8 @@ mod tests {
         let dest_addr = std::ptr::from_mut(&mut dest);
         let src = 0x5555_5555_5555_5555u64;
         let src_addr = std::ptr::from_ref(&src).cast::<()>();
-        let bad_addr_mut = 0x100 as *mut (); // Within 0..0x1000
+        let mapping = GuardedMapping::new();
+        let bad_addr_mut = mapping.ptr.wrapping_add(mapping.page_size).cast::<()>();
         let bad_addr = bad_addr_mut.cast_const();
         let nonsense_addr = !0u64 as *mut ();
         let expected = if size != Size::Bit64 {
@@ -1538,6 +1559,9 @@ mod tests {
         );
     }
 
+    // Test: Read, write and compare-swap all primitive widths, then fault each.
+    // Expected: Successful values and untouched bytes match, success preserves
+    //       fault state, and failure records the exact owned inaccessible address.
     #[test]
     fn test_unsafe_primitives() {
         initialize_try_copy();
@@ -1549,6 +1573,8 @@ mod tests {
         }
     }
 
+    // Test: Copy every nonoverlapping suffix length from zero through 7999.
+    // Expected: Every destination suffix exactly matches the source bytes.
     #[test]
     fn test_try_memmove_nonoverlapping() {
         initialize_try_copy();
@@ -1566,6 +1592,8 @@ mod tests {
         }
     }
 
+    // Test: Move bytes in both directions through overlapping ranges.
+    // Expected: Each destination matches the corresponding original source range.
     #[test]
     fn test_try_memmove_overlapping() {
         initialize_try_copy();
@@ -1587,6 +1615,8 @@ mod tests {
         }
     }
 
+    // Test: Fill boundary lengths with zero and a nonzero byte.
+    // Expected: Every byte in the selected allocation equals the fill value.
     #[test]
     fn test_try_memset() {
         initialize_try_copy();
@@ -1602,6 +1632,8 @@ mod tests {
         }
     }
 
+    // Test: Compare-exchange overlapping byte/u64 views, then an inaccessible byte.
+    // Expected: Success and mismatch return the correct values and faults fail.
     #[test]
     fn test_cmpxchg() {
         initialize_try_copy();
@@ -1622,7 +1654,120 @@ mod tests {
                     .unwrap(),
                 2
             );
-            try_compare_exchange(0x1000 as *mut u8, 0, 2).unwrap_err();
+            let guarded = GuardedMapping::new();
+            try_compare_exchange(guarded.ptr.add(guarded.page_size), 0, 2).unwrap_err();
         }
+    }
+
+    // Test: Copy typed overlapping ranges left, right, onto themselves and empty.
+    // Expected: Source snapshots determine results; neighbors remain untouched.
+    #[test]
+    fn public_copy_preserves_overlapping_elements() {
+        initialize_try_copy();
+        for (src, dest, count, expected) in [
+            (1, 2, 4, [11u16, 22, 22, 33, 44, 55, 77]),
+            (2, 1, 4, [11, 33, 44, 55, 66, 66, 77]),
+            (1, 1, 5, [11, 22, 33, 44, 55, 66, 77]),
+            (1, 2, 0, [11, 22, 33, 44, 55, 66, 77]),
+        ] {
+            let mut values = [11u16, 22, 33, 44, 55, 66, 77];
+            // SAFETY: both ranges are within the exclusively owned array;
+            // overlap is permitted and the operation creates no references.
+            unsafe {
+                try_copy(
+                    values.as_ptr().add(src),
+                    values.as_mut_ptr().add(dest),
+                    count,
+                )
+                .unwrap();
+            }
+            assert_eq!(values, expected, "src={src} dest={dest} count={count}");
+        }
+    }
+
+    // Test: Copy and fill exact ranges ending at an inaccessible page boundary.
+    // Expected: All requested bytes match, prefixes and sentinels are untouched,
+    //       and a zero-length access at the inaccessible page succeeds.
+    #[test]
+    fn public_copy_and_fill_stop_at_guard_boundary() {
+        let mapping = GuardedMapping::new();
+        for len in [0, 1, 7, 8, 31, 32, 33, 255, 256, 257, 1024] {
+            assert!(len <= mapping.page_size);
+            let source: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(37).wrapping_add(19))
+                .collect();
+            let start = mapping.page_size - len;
+            let mut expected = vec![0xd6; mapping.page_size];
+            expected[start..].copy_from_slice(&source);
+            // SAFETY: initialization and comparisons use only the owned RW
+            // page. Copy/fill ranges end at the reserved inaccessible page;
+            // zero lengths must not access that page.
+            unsafe {
+                mapping.ptr.write_bytes(0xd6, mapping.page_size);
+                let tail = mapping.ptr.add(start);
+                try_copy(source.as_ptr(), tail, len).unwrap();
+                assert_eq!(
+                    std::slice::from_raw_parts(mapping.ptr, mapping.page_size),
+                    expected
+                );
+
+                let mut destination = vec![0xe7; len + 2];
+                try_copy(tail, destination.as_mut_ptr().add(1), len).unwrap();
+                let mut expected_destination = vec![0xe7; len + 2];
+                expected_destination[1..len + 1].copy_from_slice(&source);
+                assert_eq!(destination, expected_destination);
+
+                for value in [0, 0x5f] {
+                    try_write_bytes(tail, value, len).unwrap();
+                    expected[start..].fill(value);
+                    assert_eq!(
+                        std::slice::from_raw_parts(mapping.ptr, mapping.page_size),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+
+    // Test: Read and write scalar-sized and aggregate values ending at a guard.
+    // Expected: Exact values and surrounding bytes survive without over-access;
+    //       zero-sized values do not touch the inaccessible page.
+    #[test]
+    fn public_volatile_accesses_stop_at_guard_boundary() {
+        fn check<const N: usize>() {
+            let mapping = GuardedMapping::new();
+            assert!(N <= mapping.page_size);
+            let value: [u8; N] =
+                std::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(19));
+            let start = mapping.page_size - N;
+            let mut expected = vec![0xd6; mapping.page_size];
+            expected[start..].copy_from_slice(&value);
+            // SAFETY: the raw array pointer selects exactly N owned RW bytes,
+            // or the reserved guard for N=0; no mapping references overlap writes.
+            unsafe {
+                mapping.ptr.write_bytes(0xd6, mapping.page_size);
+                let dest = mapping.ptr.add(start).cast::<[u8; N]>();
+                try_write_volatile(dest, &value).unwrap();
+                assert_eq!(
+                    std::slice::from_raw_parts(mapping.ptr, mapping.page_size),
+                    expected
+                );
+                assert_eq!(try_read_volatile(dest).unwrap(), value);
+            }
+        }
+
+        check::<0>();
+        check::<1>();
+        check::<2>();
+        check::<3>();
+        check::<4>();
+        check::<7>();
+        check::<8>();
+        check::<9>();
+        check::<16>();
+        check::<17>();
+        check::<31>();
+        check::<32>();
+        check::<33>();
     }
 }
