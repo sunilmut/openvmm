@@ -94,9 +94,9 @@ fn deferred(result: IoResult) -> DeferredToken {
     token
 }
 
-// Test: Register VGA fast-path ports, reject a straddling PIO and drop queued IO.
-// Expected: Read buffers stay unchanged, the outstanding read reports NoResponse,
-//       and dropping the device releases every host port lease.
+// Test: Check legacy PCI/port routing, reject straddling PIO, and drop queued IO.
+// Expected: Named regions and BDF retain their legacy assignments; read buffers
+//       stay unchanged, the read reports NoResponse, and all leases are released.
 #[test]
 fn host_port_leases_and_abandoned_reads_follow_device_lifetime() {
     let ports = Ports::default();
@@ -105,8 +105,21 @@ fn host_port_leases_and_abandoned_reads_follow_device_lifetime() {
         *ports.active.lock(),
         [0x4ae8..=0x4ae9, 0x3b0..=0x3bf, 0x3c0..=0x3cf, 0x3d0..=0x3df]
     );
+    assert_eq!(
+        device.supports_pci().unwrap().suggested_bdf(),
+        Some((0, 8, 0))
+    );
     let mut bytes = [0xa5; 2];
     let pio = device.supports_pio().unwrap();
+    assert_eq!(
+        pio.get_static_regions(),
+        [
+            ("s3", 0x4ae8..=0x4ae9),
+            ("mda", 0x3b0..=0x3bf),
+            ("vga", 0x3c0..=0x3cf),
+            ("cga", 0x3d0..=0x3df),
+        ]
+    );
     assert!(matches!(
         pio.io_read(0x3cf, &mut bytes),
         IoResult::Err(IoError::InvalidAccessSize)
@@ -187,7 +200,7 @@ fn pending_reads_keep_their_identity_across_lifecycle_transitions() {
     assert_eq!(bytes, [0x44, 0x33, 0x22, 0x11]);
 }
 
-// Test: Forward full, single-lane and noncontiguous-lane PCI writes.
+// Test: Forward PCI writes with each of the fifteen valid byte-enable masks.
 // Expected: Full writes bypass a host read; partial writes preserve disabled
 //       lanes, and completion is withheld until the host acknowledges the write.
 #[test]
@@ -199,6 +212,46 @@ fn writes_preserve_byte_lanes_and_wait_for_host_acknowledgment() {
             PciConfigByteEnable::new(0b0101).unwrap(),
             0x11223344,
             0xa122c344,
+        ),
+        (PciConfigByteEnable::BYTE0, 0x11223344, 0xa1b2c344),
+        (PciConfigByteEnable::BYTE1, 0x11223344, 0xa1b233d4),
+        (PciConfigByteEnable::LOW_WORD, 0x11223344, 0xa1b23344),
+        (
+            PciConfigByteEnable::new(0b0110).unwrap(),
+            0x11223344,
+            0xa12233d4,
+        ),
+        (
+            PciConfigByteEnable::new(0b0111).unwrap(),
+            0x11223344,
+            0xa1223344,
+        ),
+        (PciConfigByteEnable::BYTE3, 0x11223344, 0x11b2c3d4),
+        (
+            PciConfigByteEnable::new(0b1001).unwrap(),
+            0x11223344,
+            0x11b2c344,
+        ),
+        (
+            PciConfigByteEnable::new(0b1010).unwrap(),
+            0x11223344,
+            0x11b233d4,
+        ),
+        (
+            PciConfigByteEnable::new(0b1011).unwrap(),
+            0x11223344,
+            0x11b23344,
+        ),
+        (PciConfigByteEnable::HIGH_WORD, 0x11223344, 0x1122c3d4),
+        (
+            PciConfigByteEnable::new(0b1101).unwrap(),
+            0x11223344,
+            0x1122c344,
+        ),
+        (
+            PciConfigByteEnable::new(0b1110).unwrap(),
+            0x11223344,
+            0x112233d4,
         ),
     ] {
         let host = Arc::new(Host::default());
@@ -264,4 +317,211 @@ fn command_write_does_not_clear_unselected_pci_status() {
     device.poll_device(&mut cx);
     assert!(matches!(token.poll_write(&mut cx), Poll::Ready(Ok(()))));
     assert_eq!(host.0.load(Ordering::SeqCst), 0x80000002);
+}
+
+// Test: Replace an idle poller's waker, enqueue a write, then acknowledge it.
+// Expected: Only the current poller wakes for queued work and host readiness;
+//       the deferred write completes only after the host acknowledges it.
+#[test]
+fn writes_wake_the_latest_poller_and_wait_for_acknowledgment() {
+    let host = Arc::new(Host::default());
+    let mut device = VgaProxyDevice::new(host.clone(), &Ports::default());
+    let old = Arc::new(WakeFlag::default());
+    let current = Arc::new(WakeFlag::default());
+    let old_waker = Waker::from(old.clone());
+    let current_waker = Waker::from(current.clone());
+    device.poll_device(&mut Context::from_waker(&old_waker));
+    let mut cx = Context::from_waker(&current_waker);
+    device.poll_device(&mut cx);
+
+    let mut token = deferred(device.pci_cfg_write(
+        0xfc,
+        ByteEnabledDwordWrite::with_all_bytes_enabled(0x89abcdef),
+    ));
+    assert!(current.0.swap(false, Ordering::SeqCst));
+    assert!(!old.0.load(Ordering::SeqCst));
+    assert!(token.poll_write(&mut cx).is_pending());
+    device.poll_device(&mut cx);
+    let HostRequest::Write(0xfc, 0x89abcdef, reply) = host.next() else {
+        panic!("expected the original register and full write value");
+    };
+    assert!(token.poll_write(&mut cx).is_pending());
+    reply.send(());
+    assert!(current.0.swap(false, Ordering::SeqCst));
+    assert!(!old.0.load(Ordering::SeqCst));
+    device.poll_device(&mut cx);
+    assert!(matches!(token.poll_write(&mut cx), Poll::Ready(Ok(()))));
+    device.poll_device(&mut cx);
+    assert!(host.requests.lock().is_empty());
+}
+
+// Test: Drop a proxy with a partial write queued, reading, or awaiting write ACK.
+// Expected: Every abandoned write reports NoResponse, with no premature host
+//       write before the read completes and no duplicate request on destruction.
+#[test]
+fn abandoned_writes_report_no_response_at_each_host_phase() {
+    for phase in 0..=2 {
+        let host = Arc::new(Host::default());
+        let mut device = VgaProxyDevice::new(host.clone(), &Ports::default());
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut token = deferred(device.pci_cfg_write(
+            0x100,
+            ByteEnabledDwordWrite::new(0x11223344, PciConfigByteEnable::HIGH_WORD),
+        ));
+        assert!(token.poll_write(&mut cx).is_pending());
+        if phase >= 1 {
+            device.poll_device(&mut cx);
+        }
+        if phase == 2 {
+            let HostRequest::Read(0x100, reply) = host.next() else {
+                panic!("expected a host read before a partial write");
+            };
+            reply.send(0xa1b2c3d4);
+            device.poll_device(&mut cx);
+        }
+        assert!(token.poll_write(&mut cx).is_pending());
+        drop(device);
+        assert!(matches!(
+            token.poll_write(&mut cx),
+            Poll::Ready(Err(IoError::NoResponse))
+        ));
+        match phase {
+            0 => {}
+            1 => assert!(matches!(host.next(), HostRequest::Read(0x100, _))),
+            2 => assert!(matches!(
+                host.next(),
+                HostRequest::Write(0x100, 0x1122c3d4, _)
+            )),
+            _ => unreachable!(),
+        }
+        assert!(host.requests.lock().is_empty());
+    }
+}
+
+// Test: Restore into another proxy, reset pending mixed IO, and finish out of order.
+// Expected: Stateless restore neither imports nor cancels requests; a ready
+//       partial write bypasses a stalled read, and the source remains independent.
+#[test]
+fn restored_proxy_keeps_mixed_requests_and_other_devices_independent() {
+    let source_host = Arc::new(Host::default());
+    let target_host = Arc::new(Host::default());
+    let mut source = VgaProxyDevice::new(source_host.clone(), &Ports::default());
+    let mut target = VgaProxyDevice::new(target_host.clone(), &Ports::default());
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut source_value = 0xa5a5a5a5;
+    let mut source_token = deferred(source.pci_cfg_read(
+        0x10,
+        ByteEnabledDwordRead::with_all_bytes_enabled(&mut source_value),
+    ));
+    source.poll_device(&mut cx);
+    let HostRequest::Read(0x10, source_reply) = source_host.next() else {
+        panic!("expected the source read");
+    };
+
+    target.restore(source.save().unwrap()).unwrap();
+    target.poll_device(&mut cx);
+    assert!(target_host.requests.lock().is_empty());
+    let mut target_value = 0x5a5a5a5a;
+    let mut target_read = deferred(target.pci_cfg_read(
+        0xffc,
+        ByteEnabledDwordRead::with_all_bytes_enabled(&mut target_value),
+    ));
+    let mut target_write = deferred(target.pci_cfg_write(
+        0x100,
+        ByteEnabledDwordWrite::new(0xffff5566, PciConfigByteEnable::LOW_WORD),
+    ));
+    target.poll_device(&mut cx);
+    let HostRequest::Read(0xffc, target_reply) = target_host.next() else {
+        panic!("expected the complete extended configuration offset");
+    };
+    let HostRequest::Read(0x100, merge_reply) = target_host.next() else {
+        panic!("expected the partial-write read at its own register");
+    };
+    target.restore(source.save().unwrap()).unwrap();
+    assert!(std::pin::pin!(target.reset()).poll(&mut cx).is_ready());
+    merge_reply.send(0xa1b2c3d4);
+    target.poll_device(&mut cx);
+    let HostRequest::Write(0x100, 0xa1b25566, write_reply) = target_host.next() else {
+        panic!("expected a merged write despite the stalled earlier read");
+    };
+    assert!(target_write.poll_write(&mut cx).is_pending());
+    write_reply.send(());
+    target.poll_device(&mut cx);
+    assert!(matches!(
+        target_write.poll_write(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    let mut bytes = [0xa5; 4];
+    assert!(target_read.poll_read(&mut cx, &mut bytes).is_pending());
+    assert!(source_token.poll_read(&mut cx, &mut bytes).is_pending());
+    assert_eq!(bytes, [0xa5; 4]);
+    assert_eq!(source_value, 0xa5a5a5a5);
+    assert_eq!(target_value, 0x5a5a5a5a);
+
+    target_reply.send(0x87654321);
+    target.poll_device(&mut cx);
+    assert!(matches!(
+        target_read.poll_read(&mut cx, &mut bytes),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(bytes, [0x21, 0x43, 0x65, 0x87]);
+    bytes.fill(0xa5);
+    assert!(source_token.poll_read(&mut cx, &mut bytes).is_pending());
+    assert_eq!(bytes, [0xa5; 4]);
+    source_reply.send(0x01234567);
+    source.poll_device(&mut cx);
+    assert!(matches!(
+        source_token.poll_read(&mut cx, &mut bytes),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(bytes, [0x67, 0x45, 0x23, 0x01]);
+    source.poll_device(&mut cx);
+    target.poll_device(&mut cx);
+    assert!(source_host.requests.lock().is_empty());
+    assert!(target_host.requests.lock().is_empty());
+}
+
+// Test: Drop a partial-write token after its host read has been accepted.
+// Expected: Losing the completion consumer does not cancel the accepted write;
+//       its exact merged value reaches the host once and polling stays usable.
+#[test]
+fn dropped_completion_token_does_not_cancel_an_accepted_write() {
+    let host = Arc::new(Host::default());
+    let mut device = VgaProxyDevice::new(host.clone(), &Ports::default());
+    let mut cx = Context::from_waker(Waker::noop());
+    let token = deferred(device.pci_cfg_write(
+        0x24,
+        ByteEnabledDwordWrite::new(0x00007700, PciConfigByteEnable::BYTE1),
+    ));
+    device.poll_device(&mut cx);
+    let HostRequest::Read(0x24, read_reply) = host.next() else {
+        panic!("expected the accepted read-modify-write request");
+    };
+    drop(token);
+    read_reply.send(0x12345678);
+    device.poll_device(&mut cx);
+    let HostRequest::Write(0x24, 0x12347778, write_reply) = host.next() else {
+        panic!("expected the accepted write despite its dropped consumer");
+    };
+    write_reply.send(());
+    device.poll_device(&mut cx);
+    let mut value = 0;
+    let mut next = deferred(device.pci_cfg_read(
+        0x28,
+        ByteEnabledDwordRead::with_all_bytes_enabled(&mut value),
+    ));
+    device.poll_device(&mut cx);
+    let HostRequest::Read(0x28, read_reply) = host.next() else {
+        panic!("expected the subsequent independent read");
+    };
+    read_reply.send(0x89abcdef);
+    device.poll_device(&mut cx);
+    let mut bytes = [0; 4];
+    assert!(matches!(
+        next.poll_read(&mut cx, &mut bytes),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(bytes, [0xef, 0xcd, 0xab, 0x89]);
+    device.poll_device(&mut cx);
+    assert!(host.requests.lock().is_empty());
 }
