@@ -1143,6 +1143,8 @@ mod tests {
     use super::*;
     use test_with_tracing::test;
 
+    // Test: Request a power button on the PCAT chipset.
+    // Expected: The existing PIIX4 PM device handles it without a second button.
     #[test]
     fn pcat_power_button_uses_the_existing_pm_device() {
         let (_, recv) = mesh::channel();
@@ -1167,6 +1169,8 @@ mod tests {
         );
     }
 
+    // Test: Enable a power button for direct and UEFI boot on both architectures.
+    // Expected: Only opted-in manifests advertise one button with the guest GSI.
     #[test]
     fn acpi_power_button_is_opt_in_and_uses_the_supplied_interrupt() {
         for (arch, irq, gsi) in [
@@ -1242,6 +1246,8 @@ mod tests {
         )
     }
 
+    // Test: Build an HCL host without requesting serial backends.
+    // Expected: Neither architecture attaches or advertises UARTs.
     #[test]
     fn no_serial_has_no_dt_uarts() {
         for arch in [MachineArch::X86_64, MachineArch::Aarch64] {
@@ -1253,6 +1259,8 @@ mod tests {
         }
     }
 
+    // Test: Build every combination of configured COM backends.
+    // Expected: COM1/2 are described as a pair; COM3/4 need their own backend.
     #[test]
     fn com_dt_uarts_depend_on_configured_backends() {
         for mask in 0..16 {
@@ -1273,6 +1281,8 @@ mod tests {
         }
     }
 
+    // Test: Build the mandatory disconnected PCAT serial devices.
+    // Expected: All four devices exist without advertising device-tree UARTs.
     #[test]
     fn mandatory_disconnected_com_uarts_are_not_in_device_tree() {
         let result = VmManifestBuilder::new(BaseChipsetType::HypervGen1, MachineArch::X86_64)
@@ -1282,6 +1292,8 @@ mod tests {
         assert_eq!(uart_handle_count(&result), 4);
     }
 
+    // Test: Build a direct-boot manifest with a debug console but no COM backend.
+    // Expected: The serial placeholder and debug console do not advertise UARTs.
     #[test]
     fn placeholders_and_debugcon_are_not_uarts() {
         let result = VmManifestBuilder::new(
@@ -1307,6 +1319,8 @@ mod tests {
         );
     }
 
+    // Test: Configure one serial backend for an ARM HCL host.
+    // Expected: Both PL011 devices are attached and advertised instead of COM.
     #[test]
     fn arm_serial_attaches_both_pl011_uarts() {
         let mut backends = no_serial_backends();
@@ -1319,6 +1333,8 @@ mod tests {
         assert_eq!(uart_handle_count(&result), 2);
     }
 
+    // Test: Explicitly request disconnected serial ports on each architecture.
+    // Expected: Both ARM UARTs are advertised; disconnected x86 COM ports are not.
     #[test]
     fn explicit_disconnected_uarts_are_included() {
         for (arch, expected, count) in [
@@ -1333,6 +1349,8 @@ mod tests {
             assert_eq!(uart_handle_count(&result), count);
         }
     }
+    // Test: Configure debugger mode on selected builder ports.
+    // Expected: The default is disabled and enabling ports preserves the mask.
     #[test]
     fn serial_debugger_mode_builder_flag_defaults_false_and_can_enable() {
         let builder = VmManifestBuilder::new(BaseChipsetType::HypervGen1, MachineArch::X86_64);
@@ -1342,6 +1360,8 @@ mod tests {
         assert_eq!(builder.serial_debugger_mode, [true, false, false, true]);
     }
 
+    // Test: Enable IPMI KCS for UEFI guests of either architecture.
+    // Expected: Only opted-in manifests contain the architecture's BMC resource.
     #[test]
     fn ipmi_kcs_is_opt_in_and_uses_arch_specific_resource() {
         for (arch, resource_id) in [
@@ -1368,6 +1388,8 @@ mod tests {
         }
     }
 
+    // Test: Request the UEFI-only IPMI device for direct boot.
+    // Expected: The builder rejects this unsupported caller configuration.
     #[test]
     #[should_panic]
     fn ipmi_kcs_rejects_non_uefi_boot() {
@@ -1375,6 +1397,8 @@ mod tests {
             .with_ipmi_kcs();
     }
 
+    // Test: Generate COM and PL011 handles with debugger mode disabled.
+    // Expected: Every generated port retains normal serial backpressure mode.
     #[test]
     fn serial_debugger_mode_defaults_false_on_generated_handles() {
         let serial_16550 = serial_16550_devices(false, [false; 4], no_serial_backends());
@@ -1384,6 +1408,8 @@ mod tests {
         assert!(serial_pl011.iter().all(|handle| !handle.debugger_mode));
     }
 
+    // Test: Generate standard COM handles, including mixed backend assignments.
+    // Expected: Port addresses, IRQs, byte access widths and backend order survive.
     #[test]
     fn standard_com_resources_are_unchanged() {
         let devices = serial_16550_devices(false, [false; 4], no_serial_backends());
@@ -1396,8 +1422,25 @@ mod tests {
             assert_eq!(device.irq, irq);
             assert_eq!(device.register_width, 1);
         }
+
+        let devices = serial_16550_devices(
+            false,
+            [false; 4],
+            [
+                Some(serial_core::resources::NullSerialBackendHandle.into_resource()),
+                None,
+                Some(DisconnectedSerialBackendHandle.into_resource()),
+                Some(serial_core::resources::NullSerialBackendHandle.into_resource()),
+            ],
+        );
+        assert_eq!(
+            devices.each_ref().map(|device| device.io.id()),
+            ["null", "disconnected", "disconnected", "null"]
+        );
     }
 
+    // Test: Assign different debugger modes to individual COM and PL011 ports.
+    // Expected: Modes remain independent and COM wait-for-RTS applies to all ports.
     #[test]
     fn serial_debugger_mode_is_independent_per_port() {
         // One COM port in debugger mode, the rest normal.
@@ -1418,6 +1461,8 @@ mod tests {
         );
     }
 
+    // Test: Supply a null backend to an otherwise optional serial chipset.
+    // Expected: A null backend counts as configured and attaches the COM device.
     #[test]
     fn null_backend_adds_serial_ports_to_optional_serial_chipset() {
         let without_serial = VmManifestBuilder::new(
@@ -1451,6 +1496,8 @@ mod tests {
         );
     }
 
+    // Test: Let a PCIe root complex own legacy PCI configuration ports.
+    // Expected: Enlightened direct boot omits its fallback missing-PCI device.
     #[test]
     fn legacy_pci_config_io_for_pcie_omits_missing_pci_ports() {
         let manifest =
@@ -1477,6 +1524,8 @@ mod tests {
         );
     }
 
+    // Test: Build direct boot without an owner for legacy PCI configuration I/O.
+    // Expected: The fallback missing-PCI device remains in the manifest.
     #[test]
     fn missing_pci_ports_are_kept_without_root_complex_owner() {
         let manifest =
@@ -1616,6 +1665,117 @@ mod tests {
                 assert!(without.chipset_low_mmio_size > 0);
                 assert_eq!(without.vtl2_chipset_mmio_size, with.vtl2_chipset_mmio_size);
                 assert_eq!(without.vtl2_chipset_mmio_size > 0, hcl);
+            }
+        }
+    }
+
+    fn assert_battery_manifest(builder: impl Fn() -> VmManifestBuilder, expected_id: &str) {
+        let baseline = builder().build().unwrap();
+        assert!(
+            baseline
+                .chipset_devices
+                .iter()
+                .all(|device| device.name != "battery")
+        );
+
+        let (_, recv) = mesh::channel();
+        let result = builder().with_battery(recv).build().unwrap();
+        let batteries: Vec<_> = result
+            .chipset_devices
+            .iter()
+            .filter(|device| device.name == "battery")
+            .collect();
+        assert_eq!(batteries.len(), 1);
+        assert_eq!(batteries[0].resource.id(), expected_id);
+        assert_eq!(
+            result
+                .chipset_devices
+                .iter()
+                .filter(|device| device.name != "battery")
+                .map(|device| (&device.name, device.resource.id()))
+                .collect::<Vec<_>>(),
+            baseline
+                .chipset_devices
+                .iter()
+                .map(|device| (&device.name, device.resource.id()))
+                .collect::<Vec<_>>()
+        );
+        let pci_inventory = |result: &VmChipsetResult| {
+            result
+                .pci_chipset_devices
+                .iter()
+                .map(|device| {
+                    (
+                        device.name.clone(),
+                        device.resource.id().to_owned(),
+                        device.pci_bus_name.clone(),
+                        device.bdf,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pci_inventory(&result), pci_inventory(&baseline));
+        assert_eq!(
+            result.isa_dma_controller.as_ref().map(Resource::id),
+            baseline.isa_dma_controller.as_ref().map(Resource::id)
+        );
+    }
+
+    // Test: Opt into a battery on PCAT, direct boot, UEFI and HCL manifests.
+    // Expected: Exactly one architecture-specific battery is added; unrelated
+    //       chipset devices, PCI placement and ISA DMA resources are unchanged.
+    #[test]
+    fn battery_is_opt_in_and_preserves_chipset_peers() {
+        assert_battery_manifest(
+            || VmManifestBuilder::new(BaseChipsetType::HypervGen1, MachineArch::X86_64),
+            "batteryX64",
+        );
+        let builders: [fn(MachineArch) -> VmManifestBuilder; 4] = [
+            |arch| VmManifestBuilder::new(BaseChipsetType::HyperVGen2LinuxDirect, arch),
+            |arch| VmManifestBuilder::new(BaseChipsetType::UnenlightenedLinuxDirect, arch),
+            |arch| VmManifestBuilder::new(BaseChipsetType::HclHost, arch),
+            uefi_builder,
+        ];
+        for builder in builders {
+            for (arch, expected_id) in [
+                (MachineArch::X86_64, "batteryX64"),
+                (MachineArch::Aarch64, "batteryAArch64"),
+            ] {
+                assert_battery_manifest(|| builder(arch), expected_id);
+            }
+        }
+    }
+
+    // Test: Generate ARM serial handles with each possible backend combination.
+    // Expected: MMIO bases and SPIs stay with their port, absent backends become
+    //       disconnected, and each debugger mode follows its original backend.
+    #[test]
+    fn pl011_resources_preserve_backend_and_register_mapping() {
+        for mask in 0..4 {
+            let backends = std::array::from_fn(|index| {
+                (index < 2 && mask & (1 << index) != 0)
+                    .then(|| serial_core::resources::NullSerialBackendHandle.into_resource())
+            });
+            let devices = serial_pl011_devices([true, false, false, false], backends).unwrap();
+            for (index, (device, (base, irq))) in zip(
+                devices,
+                [
+                    (PL011_SERIAL0_BASE, PL011_SERIAL0_SPI),
+                    (PL011_SERIAL1_BASE, PL011_SERIAL1_SPI),
+                ],
+            )
+            .enumerate()
+            {
+                assert_eq!((device.base, device.irq), (base, irq));
+                assert_eq!(
+                    device.io.id(),
+                    if mask & (1 << index) == 0 {
+                        "disconnected"
+                    } else {
+                        "null"
+                    }
+                );
+                assert_eq!(device.debugger_mode, index == 0);
             }
         }
     }
