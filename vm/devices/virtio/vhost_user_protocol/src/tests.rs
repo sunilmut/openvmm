@@ -161,6 +161,103 @@ fn truncated_and_oversized_frames() {
     });
 }
 
+// Test: Receive eight live descriptors and then an independent descriptor-free frame.
+// Expected: Descriptor order and liveness survive sender closure, each endpoint
+//       reaches only its peer, and reused ancillary state cannot contaminate frames.
+#[test]
+fn maximum_descriptors_and_following_frame_are_isolated() {
+    DefaultPool::run_with(async |driver| {
+        let (sender, stream) = pair(&driver);
+        let receiver = VhostUserSocket::new(PolledSocket::new(&driver, stream).unwrap());
+        let (descriptors, mut peers): (Vec<_>, Vec<_>) =
+            (0..8).map(|_| UnixStream::pair().unwrap()).unzip();
+        sender
+            .send_message(&header(3), b"\0\xffx", &descriptors)
+            .await
+            .unwrap();
+        drop(descriptors);
+        sender
+            .send_message(&header(0), &[], &[] as &[OwnedFd])
+            .await
+            .unwrap();
+        let mut scm = ScmReceiver::new(VHOST_USER_MAX_FDS);
+        let (actual, payload, fds) = receiver.recv_message(&mut scm).await.unwrap();
+        assert_eq!(actual.request, VhostUserRequestCode::SET_CONFIG.0);
+        assert_eq!(actual.size, 3);
+        assert_eq!(payload, b"\0\xffx");
+        assert_eq!(fds.len(), 8);
+        assert!(scm.fds().is_empty());
+        for (index, (fd, peer)) in fds.into_iter().zip(&mut peers).enumerate() {
+            let mut received = UnixStream::from(fd);
+            received.write_all(&[index as u8, 0xff]).unwrap();
+            let mut actual = [0; 2];
+            peer.set_nonblocking(true).unwrap();
+            peer.read_exact(&mut actual).unwrap();
+            assert_eq!(actual, [index as u8, 0xff]);
+            drop(received);
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        }
+        let (actual, payload, fds) = receiver.recv_message(&mut scm).await.unwrap();
+        assert_eq!(actual.size, 0);
+        assert!(payload.is_empty());
+        assert!(fds.is_empty());
+        assert!(scm.fds().is_empty());
+    });
+}
+
+// Test: Reject an oversized or truncated frame carrying a live header descriptor.
+// Expected: Failure closes the received descriptor without affecting its sender,
+//       and the ancillary receiver remains usable for a fresh valid connection.
+#[test]
+fn failed_frames_release_descriptors_and_preserve_sender() {
+    DefaultPool::run_with(async |driver| {
+        let mut scm = ScmReceiver::new(VHOST_USER_MAX_FDS);
+        for oversized in [false, true] {
+            let (socket, mut peer) = pair(&driver);
+            let (event, mut event_peer) = UnixStream::pair().unwrap();
+            let request = header(if oversized { 4_194_305 } else { 2 });
+            assert_eq!(
+                unix_socket::send_with_fds(
+                    peer.as_fd(),
+                    &[IoSlice::new(request.as_bytes())],
+                    [event.as_fd()],
+                )
+                .unwrap(),
+                12
+            );
+            if !oversized {
+                peer.write_all(b"x").unwrap();
+                drop(peer);
+            }
+            let error = socket.recv_message(&mut scm).await.unwrap_err();
+            if oversized {
+                assert!(matches!(error, SocketError::PayloadTooLarge(4_194_305)));
+            } else {
+                assert!(matches!(error, SocketError::Closed));
+            }
+            assert!(scm.fds().is_empty());
+            event_peer.write_all(b"kept").unwrap();
+            let mut event = event;
+            event.set_nonblocking(true).unwrap();
+            let mut actual = [0; 4];
+            event.read_exact(&mut actual).unwrap();
+            assert_eq!(&actual, b"kept");
+            drop(event);
+            event_peer.set_nonblocking(true).unwrap();
+            assert_eq!(event_peer.read(&mut [0]).unwrap(), 0);
+
+            let (socket, mut peer) = pair(&driver);
+            peer.write_all(header(2).as_bytes()).unwrap();
+            peer.write_all(b"ok").unwrap();
+            let (actual, payload, fds) = socket.recv_message(&mut scm).await.unwrap();
+            assert_eq!(actual.size, 2);
+            assert_eq!(payload, b"ok");
+            assert!(fds.is_empty());
+            assert!(scm.fds().is_empty());
+        }
+    });
+}
+
 // Test: Reject version three even though its low bit is also set.
 // Expected: The protocol's two-bit version field equals one, not merely odd.
 // IGNORED: version_valid checks only bit zero, accepting reserved version three;
