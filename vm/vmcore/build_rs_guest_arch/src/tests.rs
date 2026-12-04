@@ -64,16 +64,50 @@ fn guest_arch_directives_distinguish_native_and_cross_guest_builds() {
         ]);
         assert_eq!(directives, expected, "host={host}, guest={guest:?}");
     }
-    for (host, guest) in [
-        ("x86_64", Some("riscv64")),
-        ("aarch64", Some("")),
-        ("riscv64", None),
+    for (host, guest, expected_error) in [
+        ("x86_64", Some("riscv64"), "unknown guest arch 'riscv64'"),
+        ("aarch64", Some(""), "unknown guest arch ''"),
+        ("riscv64", None, "unknown guest arch 'riscv64'"),
     ] {
         let output = run_build_script(host, guest);
         assert!(!output.status.success(), "host={host}, guest={guest:?}");
         let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains("unknown guest arch"), "{stderr}");
+        assert!(stderr.contains(expected_error), "{stderr}");
         let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(!stdout.contains("cargo:rustc-cfg=guest_arch="), "{stdout}");
+        let directives: Vec<_> = stdout
+            .lines()
+            .filter(|line| line.starts_with("cargo:"))
+            .collect();
+        assert_eq!(
+            directives,
+            ["cargo:rerun-if-env-changed=OPENVMM_GUEST_TARGET"],
+            "host={host}, guest={guest:?}"
+        );
+    }
+}
+
+// Test: Parse noncanonical architecture names used in build-script environment values.
+// Expected: Aliases, case changes, whitespace and target triples are rejected
+//       without normalizing the input, and errors retain the exact invalid value.
+#[test]
+fn guest_arch_parser_rejects_noncanonical_spellings() {
+    for (input, expected_error) in [
+        ("X86_64", "unknown guest arch 'X86_64'"),
+        ("AARCH64", "unknown guest arch 'AARCH64'"),
+        (" x86_64", "unknown guest arch ' x86_64'"),
+        ("x86_64 ", "unknown guest arch 'x86_64 '"),
+        ("aarch64\n", "unknown guest arch 'aarch64\n'"),
+        (
+            "x86_64-unknown-linux-gnu",
+            "unknown guest arch 'x86_64-unknown-linux-gnu'",
+        ),
+        ("arm64", "unknown guest arch 'arm64'"),
+        ("", "unknown guest arch ''"),
+    ] {
+        assert_eq!(
+            input.parse::<crate::GuestArch>().err().as_deref(),
+            Some(expected_error),
+            "input={input:?}"
+        );
     }
 }
