@@ -126,3 +126,99 @@ fn device_tree_memory_classification() {
         assert_eq!(usage.vtl2(), vtl2, "wire type {}", usage.0);
     }
 }
+
+// Test: Decode measured text containing a NUL under known and future policies.
+// Expected: The byte length, not policy or NUL termination, selects the text;
+//       bytes outside that length are ignored, but incomplete UTF-8 is rejected.
+#[test]
+fn measured_command_line_length_is_independent_of_policy() {
+    for policy in [0u16, 1, 0x1234] {
+        for (len, expected) in [(2u16, Some("a\0")), (3, None), (4, Some("a\0é"))] {
+            let mut wire = [0xff; 4096];
+            wire[..2].copy_from_slice(&policy.to_le_bytes());
+            wire[2..4].copy_from_slice(&len.to_le_bytes());
+            wire[4..8].copy_from_slice(&[b'a', 0, 0xc3, 0xa9]);
+            let page = ParavisorCommandLine::read_from_bytes(&wire).unwrap();
+            assert_eq!(page.policy, CommandLinePolicy(policy));
+            assert_eq!(page.command_line(), expected);
+        }
+    }
+}
+
+// Test: Decode wide region counts and noncanonical accepted bytes from the ABI.
+// Expected: High bits survive, every nonzero accepted byte means accepted, and
+//       a zero count terminates both region formats regardless of other bytes.
+#[test]
+fn imported_region_raw_flags_and_wide_counts() {
+    for accepted in [0, 2, 0x80, 0xff] {
+        for count in [0, 0x1_0000_0002u64] {
+            let mut wire = [
+                0x34, 0x12, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0xa5, 0xa5, 0xa5, 0xa5,
+                0xa5, 0xa5, 0xa5,
+            ];
+            wire[8..16].copy_from_slice(&count.to_le_bytes());
+            wire[16] = accepted;
+            let imported = ImportedRegionDescriptor::read_from_bytes(&wire).unwrap();
+            let shared = PageRegionDescriptor::read_from_bytes(&wire[..16]).unwrap();
+            if count == 0 {
+                assert_eq!(imported.pages(), None);
+                assert_eq!(shared.pages(), None);
+            } else {
+                assert_eq!(
+                    imported.pages(),
+                    Some((0x1_0000_1234, 0x1_0000_0002, accepted != 0))
+                );
+                assert_eq!(shared.pages(), Some((0x1_0000_1234, 0x1_0000_0002)));
+            }
+        }
+    }
+}
+
+// Test: Read and re-emit legacy and current persisted memory/interrupt handoffs.
+// Expected: Tagged wire data preserves high memory/MMIO addresses, NUMA ownership,
+//       unknown types and distinct CPU lists; omitted legacy CPU lists are empty.
+#[cfg(feature = "save_restore")]
+#[test]
+fn saved_state_wire_compatibility() {
+    use crate::shim::MemoryVtlType;
+    use crate::shim::save_restore::SavedState;
+    use memory_range::MemoryRange;
+
+    let legacy = [
+        0x0a, 0x1f, 0x0a, 0x0c, 0x08, 0x80, 0x80, 0x80, 0x80, 0x10, 0x10, 0x80, 0xe0, 0x80, 0x80,
+        0x10, 0x10, 0x81, 0x02, 0x1a, 0x06, 0x08, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x22, 0x04, 0x08,
+        0xdc, 0xfd, 0x03, 0x12, 0x12, 0x0a, 0x0c, 0x08, 0x80, 0x80, 0x80, 0x80, 0x20, 0x10, 0x80,
+        0x80, 0x80, 0x81, 0x20, 0x12, 0x02, 0x08, 0x06,
+    ];
+    for current in [false, true] {
+        let mut wire = legacy.to_vec();
+        if current {
+            wire.extend_from_slice(&[
+                0x1a, 0x03, 0x00, 0x81, 0x02, 0x22, 0x08, 0x80, 0x80, 0x04, 0xff, 0xff, 0xff, 0xff,
+                0x0f,
+            ]);
+        }
+        let mut state: SavedState = mesh_protobuf::decode(&wire).unwrap();
+        assert_eq!(state.partition_memory.len(), 1);
+        let memory = &mut state.partition_memory[0];
+        assert_eq!(memory.range, MemoryRange::new(0x1_0000_0000..0x1_0000_3000));
+        assert_eq!(memory.vnode, 257);
+        assert_eq!(memory.vtl_type, MemoryVtlType(u32::MAX));
+        let igvm_type: igvm_defs::MemoryMapEntryType = memory.igvm_type.clone().into();
+        assert_eq!(igvm_type, igvm_defs::MemoryMapEntryType(0xfedc));
+        memory.igvm_type = igvm_type.into();
+        assert_eq!(state.partition_mmio.len(), 1);
+        let mmio = &state.partition_mmio[0];
+        assert_eq!(mmio.range, MemoryRange::new(0x2_0000_0000..0x2_0020_0000));
+        assert_eq!(mmio.vtl_type, MemoryVtlType::VTL2_MMIO);
+        assert_eq!(
+            state.cpus_with_mapped_interrupts_no_io,
+            if current { &[0, 257][..] } else { &[] }
+        );
+        assert_eq!(
+            state.cpus_with_outstanding_io,
+            if current { &[65536, u32::MAX][..] } else { &[] }
+        );
+        assert_eq!(mesh_protobuf::encode(state), wire);
+    }
+}
