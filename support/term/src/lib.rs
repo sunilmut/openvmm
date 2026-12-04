@@ -207,18 +207,45 @@ mod tests {
         assert_eq!(&reply, b"secondary reply\r\n");
     }
 
-    // Test: Allocate two PTY pairs while both are live, then release one.
-    // Expected: Each secondary has a distinct device identity; dropping one
-    //       pair does not close or redirect the other pair's data stream.
+    // Test: Exchange distinct lines on two live PTY pairs, then release one.
+    // Expected: Each secondary has a distinct device identity and receives
+    //       only its own input; echo and replies stay on the matching primary.
+    //       Dropping one pair leaves the other pair's data stream intact.
     #[test]
     fn independent_pty_lifetimes() {
-        let first = open_pty().unwrap();
+        let mut first = open_pty().unwrap();
         let (mut primary, mut secondary) = open_pty().unwrap();
         let first_path =
             std::fs::read_link(format!("/proc/self/fd/{}", first.1.as_raw_fd())).unwrap();
         let second_path =
             std::fs::read_link(format!("/proc/self/fd/{}", secondary.as_raw_fd())).unwrap();
         assert_ne!(first_path, second_path);
+
+        first.0.write_all(b"first input\n").unwrap();
+        primary.write_all(b"other input\n").unwrap();
+        let mut first_input = [0; 12];
+        first.1.read_exact(&mut first_input).unwrap();
+        assert_eq!(&first_input, b"first input\n");
+        let mut other_input = [0; 12];
+        secondary.read_exact(&mut other_input).unwrap();
+        assert_eq!(&other_input, b"other input\n");
+
+        let mut first_echo = [0; 13];
+        first.0.read_exact(&mut first_echo).unwrap();
+        assert_eq!(&first_echo, b"first input\r\n");
+        let mut other_echo = [0; 13];
+        primary.read_exact(&mut other_echo).unwrap();
+        assert_eq!(&other_echo, b"other input\r\n");
+
+        first.1.write_all(b"first reply\n").unwrap();
+        secondary.write_all(b"other reply\n").unwrap();
+        let mut first_reply = [0; 13];
+        first.0.read_exact(&mut first_reply).unwrap();
+        assert_eq!(&first_reply, b"first reply\r\n");
+        let mut other_reply = [0; 13];
+        primary.read_exact(&mut other_reply).unwrap();
+        assert_eq!(&other_reply, b"other reply\r\n");
+
         drop(first);
         secondary.write_all(b"still connected\n").unwrap();
         let mut output = [0; 17];
