@@ -236,7 +236,10 @@ pub struct GuestSecretKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
+    // Test: Construct the legacy hardware protector header.
+    // Expected: Caller metadata is retained and every reserved byte is zero.
     #[test]
     fn hardware_key_protector_header_new() {
         let h = HardwareKeyProtectorHeader::new(2, 104, 0x1234, 1);
