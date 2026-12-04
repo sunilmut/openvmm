@@ -624,6 +624,7 @@ pub struct GdmaGenerateResetEventReq {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     const OOB_SIZES: [(u8, usize); 3] =
         [(CLIENT_OOB_8, 8), (CLIENT_OOB_24, 24), (CLIENT_OOB_32, 32)];
@@ -646,6 +647,8 @@ mod tests {
             + num_sge as usize * size_of::<Sge>()
     }
 
+    // Test: Compare each supported OOB layout with the producer's SGL boundary.
+    // Expected: The data length includes alignment padding and every SGE.
     #[test]
     fn data_len_reaches_the_end_of_the_sgl() {
         for (oob, oob_len) in OOB_SIZES {
@@ -660,6 +663,8 @@ mod tests {
         }
     }
 
+    // Test: Compare work entry lengths across OOB sizes and SGE counts.
+    // Expected: Each producer stride ends on the next 32-byte boundary.
     #[test]
     fn total_len_matches_the_producer_stride() {
         for (oob, oob_len) in OOB_SIZES {
@@ -677,3 +682,6 @@ mod tests {
 
 #[cfg(test)]
 mod access_tests;
+
+#[cfg(test)]
+mod wire_tests;

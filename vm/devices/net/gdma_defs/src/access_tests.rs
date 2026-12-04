@@ -222,3 +222,111 @@ fn zeroing_scatter_gather_destination_preserves_surrounding_memory() {
     gm.read_at(63, &mut second).unwrap();
     assert_eq!(second, [0xaa, 0, 0, 0, 0xaa]);
 }
+
+// Test: Fail in the second SG fragment after successfully transferring the first.
+// Expected: Completed fragments remain consumed, but a shorter retry starts at
+//       the failing fragment rather than skipping its valid bytes.
+#[test]
+fn failed_later_fragments_preserve_read_and_write_retry_positions() {
+    let gm = GuestMemory::allocate(4096);
+    gm.write_at(16, &[0xa1, 0xa2]).unwrap();
+    gm.write_at(4094, &[0xb1, 0xb2]).unwrap();
+    let wqe = work_entry(2, &[segment(16, 2), segment(4094, 3)]);
+    let mut read = wqe.access(&gm);
+    let mut bytes = [0; 5];
+    assert!(matches!(read.read(&mut bytes), Err(AccessError::Memory(_))));
+    assert_eq!(&bytes[..2], &[0xa1, 0xa2]);
+    assert_eq!(MemoryRead::len(&read), 3);
+    let mut retry = [0; 2];
+    read.read(&mut retry).unwrap();
+    assert_eq!(retry, [0xb1, 0xb2]);
+    assert_eq!(MemoryRead::len(&read), 1);
+    read.skip(1).unwrap();
+    assert_eq!(MemoryRead::len(&read), 0);
+
+    let mut write = wqe.access(&gm);
+    assert!(matches!(
+        write.write(&[1, 2, 3, 4, 5]),
+        Err(AccessError::Memory(_))
+    ));
+    assert_eq!(MemoryWrite::len(&write), 3);
+    let mut first = [0; 2];
+    gm.read_at(16, &mut first).unwrap();
+    assert_eq!(first, [1, 2]);
+    write.write(&[0xc1, 0xc2]).unwrap();
+    gm.read_at(4094, &mut retry).unwrap();
+    assert_eq!(retry, [0xc1, 0xc2]);
+    assert_eq!(MemoryWrite::len(&write), 1);
+}
+
+// Test: Use empty SG lists and skip an unmapped fragment before reading RAM.
+// Expected: Empty operations succeed without memory access; skipping advances
+//       the logical stream, including empty entries, without dereferencing GPAs.
+#[test]
+fn empty_operations_and_skip_do_not_access_guest_memory() {
+    let gm = GuestMemory::allocate(4096);
+    let empty = work_entry(2, &[]);
+    let mut access = empty.access(&gm);
+    access.read(&mut []).unwrap();
+    access.write(&[]).unwrap();
+    access.skip(0).unwrap();
+    assert_eq!(MemoryRead::len(&access), 0);
+    assert!(matches!(
+        access.read(&mut [0]),
+        Err(AccessError::OutOfRange(_, _))
+    ));
+
+    gm.write_at(16, &[0xd1, 0xd2]).unwrap();
+    let wqe = work_entry(2, &[segment(0, 0), segment(8192, 3), segment(16, 2)]);
+    let mut access = wqe.access(&gm);
+    access.skip(3).unwrap();
+    assert_eq!(MemoryRead::len(&access), 2);
+    let mut bytes = [0; 2];
+    access.read(&mut bytes).unwrap();
+    assert_eq!(bytes, [0xd1, 0xd2]);
+    access.read(&mut []).unwrap();
+    access.write(&[]).unwrap();
+    assert_eq!(MemoryWrite::len(&access), 0);
+}
+
+// Test: Decode inline tails around SGE boundaries with a padded 32-byte OOB.
+// Expected: Only the encoded payload is exposed; rejected writes and overreads
+//       leave the cursor available for a valid read of exactly those bytes.
+#[test]
+fn inline_tail_boundaries_exclude_padding_and_preserve_failed_positions() {
+    let gm = GuestMemory::allocate(4096);
+    let payload = [
+        0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+        0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e,
+        0x2f,
+    ];
+    for (count, tail, length) in [
+        (0, 0, 0),
+        (1, 1, 1),
+        (1, 15, 15),
+        (1, 0, 16),
+        (2, 1, 17),
+        (2, 15, 31),
+    ] {
+        let segments = [segment(0, 0); 2];
+        let mut wqe = work_entry(7, &segments[..count]);
+        wqe.header.params.set_sgl_direct(true);
+        wqe.header.last_vbytes = tail;
+        wqe.data[40..71].copy_from_slice(&payload);
+        assert_eq!(wqe.oob(), &[0xcc; 32]);
+        let mut access = wqe.access(&gm);
+        assert_eq!(MemoryRead::len(&access), length);
+        assert!(matches!(
+            access.write(&[0xff]),
+            Err(AccessError::OutOfRange(_, _))
+        ));
+        let mut beyond = vec![0xe7; length + 1];
+        assert!(access.read(&mut beyond).is_err());
+        assert_eq!(beyond, vec![0xe7; length + 1]);
+        assert_eq!(MemoryRead::len(&access), length);
+        let mut bytes = vec![0; length];
+        access.read(&mut bytes).unwrap();
+        assert_eq!(bytes, payload[..length]);
+        assert_eq!(MemoryRead::len(&access), 0);
+    }
+}
