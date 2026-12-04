@@ -459,12 +459,44 @@ mod tests {
                 None,
             ),
             (
+                Header::new_host_request(HostRequests(0x8002)),
+                [1, 2, 2, 0x80],
+                None,
+                None,
+                Some(HostRequests(0x8002)),
+                None,
+            ),
+            (
                 Header::new_host_notification(HostNotifications::TX_DATA_AVAILABLE),
                 [1, 1, 2, 0],
                 None,
                 None,
                 None,
                 Some(HostNotifications::TX_DATA_AVAILABLE),
+            ),
+            (
+                Header::read_from_bytes(&[1, 1, 2, 0xa5]).unwrap(),
+                [1, 1, 2, 0xa5],
+                None,
+                None,
+                None,
+                Some(HostNotifications::TX_DATA_AVAILABLE),
+            ),
+            (
+                Header::read_from_bytes(&[1, 4, 2, 0x5a]).unwrap(),
+                [1, 4, 2, 0x5a],
+                Some(GuestNotifications::SET_MODEM_STATUS),
+                None,
+                None,
+                None,
+            ),
+            (
+                Header::read_from_bytes(&[0xfd, 2, 0x34, 0x12]).unwrap(),
+                [0xfd, 2, 0x34, 0x12],
+                None,
+                None,
+                Some(HostRequests(0x1234)),
+                None,
             ),
             (
                 Header::read_from_bytes(&[1, 0xfe, 0xab, 0xcd]).unwrap(),
@@ -477,6 +509,8 @@ mod tests {
         ] {
             assert_eq!(header.as_bytes(), wire);
             let decoded = Header::read_from_bytes(&wire).unwrap();
+            assert_eq!(decoded.as_bytes(), wire);
+            assert_eq!(decoded.message_version, MessageVersions(wire[0]));
             assert_eq!(decoded.guest_notification(), guest);
             assert_eq!(decoded.host_response(), response);
             assert_eq!(decoded.host_request(), request);
@@ -523,6 +557,96 @@ mod tests {
         let decoded = RxDataResponse::read_from_bytes(&expected).unwrap();
         assert_eq!(&decoded.buffer[..decoded.buffer_length as usize], [0, 0xff]);
         assert_eq!(decoded.more_data_available, 1);
+    }
+
+    // Test: Exchange accepted/rejected versions and independent modem fields.
+    // Expected: Complete packets preserve the response flag, zero padding,
+    //       modem status and connection flag in their distinct wire positions.
+    #[test]
+    fn response_and_modem_wire_layout() {
+        for accepted in [0, 1] {
+            let response = VersionRequestResponse {
+                header: Header::new_host_response(HostRequests::VERSION),
+                version_accepted: accepted,
+                pad: 0,
+            };
+            let wire = [1, 3, 1, 0, accepted, 0];
+            assert_eq!(response.as_bytes(), wire);
+            let decoded = VersionRequestResponse::read_from_bytes(&wire).unwrap();
+            assert_eq!(decoded.header.host_response(), Some(HostRequests::VERSION));
+            assert_eq!(decoded.version_accepted, accepted);
+            assert_eq!(decoded.pad, 0);
+        }
+
+        for (modem_status, is_connected) in [(0xd0, 0), (0x30, 1), (0xff, 0), (0, 1)] {
+            let status = SetModumStatusMessage {
+                header: Header::new_guest_notification(GuestNotifications::SET_MODEM_STATUS),
+                modem_status,
+                is_connected,
+            };
+            let wire = [1, 4, 2, 0, modem_status, is_connected];
+            assert_eq!(status.as_bytes(), wire);
+            let decoded = SetModumStatusMessage::read_from_bytes(&wire).unwrap();
+            assert_eq!(
+                decoded.header.guest_notification(),
+                Some(GuestNotifications::SET_MODEM_STATUS)
+            );
+            assert_eq!(decoded.modem_status, modem_status);
+            assert_eq!(decoded.is_connected, is_connected);
+        }
+    }
+
+    // Test: Render overlapping notification/request IDs and future wire values.
+    // Expected: Diagnostics name IDs in the header's category and retain the
+    //       full numeric value for unknown requests and message categories.
+    #[test]
+    fn diagnostics_disambiguate_message_ids() {
+        for (wire, version, category, id) in [
+            (
+                [1, 1, 2, 0],
+                "HEADER_VERSION_1",
+                "HOST_NOTIFICATION",
+                "TX_DATA_AVAILABLE",
+            ),
+            (
+                [1, 2, 2, 0],
+                "HEADER_VERSION_1",
+                "HOST_REQUEST",
+                "GET_RX_DATA",
+            ),
+            (
+                [1, 3, 2, 0],
+                "HEADER_VERSION_1",
+                "HOST_RESPONSE",
+                "GET_RX_DATA",
+            ),
+            (
+                [1, 4, 2, 0],
+                "HEADER_VERSION_1",
+                "GUEST_NOTIFICATION",
+                "SET_MODEM_STATUS",
+            ),
+            ([1, 2, 2, 0xab], "HEADER_VERSION_1", "HOST_REQUEST", "43778"),
+            (
+                [1, 1, 2, 0xab],
+                "HEADER_VERSION_1",
+                "HOST_NOTIFICATION",
+                "TX_DATA_AVAILABLE",
+            ),
+            ([0xfe, 0xfd, 2, 0xab], "254", "253", "43778"),
+        ] {
+            let header = Header::read_from_bytes(&wire).unwrap();
+            assert_eq!(
+                format!("{header:?}"),
+                format!(
+                    "Header {{ message_version: {version}, message_type: {category}, message_id: {id} }}"
+                )
+            );
+        }
+        assert_eq!(
+            format!("{:?}", MessageId(0xab02)),
+            "MessageId { as_u16: 43778, host_notification: TX_DATA_AVAILABLE, host_request: 43778, guest_notification: SET_MODEM_STATUS }"
+        );
     }
 
     // Test: Decode future notification IDs and reject truncated packets.
