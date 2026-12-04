@@ -104,3 +104,96 @@ fn extended_report_identity_and_reservation() {
     header.rtype = nvm::ReservationType(7);
     assert!(from_nvme_reservation_report(&header, &input).is_err());
 }
+
+// Test: Translate mixed SAS-form identifiers and identifiers with near prefixes.
+// Expected: Exact SAS prefixes lose only the four-byte transport prefix and gain
+//       four trailing zeroes; all twelve payload bytes and other clients survive.
+#[test]
+fn sas_host_id_correction_preserves_payload_and_other_clients() {
+    let hosts = [
+        [6, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        [6, 0, 0, 0, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32],
+        [7, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        [6, 1, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        [6, 0, 1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        [6, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+    ];
+    let mut controllers = [nvm::RegisteredControllerExtended::new_zeroed(); 6];
+    for (index, controller) in controllers.iter_mut().enumerate() {
+        controller.hostid = hosts[index];
+        controller.cntlid = 0x8100 + index as u16;
+        controller.rkey = 0xfedc_ba98_7654_3200 + index as u64;
+        controller.rcsts = u8::from(index == 1).into();
+    }
+    let mut header = nvm::ReservationReport::new_zeroed();
+    header.regctl = 6u16.into();
+    header.rtype = nvm::ReservationType::EXCLUSIVE_ACCESS;
+
+    let report = from_nvme_reservation_report(&header, &controllers).unwrap();
+    assert_eq!(report.controllers.len(), 6);
+    assert_eq!(
+        report.controllers[0].host_id,
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        report.controllers[1].host_id,
+        [21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 0, 0, 0, 0]
+    );
+    for (index, actual) in report.controllers.iter().enumerate() {
+        assert_eq!(actual.controller_id, 0x8100 + index as u16);
+        assert_eq!(actual.key, 0xfedc_ba98_7654_3200 + index as u64);
+        assert_eq!(actual.holds_reservation, index == 1);
+        if index >= 2 {
+            assert_eq!(actual.host_id, hosts[index]);
+        }
+    }
+}
+
+// Test: Decode registration-only and active reports with noncanonical flag bytes.
+// Expected: Nonzero persistence is enabled, only ownership bit zero is used, and
+//       registrations, full-width metadata and an unaffected peer are preserved.
+#[test]
+fn report_flags_preserve_registrations_and_peers() {
+    let exclusive = Some(pr::ReservationType::ExclusiveAccess);
+    for (rtype, reservation, status, holds) in [
+        (0, None, 0x80u8, false),
+        (0, None, 0xfe, false),
+        (2, exclusive, 0, false),
+        (2, exclusive, 1, true),
+        (2, exclusive, 0x80, false),
+        (2, exclusive, 0xff, true),
+    ] {
+        for (ptpls, persistent) in [(0, false), (1, true), (2, true), (0x80, true), (0xff, true)] {
+            let mut header = nvm::ReservationReport::new_zeroed();
+            header.generation = u32::MAX;
+            header.regctl = 2u16.into();
+            header.rtype = nvm::ReservationType(rtype);
+            header.ptpls = ptpls;
+            let mut client = nvm::RegisteredControllerExtended::new_zeroed();
+            client.cntlid = 0xabcd;
+            client.rkey = u64::MAX;
+            client.hostid = [0xa5; 16];
+            client.rcsts = status.into();
+            let mut peer = nvm::RegisteredControllerExtended::new_zeroed();
+            peer.cntlid = 17;
+            peer.rkey = 0x0123_4567_89ab_cdef;
+            peer.hostid = [0x5a; 16];
+
+            let report = from_nvme_reservation_report(&header, &[client, peer]).unwrap();
+            assert_eq!(report.generation, u32::MAX);
+            assert_eq!(report.reservation_type, reservation);
+            assert_eq!(report.persist_through_power_loss, persistent);
+            assert_eq!(report.controllers.len(), 2);
+            let actual = &report.controllers[0];
+            assert_eq!(actual.controller_id, 0xabcd);
+            assert_eq!(actual.key, u64::MAX);
+            assert_eq!(actual.host_id, [0xa5; 16]);
+            assert_eq!(actual.holds_reservation, holds);
+            let actual_peer = &report.controllers[1];
+            assert_eq!(actual_peer.controller_id, 17);
+            assert_eq!(actual_peer.key, 0x0123_4567_89ab_cdef);
+            assert_eq!(actual_peer.host_id, [0x5a; 16]);
+            assert!(!actual_peer.holds_reservation);
+        }
+    }
+}
