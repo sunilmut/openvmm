@@ -6,9 +6,16 @@ use super::WatchdogServiceError;
 use super::WatchdogServices;
 use super::platform::BaseWatchdogPlatform;
 use super::platform::WatchdogPlatform;
+use super::resources::ResolveWatchdogPlatformError;
+use super::resources::StaticWatchdogPlatformResolver;
+use super::resources::WatchdogPlatformHandleKind;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use test_with_tracing::test;
+use vm_resource::PlatformResource;
+use vm_resource::ResolveResource;
+use vm_resource::Resource;
+use vm_resource::ResourceResolver;
 use vmcore::non_volatile_store::NonVolatileStore;
 use vmcore::non_volatile_store::NonVolatileStoreError;
 use vmcore::save_restore::SaveRestore;
@@ -213,5 +220,142 @@ fn saved_registers_restore_the_guest_deadline() {
                 assert_eq!(watchdog.read(Register::Config).unwrap(), 0x10);
             }
         }
+    });
+}
+
+// Test: Cloned resource registries resolve a preconfigured platform capability.
+// Expected: Resolution preserves durable status and registered callbacks, consumes
+//       the capability once across clones, and leaves an independent peer intact.
+#[test]
+fn resolved_platform_preserves_state_and_shared_consumption() {
+    pal_async::DefaultPool::run_with(async |_driver| {
+        let mut registries = Vec::new();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        for id in ["selected", "peer"] {
+            let data = Arc::new(Mutex::new(Some(vec![1])));
+            let mut platform = BaseWatchdogPlatform::new(Box::new(Store {
+                data: data.clone(),
+                fail_restore: false,
+                fail_persist: false,
+            }))
+            .await
+            .unwrap();
+            let events = events.clone();
+            let mut calls = 0;
+            platform.add_callback(Box::new(move || {
+                calls += 1;
+                events.lock().push((id, calls));
+            }));
+            let mut registry = ResourceResolver::new();
+            registry.add_resolver(StaticWatchdogPlatformResolver::new(Box::new(platform)));
+            registries.push((registry, data));
+        }
+        let (registry, data) = registries.remove(0);
+        let alias = registry.clone();
+        let mut platform = alias
+            .resolve::<WatchdogPlatformHandleKind, _>(Resource::new(PlatformResource), ())
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(*data.lock(), Some(vec![1]));
+        assert!(events.lock().is_empty());
+        for registry in [&registry, &alias] {
+            assert!(matches!(
+                registry
+                    .resolve::<WatchdogPlatformHandleKind, _>(Resource::new(PlatformResource), ())
+                    .await,
+                Err(vm_resource::ResolveError::ResolverError { source, .. })
+                    if matches!(
+                        source.downcast_ref::<ResolveWatchdogPlatformError>(),
+                        Some(ResolveWatchdogPlatformError::AlreadyConsumed)
+                    )
+            ));
+        }
+        drop(alias);
+        drop(registry);
+        assert!(platform.read_and_clear_boot_status().await);
+        assert!(!platform.read_and_clear_boot_status().await);
+        assert_eq!(*data.lock(), Some(vec![0]));
+        for call in 1..=2 {
+            platform.on_timeout().await;
+            assert_eq!(events.lock().len(), call);
+            assert_eq!(events.lock()[call - 1], ("selected", call));
+            assert_eq!(*data.lock(), Some(vec![1]));
+            assert_eq!(*registries[0].1.lock(), Some(vec![1]));
+        }
+        let (peer, peer_data) = registries.pop().unwrap();
+        let mut peer = peer
+            .resolve::<WatchdogPlatformHandleKind, _>(Resource::new(PlatformResource), ())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(peer.read_and_clear_boot_status().await);
+        assert_eq!(*peer_data.lock(), Some(vec![0]));
+        assert_eq!(*data.lock(), Some(vec![1]));
+        peer.on_timeout().await;
+        assert_eq!(
+            *events.lock(),
+            [("selected", 1), ("selected", 2), ("peer", 1)]
+        );
+        assert_eq!(*peer_data.lock(), Some(vec![1]));
+    });
+}
+
+// Test: Four callers simultaneously request the same platform capability.
+// Expected: Exactly one owns the original platform, all others receive the typed
+//       consumed error, and releasing the resolver does not invalidate the winner.
+#[test]
+fn concurrent_resolution_transfers_exactly_one_platform() {
+    pal_async::DefaultPool::run_with(async |_driver| {
+        let data = Arc::new(Mutex::new(Some(vec![1])));
+        let mut platform = BaseWatchdogPlatform::new(Box::new(Store {
+            data: data.clone(),
+            fail_restore: false,
+            fail_persist: false,
+        }))
+        .await
+        .unwrap();
+        let calls = Arc::new(Mutex::new(0));
+        let callback_calls = calls.clone();
+        platform.add_callback(Box::new(move || *callback_calls.lock() += 1));
+        let resolver = StaticWatchdogPlatformResolver::new(Box::new(platform));
+        let barrier = std::sync::Barrier::new(4);
+        let results = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        resolver.resolve(PlatformResource, ())
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let mut winners = Vec::new();
+        let mut rejected = 0;
+        for result in results {
+            match result {
+                Ok(platform) => winners.push(platform),
+                Err(ResolveWatchdogPlatformError::AlreadyConsumed) => rejected += 1,
+            }
+        }
+        assert_eq!(winners.len(), 1);
+        assert_eq!(rejected, 3);
+        assert_eq!(*calls.lock(), 0);
+        assert_eq!(*data.lock(), Some(vec![1]));
+        assert!(matches!(
+            resolver.resolve(PlatformResource, ()),
+            Err(ResolveWatchdogPlatformError::AlreadyConsumed)
+        ));
+        drop(resolver);
+        let mut winner = winners.pop().unwrap().into_inner();
+        assert!(winner.read_and_clear_boot_status().await);
+        assert_eq!(*data.lock(), Some(vec![0]));
+        winner.on_timeout().await;
+        assert_eq!(*calls.lock(), 1);
+        assert_eq!(*data.lock(), Some(vec![1]));
     });
 }

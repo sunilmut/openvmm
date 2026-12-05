@@ -461,8 +461,9 @@ mod tests {
             .await;
     }
 
-    /// A timeout must not block the polling thread on the platform's action:
-    /// that thread can be the one the action is waiting for.
+    // Test: Expiration starts a platform action gated by an explicit permit.
+    // Expected: Poll returns while pending, registers disable, and granting the
+    //       permit wakes the caller and completes the action exactly once.
     #[async_test]
     async fn timeout_action_is_polled_not_blocked_on(driver: DefaultDriver) {
         let TestWatchdog {
@@ -492,8 +493,9 @@ mod tests {
         assert_eq!(completed.load(Ordering::SeqCst), 1);
     }
 
-    /// Stopping the device finishes an in-flight action, so no saved state is
-    /// taken with a timeout still owed.
+    // Test: Stop waits for an in-flight timeout action to receive its permit.
+    // Expected: Finishing stays pending until woken, completes the action once,
+    //       and a subsequent finish returns ready without repeating it.
     #[async_test]
     async fn finish_runs_the_in_flight_action(driver: DefaultDriver) {
         let TestWatchdog {
@@ -533,6 +535,9 @@ mod tests {
         assert_eq!(completed.load(Ordering::SeqCst), 1);
     }
 
+    // Test: A pending finish is cancelled and retried before granting its permit.
+    // Expected: The same action completes once and the platform remains usable
+    //       for a second independently armed timeout.
     #[async_test]
     async fn cancelled_finish_can_be_retried(driver: DefaultDriver) {
         let TestWatchdog {
@@ -578,6 +583,9 @@ mod tests {
         assert_eq!(completed.load(Ordering::SeqCst), 2);
     }
 
+    // Test: Finish is called with an expired timer but no dispatched action.
+    // Expected: Only poll dispatches timeouts; finishing an earlier action leaves
+    //       a newly armed timer enabled until its own dispatch.
     #[async_test]
     async fn finish_does_not_dispatch_an_expired_timer(driver: DefaultDriver) {
         let TestWatchdog {
@@ -616,8 +624,9 @@ mod tests {
         assert_eq!(completed.load(Ordering::SeqCst), 2);
     }
 
-    /// A reset leaves the watchdog unconfigured, so a timer the guest armed
-    /// before the reset must not fire after it.
+    // Test: Reset occurs after arming and before advancing the stopped clock.
+    // Expected: Reset cancels the deadline and neither starts nor completes an
+    //       action after the old deadline passes.
     #[async_test]
     async fn reset_cancels_the_armed_timer(driver: DefaultDriver) {
         let TestWatchdog {
@@ -639,7 +648,9 @@ mod tests {
         assert_eq!(completed.load(Ordering::SeqCst), 0);
     }
 
-    /// Reset relies on stop having finished the action.
+    // Test: Reset is attempted while a dispatched platform action is pending.
+    // Expected: The reset invariant rejects the unfinished action with the
+    //       documented panic instead of discarding it.
     #[async_test]
     #[should_panic(expected = "reset with a timeout action in flight")]
     async fn reset_with_an_in_flight_action_panics(driver: DefaultDriver) {
@@ -656,6 +667,9 @@ mod tests {
         watchdog.reset();
     }
 
+    // Test: A second deadline expires while the first action awaits its permit.
+    // Expected: Actions serialize, each permit completes exactly one action,
+    //       and disabling does not cancel an already dispatched action.
     #[async_test]
     async fn rearm_and_disable_while_action_is_pending(driver: DefaultDriver) {
         let TestWatchdog {
@@ -695,6 +709,8 @@ mod tests {
         assert_eq!(completed.load(Ordering::SeqCst), 2);
     }
 
+    // Test: A permit is available before an armed timer expires.
+    // Expected: One poll completes the ready action and disables the timer.
     #[async_test]
     async fn ready_timeout_action_completes_in_one_poll(driver: DefaultDriver) {
         let TestWatchdog {
@@ -712,6 +728,9 @@ mod tests {
         assert_eq!(watchdog.read(Register::Config).unwrap() & 0b11, 0);
     }
 
+    // Test: Platform persistence awaits a permit and then succeeds or fails.
+    // Expected: Callbacks wait for persistence to finish and run exactly once
+    //       even when the RAM-backed store reports an error.
     #[async_test]
     async fn base_platform_persists_before_callbacks(driver: DefaultDriver) {
         use crate::platform::BaseWatchdogPlatform;
