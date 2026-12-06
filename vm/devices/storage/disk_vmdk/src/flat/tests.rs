@@ -375,6 +375,70 @@ async fn reads_across_ordered_extents() {
     );
 }
 
+// Test: Read across a partial intermediate source sector and a later offset extent.
+// Expected: Padding ends at the extent boundary; the next source bytes follow.
+#[cfg(target_os = "linux")]
+#[async_test]
+async fn preserves_padding_at_intermediate_extent_boundary(driver: pal_async::DefaultDriver) {
+    let directory = tempfile::tempdir().unwrap();
+    let first = directory.path().join("first.bin");
+    let second = directory.path().join("second.bin");
+    let mut first_bytes = vec![0x31; 512];
+    first_bytes.push(0x42);
+    std::fs::write(&first, first_bytes).unwrap();
+    std::fs::write(&second, [[0x91; 512], [0xa2; 512]].concat()).unwrap();
+    let path = write_descriptor(
+        &directory,
+        &descriptor(
+            "twoGbMaxExtentFlat",
+            "RW 2 FLAT \"first.bin\" 0
+RDONLY 1 FLAT \"second.bin\" 1",
+        ),
+    );
+    let expected = [[0x42].as_slice(), &[0; 511], &[0xa2; 512]].concat();
+
+    let blocking = open_disk(&path);
+    assert_eq!(blocking.sector_count(), 3);
+    assert_eq!(read_sectors(&blocking, 1, 2).await, expected);
+
+    let native = Disk::new(
+        FlatVmdkDisk::new(open_flat_vmdk(&path, true).unwrap(), Some(Box::new(driver))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(native.sector_count(), 3);
+    assert_eq!(read_sectors(&native, 1, 2).await, expected);
+}
+
+// Test: A missing later source must not yield a readable partial disk.
+// Expected: Opening identifies that source; fixing it restores ordered reads.
+#[async_test]
+async fn rejects_missing_later_extent_and_recovers() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("first.bin"), [0x31; 512]).unwrap();
+    let path = write_descriptor(
+        &directory,
+        &descriptor(
+            "twoGbMaxExtentFlat",
+            "RW 1 FLAT \"first.bin\" 0
+RW 1 FLAT \"second.bin\" 0",
+        ),
+    );
+    let missing = directory.path().join("second.bin");
+    assert!(matches!(
+        open_flat_vmdk(&path, true),
+        Err(OpenError::OpenExtent { path, source })
+            if path == missing && source.kind() == io::ErrorKind::NotFound
+    ));
+
+    std::fs::write(&missing, [0xa2; 512]).unwrap();
+    let disk = open_disk(&path);
+    assert_eq!(disk.sector_count(), 2);
+    assert_eq!(
+        read_sectors(&disk, 0, 2).await,
+        [[0x31; 512], [0xa2; 512]].concat()
+    );
+}
+
 /// Checks that 513 extents reuse one source handle and honor per-extent offsets.
 #[async_test]
 async fn reuses_source_file_across_more_than_512_extents() {
