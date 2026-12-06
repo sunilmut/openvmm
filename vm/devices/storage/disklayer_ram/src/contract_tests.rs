@@ -2,8 +2,9 @@
 // Licensed under the MIT License.
 
 use super::*;
-use disk_backend::DiskIo;
+use disk_backend::{DiskError, DiskIo};
 use disk_backend_resources::layer::RamDiskLayerHandle;
+use disk_layered::WriteNoOverwrite;
 use disk_layered::resolve::ResolveDiskLayerParameters;
 use guestmem::GuestMemory;
 use pal_async::DefaultDriver;
@@ -135,4 +136,86 @@ async fn resolved_overlay_geometry_preserves_lower_data(driver: DefaultDriver) {
         expected[4096..8192].fill(0x72);
         assert_eq!(bytes, expected);
     }
+}
+
+// Test: Write a mixed occupied and empty range without overwriting.
+// Expected: Existing sector bytes survive, the empty sector receives the
+//       request bytes, and the untouched neighboring sector remains zero.
+#[async_test]
+async fn no_overwrite_preserves_existing_and_writes_empty_sector() {
+    const SECTOR: usize = 512;
+    let layer = RamDiskLayer::new(3 * SECTOR as u64).unwrap();
+    let mem = GuestMemory::allocate(3 * SECTOR);
+    mem.write_at(0, &[0x31; SECTOR]).unwrap();
+    layer
+        .write(
+            &OwnedRequestBuffers::linear(0, SECTOR, false).buffer(&mem),
+            1,
+            false,
+        )
+        .await
+        .unwrap();
+
+    mem.write_at(0, &[0x72; 2 * SECTOR]).unwrap();
+    LayerIo::write_no_overwrite(&layer)
+        .unwrap()
+        .write_no_overwrite(
+            &OwnedRequestBuffers::linear(0, 2 * SECTOR, false).buffer(&mem),
+            1,
+        )
+        .await
+        .unwrap();
+
+    let disk = LayeredDisk::new(
+        false,
+        vec![LayerConfiguration {
+            layer: DiskLayer::new(layer),
+            write_through: false,
+            read_cache: false,
+        }],
+    )
+    .await
+    .unwrap();
+    mem.write_at(0, &[0xa5; 3 * SECTOR]).unwrap();
+    disk.read_vectored(
+        &OwnedRequestBuffers::linear(0, 3 * SECTOR, true).buffer(&mem),
+        0,
+    )
+    .await
+    .unwrap();
+    let mut bytes = [0; 3 * SECTOR];
+    mem.read_at(0, &mut bytes).unwrap();
+    assert_eq!(&bytes[..SECTOR], &[0; SECTOR]);
+    assert_eq!(&bytes[SECTOR..2 * SECTOR], &[0x31; SECTOR]);
+    assert_eq!(&bytes[2 * SECTOR..], &[0x72; SECTOR]);
+}
+
+// Test: Register a RAM layer resize waiter before changing its capacity.
+// Expected: An Inspect resize wakes the waiter with the new sector count;
+//       the old end sector is then outside the disk.
+#[async_test]
+async fn resize_wakes_waiter_and_rejects_old_end() {
+    let layer = RamDiskLayer::new(4 * 512).unwrap();
+    let mut wait = Box::pin(layer.wait_resize(4));
+    assert!(matches!(
+        futures::poll!(wait.as_mut()),
+        std::task::Poll::Pending
+    ));
+
+    let result = inspect::update("sector_count", "2", &layer).await.unwrap();
+    assert!(matches!(result.kind, inspect::ValueKind::Unsigned(2)));
+    assert_eq!(wait.await, 2);
+    assert_eq!(layer.sector_count(), 2);
+
+    let mem = GuestMemory::allocate(512);
+    assert!(matches!(
+        layer
+            .write(
+                &OwnedRequestBuffers::linear(0, 512, false).buffer(&mem),
+                2,
+                false,
+            )
+            .await,
+        Err(DiskError::IllegalBlock)
+    ));
 }
