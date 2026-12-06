@@ -116,3 +116,38 @@ fn vtl2_policy_survives_transport_and_partition_conversion() {
         }
     }
 }
+
+// Test: Transport every supported isolation kind, including SNP host data.
+// Expected: The wire keeps SNP launch data, while the partition receives the
+//       correct isolation kind regardless of whether SNP host data is present.
+#[test]
+fn isolation_transport_and_partition_kind() {
+    use crate::config::IsolationType;
+
+    for (isolation, expected, host_data) in [
+        (IsolationType::Vbs, virt::IsolationType::Vbs, None),
+        (
+            IsolationType::Snp { host_data: None },
+            virt::IsolationType::Snp,
+            None,
+        ),
+        (
+            IsolationType::Snp {
+                host_data: Some([0xa5; 32]),
+            },
+            virt::IsolationType::Snp,
+            Some([0xa5; 32]),
+        ),
+        (IsolationType::Cca, virt::IsolationType::Cca, None),
+    ] {
+        let (bytes, resources) = mesh::Message::new(isolation).serialize();
+        let restored: IsolationType = mesh::Message::serialized(&bytes, resources)
+            .parse()
+            .unwrap();
+        match restored {
+            IsolationType::Snp { host_data: actual } => assert_eq!(actual, host_data),
+            other => assert_eq!(other, isolation),
+        }
+        assert_eq!(virt::IsolationType::from(restored), expected);
+    }
+}
