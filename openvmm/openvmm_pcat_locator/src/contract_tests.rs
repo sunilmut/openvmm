@@ -113,3 +113,121 @@ fn explicit_dll_resources_are_not_whole_file_roms() {
     verify_location(find_svga_bios(Some(&vga_path)).unwrap(), 0x300, &vga);
     assert!(find_pcat_bios(Some(&vga_path)).is_err());
 }
+
+// Test: Empty and truncated PE-like blobs and short PE resources use explicit paths.
+// Expected: Raw detection ignores extensions; valid resources retain their declared
+//       range, including zero length, without including headers or trailing bytes.
+#[test]
+fn explicit_probe_boundaries_and_resource_lengths() {
+    let directory = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let path = directory.path().join("raw.dll");
+    for data in [
+        vec![],
+        b"MZ".to_vec(),
+        [b"MZ".as_slice(), &[0; 62]].concat(),
+    ] {
+        std::fs::write(&path, &data).unwrap();
+        verify_location(find_pcat_bios(Some(&path)).unwrap(), 0, &data);
+        verify_location(find_svga_bios(Some(&path)).unwrap(), 0, &data);
+    }
+
+    let path = directory.path().join("resource.bin");
+    for len in [0, 1, 17] {
+        let data = (0..len).map(|i| (i * 13 + 7) as u8).collect::<Vec<_>>();
+        // Even an empty resource must point inside its mapped section.
+        let stored = if data.is_empty() {
+            vec![0xfe]
+        } else {
+            data.clone()
+        };
+        let mut bios_image = resource_dll(b"VMFW", 13500, &stored);
+        bios_image[0x264..0x268].copy_from_slice(&(len as u32).to_le_bytes());
+        bios_image.extend_from_slice(b"not part of the ROM");
+        std::fs::write(&path, &bios_image).unwrap();
+        verify_location(find_pcat_bios(Some(&path)).unwrap(), 0x300, &data);
+
+        let mut vga_image = resource_dll(b"BIOS", 13501, &stored);
+        vga_image[0x264..0x268].copy_from_slice(&(len as u32).to_le_bytes());
+        vga_image.extend_from_slice(b"not part of the ROM");
+        std::fs::write(&path, &vga_image).unwrap();
+        verify_location(find_svga_bios(Some(&path)).unwrap(), 0x300, &data);
+    }
+}
+
+// Test: Recognized DLLs have a wrong resource ID or malformed resource directories.
+// Expected: Neither locator silently falls back to raw bytes or a default file;
+//       failures leave an opened peer intact and a corrected explicit file works.
+#[test]
+fn explicit_resource_errors_preserve_peers_and_recover() {
+    let directory = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let path = directory.path().join("candidate.dll");
+    let peer_path = directory.path().join("peer.bin");
+    let peer_data = b"unaffected peer";
+    std::fs::write(&peer_path, peer_data).unwrap();
+
+    for (resource_type, id) in [(b"VMFW", 13500u32), (b"BIOS", 13501)] {
+        let locator: fn(Option<&std::path::Path>) -> anyhow::Result<RomFileLocation> =
+            if resource_type == b"VMFW" {
+                find_pcat_bios
+            } else {
+                find_svga_bios
+            };
+        for defect in 0..4 {
+            let peer = find_pcat_bios(Some(&peer_path)).unwrap();
+            let data = b"corrected resource";
+            let mut image = resource_dll(resource_type, id, data);
+            match defect {
+                0 => image[0x230..0x234].copy_from_slice(&(id + 1).to_le_bytes()),
+                1 => image[0x98 + 128..0x98 + 136].fill(0),
+                2 => image[0x24e..0x250].fill(0),
+                3 => image[0x260..0x264].copy_from_slice(&0x9000_0000u32.to_le_bytes()),
+                _ => unreachable!(),
+            }
+            std::fs::write(&path, image).unwrap();
+            assert!(locator(Some(&path)).is_err(), "resource defect {defect}");
+            verify_location(peer, 0, peer_data);
+
+            std::fs::write(&path, resource_dll(resource_type, id, data)).unwrap();
+            verify_location(locator(Some(&path)).unwrap(), 0x300, data);
+        }
+    }
+}
+
+// Test: Multiple returned ROM handles outlive replacement of their explicit path.
+// Expected: Each opened handle retains its original file and independent cursor;
+//       subsequent lookup returns only the replacement bytes and resource range.
+#[test]
+fn returned_handles_are_independent_of_path_replacement() {
+    let directory = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let path = directory.path().join("firmware.bin");
+    let replacement = directory.path().join("replacement.bin");
+    let original = b"original ROM bytes";
+    let updated = b"replacement ROM bytes with a different length";
+
+    for resource in [false, true] {
+        let (old_image, new_image, start) = if resource {
+            (
+                resource_dll(b"VMFW", 13500, original),
+                resource_dll(b"VMFW", 13500, updated),
+                0x300,
+            )
+        } else {
+            (original.to_vec(), updated.to_vec(), 0)
+        };
+        std::fs::write(&path, old_image).unwrap();
+        let mut first = find_pcat_bios(Some(&path)).unwrap();
+        let mut second = find_pcat_bios(Some(&path)).unwrap();
+        let second_position = second.file.stream_position().unwrap();
+        first.file.seek(SeekFrom::Start(start + 3)).unwrap();
+        let mut byte = [0];
+        first.file.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [original[3]]);
+        assert_eq!(second.file.stream_position().unwrap(), second_position);
+        std::fs::write(&replacement, new_image).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+
+        verify_location(first, start, original);
+        verify_location(second, start, original);
+        verify_location(find_pcat_bios(Some(&path)).unwrap(), start, updated);
+    }
+}
