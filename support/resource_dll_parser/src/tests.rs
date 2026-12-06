@@ -141,3 +141,137 @@ fn language_selection_requires_exactly_one_entry() {
         );
     }
 }
+
+fn image_with_data_section(file_offset: u32, raw_size: u32) -> Vec<u8> {
+    let mut bytes = image();
+    put16(&mut bytes, 0x86, 2);
+    bytes[0x1b0..0x1b5].copy_from_slice(b".data");
+    for (offset, value) in [
+        (0x1b0 + 8, raw_size),
+        (0x1b0 + 12, 0x2000),
+        (0x1b0 + 16, raw_size),
+        (0x1b0 + 20, file_offset),
+        (0x1b0 + 36, 0x4000_0040),
+        (0x260, 0x2000),
+    ] {
+        put32(&mut bytes, offset, value);
+    }
+    bytes
+}
+
+// Test: Advertise a resource one byte beyond EOF or with the largest wire size.
+// Expected: Recognized PE resources exceeding available file bytes return errors,
+//       not spans that fail only when the caller reads the payload.
+#[test]
+fn resource_spans_cannot_extend_past_file() {
+    let descriptor = DllResourceDescriptor::new(b"VMFW", 13515);
+    for size in [0x21, u32::MAX] {
+        let mut bytes = image();
+        put32(&mut bytes, 0x264, size);
+        assert!(
+            parse(&bytes, &descriptor).is_err(),
+            "resource size {size:#x} extends beyond file EOF"
+        );
+    }
+}
+
+// Test: Map resource starts beyond EOF, including a large offset and wire size.
+// Expected: Even empty spans cannot start beyond EOF; adding wire values cannot
+//       wrap into a seemingly valid file span.
+#[test]
+fn mapped_resource_starts_must_not_exceed_file_length() {
+    let descriptor = DllResourceDescriptor::new(b"VMFW", 13515);
+    for (start, size) in [(0x321, 0), (0x321, 1), (u32::MAX, u32::MAX)] {
+        let mut bytes = image_with_data_section(start, 0x40);
+        put32(&mut bytes, 0x264, size);
+        assert!(
+            parse(&bytes, &descriptor).is_err(),
+            "mapped file start {start:#x} with size {size:#x} exceeds EOF"
+        );
+    }
+}
+
+// Test: Read a resource ending exactly at EOF and empty resources at or before EOF.
+// Expected: Valid mapped spans retain their exact file offsets and sizes,
+//       including an empty span at EOF, and the returned payload is readable.
+#[test]
+fn zero_size_and_exact_eof_resources_remain_readable() {
+    let descriptor = DllResourceDescriptor::new(b"VMFW", 13515);
+    for (mut bytes, size, expected_start) in [
+        (image(), 0, 0x300),
+        (image(), 0x20, 0x300),
+        (image_with_data_section(0x320, 0x40), 0, 0x320),
+    ] {
+        put32(&mut bytes, 0x264, size);
+        let directory = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let path = directory.path().join("boundary.dll");
+        std::fs::write(&path, &bytes).unwrap();
+        let mut file = File::open(path).unwrap();
+        let (start, len) = try_find_resource_from_dll(&file, &descriptor)
+            .unwrap()
+            .unwrap();
+        assert_eq!((start, len), (expected_start, size as usize));
+        file.seek(SeekFrom::Start(start)).unwrap();
+        let mut payload = vec![0; len];
+        file.read_exact(&mut payload).unwrap();
+        assert_eq!(
+            payload,
+            bytes[expected_start as usize..expected_start as usize + size as usize]
+        );
+    }
+}
+
+// Test: Locate a fully readable payload extending beyond its mapped section size.
+// Expected: File-bounds validation accepts the exact payload through EOF without
+//       adding a section-containment policy.
+#[test]
+fn readable_span_is_not_restricted_to_section_size() {
+    let descriptor = DllResourceDescriptor::new(b"VMFW", 13515);
+    let mut bytes = image_with_data_section(0x320, 0x10);
+    let expected = b"0123456789abcdefFEDCBA9876543210";
+    bytes.extend_from_slice(expected);
+    put32(&mut bytes, 0x264, 0x20);
+    let directory = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let path = directory.path().join("overlay.dll");
+    std::fs::write(&path, &bytes).unwrap();
+    let mut file = File::open(path).unwrap();
+    let (start, len) = try_find_resource_from_dll(&file, &descriptor)
+        .unwrap()
+        .unwrap();
+    assert_eq!((start, len), (0x320, 0x20));
+    file.seek(SeekFrom::Start(start)).unwrap();
+    let mut payload = vec![0; len];
+    file.read_exact(&mut payload).unwrap();
+    assert_eq!(payload, expected);
+}
+
+// Test: Combine an excessive size with missing type, missing ID or unmappable RVA.
+// Expected: Existing lookup and mapping errors take precedence over new bounds
+//       validation, rather than being replaced by a file-size error.
+#[test]
+fn lookup_errors_precede_file_bounds_validation() {
+    let mut bytes = image();
+    put32(&mut bytes, 0x264, u32::MAX);
+    for (descriptor, expected) in [
+        (
+            DllResourceDescriptor::new(b"BIOS", 13515),
+            "no entry for resource type found",
+        ),
+        (
+            DllResourceDescriptor::new(b"VMFW", 13516),
+            "no entry for id found",
+        ),
+    ] {
+        assert_eq!(
+            parse(&bytes, &descriptor).unwrap_err().to_string(),
+            expected
+        );
+    }
+    put32(&mut bytes, 0x260, 0x2000);
+    assert_eq!(
+        parse(&bytes, &DllResourceDescriptor::new(b"VMFW", 13515))
+            .unwrap_err()
+            .to_string(),
+        "unable to map data offset"
+    );
+}

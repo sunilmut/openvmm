@@ -30,6 +30,9 @@ use object::read::pe::PeFile64;
 /// file, but the given resource can not be found or loaded this function
 /// returns Err(...). On success the return value contains the starting offset
 /// into the file and its length.
+///
+/// The returned span is checked against the file length at lookup time. This
+/// does not read the payload bytes or validate the entire PE image.
 /// TODO: change the return types to a proper enum with variants like 'NotPeFile, NotFound, Ok(u64, usize)'
 pub fn try_find_resource_from_dll(
     file: &File,
@@ -85,7 +88,13 @@ pub fn try_find_resource_from_dll(
             .pe_file_range_at(offset)
             .context("unable to map data offset")?;
 
-        Ok(Some((result.0 as u64, len as usize)))
+        let start = u64::from(result.0);
+        let file_len = file.metadata()?.len();
+        if start > file_len || u64::from(len) > file_len - start {
+            bail!("resource data span extends beyond file");
+        }
+
+        Ok(Some((start, len as usize)))
     } else {
         // Failing to parse the file as a dll is fine, it means the file is
         // probably a blob instead.
