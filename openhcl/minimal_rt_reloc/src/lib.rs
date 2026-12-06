@@ -211,3 +211,81 @@ pub unsafe extern "C" fn relocate(mapped_addr: usize, vaddr: usize, dynamic_addr
         apply_rel(mapped_addr as u64, vaddr as u64, begin, end);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
+
+    #[repr(C)]
+    struct Image {
+        prefix: u64,
+        dynamic: [Elf64Dyn; 7],
+        rela: Elf64Rela,
+        rel: Elf64Rel,
+        words: [u64; 4],
+    }
+
+    // Test: apply valid RELA and REL relocations to an owned, aligned image.
+    // Expected: only the target words receive relocated values; neighbors
+    // retain their original values.
+    #[test]
+    fn relocates_valid_relative_records_without_touching_neighbors() {
+        let mut image = Image {
+            prefix: 0xbeef,
+            dynamic: [
+                Elf64Dyn {
+                    tag: ElfDynTag::RelA,
+                    val: core::mem::offset_of!(Image, rela),
+                },
+                Elf64Dyn {
+                    tag: ElfDynTag::RelAEnt,
+                    val: size_of::<Elf64Rela>(),
+                },
+                Elf64Dyn {
+                    tag: ElfDynTag::RelACount,
+                    val: 1,
+                },
+                Elf64Dyn {
+                    tag: ElfDynTag::Rel,
+                    val: core::mem::offset_of!(Image, rel),
+                },
+                Elf64Dyn {
+                    tag: ElfDynTag::RelEnt,
+                    val: size_of::<Elf64Rel>(),
+                },
+                Elf64Dyn {
+                    tag: ElfDynTag::RelCount,
+                    val: 1,
+                },
+                Elf64Dyn {
+                    tag: ElfDynTag::Null,
+                    val: 0,
+                },
+            ],
+            rela: Elf64Rela {
+                offset: core::mem::offset_of!(Image, words) as u64,
+                info: R_RELATIVE as u64,
+                addend: 0x123,
+            },
+            rel: Elf64Rel {
+                offset: (core::mem::offset_of!(Image, words) + 2 * size_of::<u64>()) as u64,
+                info: R_RELATIVE as u64,
+            },
+            words: [0xdead, 0x55, 0x456, 0xaa],
+        };
+        let mapped_addr = core::ptr::from_mut(&mut image) as usize;
+        let dynamic_addr = image.dynamic.as_mut_ptr() as usize;
+        let vaddr = 0x100000;
+
+        // SAFETY: all dynamic entries, records, and target words are valid and
+        // contained in the aligned, exclusively owned image.
+        unsafe { relocate(mapped_addr, vaddr, dynamic_addr) };
+
+        assert_eq!(image.prefix, 0xbeef);
+        assert_eq!(
+            image.words,
+            [vaddr as u64 + 0x123, 0x55, vaddr as u64 + 0x456, 0xaa]
+        );
+    }
+}

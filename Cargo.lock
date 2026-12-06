@@ -4993,6 +4993,9 @@ version = "0.0.0"
 [[package]]
 name = "minimal_rt_reloc"
 version = "0.0.0"
+dependencies = [
+ "test_with_tracing",
+]
 
 [[package]]
 name = "minircu"
