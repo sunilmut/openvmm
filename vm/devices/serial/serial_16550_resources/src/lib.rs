@@ -158,4 +158,48 @@ mod tests {
             assert!(!handle.debugger_mode);
         }
     }
+
+    // Test: Serialize custom MMIO and IO-port UART resources.
+    // Expected: High MMIO addresses, register widths, IRQs, backends, and
+    //       independent transport policies retain their exact values.
+    #[test]
+    fn custom_ports_preserve_address_and_transport_policy() {
+        let mmio = Serial16550DeviceHandle {
+            base: MmioOrIoPort::Mmio(0x1_0000_1ff0),
+            register_width: 4,
+            irq: 0x1_0004,
+            io: Resource::new(First),
+            wait_for_rts: true,
+            debugger_mode: false,
+        };
+        let (bytes, resources) = mesh::Message::new(mmio).serialize();
+        let restored: Serial16550DeviceHandle = mesh::Message::serialized(&bytes, resources)
+            .parse()
+            .unwrap();
+        assert!(matches!(restored.base, MmioOrIoPort::Mmio(0x1_0000_1ff0)));
+        assert_eq!(restored.register_width, 4);
+        assert_eq!(restored.irq, 0x1_0004);
+        assert_eq!(restored.io.id(), "test-first");
+        assert!(restored.wait_for_rts);
+        assert!(!restored.debugger_mode);
+
+        let io_port = Serial16550DeviceHandle {
+            base: MmioOrIoPort::IoPort(0x3f0),
+            register_width: 2,
+            irq: 9,
+            io: Resource::new(Second),
+            wait_for_rts: false,
+            debugger_mode: true,
+        };
+        let (bytes, resources) = mesh::Message::new(io_port).serialize();
+        let restored: Serial16550DeviceHandle = mesh::Message::serialized(&bytes, resources)
+            .parse()
+            .unwrap();
+        assert!(matches!(restored.base, MmioOrIoPort::IoPort(0x3f0)));
+        assert_eq!(restored.register_width, 2);
+        assert_eq!(restored.irq, 9);
+        assert_eq!(restored.io.id(), "test-second");
+        assert!(!restored.wait_for_rts);
+        assert!(restored.debugger_mode);
+    }
 }
