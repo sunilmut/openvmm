@@ -284,4 +284,133 @@ mod tests {
         assert_eq!(debug_level_to_string(0x0600_0000), "UNKNOWN");
         assert_eq!(debug_level_to_string(DEBUG_WARN | 0x0200_0000), "WARNING");
     }
+
+    // Test: Receive diagnostic policies from raw protobuf configuration fields.
+    // Expected: Custom and future bits survive transport and select only their
+    //       categories; only the all-bits policy admits an empty category mask.
+    #[test]
+    fn diagnostic_wire_policies_preserve_custom_masks() {
+        for (wire, accepted, rejected, empty) in [
+            (
+                &[0x08, 0x40][..],
+                &[DEBUG_INFO, DEBUG_INFO | DEBUG_WARN][..],
+                &[DEBUG_WARN, DEBUG_ERROR, 0x0200_0000][..],
+                false,
+            ),
+            (
+                &[0x08, 0x82, 0x80, 0x80, 0x10][..],
+                &[DEBUG_WARN, 0x0200_0000, DEBUG_WARN | DEBUG_VERBOSE][..],
+                &[DEBUG_INFO, DEBUG_ERROR, DEBUG_VERBOSE][..],
+                false,
+            ),
+            (
+                &[0x08, 0xff, 0xff, 0xff, 0xff, 0x0f][..],
+                &[DEBUG_ERROR, DEBUG_VERBOSE, 0x0200_0000][..],
+                &[][..],
+                true,
+            ),
+        ] {
+            let (policy,) = mesh_protobuf::decode::<(LogLevel,)>(wire).unwrap();
+            for &category in accepted {
+                assert!(policy.should_log(category), "{wire:x?}: {category:x}");
+            }
+            for &category in rejected {
+                assert!(!policy.should_log(category), "{wire:x?}: {category:x}");
+            }
+            assert_eq!(policy.should_log(0), empty);
+            assert_eq!(mesh_protobuf::encode((policy,)), wire);
+        }
+        let (disabled,) = mesh_protobuf::decode::<(LogLevel,)>(&[]).unwrap();
+        for category in [0, DEBUG_ERROR, DEBUG_WARN, DEBUG_INFO, u32::MAX] {
+            assert!(!disabled.should_log(category));
+        }
+        assert!(mesh_protobuf::encode((disabled,)).is_empty());
+        assert!(mesh_protobuf::decode::<(LogLevel,)>(&[0x08, 0x80]).is_err());
+    }
+
+    // Test: Transport UEFI configuration with independent architecture, flags,
+    //       optional payloads, generation ID, and rate-limit settings.
+    // Expected: Decode preserves each setting and opaque deferred JSON bytes,
+    //       including absent versus present-empty payloads and a zero limit.
+    #[test]
+    fn configuration_transport_preserves_independent_settings() {
+        let generation_id = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ];
+        for (command_set, secure_boot, use_mmio, payload, limit) in [
+            (UefiCommandSet::X64, true, false, None, None),
+            (
+                UefiCommandSet::Aarch64,
+                false,
+                true,
+                Some(&b""[..]),
+                Some(0),
+            ),
+            (
+                UefiCommandSet::X64,
+                false,
+                false,
+                Some(&b"deferred\x00\xff JSON"[..]),
+                Some(u32::MAX),
+            ),
+        ] {
+            let original = UefiConfig {
+                base_template: payload.map(|bytes| BaseTemplate {
+                    json: bytes.to_vec().into(),
+                }),
+                custom_uefi_json: payload.map(|bytes| bytes.to_vec().into()),
+                secure_boot,
+                initial_generation_id: generation_id,
+                use_mmio,
+                command_set: command_set.clone(),
+                diagnostics_log_level: LogLevel::make_info(),
+                diagnostics_rate_limit: limit,
+            };
+            let wire = mesh_protobuf::encode(original);
+            let decoded = mesh_protobuf::decode::<UefiConfig>(&wire).unwrap();
+            assert_eq!(decoded.command_set, command_set);
+            assert_eq!(decoded.secure_boot, secure_boot);
+            assert_eq!(decoded.use_mmio, use_mmio);
+            assert_eq!(decoded.initial_generation_id, generation_id);
+            assert_eq!(decoded.diagnostics_rate_limit, limit);
+            assert_eq!(
+                decoded
+                    .base_template
+                    .as_ref()
+                    .map(|base| base.json.as_bytes()),
+                payload
+            );
+            assert_eq!(
+                decoded
+                    .custom_uefi_json
+                    .as_ref()
+                    .map(|delta| delta.as_bytes()),
+                payload
+            );
+            assert!(decoded.diagnostics_log_level.should_log(DEBUG_INFO));
+            assert!(decoded.diagnostics_log_level.should_log(DEBUG_ERROR));
+            assert!(!decoded.diagnostics_log_level.should_log(DEBUG_VERBOSE));
+            assert!(!decoded.diagnostics_log_level.should_log(0));
+            assert_eq!(mesh_protobuf::encode(decoded), wire);
+        }
+    }
+
+    // Test: Render the complete firmware diagnostic vocabulary with unknown bits.
+    // Expected: Every supported category is retained once in protocol order;
+    //       future bits neither add labels nor erase known categories.
+    #[test]
+    fn diagnostic_labels_render_complete_vocabulary() {
+        assert_eq!(
+            debug_level_to_string(u32::MAX),
+            "INIT+WARNING+LOAD+FILESYSTEM+POOL+PAGE+INFO+DISPATCH+VARIABLE+\
+             BOOTMANAGER+BLOCKIO+NETWORK+UNDI+LOADFILE+EVENT+GCD+CACHE+\
+             VERBOSE+MANAGEABILITY+ERROR"
+        );
+        assert_eq!(
+            debug_level_to_string(0x0080_0000 | 0x0200_0000),
+            "MANAGEABILITY"
+        );
+        assert_eq!(debug_level_to_string(0x0040_0000 | 0x0200_0000), "VERBOSE");
+    }
 }
