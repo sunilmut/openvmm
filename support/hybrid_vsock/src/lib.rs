@@ -316,6 +316,33 @@ mod contract_tests {
         assert_eq!(custom.host_uds_path(&base).unwrap(), custom_path);
     }
 
+    // Test: Resolve GUIDs that differ by one field from the vsock template.
+    // Expected: A near-template service ID never aliases the numeric port,
+    //       even when that port's listener exists; missing IDs name their own path.
+    #[test]
+    fn near_template_service_ids_do_not_alias_numeric_listeners() {
+        let directory = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let base = directory.path().join("relay");
+        std::fs::write(directory.path().join("relay_291"), []).unwrap();
+
+        for id in [
+            guid::guid!("00000123-facc-11e6-bd58-64006a7986d3"),
+            guid::guid!("00000123-facb-11e7-bd58-64006a7986d3"),
+            guid::guid!("00000123-facb-11e6-bd59-64006a7986d3"),
+            guid::guid!("00000123-facb-11e6-bd58-64006a7986d2"),
+        ] {
+            let request = VsockPortOrId::Id(id);
+            let path = directory.path().join(format!("relay_{id}"));
+            assert_eq!(request.port(), None);
+            assert!(matches!(request.host_uds_path(&base),
+                Err(UdsPathError::NoListener(missing)) if missing == path));
+
+            std::fs::write(&path, []).unwrap();
+            assert_eq!(request.host_uds_path(&base).unwrap(), path);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
     // Test: Reject incomplete prefixes, malformed numbers/IDs and invalid UTF-8.
     // Expected: Protocol errors retain their category rather than admitting
     //       truncated, overflowing or non-address payloads.
