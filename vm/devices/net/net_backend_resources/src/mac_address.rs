@@ -83,7 +83,10 @@ mod tests {
     use crate::mac_address::InvalidMacAddress;
     use crate::mac_address::MacAddress;
     use std::str::FromStr;
+    use test_with_tracing::test;
 
+    // Test: Parse both MAC notations and reject malformed octets and separators.
+    // Expected: Valid text retains all six octets; malformed text returns an error.
     #[test]
     fn test_parse_mac_address() {
         let bad_macs = &[
