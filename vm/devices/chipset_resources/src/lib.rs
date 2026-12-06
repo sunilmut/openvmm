@@ -591,6 +591,10 @@ mod tests {
     use pal_async::async_test;
     use test_with_tracing::test;
     use vm_resource::ResolveResource;
+    use vm_resource::Resource;
+    use vm_resource::ResourceResolver;
+
+    vm_resource::register_static_resolvers!(cmos_rtc_time_source::SystemTimeClockResolver);
 
     // Test: Resolve independent real-time sources with signed millisecond offsets.
     // Expected: Each offset is applied with the correct sign and units, and
@@ -666,6 +670,75 @@ mod tests {
         drop(send);
         assert_eq!(handle.battery_status_recv.recv().await.unwrap(), initial);
         assert_eq!(handle.battery_status_recv.recv().await.unwrap(), update);
+        assert!(handle.battery_status_recv.recv().await.is_err());
+    }
+
+    // Test: Resolve a serialized, type-erased CMOS clock handle by its resource ID.
+    // Expected: The registered resolver retains the signed offset after transfer,
+    //       rather than returning an unadjusted or unresolvable host clock.
+    #[async_test]
+    async fn serialized_cmos_clock_resource_resolves_with_offset() {
+        let delta = -7_200_123;
+        let resource = Resource::new(cmos_rtc_time_source::SystemTimeClockHandle {
+            delta_milliseconds: delta,
+        });
+        let (bytes, resources) = mesh::Message::new(resource).serialize();
+        let resource: Resource<CmosRtcTimeSourceHandleKind> =
+            mesh::Message::serialized(&bytes, resources)
+                .parse()
+                .unwrap();
+
+        let mut host = SystemTimeClock::new(LocalClockDelta::ZERO);
+        let before = host.get_time();
+        let mut clock = ResourceResolver::new()
+            .resolve(resource, ())
+            .await
+            .unwrap()
+            .0;
+        let observed = clock.get_time() - LocalClockDelta::from_millis(delta);
+        let after = host.get_time();
+        assert!((before..=after).contains(&observed));
+    }
+
+    // Test: Transfer an ARM64 battery handle with a queued update and live sender.
+    // Expected: Both the queued and later nonuniform updates retain every field
+    //       in order, and the transferred receiver closes after the sender.
+    #[async_test]
+    async fn arm64_battery_channel_preserves_full_updates() {
+        use battery::BatteryDeviceHandleAArch64;
+        use battery::HostBatteryUpdate;
+
+        let (send, recv) = mesh::channel();
+        let queued = HostBatteryUpdate {
+            battery_present: true,
+            charging: false,
+            discharging: true,
+            rate: 317,
+            remaining_capacity: 1923,
+            max_capacity: 6301,
+            ac_online: false,
+        };
+        let later = HostBatteryUpdate {
+            battery_present: false,
+            charging: false,
+            discharging: false,
+            rate: 0,
+            remaining_capacity: 0,
+            max_capacity: 6301,
+            ac_online: true,
+        };
+        send.send(queued);
+        let (bytes, resources) = mesh::Message::new(BatteryDeviceHandleAArch64 {
+            battery_status_recv: recv,
+        })
+        .serialize();
+        let mut handle: BatteryDeviceHandleAArch64 = mesh::Message::serialized(&bytes, resources)
+            .parse()
+            .unwrap();
+        send.send(later);
+        drop(send);
+        assert_eq!(handle.battery_status_recv.recv().await.unwrap(), queued);
+        assert_eq!(handle.battery_status_recv.recv().await.unwrap(), later);
         assert!(handle.battery_status_recv.recv().await.is_err());
     }
 }
