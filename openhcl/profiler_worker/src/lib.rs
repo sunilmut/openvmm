@@ -246,6 +246,8 @@ pub async fn profile(request: ProfilerRequest, driver: &impl Driver) -> anyhow::
 
 #[cfg(test)]
 mod tests {
+    use test_with_tracing::test;
+
     #[test]
     fn test_parse_meminfo_free() {
         assert_eq!(
@@ -322,5 +324,33 @@ mod tests {
     fn test_parse_meminfo_free_real_data() {
         let contents = "MemTotal:       32658576 kB\nMemFree:        11105884 kB\nMemAvailable:   26792856 kB\nBuffers:          828448 kB\nCached:         14789464 kB";
         assert_eq!(super::parse_meminfo_free(contents).unwrap(), 10845);
+    }
+
+    // Test: Read free memory rather than the larger available-memory estimate.
+    // Expected: A missing MemFree is rejected; a preceding MemAvailable does
+    //       not replace MemFree at either side of the 10 MB profiling gate.
+    #[test]
+    fn profiler_memory_gate_uses_memfree() {
+        let available = "MemAvailable: 1048576 kB\n";
+        assert!(super::parse_meminfo_free(available).is_err());
+        assert_eq!(
+            super::parse_meminfo_free(&format!("{available}MemFree: 10239 kB\n")).unwrap(),
+            9
+        );
+        assert_eq!(
+            super::parse_meminfo_free(&format!("{available}MemFree: 10240 kB\n")).unwrap(),
+            10
+        );
+    }
+
+    // Test: Reject a malformed first MemFree entry instead of using later data.
+    // Expected: Empty, negative, and overflowing counts fail closed even if a
+    //       later line claims enough free memory to start the profiler.
+    #[test]
+    fn profiler_memory_gate_rejects_invalid_memfree() {
+        for invalid in ["", "-1", "18446744073709551616"] {
+            let contents = format!("MemFree: {invalid} kB\nMemFree: 20480 kB\n");
+            assert!(super::parse_meminfo_free(&contents).is_err(), "{invalid:?}");
+        }
     }
 }
