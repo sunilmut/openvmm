@@ -46,7 +46,10 @@ mod tests {
     use crate::reader::HvsFileReader;
     use crate::writer::HvsFileWriter;
     use std::io::Cursor;
+    use test_with_tracing::test;
 
+    // Test: Write and reopen an unsigned saved-state version.
+    // Expected: The exact unsigned value is available at its original path.
     #[test]
     fn round_trip_uint() {
         let buf = Cursor::new(Vec::new());
@@ -59,6 +62,8 @@ mod tests {
         assert_eq!(r.read_uint("/savedstate/VmVersion").unwrap(), 0x0A00);
     }
 
+    // Test: Write negative and positive signed values in the same file.
+    // Expected: Both values retain their signs and magnitudes after reopening.
     #[test]
     fn round_trip_int() {
         let buf = Cursor::new(Vec::new());
@@ -73,6 +78,8 @@ mod tests {
         assert_eq!(r.read_int("/test/positive").unwrap(), 999);
     }
 
+    // Test: Write and reopen a saved-state string.
+    // Expected: Its text is returned without the format's terminator.
     #[test]
     fn round_trip_string() {
         let buf = Cursor::new(Vec::new());
@@ -85,6 +92,8 @@ mod tests {
         assert_eq!(r.read_string("/savedstate/type").unwrap(), "Normal");
     }
 
+    // Test: Store both boolean states under distinct paths.
+    // Expected: The true and false keys remain distinguishable after reopening.
     #[test]
     fn round_trip_bool() {
         let buf = Cursor::new(Vec::new());
@@ -99,6 +108,8 @@ mod tests {
         assert!(!r.read_bool("/test/flag_false").unwrap());
     }
 
+    // Test: Store a small array containing distinct byte values.
+    // Expected: The inline array retains every byte in order.
     #[test]
     fn round_trip_array() {
         let data = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03];
@@ -112,6 +123,8 @@ mod tests {
         assert_eq!(r.read_array("/test/blob").unwrap(), data);
     }
 
+    // Test: Store a page-sized blob through file-object storage.
+    // Expected: Reading the array returns the entire original byte pattern.
     #[test]
     fn round_trip_file_object() {
         // Create a large blob that triggers file object storage (>= 2048)
@@ -130,6 +143,8 @@ mod tests {
         );
     }
 
+    // Test: Store five value types under a shared saved-state namespace.
+    // Expected: Each key returns its own exact value without affecting its peers.
     #[test]
     fn round_trip_multiple_keys() {
         let blob = vec![0xAA; 100];
@@ -155,6 +170,8 @@ mod tests {
         assert_eq!(r.read_int("/savedstate/vpcount").unwrap(), 4);
     }
 
+    // Test: Store a leaf beneath four nested ancestors.
+    // Expected: Reopening reconstructs the complete path and its value.
     #[test]
     fn round_trip_deep_paths() {
         let buf = Cursor::new(Vec::new());
@@ -167,6 +184,8 @@ mod tests {
         assert_eq!(r.read_uint("/a/b/c/d/value").unwrap(), 42);
     }
 
+    // Test: Request an absent path from a file containing another key.
+    // Expected: The lookup returns an error instead of the existing key's value.
     #[test]
     fn key_not_found() {
         let buf = Cursor::new(Vec::new());
@@ -184,6 +203,8 @@ mod tests {
     /// Per FORMAT.md ("Key table filling"), entries must exactly fill
     /// the data area. Free entries must be > 21 bytes; gaps of 1–21
     /// bytes must be absorbed into the preceding entry's SizeInBytes.
+    // Test: Vary 300 names and payload sizes across key-table boundaries.
+    // Expected: Entries fill each table exactly and all original arrays survive.
     #[test]
     fn no_entry_at_key_table_boundary() {
         use crate::defs::*;
@@ -259,6 +280,8 @@ mod tests {
         }
     }
 
+    // Test: Store 500 stamped file objects, exceeding one object table's capacity.
+    // Expected: Chained tables preserve every block's size and unique stamp.
     #[test]
     fn object_table_chaining() {
         // Each file object >= FILE_OBJECT_THRESHOLD gets its own object table
@@ -283,6 +306,8 @@ mod tests {
         }
     }
 
+    // Test: Query membership for an existing saved-state key and an absent path.
+    // Expected: Membership distinguishes the two paths after reopening.
     #[test]
     fn contains_key() {
         let buf = Cursor::new(Vec::new());
