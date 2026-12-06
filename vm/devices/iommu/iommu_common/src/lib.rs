@@ -518,6 +518,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
     use std::sync::atomic::Ordering;
+    use test_with_tracing::test;
 
     /// Identity translator: GPA == IOVA, never faults. Records nothing — the
     /// `rid` validation happens in `TranslatingMemory` before `translate` is
@@ -570,6 +571,8 @@ mod tests {
         }
     }
 
+    // Test: Invalidate a route whose callbacks inspect the registration list.
+    // Expected: Neither device lookup nor callback runs under the list lock.
     #[test]
     fn invalidate_does_not_hold_lock_during_retranslate() {
         let list = Arc::new(RetranslateInterruptsList::new());
@@ -585,6 +588,8 @@ mod tests {
         assert_eq!(route.retranslates.load(Ordering::SeqCst), 1);
     }
 
+    // Test: Access through a requester offset within the assigned bus range.
+    // Expected: Translated read and write reach the intended guest memory.
     #[test]
     fn rid_offset_in_range_translates() {
         let inner = GuestMemory::allocate(0x1000);
@@ -607,10 +612,13 @@ mod tests {
         assert_eq!(inner_buf, [0xAB, 0xCD]);
     }
 
+    // Test: Access through an offset past the subordinate bus.
+    // Expected: Both DMA directions fault without changing the backing RAM.
     #[test]
     fn rid_offset_out_of_range_faults() {
         let inner = GuestMemory::allocate(0x1000);
         let mut buf = [0u8; 2];
+        inner.fill_at(0, 0x5a, 0x1000).unwrap();
 
         // secondary 5 + offset (6 << 8) -> bus 11, above subordinate 10 ->
         // access faults
@@ -623,8 +631,14 @@ mod tests {
         );
         assert!(gm_above.read_at(0x100, &mut buf).is_err());
         assert!(gm_above.write_at(0x100, &[1, 2]).is_err());
+        assert_eq!(buf, [0; 2]);
+        let mut backing = [0; 2];
+        inner.read_at(0x100, &mut backing).unwrap();
+        assert_eq!(backing, [0x5a; 2]);
     }
 
+    // Test: Access without a requester override through the assigned bus.
+    // Expected: The derived secondary-bus identity reaches backing RAM.
     #[test]
     fn derived_rid_uses_secondary_bus_in_range() {
         // No override: the derived RID uses the secondary bus, which is
@@ -739,6 +753,53 @@ mod contract_tests {
         assert_eq!(translator.0.lock().len(), translated);
         inner.read_at(0, &mut physical).unwrap();
         assert_eq!(physical, expected);
+    }
+
+    // Test: Reassign a live bus range while a VF offset crosses its boundary.
+    // Expected: Invalid RIDs cannot wrap or touch RAM; a valid reassignment
+    //       recovers DMA with the new requester identity and leaves peers intact.
+    #[test]
+    fn live_bus_reassignment_rejects_invalid_rids_and_recovers() {
+        let inner = GuestMemory::allocate(0x4000);
+        inner.fill_at(0, 0x5a, 0x4000).unwrap();
+        let translator = PagedTranslator::default();
+        let buses = AssignedBusRange::new();
+        buses.set_bus_range(254, 255);
+        let vf = TranslatingMemory::new_guest_memory_for_rid_offset(
+            "vf",
+            translator.clone(),
+            buses.clone(),
+            0x201,
+            inner.clone(),
+        );
+        let mut observed = [0xcc];
+        assert!(vf.read_at(0x40, &mut observed).is_err());
+        assert!(vf.write_at(0x40, &[0x73]).is_err());
+        assert_eq!(observed, [0xcc]);
+        assert!(translator.0.lock().is_empty());
+
+        buses.set_bus_range(4, 6);
+        let peer = TranslatingMemory::new_guest_memory_for_rid_offset(
+            "peer",
+            translator.clone(),
+            buses.clone(),
+            0x01,
+            inner.clone(),
+        );
+        vf.write_at(0x40, &[0x73]).unwrap();
+        peer.read_at(0x41, &mut observed).unwrap();
+        assert_eq!(observed, [0x5a]);
+        buses.set_bus_range(5, 5);
+        assert!(vf.fill_at(0x40, 0x11, 1).is_err());
+        assert_eq!(translator.0.lock().len(), 2);
+
+        let mut physical = [0; 3];
+        inner.read_at(0x203f, &mut physical).unwrap();
+        assert_eq!(physical, [0x5a, 0x73, 0x5a]);
+        assert_eq!(
+            *translator.0.lock(),
+            [(0x601, 0x40, true), (0x401, 0x41, false)]
+        );
     }
 
     #[derive(Default)]
