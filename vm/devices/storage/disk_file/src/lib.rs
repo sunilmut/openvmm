@@ -247,6 +247,8 @@ mod tests {
         Disk::new(FileDisk::open(file, false).unwrap()).unwrap()
     }
 
+    // Test: Shrink an opened file between metadata capture and sector read.
+    // Expected: Short reads fail without copying partial data to guest memory.
     #[async_test]
     async fn short_read_returns_error() {
         let file = tempfile::tempfile().unwrap();
@@ -269,6 +271,8 @@ mod tests {
         assert_eq!(contents, [0xcd; SECTOR_SIZE]);
     }
 
+    // Test: Apply the shared disk sector-range contract to a file-backed disk.
+    // Expected: Invalid ranges are rejected without affecting valid sectors.
     #[async_test]
     async fn sector_range_conformance() {
         storage_tests::sector_range::test_disk_sector_range_conformance(&file_disk()).await;
@@ -281,6 +285,8 @@ mod tests {
     /// This is the one defect in this area whose symptom was silent wrong data
     /// rather than a panic, so the test asserts both that the request is
     /// rejected and that it did not return the contents of sector 0.
+    // Test: Request a sector whose shifted byte offset would wrap to zero.
+    // Expected: The request fails instead of returning sector-zero data.
     #[async_test]
     async fn sector_does_not_wrap_when_shifted() {
         let disk = file_disk();
@@ -463,5 +469,47 @@ mod contract_tests {
                 .is_err()
         );
         assert_eq!(fs::read(path).unwrap(), [0x32; 1024]);
+    }
+
+    // Test: Grow a regular file after opening its disk view.
+    // Expected: The original virtual size remains authoritative for reads and
+    //       writes, while valid sectors and the appended file bytes survive.
+    #[async_test]
+    async fn open_size_snapshot_rejects_later_file_growth() {
+        let directory = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let path = directory.path().join("disk");
+        fs::write(&path, [0x51; 1024]).unwrap();
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let mut external = file.try_clone().unwrap();
+        let disk = FileDisk::open(file, false).unwrap();
+        external.seek(SeekFrom::End(0)).unwrap();
+        external.write_all(&[0xa7; 512]).unwrap();
+
+        let memory = GuestMemory::allocate(512);
+        memory.write_at(0, &[0x6c; 512]).unwrap();
+        let read = OwnedRequestBuffers::linear(0, 512, true);
+        let write = OwnedRequestBuffers::linear(0, 512, false);
+        assert!(matches!(
+            disk.read(&read.buffer(&memory), 2).await,
+            Err(DiskError::IllegalBlock)
+        ));
+        assert!(matches!(
+            disk.write(&write.buffer(&memory), 2, false).await,
+            Err(DiskError::IllegalBlock)
+        ));
+        let mut bytes = [0; 512];
+        memory.read_at(0, &mut bytes).unwrap();
+        assert_eq!(bytes, [0x6c; 512]);
+
+        disk.read(&read.buffer(&memory), 1).await.unwrap();
+        memory.read_at(0, &mut bytes).unwrap();
+        assert_eq!(bytes, [0x51; 512]);
+        let mut expected = vec![0x51; 1024];
+        expected.extend_from_slice(&[0xa7; 512]);
+        assert_eq!(fs::read(&path).unwrap(), expected);
     }
 }
