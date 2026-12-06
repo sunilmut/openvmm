@@ -37,6 +37,43 @@ fn write_image(file: &mut File, footer: &[u8; 512]) {
     file.write_all(footer).unwrap();
 }
 
+// Test: Convert a raw image with nonuniform data into a fixed VHD.
+// Expected: Every payload byte is retained, and the appended footer has the
+//       independently specified fixed-disk fields and checksum.
+#[test]
+fn make_fixed_appends_interoperable_footer_without_changing_payload() {
+    let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let path = dir.path().join("converted.vhd");
+    let mut file = File::options()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let payload: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+    file.write_all(&payload).unwrap();
+
+    Vhd1Disk::make_fixed(&file).unwrap();
+    file.rewind().unwrap();
+    let mut image = Vec::new();
+    file.read_to_end(&mut image).unwrap();
+    assert_eq!(image.len(), payload.len() + 512);
+    assert_eq!(&image[..payload.len()], payload.as_slice());
+
+    let footer = &image[payload.len()..];
+    assert_eq!(&footer[..8], b"conectix");
+    assert_eq!(&footer[8..12], &2_u32.to_be_bytes());
+    assert_eq!(&footer[12..16], &0x10000_u32.to_be_bytes());
+    assert_eq!(&footer[16..24], &[0xff; 8]);
+    assert_eq!(&footer[40..48], &(payload.len() as u64).to_be_bytes());
+    assert_eq!(&footer[48..56], &(payload.len() as u64).to_be_bytes());
+    assert_eq!(&footer[60..64], &2_u32.to_be_bytes());
+    let mut expected = [0; 512];
+    expected.copy_from_slice(footer);
+    checksum(&mut expected);
+    assert_eq!(&footer[64..68], &expected[64..68]);
+}
+
 // Test: Open an independently encoded fixed VHD through the disk and resolver.
 // Expected: The payload and UUID survive I/O/flush without modifying its footer,
 //       and the resolved read-only view returns the same updated sectors.
