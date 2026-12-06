@@ -63,6 +63,15 @@ mod contract_tests {
 
     use test_with_tracing::test;
 
+    // Test: Read the processor timestamp counter twice in program order.
+    // Expected: The second reading advances, rather than returning a constant.
+    #[test]
+    fn rdtsc_advances_between_reads() {
+        let first = super::rdtsc();
+        let second = super::rdtsc();
+        assert!(second > first, "TSC did not advance: {first} -> {second}");
+    }
+
     // Test: Compare CPUID vendor registers and the decoded processor signature
     //       against the independently published Linux processor inventory.
     // Expected: Register order and leaf selection describe a real host CPU,
