@@ -209,6 +209,9 @@ mod tests {
         FileSerialBackend::new(FileSerialConfig::new(output, "test-console.log".into()))
     }
 
+    // Test: Serial output writes several sizes, including an empty buffer.
+    // Expected: Every accepted byte is visible in the host file before its
+    //       write returns, and dropping the backend preserves the output.
     #[test]
     fn writes_complete_before_returning() {
         let output = tempfile::NamedTempFile::new().unwrap();
@@ -246,6 +249,10 @@ mod tests {
         }
     }
 
+    // Test: Read and disconnect waiters are registered before write failure
+    //       or explicit close terminates an output-only serial backend.
+    // Expected: Both waiters wake, carrier clears, reads report EOF, and later
+    //       writes are discarded without reconnecting.
     #[test]
     fn failure_and_close_disconnect_and_wake_waiters() {
         for fail in [false, true] {
@@ -307,6 +314,10 @@ mod tests {
         }
     }
 
+    // Test: Append and truncate file configurations are resolved, reclaimed,
+    //       and resolved again between two serial writes.
+    // Expected: Reclamation preserves the selected file mode and position,
+    //       with each write immediately visible and retained after drop.
     #[test]
     fn reclaim_preserves_append_and_truncate() {
         DefaultPool::run_with(async |driver| {

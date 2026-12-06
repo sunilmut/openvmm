@@ -156,3 +156,29 @@ fn unix_stream_and_listener_ownership() {
         assert!(!backend.is_connected());
     });
 }
+
+// Test: A live Unix peer queues input before an empty serial read.
+// Expected: The read returns zero without dropping carrier or consuming input;
+//       the queued bytes remain readable and only genuine EOF disconnects.
+#[cfg(unix)]
+#[test]
+fn zero_length_read_preserves_connection() {
+    pal_async::DefaultPool::run_with(async |driver| {
+        let (stream, mut peer) = unix_socket::UnixStream::pair().unwrap();
+        peer.write_all(b"queued").unwrap();
+        let mut backend = SocketSerialBackend::new(Box::new(driver), stream.into()).unwrap();
+        assert!(backend.is_connected());
+        assert_eq!(backend.read(&mut []).await.unwrap(), 0);
+        assert!(
+            backend.is_connected(),
+            "an empty read must not drop carrier"
+        );
+        let mut input = [0; 6];
+        backend.read_exact(&mut input).await.unwrap();
+        assert_eq!(&input, b"queued");
+        assert!(backend.is_connected());
+        drop(peer);
+        assert_eq!(backend.read(&mut input).await.unwrap(), 0);
+        assert!(!backend.is_connected());
+    });
+}

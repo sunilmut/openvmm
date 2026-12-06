@@ -180,6 +180,9 @@ impl AsyncRead for SocketSerialBackend {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         let Some(current) = &mut self.current else {
             return Poll::Ready(Ok(0));
         };
@@ -272,6 +275,9 @@ mod tests {
         drop(peer);
     }
 
+    // Test: A TCP peer sends input, closes, and is replaced on the same listener.
+    // Expected: Input is delivered before EOF clears carrier, and a replacement
+    //       peer can connect through the retained listener.
     #[async_test]
     async fn read_returns_input_then_eof_and_accepts_replacement(driver: DefaultDriver) {
         let (mut backend, address) = new_backend(driver);
@@ -288,6 +294,9 @@ mod tests {
         let _replacement = connect_peer(&mut backend, address).await;
     }
 
+    // Test: A TCP peer resets its connection before the serial backend reads.
+    // Expected: The read error becomes EOF, clears carrier, and leaves the
+    //       listener able to accept a replacement connection.
     #[async_test]
     async fn read_failure_returns_eof_and_accepts_replacement(driver: DefaultDriver) {
         let (mut backend, address) = new_backend(driver);
