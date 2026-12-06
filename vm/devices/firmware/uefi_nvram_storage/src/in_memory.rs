@@ -472,18 +472,24 @@ mod tests {
     use super::*;
     use pal_async::async_test;
 
+    // Test: Set, replace, enumerate and remove one variable through NvramStorage.
+    // Expected: Reads return the latest bytes and a removed key is absent.
     #[async_test]
     async fn nvram_trait_single_variable() {
         let mut nvram = InMemoryNvram::new();
         impl_agnostic_tests::test_single_variable(&mut nvram).await;
     }
 
+    // Test: Enumerate multiple variables with a returned key as the cursor.
+    // Expected: Every key appears once and repeated cursor reads agree.
     #[async_test]
     async fn nvram_trait_next() {
         let mut nvram = InMemoryNvram::new();
         impl_agnostic_tests::test_next(&mut nvram).await;
     }
 
+    // Test: Store separate variables and append to one through NvramStorage.
+    // Expected: Each initial value survives and the append changes only its target.
     #[async_test]
     async fn nvram_trait_multiple_variable() {
         let mut nvram = InMemoryNvram::new();

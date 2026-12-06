@@ -106,6 +106,72 @@ async fn boxed_storage_preserves_namespaces_attributes_and_timestamps() {
     namespace_and_append_contract(&mut store).await;
 }
 
+// Test: Delete an enumeration cursor and clear the in-memory store.
+// Expected: The deleted cursor is invalid while another variable remains;
+//       iteration, lookup and enumeration reflect clear and subsequent reuse.
+#[async_test]
+async fn in_memory_deleted_cursor_and_clear_reset_public_state() {
+    let vendor = guid::guid!("01234567-89ab-cdef-0123-456789abcdef");
+    let first = Ucs2LeVec::from("A");
+    let second = Ucs2LeVec::from("B");
+    let timestamp = EFI_TIME {
+        year: 2026,
+        month: 12,
+        day: 6,
+        ..Default::default()
+    };
+    let mut store = InMemoryNvram::new();
+    store
+        .set_variable(&first, vendor, 0x41, vec![1, 2], timestamp)
+        .await
+        .unwrap();
+    store
+        .set_variable(&second, vendor, 0x42, vec![3, 4], timestamp)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .iter()
+            .map(|entry| (
+                entry.name.to_owned(),
+                entry.vendor,
+                entry.attr,
+                entry.data.to_vec()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (first.clone(), vendor, 0x41, vec![1, 2]),
+            (second.clone(), vendor, 0x42, vec![3, 4]),
+        ]
+    );
+    assert!(store.remove_variable(&first, vendor).await.unwrap());
+    assert_eq!(
+        store.next_variable(Some((&first, vendor))).await.unwrap(),
+        NextVariable::InvalidKey
+    );
+    assert_eq!(
+        store.next_variable(None).await.unwrap(),
+        NextVariable::Exists {
+            name: second.clone(),
+            vendor,
+            attr: 0x42,
+        }
+    );
+    store.clear();
+    assert!(store.is_empty().await.unwrap());
+    assert!(store.iter().next().is_none());
+    assert_eq!(store.get_variable(&second, vendor).await.unwrap(), None);
+    store
+        .set_variable(&first, vendor, 0x43, vec![5], timestamp)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_variable(&first, vendor).await.unwrap(),
+        Some((0x43, vec![5], timestamp))
+    );
+    assert_eq!(store.get_variable(&second, vendor).await.unwrap(), None);
+}
+
 // Test: Save and restore a boxed VMM backend through its serialized public state.
 // Expected: Delegated operations and restored bytes/metadata remain intact;
 //       a serialized name without a UCS-2 terminator is rejected.
