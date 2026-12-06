@@ -466,4 +466,132 @@ mod tests {
             assert_eq!(event.flags(), expected);
         }
     }
+
+    // Test: Replace negotiated feature banks with zero, full and boundary words.
+    // Expected: Both mutation and builder replacement retain the untouched bank;
+    //       clearing banks removes old features, and invalid builders change nothing.
+    #[test]
+    fn feature_bank_replacement_and_reset_preserve_peer_bank() {
+        for bank in [0, 1] {
+            for word in [0, u32::MAX, 1, 0x8000_0000, 0x5a3c_81e7] {
+                let original = VirtioDeviceFeatures::from_bits(0xa5c3_7e19_d269_4bf0);
+                let expected = if bank == 0 {
+                    (0xa5c3_7e19_u64 << 32) | u64::from(word)
+                } else {
+                    (u64::from(word) << 32) | 0xd269_4bf0
+                };
+                let mut changed = original;
+                changed.set_bank(bank, word);
+                assert_eq!(changed.into_bits(), expected);
+                assert_eq!(original.with_bank(bank, word).into_bits(), expected);
+                assert_eq!(original.into_bits(), 0xa5c3_7e19_d269_4bf0);
+            }
+        }
+
+        let original = VirtioDeviceFeatures::from_bits(u64::MAX);
+        for selector in [2, 32, usize::MAX] {
+            assert_eq!(original.with_bank(selector, 0).into_bits(), u64::MAX);
+        }
+        let reset = original.with_bank(1, 0).with_bank(0, 0);
+        assert_eq!(reset.into_bits(), 0);
+        assert!(!reset.version_1());
+        assert!(!reset.ring_indirect_desc());
+    }
+
+    // Test: Update a decoded packed descriptor with an upper-half DMA address.
+    // Expected: Length, identifier and flag builders change only their wire fields,
+    //       preserving the full address and every unrelated byte, including flags.
+    #[test]
+    fn packed_descriptor_updates_preserve_address_and_peer_fields() {
+        let wire = [
+            0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0xf1, 0x78, 0x56, 0x34, 0x12, 0x21, 0x43,
+            0x87, 0xc0,
+        ];
+        let length = PackedDescriptor::read_from_bytes(&wire)
+            .unwrap()
+            .with_length(0);
+        let identifier = PackedDescriptor::read_from_bytes(&wire)
+            .unwrap()
+            .with_buffer_id(u16::MAX);
+        let flags = PackedDescriptor::read_from_bytes(&wire)
+            .unwrap()
+            .with_flags(DescriptorFlags::from_bits(0));
+        assert_eq!(
+            length.as_bytes(),
+            &[
+                0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0xf1, 0, 0, 0, 0, 0x21, 0x43, 0x87, 0xc0
+            ]
+        );
+        assert_eq!(
+            identifier.as_bytes(),
+            &[
+                0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0xf1, 0x78, 0x56, 0x34, 0x12, 0xff, 0xff,
+                0x87, 0xc0
+            ]
+        );
+        assert_eq!(
+            flags.as_bytes(),
+            &[
+                0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0xf1, 0x78, 0x56, 0x34, 0x12, 0x21, 0x43,
+                0, 0
+            ]
+        );
+        assert_eq!(length.address.get(), 0xf123_4567_89ab_cdef);
+        assert_eq!(length.flags().into_bits(), 0xc087);
+        assert_eq!(flags.length.get(), 0x1234_5678);
+    }
+
+    // Test: Edit cursor, wrap and mode in a guest event record with reserved bits.
+    // Expected: Each update preserves the other fields and opaque reserved bits;
+    //       clearing wrap does not clear the cursor or change event suppression.
+    #[test]
+    fn packed_event_updates_preserve_reserved_wire_bits() {
+        let wire = [0xff, 0xff, 0xfe, 0xa5];
+        let cursor = PackedEventSuppression::read_from_bytes(&wire)
+            .unwrap()
+            .with_offset(0);
+        let wrap = PackedEventSuppression::read_from_bytes(&wire)
+            .unwrap()
+            .with_wrap(false);
+        let mode = PackedEventSuppression::read_from_bytes(&wire)
+            .unwrap()
+            .with_flags(EventSuppressionFlags::Enabled);
+        assert_eq!(cursor.as_bytes(), &[0, 0x80, 0xfe, 0xa5]);
+        assert_eq!(wrap.as_bytes(), &[0xff, 0x7f, 0xfe, 0xa5]);
+        assert_eq!(mode.as_bytes(), &[0xff, 0xff, 0xfc, 0xa5]);
+        assert_eq!(cursor.flags(), EventSuppressionFlags::DescriptorIndex);
+        assert_eq!(wrap.offset(), 0x7fff);
+        assert!(!wrap.wrap());
+
+        let updated = PackedEventSuppression::read_from_bytes(&wire)
+            .unwrap()
+            .with_offset(0x1234)
+            .with_wrap(false)
+            .with_flags(EventSuppressionFlags::Disabled);
+        assert_eq!(updated.as_bytes(), &[0x34, 0x12, 0xfd, 0xa5]);
+    }
+
+    // Test: Clear readiness in a decoded status containing failure and future bits.
+    // Expected: Readiness bits clear independently; failure, reset, suspend and
+    //       reserved state survive wire serialization and the 32-bit register view.
+    #[test]
+    fn status_readiness_updates_preserve_failure_and_reserved_state() {
+        let status = VirtioDeviceStatus::read_from_bytes(&[0xff])
+            .unwrap()
+            .with_driver_ok(false)
+            .with_features_ok(false);
+        assert_eq!(status.as_bytes(), &[0xf3]);
+        assert_eq!(status.as_u32(), 0x0000_00f3);
+        assert!(status.acknowledge() && status.driver());
+        assert!(status.failed() && status.device_needs_reset() && status.suspend());
+        assert!(!status.driver_ok() && !status.features_ok());
+
+        let acknowledged = VirtioDeviceStatus::read_from_bytes(&[0x20])
+            .unwrap()
+            .with_acknowledge(true)
+            .with_driver(true);
+        assert_eq!(acknowledged.as_bytes(), &[0x23]);
+        assert_eq!(acknowledged.as_u32(), 0x0000_0023);
+        assert!(!acknowledged.failed() && !acknowledged.device_needs_reset());
+    }
 }
