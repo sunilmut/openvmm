@@ -104,3 +104,72 @@ fn tdisp_report_wire_fields_do_not_overlap() {
     assert_eq!(report.queue_hash, [0xa5; 48]);
     assert_eq!(report.as_bytes(), &bytes);
 }
+
+// Test: Decode and update controller configuration, status, and queue sizes
+//       from register words with nonzero reserved bits.
+// Expected: Independent enable, shutdown, and queue fields retain their NVMe
+//       bit positions while unrelated and reserved state remains unchanged.
+#[test]
+fn controller_register_updates_preserve_unrelated_bits() {
+    let cc_wire = 0xa56f_bade_u32;
+    let cc = Cc::from(cc_wire);
+    assert!(!cc.en());
+    assert_eq!(cc.css(), ((cc_wire >> 4) & 7) as u8);
+    assert_eq!(cc.iosqes(), ((cc_wire >> 16) & 15) as u8);
+    let cc = cc.with_en(true).with_shn(2).with_iocqes(6);
+    let expected = (cc_wire | 1) & !(3 << 14) & !(15 << 20) | (2 << 14) | (6 << 20);
+    assert_eq!(u32::from(cc), expected);
+
+    let csts_wire = 0xf0ff_fffe_u32;
+    let csts = Csts::from(csts_wire).with_rdy(true).with_shst(2);
+    assert_eq!(u32::from(csts), ((csts_wire | 1) & !(3 << 2)) | (2 << 2));
+    assert!(csts.cfs());
+
+    let aqa_wire = 0xa123_b456_u32;
+    let aqa = Aqa::from(aqa_wire);
+    assert_eq!((aqa.asqs_z(), aqa.acqs_z()), (0x456, 0x123));
+    let aqa = aqa.with_asqs_z(0xabc).with_acqs_z(0x789);
+    assert_eq!(u32::from(aqa), (aqa_wire & 0xf000_f000) | 0x0789_0abc);
+}
+
+// Test: Change named asynchronous-event notices in a controller feature word
+//       containing unknown higher-revision event bits.
+// Expected: Set/Get Features retain the opaque upper bits and all other
+//       notices, even when one notice is enabled and another is disabled.
+#[test]
+fn asynchronous_event_feature_preserves_unknown_notices() {
+    let wire = 0xa5c3_255a_u32;
+    let events = Cdw11FeatureAsyncEventConfig::from(wire);
+    assert_eq!(events.smart_health_critical_warnings(), 0x5a);
+    assert!(events.namespace_attribute_notices());
+    assert!(!events.firmware_activation_notices());
+    assert!(events.telemetry_log_notices());
+    assert!(events.lba_status_info_alert_notices());
+    let events = events
+        .with_namespace_attribute_notices(false)
+        .with_firmware_activation_notices(true);
+    assert_eq!(u32::from(events), (wire & !(1 << 8)) | (1 << 9));
+
+    let get_wire = 0xffed_030b_u32;
+    let get = Cdw10GetFeatures::from(get_wire);
+    assert_eq!((get.fid(), get.sel()), (0x0b, 3));
+    assert_eq!(
+        u32::from(get.with_sel(5)),
+        (get_wire & !(7 << 8)) | (5 << 8)
+    );
+}
+
+// Test: Decode reservation-register actions and change the persist-through-
+//       power-loss request without overwriting an existing reserved payload.
+// Expected: Action, ignore-key, and persistence occupy distinct NVMe fields;
+//       all unrelated command bits survive updates.
+#[test]
+fn reservation_register_preserves_command_bits() {
+    let wire = 0x8123_4569_u32;
+    let register = nvm::Cdw10ReservationRegister::from(wire);
+    assert_eq!(register.rrega(), 1);
+    assert!(register.iekey());
+    assert_eq!(register.cptpl(), 2);
+    let register = register.with_rrega(2).with_iekey(false).with_cptpl(3);
+    assert_eq!(u32::from(register), (wire & !0xc000_000f) | 0xc000_0002);
+}
