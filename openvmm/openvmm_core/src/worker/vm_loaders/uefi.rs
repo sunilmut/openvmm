@@ -51,6 +51,7 @@ pub struct UefiLoadSettings {
     pub memory_protections: bool,
     pub frontpage: bool,
     pub tpm: bool,
+    pub tpm_large_buffers: bool,
     pub guest_watchdog: bool,
     pub vpci_boot: bool,
     pub serial: bool,
@@ -168,6 +169,7 @@ pub struct LoadUefiParams<'a> {
     pub processor_topology: &'a ProcessorTopology,
     pub mem_layout: &'a MemoryLayout,
     pub pcie_host_bridges: &'a [PcieHostBridge],
+    pub pcie_hotplug_slot: Option<acpi::ssdt::PcieHotplugSlot>,
     pub settings: UefiLoadSettings,
     pub chipset_mmio: &'a ChipsetMmioRanges,
     pub acpi_tables: &'a [&'a [u8]],
@@ -181,6 +183,7 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
         processor_topology,
         mem_layout,
         pcie_host_bridges,
+        pcie_hotplug_slot,
         ref settings,
         chipset_mmio,
         acpi_tables,
@@ -223,6 +226,7 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
         .with_tpm_enabled(settings.tpm)
         .with_measure_additional_pcrs(settings.tpm)
         .with_tpm_locality_regs_enabled(settings.tpm)
+        .with_tpm_large_buffers_enabled(settings.tpm_large_buffers)
         .with_watchdog_enabled(settings.guest_watchdog)
         // OpenVMM pre-sets the MTRRs; tell the firmware
         .with_mtrrs_initialized_at_load(true)
@@ -304,8 +308,11 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
     }
 
     if !pcie_host_bridges.is_empty() {
-        let pcie_tables = vmm_core::acpi_builder::build_pcie_acpi_tables(pcie_host_bridges)
-            .map_err(Error::PcieAcpi)?;
+        let pcie_tables = vmm_core::acpi_builder::build_pcie_acpi_tables_with_hotplug(
+            pcie_host_bridges,
+            pcie_hotplug_slot,
+        )
+        .map_err(Error::PcieAcpi)?;
         cfg.add_raw(config::BlobStructureType::AcpiTable, &pcie_tables.ssdt);
         if let Some(cedt) = pcie_tables.cedt {
             cfg.add_raw(config::BlobStructureType::AcpiTable, &cedt);
