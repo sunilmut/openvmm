@@ -460,9 +460,39 @@ mod tests {
             },
             ..FromZeros::new_zeroed()
         };
-        for frame in [vec![1], out_of_bounds.as_bytes().to_vec()] {
-            assert!(futures::executor::block_on(process_frames(&[frame])).is_err());
-        }
+        assert!(matches!(
+            futures::executor::block_on(process_frames(&[vec![1]])),
+            Err(Error::InvalidPayloadSize(1))
+        ));
+        assert!(matches!(
+            futures::executor::block_on(process_frames(&[out_of_bounds.as_bytes().to_vec()])),
+            Err(Error::InvalidTraceSize(80))
+        ));
+    }
+
+    // Test: Receive a trace, an empty pipe message and then another trace.
+    // Expected: The empty message ends processing without forwarding later data.
+    #[test]
+    fn empty_pipe_message_ends_log_stream() {
+        use tracing::instrument::WithSubscriber;
+
+        let output = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || LogWriter(writer.clone()))
+            .finish();
+        let before = log_frame(br#"{"target":"before-eof","level":"INFO"}"#, 0);
+        let after = log_frame(br#"{"target":"after-eof","level":"ERROR"}"#, 0);
+        futures::executor::block_on(
+            process_frames(&[before, Vec::new(), after]).with_subscriber(subscriber),
+        )
+        .unwrap();
+        let log = String::from_utf8(output.lock().clone()).unwrap();
+        assert!(log.contains("before-eof"), "{log}");
+        assert!(!log.contains("after-eof"), "{log}");
     }
 
     // Test: Receive a message region whose offset plus length overflows u16.
