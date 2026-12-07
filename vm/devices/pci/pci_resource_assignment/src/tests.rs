@@ -2822,3 +2822,59 @@ fn vf_bus_conflict_with_preceding_bridge_is_rejected() {
         assert_eq!(mock.read_reg(0, 1, 0, 0x04) & 2, 0);
     });
 }
+
+// Test: Find a downstream port's PCIe capability after another capability.
+// Expected: ARI forwarding uses the linked PCIe capability, preserves status,
+// and leaves the unrelated register at the old offset unchanged.
+#[async_test]
+async fn ari_forwarding_follows_standard_capability_chain() {
+    let mock = MockConfigSpace::new();
+    mock.add_bridge(0, 0, 0);
+    mock.add_pcie_cap(0, 0, 0, true);
+    mock.write_reg(0, 0, 0, 0x40, 0x0000_5005);
+    mock.write_reg(0, 0, 0, 0x50, 0x10);
+    mock.write_reg(0, 0, 0, 0x74, 1 << 5);
+    mock.write_reg(0, 0, 0, 0x78, 0xa5a5_0000);
+    mock.add_endpoint(1, 0, 0, &[(0, 0x1000, false, false)]);
+    mock.add_sriov(1, 0, 0, 2, 1, 1);
+
+    let params = AssignmentParams {
+        start_bus: 0,
+        end_bus: 255,
+        low_mmio: MemoryRange::new(0x1000_0000..0x2000_0000),
+        high_mmio: MemoryRange::EMPTY,
+        preserve_bars: false,
+    };
+    assign_pci_resources(&mut mock.clone(), &params)
+        .await
+        .unwrap();
+
+    assert_eq!(mock.read_reg(0, 0, 0, 0x78), 0xa5a5_0020);
+    assert_eq!(mock.read_reg(0, 0, 0, 0x68), 0);
+    assert!(ari_capable_hierarchy(&mock, 1, 0, 0));
+    assert_eq!(read_bar32(&mock, 1, 0, 0, 0) & !0xf, 0x1000_0000);
+}
+
+// Test: Probe a PF advertising VFs with an invalid zero VF stride.
+// Expected: Its PF BAR is assigned without reserving nonexistent VF buses.
+#[async_test]
+async fn sriov_zero_stride_does_not_reserve_bus_numbers() {
+    let mock = MockConfigSpace::new();
+    mock.add_bridge(0, 0, 0);
+    mock.add_endpoint(1, 0, 0, &[(0, 0x1000, false, false)]);
+    mock.add_sriov(1, 0, 0, 4, 1, 0);
+
+    let params = AssignmentParams {
+        start_bus: 0,
+        end_bus: 1,
+        low_mmio: MemoryRange::new(0x1000_0000..0x2000_0000),
+        high_mmio: MemoryRange::EMPTY,
+        preserve_bars: false,
+    };
+    assign_pci_resources(&mut mock.clone(), &params)
+        .await
+        .unwrap();
+
+    assert_eq!(read_bus_numbers(&mock, 0, 0, 0), (0, 1, 1));
+    assert_eq!(read_bar32(&mock, 1, 0, 0, 0) & !0xf, 0x1000_0000);
+}
