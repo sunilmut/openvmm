@@ -127,6 +127,7 @@ mod tests {
     struct ProtectionHost {
         requests: Mutex<Vec<(u64, hvdef::HvMapGpaFlags)>>,
         deny: Option<u64>,
+        deny_revoke: Option<u64>,
     }
 
     impl VtlMemoryProtection for ProtectionHost {
@@ -135,7 +136,27 @@ mod tests {
             if Some(pfn) == self.deny && flags == hvdef::HV_MAP_GPA_PERMISSIONS_ALL {
                 anyhow::bail!("host denied page {pfn}");
             }
+            if Some(pfn) == self.deny_revoke && flags == hvdef::HV_MAP_GPA_PERMISSIONS_NONE {
+                anyhow::bail!("host refused to revoke page {pfn}");
+            }
             Ok(())
+        }
+    }
+
+    #[derive(Inspect)]
+    struct FailingDmaClient {
+        #[inspect(skip)]
+        requests: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl DmaClient for FailingDmaClient {
+        fn allocate_dma_buffer(&self, len: usize) -> Result<MemoryBlock> {
+            self.requests.lock().push(len);
+            anyhow::bail!("allocation refused");
+        }
+
+        fn attach_pending_buffers(&self) -> Result<Vec<MemoryBlock>> {
+            anyhow::bail!("unexpected attach")
         }
     }
 
@@ -191,5 +212,52 @@ mod tests {
             );
             assert_eq!(*host.requests.lock(), expected);
         }
+    }
+
+    // Test: The host refuses to revoke the middle page of a guard.
+    // Expected: Dropping the guard is fatal after revoking the first page;
+    //       the final page is not attempted after the failure.
+    #[test]
+    fn failed_revocation_is_fatal() {
+        let pages = [3, 0x1_0000_0009, 13];
+        let host = Arc::new(ProtectionHost {
+            deny_revoke: Some(pages[1]),
+            ..Default::default()
+        });
+        let guard = PagesAccessibleToLowerVtl::new_from_pages(host.clone(), &pages).unwrap();
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(guard)))
+            .expect_err("a failed revocation must be fatal");
+        let message = failure.downcast_ref::<String>().unwrap();
+        assert!(message.contains("failed to reset page protections"));
+        assert!(message.contains("failed to update VTL protections on page"));
+        assert_eq!(
+            *host.requests.lock(),
+            [
+                (pages[0], hvdef::HV_MAP_GPA_PERMISSIONS_ALL),
+                (pages[1], hvdef::HV_MAP_GPA_PERMISSIONS_ALL),
+                (pages[2], hvdef::HV_MAP_GPA_PERMISSIONS_ALL),
+                (pages[0], hvdef::HV_MAP_GPA_PERMISSIONS_NONE),
+                (pages[1], hvdef::HV_MAP_GPA_PERMISSIONS_NONE),
+            ]
+        );
+    }
+
+    // Test: The wrapped DMA client rejects an allocation request.
+    // Expected: The caller receives the allocation error and no page is
+    //       granted when no memory block was allocated.
+    #[test]
+    fn failed_allocation_does_not_change_permissions() {
+        let host = Arc::new(ProtectionHost::default());
+        let requested_lengths = Arc::new(Mutex::new(Vec::new()));
+        let spawner = LowerVtlMemorySpawner::new(
+            FailingDmaClient {
+                requests: requested_lengths.clone(),
+            },
+            host.clone(),
+        );
+        let error = spawner.allocate_dma_buffer(4096).err().unwrap();
+        assert!(format!("{error:#}").contains("allocation refused"));
+        assert_eq!(*requested_lengths.lock(), [4096]);
+        assert!(host.requests.lock().is_empty());
     }
 }
