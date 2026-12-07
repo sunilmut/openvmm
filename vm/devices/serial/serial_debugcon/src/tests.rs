@@ -12,6 +12,7 @@ struct Output {
     bytes: Vec<u8>,
     blocked: bool,
     error: Option<ErrorKind>,
+    write_limit: Option<usize>,
 }
 
 struct Backend(Arc<Mutex<Output>>);
@@ -45,7 +46,7 @@ impl AsyncWrite for Backend {
         if let Some(error) = output.error.take() {
             return Poll::Ready(Err(error.into()));
         }
-        let n = buf.len().min(2);
+        let n = buf.len().min(output.write_limit.unwrap_or(2));
         output.bytes.extend_from_slice(&buf[..n]);
         Poll::Ready(Ok(n))
     }
@@ -188,4 +189,38 @@ fn backend_errors_preserve_retryable_output_only() {
         complete.push(b'N');
         assert_eq!(output.lock().bytes, complete);
     }
+}
+
+// Test: Fill the output queue while the backend is blocked, then exceed its
+//       capacity and resume writing.
+// Expected: Only the first 1 MiB is delivered, including no overflow newline
+//       adaptation, and subsequent output is accepted after the queue drains.
+#[test]
+fn full_output_queue_drops_excess_and_recovers() {
+    const CAPACITY: usize = 1024 * 1024;
+    let (mut device, output) = device();
+    output.lock().blocked = true;
+    for _ in 0..CAPACITY {
+        assert!(matches!(device.io_write(0xe9, b"A"), IoResult::Ok));
+    }
+    for &byte in b"Z\n" {
+        assert!(matches!(device.io_write(0xe9, &[byte]), IoResult::Ok));
+    }
+    poll(&mut device);
+    assert!(output.lock().bytes.is_empty());
+
+    {
+        let mut backend = output.lock();
+        backend.blocked = false;
+        backend.write_limit = Some(usize::MAX);
+    }
+    poll(&mut device);
+    {
+        let bytes = &output.lock().bytes;
+        assert_eq!(bytes.len(), CAPACITY);
+        assert!(bytes.iter().all(|&byte| byte == b'A'));
+    }
+    assert!(matches!(device.io_write(0xe9, b"B"), IoResult::Ok));
+    poll(&mut device);
+    assert_eq!(output.lock().bytes.last(), Some(&b'B'));
 }
