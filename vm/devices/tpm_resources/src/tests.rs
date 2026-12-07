@@ -63,8 +63,8 @@ where
     }
 }
 
-// Test: Transfer TPM configurations with separate same-type PPI/NVRAM stores,
-//       both register layouts and versions, optional sizes and binary keys.
+// Test: Transfer independent PPI/NVRAM stores, layouts, versions and options,
+//       including logger presence independent of confidential-VM policy.
 // Expected: A configuration-only consumer sees independent store contents and
 //       policies, including the distinction between absent and empty options.
 #[async_test]
@@ -73,13 +73,14 @@ async fn serialized_device_configuration_preserves_independent_inputs() {
     resolver.add_resolver::<NonVolatileStoreKind, ConfigBytes, ConfigBytes, _>(ConfigResolver);
     resolver.add_resolver::<TpmLoggerKind, ConfigBytes, ConfigBytes, _>(ConfigResolver);
     let bios_guid: Guid = "01234567-89ab-cdef-0123-456789abcdef".parse().unwrap();
-    for (version, mmio, secret, size, refresh, confidential) in [
-        (TpmVersion::V138, false, None, None, false, false),
+    for (version, mmio, secret, size, refresh, confidential, with_logger) in [
+        (TpmVersion::V138, false, None, None, false, false, false),
         (
             TpmVersion::V185,
             true,
             Some(vec![]),
             Some(131072),
+            true,
             true,
             true,
         ),
@@ -90,7 +91,10 @@ async fn serialized_device_configuration_preserves_independent_inputs() {
             Some(0),
             false,
             true,
+            true,
         ),
+        (TpmVersion::V185, false, None, None, true, true, false),
+        (TpmVersion::V138, true, None, None, false, false, true),
     ] {
         let handle = TpmDeviceHandle {
             version,
@@ -104,7 +108,7 @@ async fn serialized_device_configuration_preserves_independent_inputs() {
                 TpmRegisterLayout::IoPort
             },
             guest_secret_key: secret.clone(),
-            logger: confidential.then(|| Resource::new(ConfigBytes(vec![3, 0, 0xff]))),
+            logger: with_logger.then(|| Resource::new(ConfigBytes(vec![3, 0, 0xff]))),
             is_confidential_vm: confidential,
             bios_guid,
             nvram_size: size,
@@ -138,7 +142,7 @@ async fn serialized_device_configuration_preserves_independent_inputs() {
                 .unwrap(),
             ConfigBytes(vec![2, 0xff, 0, 0x80])
         );
-        assert_eq!(received.logger.is_some(), confidential);
+        assert_eq!(received.logger.is_some(), with_logger);
         if let Some(logger) = received.logger {
             assert_eq!(
                 resolver
@@ -303,4 +307,38 @@ fn optional_logger_forwards_events_and_awaits_host_flush() {
     let mut absent_flush = std::pin::pin!(absent.log_event_and_flush(TpmLogEvent::InvalidState));
     assert!(absent_flush.as_mut().poll(&mut context).is_ready());
     assert_eq!(*events.lock(), expected);
+}
+
+// Test: Flush each TPM event through a configured optional logger.
+// Expected: The host sees the original event exactly once before and after
+//       each flush, rather than a substituted event or duplicate callback.
+#[test]
+fn optional_logger_preserves_each_flushed_event() {
+    let events: Events = Arc::default();
+    let resolved: ResolvedTpmLogger = RecordingLogger {
+        events: events.clone(),
+        flush_ready: Arc::new(AtomicBool::new(true)),
+    }
+    .into();
+    let logger = Some(resolved.0);
+    let mut context = Context::from_waker(Waker::noop());
+    for event in [
+        TpmLogEvent::AkCertRenewalFailed,
+        TpmLogEvent::IdentityChangeFailed,
+        TpmLogEvent::InvalidState,
+    ] {
+        let mut flush = std::pin::pin!(logger.log_event_and_flush(event));
+        assert!(flush.as_mut().poll(&mut context).is_ready());
+    }
+    assert_eq!(
+        *events.lock(),
+        [
+            ("flush-start", "certificate"),
+            ("flush-done", "certificate"),
+            ("flush-start", "identity"),
+            ("flush-done", "identity"),
+            ("flush-start", "state"),
+            ("flush-done", "state"),
+        ]
+    );
 }
