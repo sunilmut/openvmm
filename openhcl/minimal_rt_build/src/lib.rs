@@ -112,6 +112,18 @@ mod tests {
                 command.env(key, value);
             }
         }
+        let source_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        assert!(source_root.is_absolute());
+        assert!(
+            cwd.starts_with(source_root),
+            "child cwd outside source worktree: {cwd:?}"
+        );
+        command.current_dir(cwd);
         command.output().unwrap()
     }
 
