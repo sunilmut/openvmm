@@ -119,7 +119,8 @@ pub struct OpenVmmVmmsApiV1 {
     pub resume: unsafe extern "system" fn(worker: *mut OpenVmmVmmsWorker) -> HRESULT,
     /// Requests cooperative shutdown (or forces power-off when `force != 0`).
     pub shutdown: unsafe extern "system" fn(worker: *mut OpenVmmVmmsWorker, force: u8) -> HRESULT,
-    /// Tears down the VM and terminates the `openvmm.exe` worker (`TeardownVM` + `Quit`).
+    /// Tears down the guest VM (`TeardownVM`) while leaving `openvmm.exe` alive
+    /// until `destroy_worker` sends `Quit` and waits for process exit.
     pub power_off: unsafe extern "system" fn(worker: *mut OpenVmmVmmsWorker) -> HRESULT,
     /// Queries the live VM state (`PropertiesVM`).
     pub query_state: unsafe extern "system" fn(
