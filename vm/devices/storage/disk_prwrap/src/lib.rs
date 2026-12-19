@@ -306,12 +306,182 @@ impl pr::PersistentReservation for DiskWithReservations {
 mod tests {
     use crate::DiskWithReservations;
     use disk_backend::Disk;
+    use disk_backend::DiskError;
+    use disk_backend::DiskIo;
+    use disk_backend::pr::PersistentReservation;
+    use disk_backend::pr::ReservationType;
     use pal_async::async_test;
+
+    const DISK_BYTES: u64 = 4096;
+    const KEY_A: u64 = 0x1234;
+    const KEY_B: u64 = 0x5678;
+    const WRONG_KEY: u64 = 0x9999;
+
+    fn pr_disk() -> DiskWithReservations {
+        DiskWithReservations::new(disklayer_ram::ram_disk(DISK_BYTES, false).unwrap())
+    }
 
     #[async_test]
     async fn sector_range_conformance() {
         let inner = disklayer_ram::ram_disk(1024 * 1024, false).unwrap();
         let disk = Disk::new(DiskWithReservations::new(inner)).unwrap();
         storage_tests::sector_range::test_disk_sector_range_conformance(&disk).await;
+    }
+
+    // Test: Inspect wrapper metadata, sync_cache forwarding, and persistent
+    //       reservation capabilities.
+    // Expected: disk_type is "prwrap", sync_cache succeeds, Disk::pr() is
+    //           Some, and reported capabilities match the wrapper's support.
+    #[async_test]
+    async fn wrapper_exposes_pr_capabilities_type_and_sync_cache() {
+        let wrapper = pr_disk();
+        assert_eq!(wrapper.disk_type(), "prwrap");
+        let disk = Disk::new(wrapper).unwrap();
+        disk.sync_cache().await.unwrap();
+        let caps = disk.pr().expect("pr wrapper must expose PR").capabilities();
+        assert!(caps.write_exclusive && caps.exclusive_access);
+        assert!(caps.write_exclusive_registrants_only && caps.exclusive_access_registrants_only);
+        assert!(!caps.write_exclusive_all_registrants && !caps.exclusive_access_all_registrants);
+        assert!(caps.persist_through_power_loss);
+    }
+
+    fn assert_single_controller(
+        r: &disk_backend::pr::ReservationReport,
+        generation: u32,
+        key: u64,
+        res: Option<ReservationType>,
+    ) {
+        assert_eq!(r.generation, generation);
+        assert_eq!(r.reservation_type, res);
+        assert_eq!(r.controllers.len(), 1);
+        assert_eq!(r.controllers[0].key, key);
+        assert_eq!(r.controllers[0].holds_reservation, res.is_some());
+    }
+
+    // Test: Register, reserve, rekey with current_key, and release through
+    //       the PR API.
+    // Expected: Rekeying preserves the reservation and PTPL while advancing
+    //           generation; releasing keeps the registered key intact.
+    #[async_test]
+    async fn reservation_lifecycle_rekeys_and_releases() {
+        let disk = pr_disk();
+        disk.register(Some(0), KEY_A, Some(true)).await.unwrap();
+        disk.reserve(KEY_A, ReservationType::ExclusiveAccess)
+            .await
+            .unwrap();
+        disk.register(Some(KEY_A), KEY_B, None).await.unwrap();
+        let report = disk.report().await.unwrap();
+        assert!(report.persist_through_power_loss);
+        assert_single_controller(&report, 2, KEY_B, Some(ReservationType::ExclusiveAccess));
+        disk.release(KEY_B, ReservationType::ExclusiveAccess)
+            .await
+            .unwrap();
+        let released = disk.report().await.unwrap();
+        assert_single_controller(&released, 2, KEY_B, None);
+    }
+
+    // Test: Unregister an active reservation holder with new_key = 0 and
+    //       ptpl = false.
+    // Expected: Generation advances, the active reservation and PTPL flag are
+    //           cleared, and no registered controllers remain.
+    #[async_test]
+    async fn unregister_drops_active_reservation_and_clears_ptpl() {
+        let disk = pr_disk();
+        disk.register(Some(0), KEY_A, Some(true)).await.unwrap();
+        disk.reserve(KEY_A, ReservationType::WriteExclusive)
+            .await
+            .unwrap();
+        disk.register(Some(KEY_A), 0, Some(false)).await.unwrap();
+        let report = disk.report().await.unwrap();
+        assert_eq!(report.generation, 2);
+        assert_eq!(report.reservation_type, None);
+        assert!(report.controllers.is_empty());
+        assert!(!report.persist_through_power_loss);
+    }
+
+    async fn wrong_key_ops(
+        disk: &DiskWithReservations,
+        registered_key: u64,
+        wrong_key: u64,
+        reservation_type: ReservationType,
+    ) -> [Result<(), DiskError>; 5] {
+        [
+            disk.register(Some(wrong_key), 0, Some(false)).await,
+            disk.reserve(wrong_key, ReservationType::ExclusiveAccess)
+                .await,
+            disk.release(wrong_key, reservation_type).await,
+            disk.clear(wrong_key).await,
+            disk.preempt(wrong_key, registered_key, reservation_type, false)
+                .await,
+        ]
+    }
+
+    // Test: Submit wrong keys to register, reserve, release, clear, and
+    //       preempt, then clear with the valid registered key.
+    // Expected: Wrong keys return ReservationConflict without mutating state;
+    //           valid clear resets the registration and reservation.
+    #[async_test]
+    async fn conflicting_keys_do_not_mutate_reservations() {
+        let disk = pr_disk();
+        disk.register(None, KEY_A, Some(true)).await.unwrap();
+        disk.reserve(KEY_A, ReservationType::WriteExclusive)
+            .await
+            .unwrap();
+        for res in wrong_key_ops(&disk, KEY_A, WRONG_KEY, ReservationType::WriteExclusive).await {
+            assert!(matches!(res, Err(DiskError::ReservationConflict)));
+        }
+        let report = disk.report().await.unwrap();
+        assert_single_controller(&report, 1, KEY_A, Some(ReservationType::WriteExclusive));
+        disk.clear(KEY_A).await.unwrap();
+        let cleared = disk.report().await.unwrap();
+        assert_eq!((cleared.generation, cleared.reservation_type), (2, None));
+        assert!(cleared.controllers.is_empty());
+    }
+
+    // Test: Exercise type-mismatch errors on reserve/release/preempt and wrong
+    //       preempt_key, plus a no-op release before any reservation exists.
+    // Expected: Conflicting reserve fails with ReservationConflict; mismatched
+    //           release/preempt fail with InvalidInput leaving state intact.
+    #[async_test]
+    async fn type_and_target_mismatches_return_expected_errors() {
+        let disk = pr_disk();
+        disk.register(None, KEY_A, None).await.unwrap();
+        disk.release(KEY_A, ReservationType::WriteExclusive)
+            .await
+            .unwrap();
+        disk.reserve(KEY_A, ReservationType::WriteExclusive)
+            .await
+            .unwrap();
+        let r = disk.reserve(KEY_A, ReservationType::ExclusiveAccess).await;
+        assert!(matches!(r, Err(DiskError::ReservationConflict)));
+        for res in [
+            disk.release(KEY_A, ReservationType::ExclusiveAccess).await,
+            disk.preempt(KEY_A, WRONG_KEY, ReservationType::WriteExclusive, false)
+                .await,
+            disk.preempt(KEY_A, KEY_A, ReservationType::ExclusiveAccess, false)
+                .await,
+        ] {
+            assert!(matches!(res, Err(DiskError::InvalidInput)));
+        }
+        let report = disk.report().await.unwrap();
+        assert_single_controller(&report, 1, KEY_A, Some(ReservationType::WriteExclusive));
+    }
+
+    // Test: Preempt an active reservation using the registered key and
+    //       matching reservation type.
+    // Expected: Reservation is cleared and generation increments while the
+    //           controller stays registered.
+    #[async_test]
+    async fn valid_preempt_clears_reservation_and_advances_generation() {
+        let disk = pr_disk();
+        disk.register(None, KEY_A, None).await.unwrap();
+        disk.reserve(KEY_A, ReservationType::ExclusiveAccess)
+            .await
+            .unwrap();
+        disk.preempt(KEY_A, KEY_A, ReservationType::ExclusiveAccess, false)
+            .await
+            .unwrap();
+        let report = disk.report().await.unwrap();
+        assert_single_controller(&report, 2, KEY_A, None);
     }
 }
