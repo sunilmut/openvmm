@@ -109,6 +109,10 @@ impl RingBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
+
+    const PARTIAL_RING_CAPACITY: usize = 8;
+    const LIMITED_WRITE_CHUNK: usize = 3;
 
     /// Helper: write a single byte slice with no offset.
     fn write_bytes(ring: &mut RingBuffer, data: &[u8]) {
@@ -251,5 +255,52 @@ mod tests {
         let size = ring.read_to(&mut out).unwrap();
         out.truncate(size);
         out
+    }
+
+    struct LimitedWriter {
+        max_chunk: usize,
+        output: Vec<u8>,
+    }
+
+    impl Write for LimitedWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if !self.output.is_empty() {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            let count = bytes.len().min(self.max_chunk);
+            self.output.extend_from_slice(&bytes[..count]);
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Test: Partially drain wrapped data before a writer reports WouldBlock,
+    //       then retry and reuse the emptied buffer at full capacity.
+    // Expected: Accepted bytes are not replayed, unread bytes survive the
+    //           error, and subsequent writes contain no stale data.
+    #[test]
+    fn partial_write_error_preserves_unread_bytes() {
+        let mut ring = RingBuffer::new(PARTIAL_RING_CAPACITY);
+        write_bytes(&mut ring, b"abcd");
+        assert_eq!(read_to_vec(&mut ring), b"abcd");
+        write_bytes(&mut ring, b"efghij");
+        let mut writer = LimitedWriter {
+            max_chunk: LIMITED_WRITE_CHUNK,
+            output: Vec::new(),
+        };
+        assert_eq!(
+            ring.read_to(&mut writer).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(writer.output, b"efg");
+        assert_eq!((ring.len(), ring.available()), (3, 5));
+        assert_eq!(read_to_vec(&mut ring), b"hij");
+        assert!(ring.is_empty() && ring.available() == PARTIAL_RING_CAPACITY);
+        write_bytes(&mut ring, b"\0\xffnew123");
+        assert_eq!(read_to_vec(&mut ring), b"\0\xffnew123");
+        assert!(ring.is_empty() && ring.available() == PARTIAL_RING_CAPACITY);
     }
 }
