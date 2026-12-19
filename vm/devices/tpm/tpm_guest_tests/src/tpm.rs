@@ -206,6 +206,189 @@ mod unix {
             Ok(resp)
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::tpm::RawTpm;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        use test_with_tracing::test;
+
+        const TPM_HEADER_SIZE: usize = 10;
+        const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
+        const NV_HANDLE: u32 = 0x0150_0016;
+        const TPM_RC_HANDLE_1: u32 = 0x018b;
+        const CONCURRENT_CALLERS: usize = 4;
+        const EXCHANGES_PER_CALLER: usize = 4;
+        const TEST_COMMAND: [u8; 12] = [0x80, 1, 0, 0, 0, 12, 0, 0, 1, 0x7b, 0x91, 0xff];
+        const EMPTY_OK_RESPONSE: [u8; 10] = [0x80, 1, 0, 0, 0, 10, 0, 0, 0, 0];
+        const BINARY_OK_RESPONSE: [u8; 13] = [0x80, 1, 0, 0, 0, 13, 0, 0, 0, 0, 0x91, 0, 0xff];
+        const SHORT_LEN_RESPONSE: [u8; 10] = [0x80, 1, 0, 0, 0, 9, 0, 0, 0, 0];
+        const TRUNCATED_HEADER_RESPONSE: [u8; 9] = [0x80, 1, 0, 0, 0, 10, 0, 0, 0];
+        const TRUNCATED_BODY_RESPONSE: [u8; 11] = [0x80, 1, 0, 0, 0, 13, 0, 0, 0, 0, 0x91];
+        const TAGGED_OK_HEADER: [u8; 10] = [0x80, 1, 0, 0, 0, 12, 0, 0, 0, 0];
+        const NV_READ_PUBLIC_CMD: [u8; 14] =
+            [0x80, 1, 0, 0, 0, 14, 0, 0, 1, 0x69, 1, 0x50, 0, 0x16];
+        const TPM_RC_HANDLE_RESPONSE: [u8; 10] = [0x80, 1, 0, 0, 0, 10, 0, 0, 1, 0x8b];
+
+        fn pair() -> (crate::tpm::Tpm, UnixStream) {
+            let (device, peer) = UnixStream::pair().unwrap();
+            for socket in [&device, &peer] {
+                socket.set_read_timeout(Some(SOCKET_TIMEOUT)).unwrap();
+                socket.set_write_timeout(Some(SOCKET_TIMEOUT)).unwrap();
+            }
+            (
+                crate::tpm::Tpm {
+                    inner: Tpm {
+                        file: Mutex::new(OwnedFd::from(device).into()),
+                    },
+                },
+                peer,
+            )
+        }
+
+        fn serve_byte_by_byte(mut peer: UnixStream, expected_cmd: &[u8], response: &[u8]) {
+            let mut received = vec![0; expected_cmd.len()];
+            peer.read_exact(&mut received).unwrap();
+            assert_eq!(received, expected_cmd);
+            for &byte in response {
+                peer.write_all(&[byte]).unwrap();
+            }
+        }
+
+        fn serve_tagged_exchanges(
+            mut peer: UnixStream,
+            cmd_header: &[u8],
+            callers: usize,
+            iters: usize,
+        ) {
+            let mut seen = vec![vec![false; iters]; callers];
+            for _ in 0..callers * iters {
+                let mut req = vec![0; cmd_header.len() + 2];
+                peer.read_exact(&mut req).unwrap();
+                assert_eq!(&req[..cmd_header.len()], cmd_header);
+                let (c, i) = (
+                    req[cmd_header.len()] as usize,
+                    req[cmd_header.len() + 1] as usize,
+                );
+                assert!(c < callers && i < iters && !seen[c][i]);
+                seen[c][i] = true;
+                for byte in TAGGED_OK_HEADER.into_iter().chain([c as u8, i as u8]) {
+                    peer.write_all(&[byte]).unwrap();
+                }
+            }
+            assert!(seen.iter().flatten().all(|v| *v));
+        }
+
+        // Test: Send commands through the Unix file transport and return
+        // byte-fragmented responses.
+        // Expected: Commands arrive intact, fragmented responses reassemble
+        // cleanly, and short commands emit nothing.
+        #[test]
+        fn unix_transport_preserves_fragmented_response_and_command_bytes() {
+            let responses: [&[u8]; 2] = [&EMPTY_OK_RESPONSE, &BINARY_OK_RESPONSE];
+            for response in responses {
+                let (device, peer) = pair();
+                std::thread::scope(|s| {
+                    s.spawn(move || serve_byte_by_byte(peer, &TEST_COMMAND, response));
+                    assert_eq!(device.transmit_raw(&TEST_COMMAND).unwrap(), response);
+                });
+            }
+            let (device, mut peer) = pair();
+            peer.set_nonblocking(true).unwrap();
+            assert_eq!(
+                device
+                    .transmit(&[0; TPM_HEADER_SIZE - 1])
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                peer.read(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+
+        // Test: Return a header declaring under ten bytes, a truncated header,
+        // or a truncated body.
+        // Expected: Invalid lengths return InvalidData and truncations return
+        // UnexpectedEof.
+        #[test]
+        fn unix_transport_rejects_invalid_and_truncated_response_lengths() {
+            let cases: [(&[u8], io::ErrorKind); 3] = [
+                (&SHORT_LEN_RESPONSE, io::ErrorKind::InvalidData),
+                (&TRUNCATED_HEADER_RESPONSE, io::ErrorKind::UnexpectedEof),
+                (&TRUNCATED_BODY_RESPONSE, io::ErrorKind::UnexpectedEof),
+            ];
+            for (response, kind) in cases {
+                let (device, peer) = pair();
+                std::thread::scope(|s| {
+                    s.spawn(move || serve_byte_by_byte(peer, &TEST_COMMAND, response));
+                    assert_eq!(device.transmit(&TEST_COMMAND).unwrap_err().kind(), kind);
+                });
+            }
+        }
+
+        // Test: Build the public engine helper from a socket-backed TPM and
+        // issue nv_read_public returning TPM_RC_HANDLE.
+        // Expected: Exact NV_ReadPublic command bytes reach the peer and
+        // TpmCommandFailed(0x18b) is returned.
+        #[test]
+        fn unix_tpm_engine_helper_preserves_nv_handle_and_tpm_failure() {
+            let (device, peer) = pair();
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    serve_byte_by_byte(peer, &NV_READ_PUBLIC_CMD, &TPM_RC_HANDLE_RESPONSE)
+                });
+                let err = device
+                    .into_engine_helper()
+                    .nv_read_public(NV_HANDLE)
+                    .unwrap_err();
+                assert!(matches!(
+                    err,
+                    tpm_lib::TpmCommandError::TpmCommandFailed {
+                        response_code: TPM_RC_HANDLE_1
+                    }
+                ));
+            });
+        }
+
+        // Test: Run four concurrent callers on one shared Unix TPM handle with
+        // byte-fragmented tagged replies.
+        // Expected: Mutual exclusion serializes each full exchange so every
+        // caller receives only its own tagged reply.
+        #[test]
+        fn shared_unix_transport_serializes_complete_command_response_exchanges() {
+            let (device, peer) = pair();
+            let barrier = std::sync::Barrier::new(CONCURRENT_CALLERS);
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    serve_tagged_exchanges(
+                        peer,
+                        &TEST_COMMAND[..TPM_HEADER_SIZE],
+                        CONCURRENT_CALLERS,
+                        EXCHANGES_PER_CALLER,
+                    )
+                });
+                for caller in 0..CONCURRENT_CALLERS as u8 {
+                    let (device, barrier) = (&device, &barrier);
+                    s.spawn(move || {
+                        barrier.wait();
+                        for iter in 0..EXCHANGES_PER_CALLER as u8 {
+                            let mut req = TEST_COMMAND;
+                            req[TPM_HEADER_SIZE..].copy_from_slice(&[caller, iter]);
+                            let mut expected = [0u8; 12];
+                            expected[..TPM_HEADER_SIZE].copy_from_slice(&TAGGED_OK_HEADER);
+                            expected[TPM_HEADER_SIZE..].copy_from_slice(&[caller, iter]);
+                            assert_eq!(device.transmit_raw(&req).unwrap(), expected);
+                        }
+                    });
+                }
+            });
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -370,5 +553,112 @@ mod windows {
                 resultBufferSize: *mut u32,
             ) -> u32;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+    use test_with_tracing::test;
+
+    const GUARD_BYTE: u8 = 0xa7;
+    const OVERSIZE_FILL_BYTE: u8 = 0x91;
+    const TPM_HEADER_SIZE: usize = 10;
+    const OVERSIZE_REPLY_LEN: usize = 32;
+    const SHORT_REPLY_BUF_LEN: usize = 31;
+    const TEST_COMMAND: [u8; 12] = [0x80, 1, 0, 0, 0, 12, 0, 0, 1, 0x7b, 0x91, 0xff];
+    const SAMPLE_REPLY: [u8; 13] = [0x80, 1, 0, 0, 0, 13, 0, 0, 0, 0, 0x91, 0, 0xff];
+    type Calls = Arc<Mutex<Vec<Vec<u8>>>>;
+
+    struct Transport {
+        calls: Calls,
+        reply: Result<Vec<u8>, io::ErrorKind>,
+    }
+
+    impl RawTpm for Transport {
+        fn transmit_raw(&self, command: &[u8]) -> io::Result<Vec<u8>> {
+            self.calls.lock().push(command.to_vec());
+            self.reply.clone().map_err(io::Error::from)
+        }
+    }
+
+    fn test_engine(reply: Result<Vec<u8>, io::ErrorKind>) -> (DriverTpmEngine<Transport>, Calls) {
+        let calls = Calls::default();
+        let engine = DriverTpmEngine::new(Transport {
+            calls: calls.clone(),
+            reply,
+        });
+        (engine, calls)
+    }
+
+    // Test: Forward binary command bytes to a recording raw transport and copy
+    // a shorter response into a guarded slice.
+    // Expected: Command is forwarded unchanged, reply is copied, trailing slice
+    // bytes are zeroed, and outer guard bytes stay intact.
+    #[test]
+    fn engine_forwards_exact_command_and_pads_only_the_response_slice() {
+        let (mut engine, calls) = test_engine(Ok(SAMPLE_REPLY.to_vec()));
+        let mut cmd = TEST_COMMAND;
+        let mut storage = [GUARD_BYTE; 32];
+        engine
+            .execute_command(&mut cmd, &mut storage[4..24])
+            .unwrap();
+        assert_eq!(cmd, TEST_COMMAND);
+        assert_eq!(*calls.lock(), [TEST_COMMAND.to_vec()]);
+        assert_eq!(&storage[..4], &[GUARD_BYTE; 4]);
+        assert_eq!(&storage[4..17], &SAMPLE_REPLY);
+        assert_eq!(&storage[17..24], &[0; 7]);
+        assert_eq!(&storage[24..], &[GUARD_BYTE; 8]);
+        assert_eq!(
+            engine.max_nv_index_size(),
+            tpm_lib::TPM_V185_MAX_NV_INDEX_SIZE
+        );
+        assert_eq!(
+            engine.command_response_buffer_size(),
+            tpm_lib::TPM_V185_BUFFER_SIZE
+        );
+    }
+
+    // Test: Submit every command length below the ten-byte TPM header and an
+    // oversize response.
+    // Expected: Short commands never reach transport; oversize response fails
+    // after one call; output buffer is untouched.
+    #[test]
+    fn invalid_command_and_response_lengths_preserve_output_buffers() {
+        let (mut engine, calls) = test_engine(Ok(vec![OVERSIZE_FILL_BYTE; OVERSIZE_REPLY_LEN]));
+        for len in 0..TPM_HEADER_SIZE {
+            let mut out = [GUARD_BYTE; SHORT_REPLY_BUF_LEN];
+            let err = engine
+                .execute_command(&mut vec![0; len], &mut out)
+                .unwrap_err();
+            assert!(err.to_string().contains("TPM command shorter than header"));
+            assert_eq!(out, [GUARD_BYTE; SHORT_REPLY_BUF_LEN]);
+        }
+        assert!(calls.lock().is_empty());
+        let mut out = [GUARD_BYTE; SHORT_REPLY_BUF_LEN];
+        let mut cmd = TEST_COMMAND;
+        let err = engine.execute_command(&mut cmd, &mut out).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("TPM response length 32 exceeds reply buffer 31"));
+        assert_eq!(
+            (calls.lock().len(), out),
+            (1, [GUARD_BYTE; SHORT_REPLY_BUF_LEN])
+        );
+    }
+
+    // Test: Return a raw transport failure while executing a valid command.
+    // Expected: The adapter returns the original failure context after one
+    // exact command and leaves output unchanged.
+    #[test]
+    fn transport_failure_does_not_publish_partial_output() {
+        let (mut engine, calls) = test_engine(Err(io::ErrorKind::PermissionDenied));
+        let mut out = [GUARD_BYTE; 32];
+        let mut cmd = TEST_COMMAND;
+        let err = engine.execute_command(&mut cmd, &mut out).unwrap_err();
+        assert!(err.to_string().contains("permission denied"));
+        assert_eq!(*calls.lock(), [TEST_COMMAND.to_vec()]);
+        assert_eq!(out, [GUARD_BYTE; 32]);
     }
 }
