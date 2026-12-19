@@ -1,0 +1,217 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Configuration validation and translation into `openvmm_ttrpc_vmservice`
+//! protobuf requests.
+
+use anyhow::Context as _;
+use anyhow::bail;
+use openvmm_ttrpc_vmservice as vmservice;
+use std::path::Path;
+use std::path::PathBuf;
+
+/// Default guest memory size in MiB when the caller passes `0`.
+pub const DEFAULT_MEMORY_MB: u64 = 1024;
+/// Default guest virtual processor count when the caller passes `0`.
+pub const DEFAULT_PROCESSOR_COUNT: u32 = 4;
+
+/// Validated configuration for launching an OpenVMM worker and creating its VM.
+#[derive(Debug, Clone)]
+pub struct WorkerConfig {
+    /// VM identifier string (plain GUID without braces).
+    pub vm_id: String,
+    /// Full host path to `openvmm.exe`.
+    pub openvmm_path: PathBuf,
+    /// Full host path to UEFI firmware (`MSVM.fd`).
+    pub firmware_path: PathBuf,
+    /// Optional host path to the primary SCSI disk (`.vhd` or `.vhdx`).
+    pub disk_path: Option<PathBuf>,
+    /// Optional COM1 Win32 named pipe path (`\\.\pipe\...`).
+    pub com1_pipe_path: Option<PathBuf>,
+    /// Directory where worker sockets and logs are written.
+    pub log_directory: PathBuf,
+    /// Guest RAM in MiB.
+    pub memory_mb: u64,
+    /// Guest virtual processor count.
+    pub processor_count: u32,
+    /// Whether UEFI Secure Boot enforcement is enabled.
+    pub secure_boot_enabled: bool,
+}
+
+impl WorkerConfig {
+    /// Validates required paths and parameters before launching a worker.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.vm_id.trim().is_empty() {
+            bail!("vm_id must not be empty");
+        }
+        if self.openvmm_path.as_os_str().is_empty() {
+            bail!("openvmm_path must not be empty");
+        }
+        if self.firmware_path.as_os_str().is_empty() {
+            bail!("firmware_path must not be empty");
+        }
+        if self.log_directory.as_os_str().is_empty() {
+            bail!("log_directory must not be empty");
+        }
+        if self.memory_mb == 0 {
+            bail!("memory_mb must be greater than zero");
+        }
+        if self.processor_count == 0 {
+            bail!("processor_count must be greater than zero");
+        }
+        Ok(())
+    }
+
+    /// Translates this configuration into an `openvmm_ttrpc_vmservice::CreateVmRequest`.
+    pub fn to_create_vm_request(
+        &self,
+        com2_pipe_path: &str,
+    ) -> anyhow::Result<vmservice::CreateVmRequest> {
+        self.validate()?;
+
+        let firmware_path =
+            path_to_utf8(&self.firmware_path).context("firmware_path is not valid UTF-8")?;
+
+        let mut scsi_disks = Vec::new();
+        if let Some(disk_path) = &self.disk_path {
+            let host_path = path_to_utf8(disk_path).context("disk_path is not valid UTF-8")?;
+            scsi_disks.push(vmservice::ScsiDisk {
+                controller: 0,
+                lun: 0,
+                host_path,
+                r#type: detect_disk_type(disk_path) as i32,
+                read_only: false,
+            });
+        }
+
+        let mut ports = Vec::new();
+        if let Some(com1) = &self.com1_pipe_path {
+            ports.push(vmservice::serial_config::Config {
+                port: 0,
+                socket_path: path_to_utf8(com1).context("com1_pipe_path is not valid UTF-8")?,
+                connect: false,
+            });
+        }
+        if !com2_pipe_path.is_empty() {
+            ports.push(vmservice::serial_config::Config {
+                port: 1,
+                socket_path: com2_pipe_path.to_owned(),
+                connect: false,
+            });
+        }
+
+        let devices_config = (!scsi_disks.is_empty()).then_some(vmservice::DevicesConfig {
+            scsi_disks,
+            ..Default::default()
+        });
+        let serial_config = (!ports.is_empty()).then_some(vmservice::SerialConfig { ports });
+
+        Ok(vmservice::CreateVmRequest {
+            config: Some(vmservice::VmConfig {
+                memory_config: Some(vmservice::MemoryConfig {
+                    memory_mb: self.memory_mb,
+                    ..Default::default()
+                }),
+                processor_config: Some(vmservice::ProcessorConfig {
+                    processor_count: self.processor_count,
+                    ..Default::default()
+                }),
+                devices_config,
+                serial_config,
+                boot_config: Some(vmservice::vm_config::BootConfig::Uefi(vmservice::Uefi {
+                    firmware_path,
+                    secure_boot_enabled: self.secure_boot_enabled,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+            log_id: self.vm_id.clone(),
+        })
+    }
+}
+
+/// Detects the `vmservice::DiskType` from a file path extension.
+pub fn detect_disk_type(path: &Path) -> vmservice::DiskType {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("vhdx") => vmservice::DiskType::ScsiDiskTypeVhdx,
+        _ => vmservice::DiskType::ScsiDiskTypeVhd1,
+    }
+}
+
+fn path_to_utf8(path: &Path) -> anyhow::Result<String> {
+    path.to_str()
+        .map(str::to_owned)
+        .context("path contains non-UTF-8 characters")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_config() -> WorkerConfig {
+        WorkerConfig {
+            vm_id: "921FBD7E-0437-4136-A386-B25AC2F562FF".to_owned(),
+            openvmm_path: PathBuf::from(r"C:\test\openvmm.exe"),
+            firmware_path: PathBuf::from(r"C:\test\MSVM.fd"),
+            disk_path: Some(PathBuf::from(r"C:\vhds\ubuntu\bionic.VHDX")),
+            com1_pipe_path: Some(PathBuf::from(r"\\.\pipe\Ubuntu-com1")),
+            log_directory: PathBuf::from(r"C:\test\logs"),
+            memory_mb: 2048,
+            processor_count: 2,
+            secure_boot_enabled: false,
+        }
+    }
+
+    #[test]
+    fn detect_disk_type_handles_vhdx_case_insensitively() {
+        assert_eq!(
+            detect_disk_type(Path::new(r"C:\a\disk.vhdx")),
+            vmservice::DiskType::ScsiDiskTypeVhdx
+        );
+        assert_eq!(
+            detect_disk_type(Path::new(r"C:\a\disk.VHDX")),
+            vmservice::DiskType::ScsiDiskTypeVhdx
+        );
+        assert_eq!(
+            detect_disk_type(Path::new(r"C:\a\disk.vhd")),
+            vmservice::DiskType::ScsiDiskTypeVhd1
+        );
+    }
+
+    #[test]
+    fn to_create_vm_request_maps_fields() {
+        let cfg = sample_config();
+        let req = cfg
+            .to_create_vm_request(r"\\.\pipe\vmms-openvmm-test-com2")
+            .expect("valid request");
+        assert_eq!(req.log_id, cfg.vm_id);
+        let vm = req.config.expect("vm config");
+        assert_eq!(vm.memory_config.expect("mem").memory_mb, 2048);
+        assert_eq!(vm.processor_config.expect("proc").processor_count, 2);
+
+        let disks = vm.devices_config.expect("devices").scsi_disks;
+        assert_eq!(disks.len(), 1);
+        assert_eq!(
+            disks[0].r#type,
+            vmservice::DiskType::ScsiDiskTypeVhdx as i32
+        );
+
+        let ports = vm.serial_config.expect("serial").ports;
+        assert_eq!(ports.len(), 2);
+        assert_eq!(ports[0].port, 0);
+        assert_eq!(ports[0].socket_path, r"\\.\pipe\Ubuntu-com1");
+        assert_eq!(ports[1].port, 1);
+        assert_eq!(ports[1].socket_path, r"\\.\pipe\vmms-openvmm-test-com2");
+    }
+
+    #[test]
+    fn validate_rejects_missing_required_fields() {
+        let mut cfg = sample_config();
+        cfg.memory_mb = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = sample_config();
+        cfg.vm_id.clear();
+        assert!(cfg.validate().is_err());
+    }
+}

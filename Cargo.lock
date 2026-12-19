@@ -6579,6 +6579,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "openvmm_vmms_adapter"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "mesh",
+ "mesh_rpc",
+ "openvmm_ttrpc_vmservice",
+ "pal_async",
+ "parking_lot",
+ "tempfile",
+ "unix_socket",
+ "windows-sys 0.61.0",
+]
+
+[[package]]
 name = "option-ext"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
