@@ -1182,6 +1182,7 @@ mod tests {
     use std::io::Read;
     use std::io::Seek;
     use std::io::Write;
+    use test_with_tracing::test;
 
     /// Build a GuestMemoryManager with the given backing range groups,
     /// and return a GuestMemory handle for read/write testing.
@@ -1600,5 +1601,101 @@ mod tests {
         let locked = gm.lock_user_gpns(guestmem::AccessType::Read, &[0]).unwrap();
         assert_eq!(locked.pages()[0][0].load(Ordering::SeqCst), 0);
         drop(locked);
+    }
+
+    #[cfg(windows)]
+    const SOFT_LP_LARGE_PAGE: u64 = 2 * 1024 * 1024;
+    #[cfg(windows)]
+    const SOFT_LP_PAGE: u64 = hvdef::HV_PAGE_SIZE;
+    #[cfg(windows)]
+    const SOFT_LP_TAIL: u64 = 64 * 1024;
+    #[cfg(windows)]
+    const WINDOW_ONE_BYTES: [u8; 2] = [0xAB, 0xCD];
+    #[cfg(windows)]
+    const WINDOW_TWO_BYTES: [u8; 2] = [0x12, 0x34];
+    #[cfg(windows)]
+    const TAIL_BYTES: [u8; 2] = [0x56, 0x78];
+    #[cfg(windows)]
+    const SECOND_REGION_BYTES: [u8; 2] = [0x9A, 0xBC];
+
+    #[cfg(windows)]
+    async fn build_soft_lp_manager(
+        ranges: Vec<MemoryRange>,
+        private: bool,
+    ) -> (GuestMemoryManager, GuestMemory) {
+        let end = ranges.iter().map(|r| r.end()).max().unwrap();
+        let mut builder = GuestMemoryBuilder::new().supports_memory_fault_resolution(true);
+        for (i, range) in ranges.into_iter().enumerate() {
+            let mut req = RamBackingRequest::new(vec![range]).private_memory(private);
+            if i == 0 {
+                req = req.transparent_hugepages(true);
+            }
+            builder = builder.add_backing(req);
+        }
+        let mgr = builder.build(end).await.unwrap();
+        let gm = GuestMemory::new("test-primary", mgr.va_mapper.clone());
+        (mgr, gm)
+    }
+
+    // Test: Resolve read and write faults across two Windows soft-large-page
+    //       windows with shared and private backing, then write primary RAM.
+    // Expected: Reads stay page-sized, writes resolve only their own window,
+    //       and promoting the second window preserves the first window's data.
+    #[cfg(windows)]
+    #[async_test]
+    async fn test_soft_large_page_faults_preserve_neighboring_window() {
+        for private in [false, true] {
+            let total = MemoryRange::new(0..2 * SOFT_LP_LARGE_PAGE);
+            let (mgr, gm) = build_soft_lp_manager(vec![total], private).await;
+            let resolver = mgr.memory_fault_resolver();
+            let first = MemoryRange::new(SOFT_LP_PAGE..2 * SOFT_LP_PAGE);
+            assert_eq!(resolver.resolve(first, false).unwrap(), first);
+            assert_eq!(
+                resolver.resolve(first, true).unwrap(),
+                MemoryRange::new(0..SOFT_LP_LARGE_PAGE)
+            );
+            gm.write_at(SOFT_LP_PAGE, &WINDOW_ONE_BYTES).unwrap();
+            let second_start = SOFT_LP_LARGE_PAGE + SOFT_LP_PAGE;
+            let second = MemoryRange::new(second_start..second_start + SOFT_LP_PAGE);
+            assert_eq!(
+                resolver.resolve(second, true).unwrap(),
+                MemoryRange::new(SOFT_LP_LARGE_PAGE..2 * SOFT_LP_LARGE_PAGE)
+            );
+            gm.write_at(second.start(), &WINDOW_TWO_BYTES).unwrap();
+            let mut bytes = [0; 2];
+            gm.read_at(SOFT_LP_PAGE, &mut bytes).unwrap();
+            assert_eq!(bytes, WINDOW_ONE_BYTES);
+            gm.read_at(second.start(), &mut bytes).unwrap();
+            assert_eq!(bytes, WINDOW_TWO_BYTES);
+            gm.read_at(SOFT_LP_LARGE_PAGE - SOFT_LP_PAGE, &mut bytes)
+                .unwrap();
+            assert_eq!(bytes, [0; 2]);
+        }
+    }
+
+    // Test: Resolve a Windows soft-large-page write fault at a RAM tail, and
+    //       request faults beyond the backing or spanning two RAM regions.
+    // Expected: Tail promotion stays page-sized; invalid faults are rejected
+    //       without discarding previously written RAM.
+    #[cfg(windows)]
+    #[async_test]
+    async fn test_soft_large_page_faults_do_not_cross_ram_regions() {
+        let first = MemoryRange::new(0..SOFT_LP_LARGE_PAGE + SOFT_LP_TAIL);
+        let second = MemoryRange::new(first.end()..2 * SOFT_LP_LARGE_PAGE);
+        let (mgr, gm) = build_soft_lp_manager(vec![first, second], true).await;
+        let resolver = mgr.memory_fault_resolver();
+        let tail = MemoryRange::new(first.end() - SOFT_LP_PAGE..first.end());
+        assert_eq!(resolver.resolve(tail, true).unwrap(), tail);
+        gm.write_at(tail.start(), &TAIL_BYTES).unwrap();
+        let cross = MemoryRange::new(first.end() - SOFT_LP_PAGE..first.end() + SOFT_LP_PAGE);
+        let past_end = MemoryRange::new(second.end()..second.end() + SOFT_LP_PAGE);
+        assert!(resolver.resolve(cross, true).is_err());
+        assert!(resolver.resolve(past_end, true).is_err());
+        let mut bytes = [0; 2];
+        gm.read_at(tail.start(), &mut bytes).unwrap();
+        assert_eq!(bytes, TAIL_BYTES);
+        gm.write_at(second.start(), &SECOND_REGION_BYTES).unwrap();
+        gm.read_at(second.start(), &mut bytes).unwrap();
+        assert_eq!(bytes, SECOND_REGION_BYTES);
     }
 }

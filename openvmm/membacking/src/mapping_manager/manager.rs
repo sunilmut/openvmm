@@ -1180,6 +1180,7 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
     use std::time::Instant;
+    use test_with_tracing::test;
 
     #[pal_async::async_test]
     async fn test_dma_target_regions_returned(spawn: impl Spawn) {
@@ -2827,5 +2828,45 @@ mod tests {
         drop(manager);
         drop(driver);
         manager_thread.join().unwrap();
+    }
+
+    const UPGRADE_RESERVATION_SIZE: u64 = 0x2_0000;
+    const UPGRADE_SHARED_GPA: u64 = 0x1_0000;
+    const UPGRADE_PRIVATE_GPA: u64 = 0x1_1000;
+    const UPGRADE_SHARED_BYTES: [u8; 3] = [0x45, 0x93, 0xb7];
+    const UPGRADE_PRIVATE_BYTES: [u8; 3] = [0x6e, 0x14, 0xd8];
+
+    // Test: Upgrade a cached lazy mapper to eager and add shared/private RAM.
+    // Expected: Both handles observe shared and private writes through one
+    //       underlying mapper without duplicating private storage.
+    #[pal_async::async_test]
+    async fn upgraded_mapper_shares_shared_and_private_ram_views(_spawn: impl Spawn) {
+        let (thread, driver) = pal_async::DefaultPool::spawn_on_thread("upgraded-views");
+        let mm = MappingManager::new_without_primary(&driver, UPGRADE_RESERVATION_SIZE, None);
+        let client = mm.client().clone();
+        let lazy = client.new_mapper(false).await.unwrap();
+        let eager = client.new_mapper(true).await.unwrap();
+        client
+            .add_mapping(test_mapping(UPGRADE_SHARED_GPA, true))
+            .await
+            .unwrap();
+        let private = MappingParams {
+            backing: MappingBacking::Private,
+            ..test_mapping(UPGRADE_PRIVATE_GPA, true)
+        };
+        client.add_mapping(private).await.unwrap();
+        let first = GuestMemory::new("cached-lazy", lazy.clone());
+        let second = GuestMemory::new("upgraded-eager", eager.clone());
+        for (gpa, payload) in [
+            (UPGRADE_SHARED_GPA, UPGRADE_SHARED_BYTES),
+            (UPGRADE_PRIVATE_GPA, UPGRADE_PRIVATE_BYTES),
+        ] {
+            first.write_at(gpa, &payload).unwrap();
+            let mut actual = [0; 3];
+            second.read_at(gpa, &mut actual).unwrap();
+            assert_eq!(actual, payload);
+        }
+        drop((first, second, eager, lazy, client, mm, driver));
+        thread.join().unwrap();
     }
 }
