@@ -11,7 +11,11 @@
 use std::ffi::OsStr;
 use std::io;
 use std::os::windows::ffi::OsStrExt as _;
+use std::os::windows::io::AsHandle as _;
 use std::os::windows::io::AsRawHandle as _;
+use std::os::windows::io::BorrowedHandle;
+use std::os::windows::io::FromRawHandle as _;
+use std::os::windows::io::OwnedHandle;
 use std::path::Path;
 use std::process::Child;
 use std::ptr;
@@ -108,21 +112,21 @@ pub fn hr_from_error(err: &anyhow::Error) -> HRESULT {
     HR_FAIL
 }
 
-/// Duplicates the process handle of a spawned child into the current process.
+/// Duplicates a borrowed Windows handle into the current process.
 ///
-/// The caller takes ownership of the returned `HANDLE` and is responsible for
-/// closing it via `CloseHandle`.
-pub fn duplicate_process_handle(child: &Child) -> io::Result<HANDLE> {
-    let source = child.as_raw_handle() as HANDLE;
+/// The caller takes ownership of the returned raw `HANDLE` and is responsible
+/// for closing it via `CloseHandle`.
+pub fn duplicate_handle_raw(source: BorrowedHandle<'_>) -> io::Result<HANDLE> {
+    let raw = source.as_raw_handle() as HANDLE;
     let mut duplicated: HANDLE = ptr::null_mut();
 
     // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle, `source` is
-    // owned by the live `Child`, and `duplicated` is a valid out-pointer.
+    // borrowed from a live handle, and `duplicated` is a valid out-pointer.
     let ok = unsafe {
         let current = GetCurrentProcess();
         DuplicateHandle(
             current,
-            source,
+            raw,
             current,
             &mut duplicated,
             0,
@@ -134,6 +138,14 @@ pub fn duplicate_process_handle(child: &Child) -> io::Result<HANDLE> {
         return Err(io::Error::last_os_error());
     }
     Ok(duplicated)
+}
+
+/// Duplicates the process handle of a spawned child into an [`OwnedHandle`]
+/// so it can be stored independently of [`Child`] and duplicated lock-free.
+pub fn duplicate_process_handle_owned(child: &Child) -> io::Result<OwnedHandle> {
+    let raw = duplicate_handle_raw(child.as_handle())?;
+    // SAFETY: `raw` is a newly duplicated handle owned exclusively by this caller.
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
 }
 
 /// RAII guard for buffers allocated by `LocalAlloc` (such as security descriptors).

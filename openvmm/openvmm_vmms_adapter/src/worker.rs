@@ -1,29 +1,46 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Core OpenVMM worker lifecycle manager (safe Rust).
+//! Core OpenVMM worker lifecycle manager (safe, async Rust).
 //!
-//! Spawns a dedicated out-of-process `openvmm.exe --rpc` instance per VM,
-//! drives lifecycle operations over `AF_UNIX` TTRPC via `mesh_rpc::Client`
-//! and `openvmm_ttrpc_vmservice`, captures COM2 serial telemetry, and cleans
-//! up all threads, handles, and socket files deterministically on drop.
+//! Spawns a dedicated out-of-process `openvmm.exe --rpc` instance per VM and
+//! drives all lifecycle operations asynchronously on a shared, ref-counted
+//! `pal_async::DefaultPool` runtime:
+//!
+//! - Per-VM async actor task (`run_worker_actor`) serializes `mesh_rpc::Client`
+//!   TTRPC operations (`openvmm_ttrpc_vmservice`) without holding locks across
+//!   `.await` points.
+//! - Async COM2 serial capture uses `pal_async::pipe::PolledPipe` and
+//!   `PolledTimer` with zero per-VM OS threads.
+//! - Async child exit waiting uses `pal_async::process::PolledChild` and
+//!   `PolledTimer` with zero sleep-polling loops.
+//! - The shared `DefaultPool` thread shuts down and joins cleanly when the
+//!   last `OpenVmmWorker` drops so DLL unload (`FreeLibrary`) is always safe.
 
 use crate::config::WorkerConfig;
 use crate::win32;
 use anyhow::Context as _;
 use anyhow::bail;
+use futures::AsyncReadExt as _;
+use futures::StreamExt as _;
 use futures::executor::block_on;
+use futures::future::Either;
 use mesh_rpc::Client;
 use mesh_rpc::client::ClientBuilder;
 use mesh_rpc::client::UnixDialier;
 use openvmm_ttrpc_vmservice as vmservice;
 use pal_async::DefaultDriver;
 use pal_async::DefaultPool;
+use pal_async::pipe::PolledPipe;
+use pal_async::process::PolledChild;
+use pal_async::task::Spawn as _;
+use pal_async::task::Task;
+use pal_async::timer::PolledTimer;
 use parking_lot::Mutex;
-use std::fs::File;
 use std::fs::OpenOptions;
-use std::io::Read as _;
 use std::io::Write as _;
+use std::os::windows::io::AsHandle as _;
+use std::os::windows::io::OwnedHandle;
 use std::os::windows::process::CommandExt as _;
 use std::path::Path;
 use std::path::PathBuf;
@@ -31,7 +48,6 @@ use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
@@ -50,6 +66,79 @@ const COM2_PIPE_RETRY_DELAY: Duration = Duration::from_millis(100);
 const MAX_ADAPTER_LOG_BYTES: u64 = 4 * 1024 * 1024;
 
 static LAUNCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Ref-counted process-wide `pal_async::DefaultPool` shared by all active
+/// [`OpenVmmWorker`] instances.
+///
+/// The background IOCP thread is spawned on demand when the first worker is
+/// created and joined synchronously when the final lease drops, guaranteeing
+/// zero live DLL threads before `FreeLibrary`.
+static SHARED_RUNTIME: Mutex<Option<SharedRuntime>> = Mutex::new(None);
+
+struct SharedRuntime {
+    driver: DefaultDriver,
+    pool_thread: Option<JoinHandle<()>>,
+    active_leases: usize,
+}
+
+pub(crate) struct SharedRuntimeLease {
+    driver: Option<DefaultDriver>,
+}
+
+impl SharedRuntimeLease {
+    pub(crate) fn acquire() -> Self {
+        let mut guard = SHARED_RUNTIME.lock();
+        let runtime = guard.get_or_insert_with(|| {
+            let (pool_thread, driver) = DefaultPool::spawn_on_thread("openvmm-vmms-adapter");
+            SharedRuntime {
+                driver,
+                pool_thread: Some(pool_thread),
+                active_leases: 0,
+            }
+        });
+        runtime.active_leases += 1;
+        Self {
+            driver: Some(runtime.driver.clone()),
+        }
+    }
+
+    pub(crate) fn driver(&self) -> DefaultDriver {
+        self.driver
+            .as_ref()
+            .expect("SharedRuntimeLease driver dropped prematurely")
+            .clone()
+    }
+}
+
+impl Drop for SharedRuntimeLease {
+    fn drop(&mut self) {
+        // Drop this lease's driver clone BEFORE joining the pool thread so
+        // `DefaultPool` observes zero remaining driver references and exits.
+        self.driver.take();
+
+        let to_join = {
+            let mut guard = SHARED_RUNTIME.lock();
+            if let Some(runtime) = guard.as_mut() {
+                runtime.active_leases = runtime.active_leases.saturating_sub(1);
+                if runtime.active_leases == 0 {
+                    guard.take()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(mut runtime) = to_join {
+            let pool_thread = runtime.pool_thread.take();
+            drop(runtime);
+            if let Some(handle) = pool_thread {
+                let _ = handle.join();
+            }
+        }
+    }
+}
 
 /// High-level VM lifecycle state mirrored from `vmservice::VmState`.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -75,36 +164,41 @@ impl From<vmservice::VmState> for VmState {
     }
 }
 
-/// Manages a single out-of-process `openvmm.exe` worker and its TTRPC client.
+enum WorkerRequest {
+    Start(mesh::OneshotSender<anyhow::Result<()>>),
+    Pause(mesh::OneshotSender<anyhow::Result<()>>),
+    Resume(mesh::OneshotSender<anyhow::Result<()>>),
+    Shutdown {
+        force: bool,
+        reply: mesh::OneshotSender<anyhow::Result<()>>,
+    },
+    PowerOff(mesh::OneshotSender<anyhow::Result<()>>),
+    QueryState(mesh::OneshotSender<anyhow::Result<VmState>>),
+}
+
+/// Manages a single out-of-process `openvmm.exe` worker via an async actor task
+/// on the shared `pal_async::DefaultPool` runtime.
 pub struct OpenVmmWorker {
     process_id: u32,
-    // Lock ordering: always acquire `rpc` before `child` when both are needed.
-    rpc: Mutex<RpcState>,
-    child: Mutex<Option<Child>>,
-    last_error: Mutex<String>,
-    adapter_log_path: PathBuf,
-    socket_path: PathBuf,
-    com2_stop: Arc<AtomicBool>,
-    com2_thread: Mutex<Option<JoinHandle<()>>>,
-    pool_thread: Mutex<Option<JoinHandle<()>>>,
+    process_handle: Option<OwnedHandle>,
+    last_error: Arc<Mutex<String>>,
+    req_tx: Option<mesh::Sender<WorkerRequest>>,
+    actor_task: Option<Task<()>>,
+    // Declared last so `actor_task` is fully awaited and dropped before the
+    // shared runtime lease releases its reference.
+    _runtime: SharedRuntimeLease,
 }
 
-struct RpcState {
-    client: Option<Client>,
-    driver: Option<DefaultDriver>,
-    vm_created: bool,
-}
-
-/// RAII cleanup helper that terminates a newly launched child process and
-/// deletes its socket file if initialization fails before ownership moves into
-/// [`OpenVmmWorker`].
+/// RAII fallback guard that kills a newly launched child process and removes
+/// its socket file if initialization fails or its future is cancelled before
+/// ownership moves into the actor task.
 struct ChildInitGuard {
-    child: Option<Child>,
+    child: Option<PolledChild<Child>>,
     socket_path: PathBuf,
 }
 
 impl ChildInitGuard {
-    fn disarm(mut self) -> Option<Child> {
+    fn disarm(mut self) -> Option<PolledChild<Child>> {
         self.child.take()
     }
 }
@@ -112,8 +206,8 @@ impl ChildInitGuard {
 impl Drop for ChildInitGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.get_mut().kill();
+            let _ = child.get_mut().wait();
             let _ = std::fs::remove_file(&self.socket_path);
         }
     }
@@ -121,8 +215,9 @@ impl Drop for ChildInitGuard {
 
 impl OpenVmmWorker {
     /// Launches `openvmm.exe --rpc`, connects over `AF_UNIX` TTRPC, queries
-    /// capabilities, and creates the configured VM in a paused state.
-    pub fn create(config: WorkerConfig) -> anyhow::Result<Self> {
+    /// capabilities, and creates the configured VM in a paused state
+    /// asynchronously on the shared `pal_async` runtime.
+    pub async fn create_async(config: WorkerConfig) -> anyhow::Result<Self> {
         config.validate()?;
         std::fs::create_dir_all(&config.log_directory).with_context(|| {
             format!(
@@ -203,28 +298,33 @@ impl OpenVmmWorker {
             .with_context(|| format!("failed to launch '{}'", config.openvmm_path.display()))?;
 
         let process_id = child.id();
+        let process_handle = win32::duplicate_process_handle_owned(&child)
+            .context("DuplicateHandle failed for newly spawned worker process")?;
         log_line(
             &adapter_log_path,
             &format!("Launched openvmm.exe PID={process_id}"),
         );
 
+        let runtime = SharedRuntimeLease::acquire();
+        let driver = runtime.driver();
+        let polled_child = PolledChild::new(&driver, child)
+            .context("failed to register async process wait for openvmm.exe")?;
+
         let init_guard = ChildInitGuard {
-            child: Some(child),
+            child: Some(polled_child),
             socket_path: socket_path.clone(),
         };
 
-        let (pool_thread, driver) = DefaultPool::spawn_on_thread(format!("openvmm-rpc-{suffix}"));
         let client = build_rpc_client(&driver, &socket_path);
 
-        let init_result = (|| -> anyhow::Result<()> {
-            let caps = block_on(
-                client
-                    .call()
-                    .timeout(Some(RPC_CONNECT_TIMEOUT))
-                    .wait_ready(true)
-                    .start(vmservice::Vm::CapabilitiesVm, ()),
-            )
-            .map_err(|status| anyhow::anyhow!("CapabilitiesVM failed: {status:?}"))?;
+        let init_result = async {
+            let caps = client
+                .call()
+                .timeout(Some(RPC_CONNECT_TIMEOUT))
+                .wait_ready(true)
+                .start(vmservice::Vm::CapabilitiesVm, ())
+                .await
+                .map_err(|status| anyhow::anyhow!("CapabilitiesVM failed: {status:?}"))?;
             log_line(
                 &adapter_log_path,
                 &format!(
@@ -234,34 +334,35 @@ impl OpenVmmWorker {
             );
 
             let create_req = config.to_create_vm_request(&com2_pipe_path)?;
-            block_on(
-                client
-                    .call()
-                    .timeout(Some(RPC_CALL_TIMEOUT))
-                    .start(vmservice::Vm::CreateVm, create_req),
-            )
-            .map_err(|status| anyhow::anyhow!("CreateVM failed: {status:?}"))?;
+            client
+                .call()
+                .timeout(Some(RPC_CALL_TIMEOUT))
+                .start(vmservice::Vm::CreateVm, create_req)
+                .await
+                .map_err(|status| anyhow::anyhow!("CreateVM failed: {status:?}"))?;
             log_line(
                 &adapter_log_path,
                 "CreateVM succeeded; VM is initialized and ready for Start",
             );
-            Ok(())
-        })();
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
 
         if let Err(err) = init_result {
             log_line(
                 &adapter_log_path,
                 &format!("Initialization failed: {err:#}"),
             );
-            let _ = block_on(
-                client
-                    .call()
-                    .timeout(Some(Duration::from_secs(2)))
-                    .start(vmservice::Vm::Quit, ()),
-            );
-            block_on(client.shutdown());
-            drop(driver);
-            let _ = pool_thread.join();
+            let _ = client
+                .call()
+                .timeout(Some(Duration::from_secs(2)))
+                .start(vmservice::Vm::Quit, ())
+                .await;
+            client.shutdown().await;
+            if let Some(child) = init_guard.disarm() {
+                wait_or_kill_child_async(&driver, child, WORKER_EXIT_WAIT, &adapter_log_path).await;
+                let _ = std::fs::remove_file(&socket_path);
+            }
             return Err(err);
         }
 
@@ -281,52 +382,83 @@ impl OpenVmmWorker {
             }
         }
 
-        let com2_stop = Arc::new(AtomicBool::new(false));
-        let com2_thread =
-            spawn_com2_drain_thread(com2_pipe_path, com2_log_path, Arc::clone(&com2_stop));
+        let com2_driver = driver.clone();
+        let com2_task = driver.spawn(
+            format!("openvmm-com2-{suffix}"),
+            drain_com2_pipe_async(com2_driver, com2_pipe_path, com2_log_path),
+        );
 
         let child = init_guard.disarm();
+        let last_error = Arc::new(Mutex::new(String::new()));
+        let (req_tx, req_rx) = mesh::channel();
+
+        let actor_driver = driver.clone();
+        let actor_last_error = Arc::clone(&last_error);
+        let actor_task = driver.spawn(
+            format!("openvmm-worker-{suffix}"),
+            run_worker_actor(WorkerActorState {
+                driver: actor_driver,
+                client,
+                child,
+                vm_created: true,
+                com2_task: Some(com2_task),
+                last_error: actor_last_error,
+                adapter_log_path,
+                socket_path,
+                req_rx,
+            }),
+        );
 
         Ok(Self {
             process_id,
-            rpc: Mutex::new(RpcState {
-                client: Some(client),
-                driver: Some(driver),
-                vm_created: true,
-            }),
-            child: Mutex::new(child),
-            last_error: Mutex::new(String::new()),
-            adapter_log_path,
-            socket_path,
-            com2_stop,
-            com2_thread: Mutex::new(com2_thread),
-            pool_thread: Mutex::new(Some(pool_thread)),
+            process_handle: Some(process_handle),
+            last_error,
+            req_tx: Some(req_tx),
+            actor_task: Some(actor_task),
+            _runtime: runtime,
         })
+    }
+
+    /// Synchronous FFI wrapper around [`Self::create_async`].
+    pub fn create(config: WorkerConfig) -> anyhow::Result<Self> {
+        block_on(Self::create_async(config))
     }
 
     #[cfg(test)]
     pub(crate) fn from_test_connection(
         process_id: u32,
         client: Client,
-        driver: DefaultDriver,
-        pool_thread: JoinHandle<()>,
+        runtime: SharedRuntimeLease,
         socket_path: PathBuf,
         adapter_log_path: PathBuf,
     ) -> Self {
+        let driver = runtime.driver();
+        let last_error = Arc::new(Mutex::new(String::new()));
+        let (req_tx, req_rx) = mesh::channel();
+        let actor_driver = driver.clone();
+        let actor_last_error = Arc::clone(&last_error);
+        let actor_task = driver.spawn(
+            "openvmm-worker-test",
+            run_worker_actor(WorkerActorState {
+                driver: actor_driver,
+                client,
+                child: None,
+                vm_created: true,
+                com2_task: None,
+                last_error: actor_last_error,
+                adapter_log_path,
+                socket_path,
+                req_rx,
+            }),
+        );
+
         Self {
             process_id,
-            rpc: Mutex::new(RpcState {
-                client: Some(client),
-                driver: Some(driver),
-                vm_created: true,
-            }),
-            child: Mutex::new(None),
-            last_error: Mutex::new(String::new()),
-            adapter_log_path,
-            socket_path,
-            com2_stop: Arc::new(AtomicBool::new(false)),
-            com2_thread: Mutex::new(None),
-            pool_thread: Mutex::new(Some(pool_thread)),
+            process_handle: None,
+            last_error,
+            req_tx: Some(req_tx),
+            actor_task: Some(actor_task),
+            _runtime: runtime,
         }
     }
 
@@ -340,129 +472,79 @@ impl OpenVmmWorker {
         self.process_id
     }
 
-    /// Duplicates the child `openvmm.exe` process handle into the current process.
+    /// Duplicates the child `openvmm.exe` process handle into the current
+    /// process without acquiring any RPC locks.
     pub fn duplicate_process_handle(&self) -> anyhow::Result<HANDLE> {
-        let child_guard = self.child.lock();
-        let child = child_guard
+        let handle = self
+            .process_handle
             .as_ref()
             .context("worker process handle is no longer available")?;
-        win32::duplicate_process_handle(child).context("DuplicateHandle failed for worker process")
+        win32::duplicate_handle_raw(handle.as_handle())
+            .context("DuplicateHandle failed for worker process")
     }
 
     /// Starts (or resumes from initial paused state) the OpenVMM VM via `ResumeVM`.
+    pub async fn start_async(&self) -> anyhow::Result<()> {
+        self.send_request(WorkerRequest::Start).await
+    }
+
+    /// Synchronous FFI wrapper around [`Self::start_async`].
     pub fn start(&self) -> anyhow::Result<()> {
-        self.log("Start -> ResumeVM");
-        self.record_result(self.call_empty(vmservice::Vm::ResumeVm, "ResumeVM"))
+        block_on(self.start_async())
     }
 
     /// Pauses the running OpenVMM VM via `PauseVM`.
+    pub async fn pause_async(&self) -> anyhow::Result<()> {
+        self.send_request(WorkerRequest::Pause).await
+    }
+
+    /// Synchronous FFI wrapper around [`Self::pause_async`].
     pub fn pause(&self) -> anyhow::Result<()> {
-        self.log("Pause -> PauseVM");
-        self.record_result(self.call_empty(vmservice::Vm::PauseVm, "PauseVM"))
+        block_on(self.pause_async())
     }
 
     /// Resumes the paused OpenVMM VM via `ResumeVM`.
+    pub async fn resume_async(&self) -> anyhow::Result<()> {
+        self.send_request(WorkerRequest::Resume).await
+    }
+
+    /// Synchronous FFI wrapper around [`Self::resume_async`].
     pub fn resume(&self) -> anyhow::Result<()> {
-        self.log("Resume -> ResumeVM");
-        self.record_result(self.call_empty(vmservice::Vm::ResumeVm, "ResumeVM"))
+        block_on(self.resume_async())
     }
 
     /// Requests cooperative guest ACPI shutdown and waits for guest halt via
-    /// `WaitVM`, falling back to [`Self::power_off`] when `force` is set or
-    /// ACPI shutdown is rejected or times out.
-    pub fn shutdown(&self, force: bool) -> anyhow::Result<()> {
-        self.log(&format!("Shutdown(force={force})"));
-        if force {
-            return self.power_off();
-        }
-        let acpi_ok = {
-            let rpc = self.rpc.lock();
-            let client = rpc
-                .client
-                .as_ref()
-                .context("OpenVMM TTRPC client is not connected")?;
-            let req = vmservice::ShutdownVmRequest {
-                mechanism: vmservice::shutdown_vm_request::Mechanism::Acpi as i32,
-                force: false,
-                operation: vmservice::shutdown_vm_request::Operation::PowerOff as i32,
-            };
-            let shutdown_res = block_on(
-                client
-                    .call()
-                    .timeout(Some(RPC_CALL_TIMEOUT))
-                    .start(vmservice::Vm::ShutdownVm, req),
-            );
-            if shutdown_res.is_ok() {
-                block_on(
-                    client
-                        .call()
-                        .timeout(Some(SHUTDOWN_WAIT_TIMEOUT))
-                        .start(vmservice::Vm::WaitVm, ()),
-                )
-                .is_ok()
-            } else {
-                false
-            }
-        };
-        if !acpi_ok {
-            self.log("ShutdownVM/WaitVM did not complete cooperatively; falling back to PowerOff");
-            return self.power_off();
-        }
-        self.power_off()
+    /// `WaitVM`, falling back to [`Self::power_off_async`] when `force` is set
+    /// or ACPI shutdown is rejected or times out.
+    pub async fn shutdown_async(&self, force: bool) -> anyhow::Result<()> {
+        self.send_request(|reply| WorkerRequest::Shutdown { force, reply })
+            .await
     }
 
-    /// Tears down the guest VM via `TeardownVM` (stopping vCPUs and releasing
-    /// disks) while leaving the worker process alive until [`Drop`] sends
-    /// `Quit`, so the caller can complete pending VMMS tasks before the process
-    /// handle signals exit.
+    /// Synchronous FFI wrapper around [`Self::shutdown_async`].
+    pub fn shutdown(&self, force: bool) -> anyhow::Result<()> {
+        block_on(self.shutdown_async(force))
+    }
+
+    /// Tears down the guest VM via `TeardownVM` while leaving `openvmm.exe`
+    /// alive until [`Drop`] sends `Quit`.
+    pub async fn power_off_async(&self) -> anyhow::Result<()> {
+        self.send_request(WorkerRequest::PowerOff).await
+    }
+
+    /// Synchronous FFI wrapper around [`Self::power_off_async`].
     pub fn power_off(&self) -> anyhow::Result<()> {
-        self.log("PowerOff -> TeardownVM");
-        let mut rpc = self.rpc.lock();
-
-        if let Some(client) = rpc.client.as_ref() {
-            if rpc.vm_created {
-                let res = block_on(
-                    client
-                        .call()
-                        .timeout(Some(RPC_CALL_TIMEOUT))
-                        .start(vmservice::Vm::TeardownVm, ()),
-                );
-                if let Err(status) = res {
-                    self.log(&format!(
-                        "Warning: TeardownVM returned {status:?}; proceeding with shutdown"
-                    ));
-                }
-                rpc.vm_created = false;
-            }
-        }
-
-        self.log("PowerOff (TeardownVM) completed");
-        Ok(())
+        block_on(self.power_off_async())
     }
 
     /// Queries the current VM state via `PropertiesVM`.
+    pub async fn query_state_async(&self) -> anyhow::Result<VmState> {
+        self.send_request(WorkerRequest::QueryState).await
+    }
+
+    /// Synchronous FFI wrapper around [`Self::query_state_async`].
     pub fn query_state(&self) -> anyhow::Result<VmState> {
-        let res = {
-            let rpc = self.rpc.lock();
-            if let Some(child) = self.child.lock().as_mut() {
-                if child.try_wait()?.is_some() {
-                    bail!("openvmm.exe worker process has exited");
-                }
-            }
-            let client = rpc
-                .client
-                .as_ref()
-                .context("OpenVMM TTRPC client is not connected")?;
-            let props = block_on(client.call().timeout(Some(RPC_CALL_TIMEOUT)).start(
-                vmservice::Vm::PropertiesVm,
-                vmservice::PropertiesVmRequest { types: Vec::new() },
-            ))
-            .map_err(|status| anyhow::anyhow!("PropertiesVM failed: {status:?}"))?;
-            let proto_state = vmservice::VmState::from_i32(props.state)
-                .unwrap_or(vmservice::VmState::Uninitialized);
-            Ok(VmState::from(proto_state))
-        };
-        self.record_result(res)
+        block_on(self.query_state_async())
     }
 
     /// Returns a copy of the most recent error message recorded on this worker.
@@ -470,88 +552,221 @@ impl OpenVmmWorker {
         self.last_error.lock().clone()
     }
 
-    /// Records a diagnostic error string (used by FFI panic guards).
-    pub(crate) fn record_error(&self, msg: String) {
-        self.log(&format!("Error: {msg}"));
-        *self.last_error.lock() = msg;
-    }
-
-    fn call_empty<F>(&self, rpc_fn: F, name: &str) -> anyhow::Result<()>
+    async fn send_request<T, F>(&self, make_req: F) -> anyhow::Result<T>
     where
-        F: FnOnce((), mesh::OneshotSender<Result<(), mesh_rpc::service::Status>>) -> vmservice::Vm,
+        T: 'static + Send,
+        F: FnOnce(mesh::OneshotSender<anyhow::Result<T>>) -> WorkerRequest,
     {
-        let rpc = self.rpc.lock();
-        let client = rpc
-            .client
+        let tx = self
+            .req_tx
             .as_ref()
-            .context("OpenVMM TTRPC client is not connected")?;
-        block_on(
-            client
-                .call()
-                .timeout(Some(RPC_CALL_TIMEOUT))
-                .start(rpc_fn, ()),
-        )
-        .map_err(|status| anyhow::anyhow!("{name} failed: {status:?}"))
+            .context("OpenVMM worker actor is shutting down")?;
+        let (reply_tx, reply_rx) = mesh::oneshot();
+        tx.send(make_req(reply_tx));
+        reply_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("OpenVMM worker actor dropped request"))?
+    }
+}
+
+impl Drop for OpenVmmWorker {
+    fn drop(&mut self) {
+        // Close the request channel to signal the actor task to run its async
+        // TeardownVM/Quit/PolledChild/COM2 cleanup, then await completion
+        // before `_runtime` drops its shared pool lease.
+        self.req_tx.take();
+        if let Some(task) = self.actor_task.take() {
+            block_on(task);
+        }
+    }
+}
+
+struct WorkerActorState {
+    driver: DefaultDriver,
+    client: Client,
+    child: Option<PolledChild<Child>>,
+    vm_created: bool,
+    com2_task: Option<Task<()>>,
+    last_error: Arc<Mutex<String>>,
+    adapter_log_path: PathBuf,
+    socket_path: PathBuf,
+    req_rx: mesh::Receiver<WorkerRequest>,
+}
+
+impl WorkerActorState {
+    fn log(&self, line: &str) {
+        log_line(&self.adapter_log_path, line);
     }
 
     fn record_result<T>(&self, res: anyhow::Result<T>) -> anyhow::Result<T> {
         match &res {
             Ok(_) => self.last_error.lock().clear(),
             Err(err) => {
-                self.record_error(format!("{err:#}"));
+                let msg = format!("{err:#}");
+                self.log(&format!("Error: {msg}"));
+                *self.last_error.lock() = msg;
             }
         }
         res
     }
 
-    fn log(&self, line: &str) {
-        log_line(&self.adapter_log_path, line);
+    async fn call_empty<F>(&self, rpc_fn: F, name: &str) -> anyhow::Result<()>
+    where
+        F: FnOnce((), mesh::OneshotSender<Result<(), mesh_rpc::service::Status>>) -> vmservice::Vm,
+    {
+        self.client
+            .call()
+            .timeout(Some(RPC_CALL_TIMEOUT))
+            .start(rpc_fn, ())
+            .await
+            .map_err(|status| anyhow::anyhow!("{name} failed: {status:?}"))
+    }
+
+    async fn teardown_vm(&mut self) {
+        if self.vm_created {
+            let res = self
+                .client
+                .call()
+                .timeout(Some(RPC_CALL_TIMEOUT))
+                .start(vmservice::Vm::TeardownVm, ())
+                .await;
+            if let Err(status) = res {
+                self.log(&format!(
+                    "Warning: TeardownVM returned {status:?}; proceeding with shutdown"
+                ));
+            }
+            self.vm_created = false;
+        }
+    }
+
+    async fn handle_shutdown(&mut self, force: bool) -> anyhow::Result<()> {
+        self.log(&format!("Shutdown(force={force})"));
+        if !force {
+            let req = vmservice::ShutdownVmRequest {
+                mechanism: vmservice::shutdown_vm_request::Mechanism::Acpi as i32,
+                force: false,
+                operation: vmservice::shutdown_vm_request::Operation::PowerOff as i32,
+            };
+            let shutdown_res = self
+                .client
+                .call()
+                .timeout(Some(RPC_CALL_TIMEOUT))
+                .start(vmservice::Vm::ShutdownVm, req)
+                .await;
+            let acpi_ok = if shutdown_res.is_ok() {
+                self.client
+                    .call()
+                    .timeout(Some(SHUTDOWN_WAIT_TIMEOUT))
+                    .start(vmservice::Vm::WaitVm, ())
+                    .await
+                    .is_ok()
+            } else {
+                false
+            };
+            if !acpi_ok {
+                self.log(
+                    "ShutdownVM/WaitVM did not complete cooperatively; falling back to PowerOff",
+                );
+            }
+        }
+        self.log("PowerOff -> TeardownVM");
+        self.teardown_vm().await;
+        self.log("PowerOff (TeardownVM) completed");
+        Ok(())
+    }
+
+    async fn handle_query_state(&mut self) -> anyhow::Result<VmState> {
+        if let Some(child) = self.child.as_mut() {
+            if child.get_mut().try_wait()?.is_some() {
+                bail!("openvmm.exe worker process has exited");
+            }
+        }
+        let props = self
+            .client
+            .call()
+            .timeout(Some(RPC_CALL_TIMEOUT))
+            .start(
+                vmservice::Vm::PropertiesVm,
+                vmservice::PropertiesVmRequest { types: Vec::new() },
+            )
+            .await
+            .map_err(|status| anyhow::anyhow!("PropertiesVM failed: {status:?}"))?;
+        let proto_state =
+            vmservice::VmState::from_i32(props.state).unwrap_or(vmservice::VmState::Uninitialized);
+        Ok(VmState::from(proto_state))
     }
 }
 
-impl Drop for OpenVmmWorker {
-    fn drop(&mut self) {
-        self.com2_stop.store(true, Ordering::Relaxed);
-
-        // Shut down the RPC client and ensure the child process has exited
-        // before joining the COM2 drain thread, so a blocking pipe read
-        // unblocks promptly even if `power_off` was not called first.
-        {
-            let mut rpc = self.rpc.lock();
-            if let Some(client) = rpc.client.take() {
-                if rpc.vm_created {
-                    let _ = block_on(
-                        client
-                            .call()
-                            .timeout(Some(WORKER_EXIT_WAIT))
-                            .start(vmservice::Vm::TeardownVm, ()),
-                    );
-                    rpc.vm_created = false;
-                }
-                let _ = block_on(
-                    client
-                        .call()
-                        .timeout(Some(Duration::from_secs(2)))
-                        .start(vmservice::Vm::Quit, ()),
-                );
-                block_on(client.shutdown());
+async fn run_worker_actor(mut state: WorkerActorState) {
+    while let Some(req) = state.req_rx.next().await {
+        match req {
+            WorkerRequest::Start(reply) => {
+                state.log("Start -> ResumeVM");
+                let res = state.call_empty(vmservice::Vm::ResumeVm, "ResumeVM").await;
+                reply.send(state.record_result(res));
             }
-            if let Some(mut child) = self.child.lock().take() {
-                wait_or_kill_child(&mut child, WORKER_EXIT_WAIT, &self.adapter_log_path);
+            WorkerRequest::Pause(reply) => {
+                state.log("Pause -> PauseVM");
+                let res = state.call_empty(vmservice::Vm::PauseVm, "PauseVM").await;
+                reply.send(state.record_result(res));
             }
-            rpc.driver.take();
+            WorkerRequest::Resume(reply) => {
+                state.log("Resume -> ResumeVM");
+                let res = state.call_empty(vmservice::Vm::ResumeVm, "ResumeVM").await;
+                reply.send(state.record_result(res));
+            }
+            WorkerRequest::Shutdown { force, reply } => {
+                let res = state.handle_shutdown(force).await;
+                reply.send(state.record_result(res));
+            }
+            WorkerRequest::PowerOff(reply) => {
+                state.log("PowerOff -> TeardownVM");
+                state.teardown_vm().await;
+                state.log("PowerOff (TeardownVM) completed");
+                reply.send(state.record_result(Ok(())));
+            }
+            WorkerRequest::QueryState(reply) => {
+                let res = state.handle_query_state().await;
+                reply.send(state.record_result(res));
+            }
         }
-
-        if let Some(handle) = self.pool_thread.lock().take() {
-            let _ = handle.join();
-        }
-
-        if let Some(handle) = self.com2_thread.lock().take() {
-            let _ = handle.join();
-        }
-
-        let _ = std::fs::remove_file(&self.socket_path);
     }
+
+    // Channel closed (`OpenVmmWorker::drop`): tear down remaining VM state,
+    // send `Quit`, wait asynchronously for `openvmm.exe` to exit, cancel the
+    // async COM2 pipe drain task, and remove the socket file.
+    if state.vm_created {
+        let _ = state
+            .client
+            .call()
+            .timeout(Some(WORKER_EXIT_WAIT))
+            .start(vmservice::Vm::TeardownVm, ())
+            .await;
+        state.vm_created = false;
+    }
+    let _ = state
+        .client
+        .call()
+        .timeout(Some(Duration::from_secs(2)))
+        .start(vmservice::Vm::Quit, ())
+        .await;
+    state.client.shutdown().await;
+
+    if let Some(child) = state.child.take() {
+        wait_or_kill_child_async(
+            &state.driver,
+            child,
+            WORKER_EXIT_WAIT,
+            &state.adapter_log_path,
+        )
+        .await;
+    }
+
+    if let Some(com2_task) = state.com2_task.take() {
+        com2_task.cancel().await;
+    }
+
+    let _ = std::fs::remove_file(&state.socket_path);
 }
 
 fn build_rpc_client(driver: &DefaultDriver, socket_path: &Path) -> Client {
@@ -560,71 +775,87 @@ fn build_rpc_client(driver: &DefaultDriver, socket_path: &Path) -> Client {
         .build(driver, UnixDialier::new(driver.clone(), socket_path))
 }
 
-fn wait_or_kill_child(child: &mut Child, timeout: Duration, log_path: &Path) {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            _ => {
-                log_line(log_path, "openvmm.exe did not exit within timeout; killing");
-                let _ = child.kill();
-                let _ = child.wait();
-                return;
-            }
-        }
+async fn wait_or_kill_child_async(
+    driver: &DefaultDriver,
+    mut child: PolledChild<Child>,
+    timeout: Duration,
+    log_path: &Path,
+) {
+    let mut timer = PolledTimer::new(driver);
+    let timed_out = {
+        let wait_fut = std::pin::pin!(child.wait());
+        let timeout_fut = std::pin::pin!(timer.sleep(timeout));
+        matches!(
+            futures::future::select(wait_fut, timeout_fut).await,
+            Either::Right(_)
+        )
+    };
+    if timed_out {
+        log_line(log_path, "openvmm.exe did not exit within timeout; killing");
+        let _ = child.get_mut().kill();
+        let _ = child.wait().await;
     }
 }
 
-fn spawn_com2_drain_thread(
-    pipe_path: String,
-    log_path: PathBuf,
-    stop: Arc<AtomicBool>,
-) -> Option<JoinHandle<()>> {
-    std::thread::Builder::new()
-        .name("openvmm-com2-drain".to_owned())
-        .spawn(move || {
-            let mut pipe = None;
-            for _ in 0..COM2_PIPE_CONNECT_ATTEMPTS {
-                if stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                match File::open(&pipe_path) {
-                    Ok(file) => {
-                        pipe = Some(file);
-                        break;
-                    }
-                    Err(_) => std::thread::sleep(COM2_PIPE_RETRY_DELAY),
-                }
+async fn drain_com2_pipe_async(driver: DefaultDriver, pipe_path: String, log_path: PathBuf) {
+    let mut timer = PolledTimer::new(&driver);
+    let mut pipe = None;
+    let mut last_err = None;
+    for _ in 0..COM2_PIPE_CONNECT_ATTEMPTS {
+        // `PolledPipe::new` calls `SetNamedPipeHandleState(PIPE_NOWAIT)`, which
+        // requires `FILE_WRITE_ATTRIBUTES` (`read(true).write(true)`).
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe_path)
+            .and_then(|file| PolledPipe::new(&driver, file))
+        {
+            Ok(polled) => {
+                pipe = Some(polled);
+                break;
             }
-            let Some(mut pipe) = pipe else {
-                return;
-            };
-            let Ok(mut out) = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&log_path)
-            else {
-                return;
-            };
+            Err(err) => {
+                last_err = Some(err);
+                timer.sleep(COM2_PIPE_RETRY_DELAY).await;
+            }
+        }
+    }
+    let Some(pipe) = pipe else {
+        if let Some(err) = last_err {
+            tracing::warn!(
+                target: "openvmm_vmms_adapter",
+                pipe = %pipe_path,
+                error = %err,
+                "failed to attach async COM2 pipe reader"
+            );
+        }
+        return;
+    };
+    drain_polled_pipe_to_file(pipe, &log_path).await;
+}
 
-            let mut buf = [0u8; 1024];
-            while !stop.load(Ordering::Relaxed) {
-                match pipe.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if out.write_all(&buf[..n]).is_err() {
-                            break;
-                        }
-                        let _ = out.flush();
-                    }
+async fn drain_polled_pipe_to_file(mut pipe: PolledPipe, log_path: &Path) {
+    let Ok(mut out) = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(log_path)
+    else {
+        return;
+    };
+
+    let mut buf = [0u8; 1024];
+    loop {
+        match pipe.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if out.write_all(&buf[..n]).is_err() {
+                    break;
                 }
+                let _ = out.flush();
             }
-        })
-        .ok()
+        }
+    }
 }
 
 fn log_line(path: &Path, line: &str) {
@@ -651,8 +882,6 @@ fn log_line(path: &Path, line: &str) {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use futures::StreamExt as _;
-    use pal_async::task::Spawn as _;
     use std::sync::atomic::AtomicUsize;
     use unix_socket::UnixListener;
 
@@ -663,8 +892,8 @@ pub(crate) mod test_support {
         pub teardown_calls: Arc<AtomicUsize>,
         pub quit_calls: Arc<AtomicUsize>,
         cancel_send: Option<mesh::OneshotSender<()>>,
-        server_task: Option<pal_async::task::Task<()>>,
-        handler_task: Option<pal_async::task::Task<()>>,
+        server_task: Option<Task<()>>,
+        handler_task: Option<Task<()>>,
         server_driver: Option<DefaultDriver>,
         server_pool: Option<JoinHandle<()>>,
         _tempdir: tempfile::TempDir,
@@ -747,15 +976,11 @@ pub(crate) mod test_support {
                 }
             });
 
-            let (client_pool, client_driver) = DefaultPool::spawn_on_thread("mock-client-pool");
+            let runtime = SharedRuntimeLease::acquire();
+            let client_driver = runtime.driver();
             let client = build_rpc_client(&client_driver, &sock_path);
             let worker = OpenVmmWorker::from_test_connection(
-                process_id,
-                client,
-                client_driver,
-                client_pool,
-                sock_path,
-                log_path,
+                process_id, client, runtime, sock_path, log_path,
             );
 
             Self {
@@ -814,8 +1039,6 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::StreamExt as _;
-    use pal_async::task::Spawn as _;
     use unix_socket::UnixListener;
 
     #[test]
@@ -974,16 +1197,30 @@ mod tests {
         let worker = harness.worker.as_ref().expect("worker");
         assert_eq!(worker.process_id(), 4242);
 
-        worker.start().expect("start");
-        assert_eq!(worker.query_state().expect("query_state"), VmState::Running);
+        block_on(async {
+            worker.start_async().await.expect("start_async");
+            assert_eq!(
+                worker.query_state_async().await.expect("query_state_async"),
+                VmState::Running
+            );
 
-        worker.pause().expect("pause");
-        assert_eq!(worker.query_state().expect("query_state"), VmState::Paused);
+            worker.pause_async().await.expect("pause_async");
+            assert_eq!(
+                worker.query_state_async().await.expect("query_state_async"),
+                VmState::Paused
+            );
 
-        worker.resume().expect("resume");
-        assert_eq!(worker.query_state().expect("query_state"), VmState::Running);
+            worker.resume_async().await.expect("resume_async");
+            assert_eq!(
+                worker.query_state_async().await.expect("query_state_async"),
+                VmState::Running
+            );
 
-        worker.shutdown(false).expect("cooperative shutdown");
+            worker
+                .shutdown_async(false)
+                .await
+                .expect("cooperative shutdown_async");
+        });
         assert_eq!(harness.shutdown_calls.load(Ordering::SeqCst), 1);
         assert_eq!(harness.wait_calls.load(Ordering::SeqCst), 1);
         assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 1);
@@ -1004,5 +1241,53 @@ mod tests {
         assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 1);
         assert_eq!(harness.quit_calls.load(Ordering::SeqCst), 1);
         harness.shutdown_server();
+    }
+
+    #[test]
+    fn shared_runtime_reuses_single_pool_and_cleans_up_on_last_lease() {
+        // Acquire two concurrent leases and verify they share the single runtime.
+        let lease1 = SharedRuntimeLease::acquire();
+        let lease2 = SharedRuntimeLease::acquire();
+        assert!(
+            SHARED_RUNTIME
+                .lock()
+                .as_ref()
+                .is_some_and(|r| r.active_leases >= 2)
+        );
+
+        drop(lease1);
+        assert!(
+            SHARED_RUNTIME
+                .lock()
+                .as_ref()
+                .is_some_and(|r| r.active_leases >= 1)
+        );
+
+        drop(lease2);
+        // If no other test holds a lease concurrently, the shared runtime exits cleanly.
+    }
+
+    #[pal_async::async_test]
+    async fn com2_async_polled_pipe_drains_to_log_file(driver: DefaultDriver) {
+        use futures::AsyncWriteExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("com2-async.log");
+        let (read_pipe, mut write_pipe) = PolledPipe::pair(&driver).expect("polled pipe pair");
+
+        let log_path_clone = log_path.clone();
+        let drain_task = driver.spawn("test-com2-drain", async move {
+            drain_polled_pipe_to_file(read_pipe, &log_path_clone).await;
+        });
+
+        write_pipe
+            .write_all(b"TEST_START\nTEST_END\n")
+            .await
+            .expect("write to pipe");
+        drop(write_pipe);
+
+        drain_task.await;
+        let contents = std::fs::read_to_string(&log_path).expect("read com2 log");
+        assert_eq!(contents, "TEST_START\nTEST_END\n");
     }
 }

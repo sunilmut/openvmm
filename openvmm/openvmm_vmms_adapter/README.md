@@ -40,11 +40,15 @@ os.2020 repo                                  openvmm repo (this workspace)
 - `src/config.rs` — Safe configuration validation (including path-traversal
   rejection on `vm_id` and named-pipe prefix checks) and
   `openvmm_ttrpc_vmservice::CreateVmRequest` construction.
-- `src/worker.rs` — `OpenVmmWorker` lifecycle controller (`CapabilitiesVM`,
-  `CreateVM`, `ResumeVM`, `PauseVM`, `ShutdownVM` + `WaitVM`, `TeardownVM`,
-  `PropertiesVM`, `Quit`), `mesh_rpc::ClientBuilder` with 50 ms dial retry,
-  separate stdout (`NUL`) vs. stderr log capture, `tracing` + bounded adapter
-  logging, COM2 drain thread, and deterministic `Drop` teardown.
+- `src/worker.rs` — Fully async `OpenVmmWorker` running on a shared,
+  ref-counted `pal_async::DefaultPool` runtime (cleanly joined on last worker
+  drop for safe `FreeLibrary`), with a per-VM async actor task driving
+  `mesh_rpc::Client` (`CapabilitiesVM`, `CreateVM`, `ResumeVM`, `PauseVM`,
+  `ShutdownVM` + `WaitVM`, `TeardownVM`, `PropertiesVM`, `Quit`),
+  `PolledChild` + `PolledTimer` async exit waits, `PolledPipe` async COM2
+  serial capture (zero per-VM OS threads), lock-free `process_id` /
+  `duplicate_process_handle`, separate stdout (`NUL`) vs. stderr log capture,
+  and `tracing` + bounded adapter logging.
 - `src/win32.rs` — Minimal Windows helpers (`DuplicateHandle`, validated local
   COM1 named-pipe Admin DACL via `SetNamedSecurityInfoW`, and `HRESULT`
   mapping).
