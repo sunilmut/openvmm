@@ -209,11 +209,10 @@ impl<T: RingMem + Unpin> GelChannel<T> {
                 get_protocol::TraceLoggingNotificationHeader::read_from_prefix(buffer)
                     .map_err(|_| Error::InvalidPayloadSize(n))?; // TODO: zerocopy: map_err (https://github.com/microsoft/openvmm/issues/759)
 
-            let message = buffer
-                .get(
-                    header.message.offset as usize
-                        ..(header.message.offset + header.message.size) as usize,
-                )
+            let start = usize::from(header.message.offset);
+            let message = start
+                .checked_add(usize::from(header.message.size))
+                .and_then(|end| buffer.get(start..end))
                 .ok_or(Error::InvalidTraceSize(n as u16))?;
 
             match serde_json::from_slice::<'_, TraceData<'_>>(message) {
@@ -349,5 +348,64 @@ mod tests {
 
         assert!(task.start());
         stop_with_timeout(&mut task, &driver).await;
+    }
+
+    async fn run_frames(frames: &[Vec<u8>]) -> Result<(), Error> {
+        let (host, mut guest) = vmbus_async::pipe::connected_message_pipes(16384);
+        for frame in frames {
+            guest.try_send(frame).unwrap();
+        }
+        // Empty message terminates the receive loop (n == 0).
+        guest.try_send(&[]).unwrap();
+        let mut channel = GelChannel::new(host);
+        StopTask::run_unstoppable(async |stop| {
+            let check = stop.check_handle()?;
+            channel.process(&mut GuestEmulationLog::new(), &check).await
+        })
+        .await
+    }
+
+    // Test: Receive trace frames whose message offset + size overflows u16.
+    // Expected: Processing returns InvalidTraceSize instead of panicking.
+    #[async_test]
+    async fn overflowing_message_offset_and_size_returns_invalid_trace_size() {
+        for (offset, size) in [
+            (u16::MAX, 1),
+            (u16::MAX, 2),
+            (0x8000, 0x8000),
+            (u16::MAX, u16::MAX),
+        ] {
+            let header = get_protocol::TraceLoggingNotificationHeader {
+                message: get_protocol::TraceLoggingBufferOffset { size, offset },
+                ..FromZeros::new_zeroed()
+            };
+            let frame = header.as_bytes().to_vec();
+            let expected_len = frame.len() as u16;
+            let err = run_frames(&[frame]).await.unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidTraceSize(n) if n == expected_len),
+                "offset={offset}, size={size}: {err:?}"
+            );
+        }
+    }
+
+    // Test: Receive a valid trace frame with a nonzero message offset.
+    // Expected: Processing extracts the message slice and completes with Ok.
+    #[async_test]
+    async fn valid_nonzero_message_offset_is_accepted() {
+        let json = br#"{"target":"test","level":"INFO","fields":{"message":"ok"}}"#;
+        let offset: u16 = 8;
+        let header = get_protocol::TraceLoggingNotificationHeader {
+            message: get_protocol::TraceLoggingBufferOffset {
+                size: json.len() as u16,
+                offset,
+            },
+            ..FromZeros::new_zeroed()
+        };
+        let mut frame = header.as_bytes().to_vec();
+        frame.extend([0u8; 8]);
+        frame.extend_from_slice(json);
+
+        run_frames(&[frame]).await.unwrap();
     }
 }
