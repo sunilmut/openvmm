@@ -179,3 +179,109 @@ fn copy_on_write_split_follows_write_copy_protection() {
     let err = mapping.unmap(0, page_size).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
 }
+
+const WINDOWS_ALLOC_GRANULARITY: usize = 0x10000;
+const NONZERO_OFFSET_PAGES: usize = 16;
+const COW_PREFIX_FILL: u8 = 0x11;
+const COW_TARGET_FILL: u8 = 0x33;
+const COW_SUFFIX_FILL: u8 = 0x77;
+const REMAP_PAGE_PATTERNS: [u8; 3] = [0x12, 0x34, 0x56];
+const PRIVATE_WRITE_FIRST: u8 = 0xa5;
+const PRIVATE_WRITE_SECOND: u8 = 0x5a;
+const TAIL_PATCH: [u8; 2] = [0xab, 0xcd];
+
+fn read_mapping_bytes(mapping: &SparseMapping) -> Vec<u8> {
+    let mut bytes = vec![0xff; mapping.len()];
+    mapping.read_at(0, &mut bytes).unwrap();
+    bytes
+}
+
+fn assert_mapping_filled(mapping: &SparseMapping, byte: u8) {
+    assert_eq!(read_mapping_bytes(mapping), vec![byte; mapping.len()]);
+}
+
+fn read_all_file_bytes(file: &mut std::fs::File) -> Vec<u8> {
+    file.rewind().unwrap();
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).unwrap();
+    bytes
+}
+
+fn map_two_private_views(
+    mappable: &crate::Mappable,
+    len: usize,
+    file_offset: u64,
+) -> (SparseMapping, SparseMapping) {
+    let first = SparseMapping::new(len).unwrap();
+    let second = SparseMapping::new(len).unwrap();
+    for mapping in [&first, &second] {
+        mapping
+            .map_file_copy_on_write(0, len, mappable, file_offset, true)
+            .unwrap();
+    }
+    (first, second)
+}
+
+// Test: Create private views at a nonzero file offset, close source handles,
+// and mutate each view independently.
+// Expected: Both retain independent writes after handle and view drops while
+// the complete backing file stays unchanged.
+#[test]
+fn nonzero_offset_private_views_outlive_handles_and_remain_independent() {
+    let page = SparseMapping::page_size();
+    let file_offset = page * NONZERO_OFFSET_PAGES;
+    let mut original = vec![COW_PREFIX_FILL; file_offset + page * 2];
+    original[file_offset..file_offset + page].fill(COW_TARGET_FILL);
+    original[file_offset + page..].fill(COW_SUFFIX_FILL);
+    let (mut file, path) = tempfile::NamedTempFile::new().unwrap().into_parts();
+    file.write_all(&original).unwrap();
+    let mappable = new_mappable_from_file_copy_on_write(&file).unwrap();
+    let (first, second) = map_two_private_views(&mappable, page, file_offset as u64);
+    drop((mappable, file));
+
+    assert_mapping_filled(&first, COW_TARGET_FILL);
+    first.fill_at(0, PRIVATE_WRITE_FIRST, page).unwrap();
+    assert_mapping_filled(&second, COW_TARGET_FILL);
+    second.fill_at(0, PRIVATE_WRITE_SECOND, page).unwrap();
+    assert_mapping_filled(&first, PRIVATE_WRITE_FIRST);
+    drop(first);
+    assert_mapping_filled(&second, PRIVATE_WRITE_SECOND);
+    let mut reopened = std::fs::File::open(&path).unwrap();
+    assert_eq!(read_all_file_bytes(&mut reopened), original);
+}
+
+// Test: Unmap and restore a whole private view after both views acquire
+// private writes.
+// Expected: The restored view sees original file bytes, the peer keeps its
+// private writes, and the complete backing file stays unchanged.
+#[test]
+fn whole_view_remap_discards_only_its_private_writes() {
+    let unit = SparseMapping::page_size().max(WINDOWS_ALLOC_GRANULARITY);
+    let original: Vec<u8> = REMAP_PAGE_PATTERNS
+        .into_iter()
+        .flat_map(|byte| vec![byte; unit])
+        .collect();
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&original).unwrap();
+    let mappable = new_mappable_from_file_copy_on_write(&file).unwrap();
+    let (first, peer) = map_two_private_views(&mappable, unit, unit as u64);
+    first.fill_at(0, PRIVATE_WRITE_FIRST, unit).unwrap();
+    peer.fill_at(0, PRIVATE_WRITE_SECOND, unit).unwrap();
+    first.unmap(0, unit).unwrap();
+    first
+        .map_file_copy_on_write(0, unit, &mappable, unit as u64, true)
+        .unwrap();
+    drop(mappable);
+
+    assert_mapping_filled(&first, REMAP_PAGE_PATTERNS[1]);
+    first
+        .write_at(unit - TAIL_PATCH.len(), &TAIL_PATCH)
+        .unwrap();
+    let mut expected = vec![REMAP_PAGE_PATTERNS[1]; unit];
+    expected[unit - TAIL_PATCH.len()..].copy_from_slice(&TAIL_PATCH);
+    assert_eq!(read_mapping_bytes(&first), expected);
+    assert_mapping_filled(&peer, PRIVATE_WRITE_SECOND);
+    drop(first);
+    assert_mapping_filled(&peer, PRIVATE_WRITE_SECOND);
+    assert_eq!(read_all_file_bytes(&mut file), original);
+}

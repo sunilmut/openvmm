@@ -897,4 +897,199 @@ mod tests {
         };
         assert!(result.is_err());
     }
+
+    const WINDOWS_ALLOC_GRANULARITY: usize = 0x10000;
+    const INITIAL_THREE_PAGES: [u8; 3] = [0x12, 0x34, 0x56];
+    const OVERLAP_BACKING_PAGES: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
+    const OVERLAP_RESULT_PAGES: [u8; 5] = [0x11, 0x22, 0x33, 0x22, 0x44];
+    const FILL_SENTINEL: u8 = 0xa5;
+    const MID_REPLACE_FILL: u8 = 0x78;
+    const REALLOC_FILL: u8 = 0x9a;
+    const TAIL_PATCH: [u8; 2] = [0xab, 0xcd];
+
+    fn patterned_pages(unit: usize, patterns: &[u8]) -> Vec<u8> {
+        patterns.iter().flat_map(|&byte| vec![byte; unit]).collect()
+    }
+
+    fn read_mapping_range(mapping: &SparseMapping, offset: usize, len: usize) -> Vec<u8> {
+        let mut bytes = vec![0xff; len];
+        mapping.read_at(offset, &mut bytes).unwrap();
+        bytes
+    }
+
+    fn assert_mapping_eq(mapping: &SparseMapping, offset: usize, expected: &[u8]) {
+        assert_eq!(
+            read_mapping_range(mapping, offset, expected.len()),
+            expected
+        );
+    }
+
+    // Test: Supply unaligned, overflowing, and out-of-bounds ranges to Linux
+    // hugepage advice and NUMA binding operations.
+    // Expected: Every invalid range returns InvalidInput without altering
+    // existing mapped bytes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn invalid_linux_policy_ranges_preserve_contents() {
+        let page_size = SparseMapping::page_size();
+        let mapping = SparseMapping::new(2 * page_size).unwrap();
+        mapping.alloc(0, mapping.len()).unwrap();
+        mapping.fill_at(0, FILL_SENTINEL, mapping.len()).unwrap();
+        let invalid = std::io::ErrorKind::InvalidInput;
+        for (offset, len) in [
+            (1, page_size),
+            (0, page_size - 1),
+            (mapping.len(), page_size),
+            (usize::MAX - page_size + 1, page_size),
+            (mapping.len() + page_size, 0),
+        ] {
+            assert_eq!(
+                mapping.madvise_hugepage(offset, len).unwrap_err().kind(),
+                invalid
+            );
+            assert_eq!(
+                mapping.mbind_at(offset, len, 0).unwrap_err().kind(),
+                invalid
+            );
+        }
+        assert_eq!(
+            read_mapping_range(&mapping, 0, mapping.len()),
+            vec![FILL_SENTINEL; mapping.len()]
+        );
+    }
+
+    // Test: Overlay anonymous allocations, unmaps, and shared-memory file
+    // mappings across overlapping page ranges.
+    // Expected: File offsets survive partial splits, unaffected anonymous
+    // pages keep their data, and the backing shared memory stays intact.
+    #[test]
+    fn overlapping_file_and_anon_mappings_preserve_offsets() {
+        let page = SparseMapping::page_size();
+        let mapping = SparseMapping::new(0x10 * page).unwrap();
+        mapping.alloc(0, 0x10 * page).unwrap();
+        mapping.fill_at(0, FILL_SENTINEL, mapping.len()).unwrap();
+        mapping.alloc(0x8 * page, 0x8 * page).unwrap();
+        mapping.unmap(0xc * page, 0x2 * page).unwrap();
+        let shmem = alloc_shared_memory(4 * page, "overlap-offsets").unwrap();
+        let backing = SparseMapping::new(4 * page).unwrap();
+        backing.map_file(0, 4 * page, &shmem, 0, true).unwrap();
+        let backing_bytes = patterned_pages(page, &OVERLAP_BACKING_PAGES);
+        backing.write_at(0, &backing_bytes).unwrap();
+        for (start, len) in [(5, 4), (6, 2), (4, 3)] {
+            mapping
+                .map_file(start * page, len * page, &shmem, 0, true)
+                .unwrap();
+        }
+        assert_mapping_eq(
+            &mapping,
+            4 * page,
+            &patterned_pages(page, &OVERLAP_RESULT_PAGES),
+        );
+        assert_mapping_eq(&mapping, 0, &vec![FILL_SENTINEL; 3 * page]);
+        assert_mapping_eq(&mapping, 14 * page, &vec![0; 2 * page]);
+        assert_mapping_eq(&backing, 0, &backing_bytes);
+    }
+
+    // Test: Replace, zero-map, unmap, and reallocate an anonymous middle page.
+    // Expected: Each operation resets or unmaps only the middle page without
+    // modifying neighboring pages.
+    #[test]
+    fn replacing_anonymous_middle_page_preserves_neighbors() {
+        let page = SparseMapping::page_size();
+        let mapping = SparseMapping::new(3 * page).unwrap();
+        mapping.alloc(0, mapping.len()).unwrap();
+        let mut expected = patterned_pages(page, &INITIAL_THREE_PAGES);
+        mapping.write_at(0, &expected).unwrap();
+        mapping.alloc(page, page).unwrap();
+        expected[page..2 * page].fill(0);
+        assert_mapping_eq(&mapping, 0, &expected);
+        mapping.fill_at(page, MID_REPLACE_FILL, page).unwrap();
+        mapping.map_zero(page, page).unwrap();
+        assert_mapping_eq(&mapping, 0, &expected);
+        assert!(matches!(
+            mapping.write_at(page, &[1]),
+            Err(SparseMappingError::Memory(_))
+        ));
+        mapping.unmap(page, page).unwrap();
+        assert!(matches!(
+            mapping.read_at(page, &mut [0]),
+            Err(SparseMappingError::Memory(_))
+        ));
+        mapping.alloc(page, page).unwrap();
+        assert_mapping_eq(&mapping, 0, &expected);
+        mapping.fill_at(page, REALLOC_FILL, page).unwrap();
+        expected[page..2 * page].fill(REALLOC_FILL);
+        assert_mapping_eq(&mapping, 0, &expected);
+    }
+
+    // Test: Replace one shared view with private memory, then restore its
+    // shared alias while a peer updates the backing page.
+    // Expected: Private writes do not leak to the peer, and remapping observes
+    // the peer's latest writes and writes back to the shared backing.
+    #[test]
+    fn replacing_shared_view_does_not_reset_backing_or_peer() {
+        let unit = SparseMapping::page_size().max(WINDOWS_ALLOC_GRANULARITY);
+        let backing = alloc_shared_memory(3 * unit, "replace-view").unwrap();
+        let peer = SparseMapping::new(3 * unit).unwrap();
+        peer.map_file(0, peer.len(), &backing, 0, true).unwrap();
+        let mut expected = patterned_pages(unit, &INITIAL_THREE_PAGES);
+        peer.write_at(0, &expected).unwrap();
+        let view = SparseMapping::new(unit).unwrap();
+        view.map_file(0, unit, &backing, unit as u64, true).unwrap();
+        view.alloc(0, unit).unwrap();
+        assert_eq!(read_mapping_range(&view, 0, unit), vec![0; unit]);
+        view.fill_at(0, FILL_SENTINEL, unit).unwrap();
+        assert_eq!(read_mapping_range(&peer, 0, peer.len()), expected);
+
+        peer.fill_at(unit, MID_REPLACE_FILL, unit).unwrap();
+        expected[unit..2 * unit].fill(MID_REPLACE_FILL);
+        view.unmap(0, unit).unwrap();
+        view.map_file(0, unit, &backing, unit as u64, true).unwrap();
+        drop(backing);
+        assert_eq!(
+            read_mapping_range(&view, 0, unit),
+            vec![MID_REPLACE_FILL; unit]
+        );
+        view.write_at(unit - TAIL_PATCH.len(), &TAIL_PATCH).unwrap();
+        expected[2 * unit - TAIL_PATCH.len()..2 * unit].copy_from_slice(&TAIL_PATCH);
+        drop(view);
+        assert_eq!(read_mapping_range(&peer, 0, peer.len()), expected);
+    }
+
+    // Test: Attempt shared and private file mappings with invalid file
+    // offsets.
+    // Expected: Unix rejects each offset with InvalidInput and retains every
+    // existing mapped byte.
+    #[cfg(unix)]
+    #[test]
+    fn invalid_file_offsets_preserve_existing_mapping() {
+        let page_size = SparseMapping::page_size();
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(page_size as u64).unwrap();
+        let shared = new_mappable_from_file(&file, true, false).unwrap();
+        let private = new_mappable_from_file_copy_on_write(&file).unwrap();
+        let mapping = SparseMapping::new(3 * page_size).unwrap();
+        mapping.alloc(0, mapping.len()).unwrap();
+        let expected = patterned_pages(page_size, &INITIAL_THREE_PAGES);
+        mapping.write_at(0, &expected).unwrap();
+        let invalid = std::io::ErrorKind::InvalidInput;
+        for offset in [1, u64::MAX] {
+            assert_eq!(
+                mapping
+                    .map_file(page_size, page_size, &shared, offset, true)
+                    .unwrap_err()
+                    .kind(),
+                invalid
+            );
+            assert_eq!(read_mapping_range(&mapping, 0, mapping.len()), expected);
+            assert_eq!(
+                mapping
+                    .map_file_copy_on_write(page_size, page_size, &private, offset, true)
+                    .unwrap_err()
+                    .kind(),
+                invalid
+            );
+            assert_eq!(read_mapping_range(&mapping, 0, mapping.len()), expected);
+        }
+    }
 }
