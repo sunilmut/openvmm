@@ -624,3 +624,246 @@ impl IoQueueFaultConfig {
         self
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mesh::rpc::RpcSend;
+    use std::future::Future;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::task::Waker;
+    use zerocopy::FromZeros;
+    use zerocopy::IntoBytes;
+
+    fn opcode_pattern(opcode: u8) -> CommandMatch {
+        let mut command = Command::new_zeroed();
+        command.cdw0 = command.cdw0.with_opcode(opcode);
+        let mut mask = [0; 64];
+        mask[0] = u8::MAX;
+        CommandMatch { command, mask }
+    }
+
+    fn assert_panics_with(f: impl FnOnce(), expected: &str) {
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_err();
+        let msg = err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| err.downcast_ref::<&str>().copied())
+            .unwrap();
+        assert!(msg.starts_with(expected), "{msg}");
+    }
+
+    fn set_active(updater: &mut mesh::CellUpdater<bool>, value: bool) {
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(std::pin::pin!(updater.set(value)).poll(&mut cx).is_ready());
+    }
+
+    fn sample_composed_config(
+        cell: Cell<bool>,
+        pattern: &CommandMatch,
+        ns_recv: mesh::Receiver<NamespaceChange>,
+    ) -> FaultConfiguration {
+        FaultConfiguration::new(cell.clone())
+            .with_admin_queue_fault(AdminQueueFaultConfig::new().with_submission_queue_fault(
+                pattern.clone(),
+                AdminQueueFaultBehavior::Panic("admin sentinel".into()),
+            ))
+            .with_pci_fault(
+                PciFaultConfig::new()
+                    .with_cc_enable_fault(PciFaultBehavior::Delay(Duration::from_millis(37)))
+                    .with_max_queue_size(u16::MAX),
+            )
+            .with_io_queue_fault(IoQueueFaultConfig::new(cell).with_completion_queue_fault(
+                pattern.clone(),
+                IoQueueFaultBehavior::CustomPayload(vec![0x81, 0x00, 0xff, 0x27]),
+            ))
+            .with_namespace_fault(NamespaceFaultConfig::new(ns_recv))
+            .with_hardware_config_fault(
+                HardwareConfigFaultConfig::new()
+                    .with_vendor_id(0x1414)
+                    .with_device_id(0xc03e)
+                    .with_vendor_id(0),
+            )
+    }
+
+    // Test: Configure overlapping wildcard/opcode rules and completion reuse.
+    // Expected: Submission list retains insertion order, and completion rules
+    // stay independent from submission rules.
+    #[test]
+    fn admin_rule_order_preserves_overlaps_and_queue_independence() {
+        let wildcard = CommandMatch {
+            command: Command::new_zeroed(),
+            mask: [0; 64],
+        };
+        let identify = opcode_pattern(0x06);
+        let config = AdminQueueFaultConfig::new()
+            .with_submission_queue_fault(wildcard.clone(), AdminQueueFaultBehavior::Drop)
+            .with_submission_queue_fault(
+                identify.clone(),
+                AdminQueueFaultBehavior::Delay(Duration::from_millis(17)),
+            )
+            .with_completion_queue_fault(
+                identify.clone(),
+                AdminQueueFaultBehavior::Update(Completion::new_zeroed()),
+            );
+        assert!(matches!(
+            config.admin_submission_queue_faults.as_slice(),
+            [
+                (a, AdminQueueFaultBehavior::Drop),
+                (b, AdminQueueFaultBehavior::Delay(d)),
+            ] if a == &wildcard && b == &identify && *d == Duration::from_millis(17)
+        ));
+        assert!(matches!(
+            config.admin_completion_queue_faults.as_slice(),
+            [(c, AdminQueueFaultBehavior::Update(v))]
+                if c == &identify && v.as_bytes() == [0; 16]
+        ));
+    }
+
+    // Test: Add identical patterns twice to admin submission/completion queues.
+    // Expected: Each queue rejects its duplicate with its own diagnostic.
+    #[test]
+    fn admin_duplicate_rules_are_rejected_by_owning_queue() {
+        let pattern = opcode_pattern(0x06);
+        let sub = AdminQueueFaultConfig::new()
+            .with_submission_queue_fault(pattern.clone(), AdminQueueFaultBehavior::Drop);
+        assert_panics_with(
+            move || {
+                let _ = sub.with_submission_queue_fault(pattern, AdminQueueFaultBehavior::Drop);
+            },
+            "Duplicate submission queue fault",
+        );
+
+        let pattern = opcode_pattern(0x06);
+        let cpl = AdminQueueFaultConfig::new()
+            .with_completion_queue_fault(pattern.clone(), AdminQueueFaultBehavior::Drop);
+        assert_panics_with(
+            move || {
+                let _ = cpl.with_completion_queue_fault(pattern, AdminQueueFaultBehavior::Drop);
+            },
+            "Duplicate completion queue fault",
+        );
+    }
+
+    // Test: Add an identical pattern twice to an IO completion queue.
+    // Expected: Second insertion panics with the duplicate completion message.
+    #[test]
+    fn io_duplicate_completion_rule_is_rejected() {
+        let pattern = opcode_pattern(0x06);
+        let mut active = mesh::CellUpdater::new(false);
+        let io = IoQueueFaultConfig::new(active.cell()).with_completion_queue_fault(
+            pattern.clone(),
+            IoQueueFaultBehavior::CustomPayload(vec![0x81]),
+        );
+        assert_panics_with(
+            move || {
+                let _ = io.with_completion_queue_fault(
+                    pattern,
+                    IoQueueFaultBehavior::Delay(Duration::from_secs(1)),
+                );
+            },
+            "Duplicate completion queue fault",
+        );
+    }
+
+    // Test: Inspect default FaultConfiguration and hardware config state.
+    // Expected: Faults start inactive with empty rule lists, default PCI
+    // behavior, and unset hardware IDs.
+    #[test]
+    fn fault_configuration_defaults_are_noop() {
+        let mut active = mesh::CellUpdater::new(false);
+        let defaults = FaultConfiguration::new(active.cell());
+        assert!(!defaults.fault_active.get());
+        assert!(!defaults.io_fault.fault_active.get());
+        assert!(
+            defaults
+                .admin_fault
+                .admin_submission_queue_faults
+                .is_empty()
+        );
+        assert!(
+            defaults
+                .admin_fault
+                .admin_completion_queue_faults
+                .is_empty()
+        );
+        assert!(defaults.io_fault.io_completion_queue_faults.is_empty());
+        let pci = defaults.pci_fault.as_ref().unwrap();
+        assert!(matches!(
+            pci.controller_management_fault_enable,
+            PciFaultBehavior::Default
+        ));
+        assert_eq!(pci.max_queue_size, None);
+        assert!(defaults.hardware_config_fault.is_none());
+        let hw = HardwareConfigFaultConfig::new();
+        assert_eq!((hw.vendor_id, hw.device_id), (None, None));
+    }
+
+    // Test: Compose PCI, hardware, admin, and IO fault builder overrides.
+    // Expected: Last-write-wins overrides keep exact values without clobbering
+    // sibling fields or rules.
+    #[test]
+    fn composed_fault_overrides_preserve_exact_values() {
+        let mut active = mesh::CellUpdater::new(false);
+        let pattern = opcode_pattern(0x01);
+        let (_ns_send, ns_recv) = mesh::channel();
+        let config = sample_composed_config(active.cell(), &pattern, ns_recv);
+        let pci = config.pci_fault.as_ref().unwrap();
+        assert_eq!(pci.max_queue_size, Some(u16::MAX));
+        assert!(matches!(
+            pci.controller_management_fault_enable,
+            PciFaultBehavior::Delay(d) if d == Duration::from_millis(37)
+        ));
+        let hw = config.hardware_config_fault.unwrap();
+        assert_eq!((hw.vendor_id, hw.device_id), (Some(0), Some(0xc03e)));
+        assert!(matches!(
+            config.admin_fault.admin_submission_queue_faults.as_slice(),
+            [(p, AdminQueueFaultBehavior::Panic(m))] if p == &pattern && m == "admin sentinel"
+        ));
+        assert!(matches!(
+            config.io_fault.io_completion_queue_faults.as_slice(),
+            [(p, IoQueueFaultBehavior::CustomPayload(b))] if p == &pattern && b == &[0x81, 0, 0xff, 0x27]
+        ));
+    }
+
+    // Test: Toggle shared activation cell on a composed FaultConfiguration.
+    // Expected: Root config, IO config, and cloned IO config reflect both
+    // activation and deactivation immediately.
+    #[test]
+    fn composed_fault_tracks_live_activation() {
+        let mut active = mesh::CellUpdater::new(false);
+        let pattern = opcode_pattern(0x01);
+        let (_ns_tx, ns_rx) = mesh::channel();
+        let config = sample_composed_config(active.cell(), &pattern, ns_rx);
+        let io_clone = config.io_fault.as_ref().clone();
+
+        set_active(&mut active, true);
+        assert!(config.fault_active.get());
+        assert!(config.io_fault.fault_active.get() && io_clone.fault_active.get());
+        set_active(&mut active, false);
+        assert!(!config.fault_active.get());
+        assert!(!config.io_fault.fault_active.get() && !io_clone.fault_active.get());
+    }
+
+    // Test: Send a namespace change RPC through a composed FaultConfiguration.
+    // Expected: Receiver observes the exact nsid and completes the caller RPC.
+    #[test]
+    fn composed_fault_routes_namespace_change_rpc() {
+        let mut active = mesh::CellUpdater::new(false);
+        let pattern = opcode_pattern(0x01);
+        let (ns_send, ns_recv) = mesh::channel();
+        let mut config = sample_composed_config(active.cell(), &pattern, ns_recv);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut rsp = std::pin::pin!(ns_send.call(NamespaceChange::ChangeNotification, 0x8123));
+        assert!(rsp.as_mut().poll(&mut cx).is_pending());
+        let NamespaceChange::ChangeNotification(req) = config
+            .namespace_fault
+            .recv_changed_namespace
+            .try_recv()
+            .unwrap();
+        assert_eq!(req.input(), &0x8123);
+        req.complete(());
+        assert!(matches!(rsp.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+    }
+}
