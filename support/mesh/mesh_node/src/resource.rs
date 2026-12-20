@@ -117,3 +117,36 @@ impl TryFrom<Resource> for std::os::windows::io::OwnedSocket {
 }
 
 pub type SerializedMessage = mesh_protobuf::SerializedMessage<Resource>;
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::io::Write;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use test_with_tracing::test;
+
+    // Test: Convert live ports and file descriptors through mesh resources.
+    // Expected: Matching conversions keep endpoints usable; mismatches fail
+    // with BadResourceType and drop the transferred resource.
+    #[test]
+    fn resource_conversions_preserve_live_endpoints_and_reject_wrong_types() {
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let fd = OwnedFd::try_from(Resource::from(OwnedFd::from(socket))).unwrap();
+        let mut socket = UnixStream::from(fd);
+        socket.write_all(b"mesh").unwrap();
+        let mut bytes = [0; 4];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"mesh");
+        let err = Port::try_from(Resource::from(OwnedFd::from(socket)));
+        assert!(matches!(err, Err(ResourceError::BadResourceType)));
+        assert_eq!(peer.read(&mut bytes).unwrap(), 0);
+        let (port, peer) = Port::new_pair();
+        let port = Port::try_from(Resource::from(port)).unwrap();
+        assert!(!peer.is_closed().unwrap());
+        let err = OwnedFd::try_from(Resource::from(port));
+        assert!(matches!(err, Err(ResourceError::BadResourceType)));
+        assert!(peer.is_closed().unwrap());
+    }
+}

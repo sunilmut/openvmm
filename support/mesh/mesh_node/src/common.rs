@@ -167,3 +167,36 @@ mod tests {
         Uuid::new();
     }
 }
+
+#[cfg(test)]
+mod uuid_tests {
+    use super::Uuid;
+    use test_with_tracing::test;
+
+    // Test: Parse valid hex IDs including zero, mixed case, and u128::MAX.
+    // Expected: Valid IDs round-trip; signs, empty text, and overflow fail.
+    #[test]
+    fn uuid_text_roundtrips_and_rejects_malformed_identifiers() {
+        for (text, expected) in [
+            ("0", 0),
+            ("aBcD", 0xabcd),
+            ("ffffffffffffffffffffffffffffffff", u128::MAX),
+        ] {
+            let id: Uuid = text.parse().unwrap();
+            assert_eq!(id.0, expected.to_be_bytes());
+            assert_eq!(id.to_string().parse::<Uuid>().unwrap(), id);
+        }
+        let invalid = [
+            "",
+            "+1",
+            "-1",
+            " 1",
+            "0x1",
+            "g",
+            "100000000000000000000000000000000",
+        ];
+        for text in invalid {
+            assert!(text.parse::<Uuid>().is_err(), "{text:?}");
+        }
+    }
+}

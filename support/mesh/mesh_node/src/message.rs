@@ -549,3 +549,54 @@ mod tests {
             .unwrap();
     }
 }
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::Message;
+    use super::OwnedMessage;
+    use test_with_tracing::test;
+
+    // Test: Attempt to unwrap an owned message as the wrong concrete type.
+    // Expected: The returned message still holds its original complete value.
+    #[test]
+    fn failed_unwrap_preserves_message() {
+        let message = OwnedMessage::new((String::from("still here"), 42u32));
+        let message = message.try_unwrap::<u64>().unwrap_err();
+        assert_eq!(
+            message.parse::<(String, u32)>().unwrap(),
+            (String::from("still here"), 42)
+        );
+    }
+
+    // Test: Parse an owned string message as a wire-compatible byte vector.
+    // Expected: The serialization fallback preserves every byte including NUL.
+    #[test]
+    fn different_type_parses_through_wire_format() {
+        let message = OwnedMessage::new((String::from("mesh\0payload"),));
+        assert_eq!(message.parse::<(Vec<u8>,)>().unwrap().0, b"mesh\0payload");
+    }
+
+    // Test: Own a borrowed serialized message and discard its source buffer.
+    // Expected: Owned copy decodes cleanly; truncated input fails to parse.
+    #[test]
+    fn serialized_view_survives_source_buffer() {
+        let message = {
+            let bytes = mesh_protobuf::encode((String::from("independent"), 73u32));
+            Message::serialized(&bytes, Vec::new()).into_owned()
+        };
+        let message = message.try_unwrap::<(String, u32)>().unwrap_err();
+        assert_eq!(
+            message.parse::<(String, u32)>().unwrap(),
+            (String::from("independent"), 73)
+        );
+        let err = Message::serialized(&[0x0a, 0x05, b'x'], Vec::new())
+            .parse::<(String,)>()
+            .unwrap_err();
+        let cause = std::error::Error::source(&err).unwrap().to_string();
+        assert!(cause.contains("eof"), "{cause}");
+    }
+}
+
+#[cfg(test)]
+#[path = "message/tests/compatibility.rs"]
+mod compatibility_tests;
