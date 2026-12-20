@@ -5606,6 +5606,7 @@ dependencies = [
  "open_enum",
  "static_assertions",
  "storage_string",
+ "test_with_tracing",
  "zerocopy",
 ]
 
