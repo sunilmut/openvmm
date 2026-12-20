@@ -3567,3 +3567,6 @@ mod tests {
         assert!(*v.get_mut());
     }
 }
+
+#[cfg(all(test, feature = "initiate", feature = "std"))]
+mod behavior_tests;
