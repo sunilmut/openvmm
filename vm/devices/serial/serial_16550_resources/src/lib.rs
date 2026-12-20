@@ -108,3 +108,120 @@ pub enum MmioOrIoPort {
     /// The IO port.
     IoPort(u16),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
+
+    const PC_COM1_PORT: u16 = 0x3f8;
+    const PC_COM2_PORT: u16 = 0x2f8;
+    const PC_COM3_PORT: u16 = 0x3e8;
+    const PC_COM4_PORT: u16 = 0x2e8;
+    const PC_COM1_COM3_IRQ: u32 = 4;
+    const PC_COM2_COM4_IRQ: u32 = 3;
+    const BYTE_REGISTER_WIDTH: u8 = 1;
+    const WORD_REGISTER_WIDTH: u8 = 2;
+    const DWORD_REGISTER_WIDTH: u8 = 4;
+    const CUSTOM_MMIO_BASE: u64 = 0x1_0000_1ff0;
+    const CUSTOM_MMIO_IRQ: u32 = 0x1_0004;
+    const CUSTOM_IO_PORT: u16 = 0x3f0;
+    const CUSTOM_IO_IRQ: u32 = 9;
+
+    macro_rules! backend {
+        ($name:ident, $id:literal) => {
+            #[derive(MeshPayload)]
+            struct $name;
+            impl ResourceId<SerialBackendHandle> for $name {
+                const ID: &'static str = $id;
+            }
+        };
+    }
+
+    backend!(First, "test-first");
+    backend!(Second, "test-second");
+    backend!(Third, "test-third");
+    backend!(Fourth, "test-fourth");
+
+    fn roundtrip_handle(handle: Serial16550DeviceHandle) -> Serial16550DeviceHandle {
+        let (bytes, resources) = mesh::Message::new(handle).serialize();
+        mesh::Message::serialized(&bytes, resources)
+            .parse()
+            .unwrap()
+    }
+
+    // Test: Build and serialize four standard PC UARTs with distinct backends.
+    // Expected: Each backend stays paired with its standard COM port and IRQ,
+    //           preserving byte-wide registers and default transport flags.
+    #[test]
+    fn standard_pc_ports_keep_backend_and_interrupt_pairings() {
+        let handles = Serial16550DeviceHandle::com_ports([
+            Resource::new(First),
+            Resource::new(Second),
+            Resource::new(Third),
+            Resource::new(Fourth),
+        ]);
+        for (handle, (port, irq, backend)) in handles.into_iter().zip([
+            (PC_COM1_PORT, PC_COM1_COM3_IRQ, First::ID),
+            (PC_COM2_PORT, PC_COM2_COM4_IRQ, Second::ID),
+            (PC_COM3_PORT, PC_COM1_COM3_IRQ, Third::ID),
+            (PC_COM4_PORT, PC_COM2_COM4_IRQ, Fourth::ID),
+        ]) {
+            let handle = roundtrip_handle(handle);
+            assert!(matches!(handle.base, MmioOrIoPort::IoPort(value) if value == port));
+            assert_eq!(handle.irq, irq);
+            assert_eq!(handle.io.id(), backend);
+            assert_eq!(handle.register_width, BYTE_REGISTER_WIDTH);
+            assert!(!handle.wait_for_rts);
+            assert!(!handle.debugger_mode);
+        }
+    }
+
+    // Test: Serialize a custom high-MMIO UART handle with RTS gating enabled.
+    // Expected: The high MMIO base, 32-bit width, extended IRQ, backend ID,
+    //           and independent transport flags survive mesh roundtrip.
+    #[test]
+    fn custom_mmio_port_preserves_address_and_transport_policy() {
+        let restored = roundtrip_handle(Serial16550DeviceHandle {
+            base: MmioOrIoPort::Mmio(CUSTOM_MMIO_BASE),
+            register_width: DWORD_REGISTER_WIDTH,
+            irq: CUSTOM_MMIO_IRQ,
+            io: Resource::new(First),
+            wait_for_rts: true,
+            debugger_mode: false,
+        });
+        assert!(matches!(
+            restored.base,
+            MmioOrIoPort::Mmio(CUSTOM_MMIO_BASE)
+        ));
+        assert_eq!(restored.register_width, DWORD_REGISTER_WIDTH);
+        assert_eq!(restored.irq, CUSTOM_MMIO_IRQ);
+        assert_eq!(restored.io.id(), First::ID);
+        assert!(restored.wait_for_rts);
+        assert!(!restored.debugger_mode);
+    }
+
+    // Test: Serialize a custom IO-port UART handle in debugger mode.
+    // Expected: The custom IO port, 16-bit width, IRQ, backend ID, and
+    //           debugger-mode policy survive mesh roundtrip unchanged.
+    #[test]
+    fn custom_io_port_preserves_address_and_transport_policy() {
+        let restored = roundtrip_handle(Serial16550DeviceHandle {
+            base: MmioOrIoPort::IoPort(CUSTOM_IO_PORT),
+            register_width: WORD_REGISTER_WIDTH,
+            irq: CUSTOM_IO_IRQ,
+            io: Resource::new(Second),
+            wait_for_rts: false,
+            debugger_mode: true,
+        });
+        assert!(matches!(
+            restored.base,
+            MmioOrIoPort::IoPort(CUSTOM_IO_PORT)
+        ));
+        assert_eq!(restored.register_width, WORD_REGISTER_WIDTH);
+        assert_eq!(restored.irq, CUSTOM_IO_IRQ);
+        assert_eq!(restored.io.id(), Second::ID);
+        assert!(!restored.wait_for_rts);
+        assert!(restored.debugger_mode);
+    }
+}
