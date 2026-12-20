@@ -235,6 +235,7 @@ fn resolve_parent_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     #[cfg(unix)]
     #[test]
@@ -288,6 +289,38 @@ mod tests {
                 assert!(format!("{error:#}").contains("parent linkage mismatch"));
             }
         }
+    }
+
+    const MISSING_PARENT_DISK_SIZE: u64 = 1024 * 1024;
+    const MISSING_PARENT_NAME: &str = "missing-parent.vhdx";
+    const MISSING_PARENT_REL_PATH: &str = r".\missing-parent.vhdx";
+
+    // Test: Walk a differencing image whose parent locator points to a missing
+    //       file.
+    // Expected: Opening fails rather than returning a partial chain or creating
+    //           the missing parent file.
+    #[pal_async::async_test]
+    async fn auto_walk_missing_parent_rejects_partial_chain() {
+        let directory = tempfile::tempdir().unwrap();
+        let child_path = directory.path().join("child.vhdx");
+        let parent_path = directory.path().join(MISSING_PARENT_NAME);
+        let parent = vhdx::VhdxParent::new(Guid::new_random())
+            .with_relative_path(MISSING_PARENT_REL_PATH)
+            .unwrap();
+        let file = crate::io::BlockingFile::open(&child_path, false).unwrap();
+        let mut params = vhdx::CreateParams {
+            disk_size: MISSING_PARENT_DISK_SIZE,
+            disk_type: vhdx::DiskType::Differencing(parent),
+            ..Default::default()
+        };
+        vhdx::create(&file, &mut params).await.unwrap();
+        drop(file);
+
+        let error = open_vhdx_chain(&child_path, true).await.unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("could not find parent"), "{message}");
+        assert!(message.contains(MISSING_PARENT_NAME), "{message}");
+        assert!(!parent_path.exists());
     }
 
     #[test]
