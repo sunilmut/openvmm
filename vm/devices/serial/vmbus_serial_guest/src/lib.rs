@@ -707,4 +707,230 @@ mod tests {
         host_io.read_exact(&mut data_recv2).await.unwrap();
         assert_eq!(data2, data_recv2);
     }
+
+    const TEST_PIPE_SIZE: usize = 4096;
+    const TRUNCATED_VERSION_REPLY_LEN: usize = 3;
+    const UNKNOWN_MESSAGE_VERSION: MessageVersions = MessageVersions(255);
+    const UNKNOWN_GUEST_NOTIFICATION: GuestNotifications = GuestNotifications(255);
+    const UNKNOWN_MESSAGE_TYPE: MessageTypes = MessageTypes(255);
+    const TX_FILL_BYTE: u8 = 0x5a;
+    const TX_SUFFIX_LEN: usize = 3;
+    const RX_PADDING_BYTE: u8 = 0xee;
+    const RX_SHORT_PAYLOAD: &[u8] = b"abc";
+
+    fn version_reply(header: Header, accepted: bool) -> VersionRequestResponse {
+        VersionRequestResponse {
+            header,
+            version_accepted: u8::from(accepted),
+            pad: 0,
+        }
+    }
+
+    fn modem_status_msg(connected: bool) -> SetModumStatusMessage {
+        SetModumStatusMessage {
+            header: Header::new_guest_notification(GuestNotifications::SET_MODEM_STATUS),
+            is_connected: u8::from(connected),
+            modem_status: 0,
+        }
+    }
+
+    fn rx_data_msg(payload: &[u8], declared_len: u8, padding: u8) -> RxDataResponse {
+        let mut response = RxDataResponse {
+            header: Header::new_host_response(HostRequests::GET_RX_DATA),
+            buffer_length: declared_len,
+            more_data_available: 0,
+            buffer: [padding; UART_MSG_MAX_PAYLOAD],
+        };
+        response.buffer[..payload.len()].copy_from_slice(payload);
+        response
+    }
+
+    fn malformed_runtime_frames() -> Vec<Vec<u8>> {
+        let oversized = rx_data_msg(&[], (UART_MSG_MAX_PAYLOAD + 1) as u8, 0);
+        vec![
+            vec![0],
+            Header::new_guest_notification(UNKNOWN_GUEST_NOTIFICATION)
+                .as_bytes()
+                .to_vec(),
+            Header::new_host_response(HostRequests::VERSION)
+                .as_bytes()
+                .to_vec(),
+            Header::new_guest_notification(GuestNotifications::SET_MODEM_STATUS)
+                .as_bytes()
+                .to_vec(),
+            Header {
+                message_version: UNKNOWN_MESSAGE_VERSION,
+                ..Header::new_guest_notification(GuestNotifications::RX_DATA_AVAILABLE)
+            }
+            .as_bytes()
+            .to_vec(),
+            Header {
+                message_type: UNKNOWN_MESSAGE_TYPE,
+                ..Header::new_host_response(HostRequests::GET_RX_DATA)
+            }
+            .as_bytes()
+            .to_vec(),
+            oversized.as_bytes().to_vec(),
+        ]
+    }
+
+    async fn recv_tx_frame<R: vmbus_async::async_dgram::AsyncRecv + Unpin>(
+        host: &mut R,
+    ) -> TxDataAvailableMessage {
+        use zerocopy::FromBytes;
+
+        let mut buf = [0; MAX_MESSAGE_SIZE];
+        let n = host.recv(&mut buf).await.unwrap();
+        TxDataAvailableMessage::read_from_bytes(&buf[..n]).unwrap()
+    }
+
+    async fn scripted_transport() -> (
+        impl vmbus_async::async_dgram::AsyncRecv + vmbus_async::async_dgram::AsyncSend + Unpin,
+        VmbusSerialDriver,
+    ) {
+        let (mut host, guest) = vmbus_async::pipe::connected_message_pipes(TEST_PIPE_SIZE);
+        let host_handshake = async {
+            let mut buf = [0; MAX_MESSAGE_SIZE];
+            host.recv(&mut buf).await.unwrap();
+            let reply = version_reply(Header::new_host_response(HostRequests::VERSION), true);
+            host.send(reply.as_bytes()).await.unwrap();
+            host.send(modem_status_msg(true).as_bytes()).await.unwrap();
+        };
+        let (_, guest) = join!(host_handshake, VmbusSerialDriver::new(guest, false));
+        (host, guest.unwrap())
+    }
+
+    // Test: Negotiate with truncated, misrouted, or invalid-version replies.
+    // Expected: Every malformed reply is rejected instead of creating a port.
+    #[async_test]
+    async fn malformed_version_replies(_driver: DefaultDriver) {
+        let valid = version_reply(Header::new_host_response(HostRequests::VERSION), true);
+        let bad_headers = [
+            Header::new_guest_notification(GuestNotifications::SET_MODEM_STATUS),
+            Header::new_host_response(HostRequests::GET_RX_DATA),
+            Header {
+                message_version: UNKNOWN_MESSAGE_VERSION,
+                ..valid.header
+            },
+        ];
+        let mut replies = vec![valid.as_bytes()[..TRUNCATED_VERSION_REPLY_LEN].to_vec()];
+        replies.extend(
+            bad_headers
+                .into_iter()
+                .map(|header| version_reply(header, true).as_bytes().to_vec()),
+        );
+        for reply in replies {
+            let (mut host, guest) = vmbus_async::pipe::connected_message_pipes(TEST_PIPE_SIZE);
+            let response = async {
+                let mut buf = [0; MAX_MESSAGE_SIZE];
+                host.recv(&mut buf).await.unwrap();
+                host.send(&reply).await.unwrap();
+            };
+            let (_, result) = join!(response, VmbusSerialDriver::new(guest, false));
+            assert!(result.is_err(), "accepted malformed reply {reply:?}");
+        }
+    }
+
+    // Test: Receive malformed runtime frames, then receive a valid status.
+    // Expected: Reads fail and the port stays disconnected and rejects I/O.
+    #[async_test]
+    async fn protocol_failure_is_terminal(_driver: DefaultDriver) {
+        use serial_core::SerialIo;
+
+        for frame in malformed_runtime_frames() {
+            let (mut host, mut guest) = scripted_transport().await;
+            host.send(&frame).await.unwrap();
+            assert!(guest.read(&mut [0; 1]).await.is_err());
+            assert!(!guest.is_connected());
+            host.send(modem_status_msg(true).as_bytes()).await.unwrap();
+            assert!(guest.read(&mut [0; 1]).await.is_err());
+            assert!(guest.write(b"retry").await.is_err());
+            assert!(guest.flush().await.is_err());
+            assert!(!guest.is_connected());
+        }
+    }
+
+    // Test: Follow a short write with flush and suffix retry before TX ack.
+    // Expected: Neither flush nor a second frame precedes TX_COMPLETED, and
+    //           the subsequent frame carries only the remaining suffix bytes.
+    #[async_test]
+    async fn tx_completion_gates_flush_and_suffix_frame(_driver: DefaultDriver) {
+        let (mut host, mut guest) = scripted_transport().await;
+        let input = [TX_FILL_BYTE; UART_MSG_MAX_PAYLOAD + TX_SUFFIX_LEN];
+        assert_eq!(guest.write(&input).await.unwrap(), UART_MSG_MAX_PAYLOAD);
+        assert!(guest.flush().now_or_never().is_none());
+        let suffix = &input[UART_MSG_MAX_PAYLOAD..];
+        assert!(guest.write(suffix).now_or_never().is_none());
+
+        let frame = recv_tx_frame(&mut host).await;
+        assert_eq!(frame.buffer_length as usize, UART_MSG_MAX_PAYLOAD);
+        assert_eq!(frame.buffer, input[..UART_MSG_MAX_PAYLOAD]);
+        let mut extra = [0; MAX_MESSAGE_SIZE];
+        assert!(host.recv(&mut extra).now_or_never().is_none());
+
+        let tx_done = Header::new_guest_notification(GuestNotifications::TX_COMPLETED);
+        host.send(tx_done.as_bytes()).await.unwrap();
+        guest.flush().await.unwrap();
+        assert_eq!(guest.write(suffix).await.unwrap(), TX_SUFFIX_LEN);
+        let frame = recv_tx_frame(&mut host).await;
+        assert_eq!(frame.buffer_length as usize, TX_SUFFIX_LEN);
+        assert_eq!(&frame.buffer[..TX_SUFFIX_LEN], suffix);
+    }
+
+    // Test: Deliver disconnect and reconnect modem status notifications.
+    // Expected: Disconnect wakes poll_disconnect and causes read EOF; a later
+    //           connect notification wakes poll_connect and restores carrier.
+    #[async_test]
+    async fn modem_status_notifications_update_carrier_and_eof(_driver: DefaultDriver) {
+        use serial_core::SerialIo;
+        use std::future::poll_fn;
+
+        let (mut host, mut guest) = scripted_transport().await;
+        for connected in [false, true] {
+            host.send(modem_status_msg(connected).as_bytes())
+                .await
+                .unwrap();
+            if !connected {
+                poll_fn(|cx| guest.poll_disconnect(cx)).await.unwrap();
+                assert_eq!(guest.read(&mut [0; 1]).await.unwrap(), 0);
+            } else {
+                poll_fn(|cx| guest.poll_connect(cx)).await.unwrap();
+            }
+            assert_eq!(guest.is_connected(), connected);
+        }
+    }
+
+    // Test: Cancel a pending read after its RX request reaches the host.
+    // Expected: Draining retains the response bytes, and short reads return
+    //           only the declared payload without exposing padding bytes.
+    #[async_test]
+    async fn cancelled_read_can_drain_accepted_response(_driver: DefaultDriver) {
+        let (mut host, mut guest) = scripted_transport().await;
+        let rx_avail = Header::new_guest_notification(GuestNotifications::RX_DATA_AVAILABLE);
+        host.send(rx_avail.as_bytes()).await.unwrap();
+        assert!(guest.read(&mut [0; 1]).now_or_never().is_none());
+        assert!(guest.read(&mut [0; 1]).now_or_never().is_none());
+
+        let mut request = [0; MAX_MESSAGE_SIZE];
+        let n = host.recv(&mut request).await.unwrap();
+        let expected_req = Header::new_host_request(HostRequests::GET_RX_DATA);
+        assert_eq!(&request[..n], expected_req.as_bytes());
+        assert!(guest.drain_rx().now_or_never().is_none());
+
+        let response = rx_data_msg(
+            RX_SHORT_PAYLOAD,
+            RX_SHORT_PAYLOAD.len() as u8,
+            RX_PADDING_BYTE,
+        );
+        host.send(response.as_bytes()).await.unwrap();
+        guest.drain_rx().await.unwrap();
+
+        let mut bytes = [0; 2];
+        assert_eq!(guest.read(&mut bytes).await.unwrap(), 2);
+        assert_eq!(&bytes, &RX_SHORT_PAYLOAD[..2]);
+        assert_eq!(guest.read(&mut bytes).await.unwrap(), 1);
+        assert_eq!(bytes[0], RX_SHORT_PAYLOAD[2]);
+        assert!(guest.read(&mut bytes).now_or_never().is_none());
+        assert!(host.recv(&mut request).now_or_never().is_none());
+    }
 }
