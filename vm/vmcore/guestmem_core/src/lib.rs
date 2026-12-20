@@ -432,3 +432,6 @@ mod tests {
         assert_eq!(cause.to_string(), message);
     }
 }
+
+#[cfg(test)]
+mod unit_tests;
