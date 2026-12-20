@@ -274,6 +274,7 @@ impl fmt::Debug for LxStr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     #[test]
     fn lx_string_new() {
@@ -422,5 +423,41 @@ mod tests {
 
         let s = LxStr::from_bytes(b"it's\n\xfe\xffok");
         assert_eq!(format!("{s:?}"), r#""it's\n\xFE\xFFok""#);
+    }
+
+    const INVALID_CTRL_FILENAME: &[u8] = b"a\xff\n\"\\\0";
+    const TRUNCATED_UTF8_FILENAME: &[u8] = b"dir/\0\xff\xe2\x82";
+
+    // Test: Render invalid filename bytes mixed with controls and quoting.
+    // Expected: Debug hex-escapes invalid bytes and escapes controls/quotes,
+    //           while lossy rendering leaves raw bytes and owned copies intact.
+    #[test]
+    fn invalid_filename_rendering_preserves_raw_bytes_and_owned_copy() {
+        let borrowed = LxStr::from_bytes(INVALID_CTRL_FILENAME);
+        let mut owned = borrowed.to_owned();
+        assert_eq!(borrowed.to_string_lossy(), "a\u{fffd}\n\"\\\0");
+        let expected = r#""a\xFF\n\"\\\0""#;
+        assert_eq!(format!("{borrowed:?}"), expected);
+        assert_eq!(format!("{owned:?}"), expected);
+        assert_eq!(borrowed.as_bytes(), INVALID_CTRL_FILENAME);
+        assert_eq!(owned.as_bytes(), INVALID_CTRL_FILENAME);
+        owned.clear();
+        owned.push("replacement");
+        assert_eq!(owned.as_bytes(), b"replacement");
+        assert_eq!(borrowed.as_bytes(), INVALID_CTRL_FILENAME);
+    }
+
+    // Test: Recover an invalid filename from a failed owned Unicode conversion.
+    // Expected: All bytes, including NUL and truncated UTF-8, survive failure
+    //           and subsequent append without altering an independent clone.
+    #[test]
+    fn failed_unicode_conversion_retains_reusable_filename_and_peer() {
+        let name = LxString::from_vec(TRUNCATED_UTF8_FILENAME.to_vec());
+        let peer = name.clone();
+        let mut recovered = name.into_string().unwrap_err();
+        assert_eq!(recovered.as_bytes(), TRUNCATED_UTF8_FILENAME);
+        recovered.push("/child");
+        assert_eq!(recovered.into_vec(), b"dir/\0\xff\xe2\x82/child");
+        assert_eq!(peer.into_vec(), TRUNCATED_UTF8_FILENAME);
     }
 }
