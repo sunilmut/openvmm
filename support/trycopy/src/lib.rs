@@ -2004,4 +2004,217 @@ mod tests {
             try_compare_exchange(UNMAPPED, 0, 2).unwrap_err();
         }
     }
+
+    const FAULT_WORKER_COUNT: u8 = 2;
+    const FAULT_SOURCE_HEAD: u8 = 0x81;
+    const FAULT_SOURCE_TAIL: u8 = 0xff;
+    const OVERLAP_INITIAL: [u16; 7] = [11, 22, 33, 44, 55, 66, 77];
+    const OVERLAP_CASES: [(usize, usize, usize, [u16; 7]); 4] = [
+        (1, 2, 4, [11, 22, 22, 33, 44, 55, 77]),
+        (2, 1, 4, [11, 33, 44, 55, 66, 66, 77]),
+        (1, 1, 5, [11, 22, 33, 44, 55, 66, 77]),
+        (1, 2, 0, [11, 22, 33, 44, 55, 66, 77]),
+    ];
+    const GUARD_PAGE_SENTINEL: u8 = 0xd6;
+    const GUARD_DEST_SENTINEL: u8 = 0xe7;
+    const GUARD_FILL_VALUES: [u8; 2] = [0x00, 0x5f];
+    const GUARD_COPY_LENS: [usize; 11] = [0, 1, 7, 8, 31, 32, 33, 255, 256, 257, 1024];
+    const PATTERN_MUL: u8 = 37;
+    const PATTERN_ADD: u8 = 19;
+
+    fn pattern_byte(index: usize) -> u8 {
+        (index as u8)
+            .wrapping_mul(PATTERN_MUL)
+            .wrapping_add(PATTERN_ADD)
+    }
+
+    fn verify_fault_and_recovery(source: [u8; 4], is_write: bool) {
+        use std::error::Error;
+        let mapping = GuardedMapping::new();
+        let mut destination = [0u8; 4];
+        // SAFETY: `guard` points to the owned inaccessible guard page of
+        // `mapping`; `source` and `destination` are exclusively owned arrays.
+        unsafe {
+            let guard = mapping.ptr.add(mapping.page_size);
+            let error = if is_write {
+                try_copy(source.as_ptr(), guard, source.len()).unwrap_err()
+            } else {
+                try_copy(guard, destination.as_mut_ptr(), destination.len()).unwrap_err()
+            };
+            assert_eq!(error.kind(), crate::MemoryErrorKind::AccessViolation);
+            assert_eq!(error.offset(), 0);
+            assert_eq!(error.is_write, is_write);
+            assert_eq!(
+                error.to_string(),
+                if is_write {
+                    "failed to write memory"
+                } else {
+                    "failed to read memory"
+                }
+            );
+            let cause = error
+                .source()
+                .expect("access failure must retain its cause");
+            #[cfg(unix)]
+            assert!(cause.to_string().contains("SIGSEGV"), "{cause}");
+            #[cfg(windows)]
+            assert_eq!(cause.to_string(), "access violation");
+            try_copy(source.as_ptr(), destination.as_mut_ptr(), source.len()).unwrap();
+            assert_eq!(destination, source);
+        }
+    }
+
+    fn verify_guard_copy_and_fill(
+        mapping: &GuardedMapping,
+        len: usize,
+        page_sentinel: u8,
+        dest_sentinel: u8,
+        fill_values: &[u8],
+    ) {
+        assert!(len <= mapping.page_size);
+        let source: Vec<u8> = (0..len).map(pattern_byte).collect();
+        let start = mapping.page_size - len;
+        let mut expected = vec![page_sentinel; mapping.page_size];
+        expected[start..].copy_from_slice(&source);
+        // SAFETY: Initialization and comparisons touch only the owned RW page.
+        // Copy/fill ranges end at the guard page; zero lengths do not touch it.
+        unsafe {
+            mapping.ptr.write_bytes(page_sentinel, mapping.page_size);
+            let tail = mapping.ptr.add(start);
+            try_copy(source.as_ptr(), tail, len).unwrap();
+            assert_eq!(
+                std::slice::from_raw_parts(mapping.ptr, mapping.page_size),
+                expected
+            );
+
+            let mut destination = vec![dest_sentinel; len + 2];
+            try_copy(tail, destination.as_mut_ptr().add(1), len).unwrap();
+            let mut expected_dest = vec![dest_sentinel; len + 2];
+            expected_dest[1..len + 1].copy_from_slice(&source);
+            assert_eq!(destination, expected_dest);
+
+            for &value in fill_values {
+                try_write_bytes(tail, value, len).unwrap();
+                expected[start..].fill(value);
+                assert_eq!(
+                    std::slice::from_raw_parts(mapping.ptr, mapping.page_size),
+                    expected
+                );
+            }
+        }
+    }
+
+    fn verify_guard_volatile<const N: usize>(page_sentinel: u8) {
+        let mapping = GuardedMapping::new();
+        assert!(N <= mapping.page_size);
+        let value: [u8; N] = std::array::from_fn(pattern_byte);
+        let start = mapping.page_size - N;
+        let mut expected = vec![page_sentinel; mapping.page_size];
+        expected[start..].copy_from_slice(&value);
+        // SAFETY: `dest` addresses N owned RW bytes (or the guard page when
+        // N == 0); no Rust references overlap the raw volatile accesses.
+        unsafe {
+            mapping.ptr.write_bytes(page_sentinel, mapping.page_size);
+            let dest = mapping.ptr.add(start).cast::<[u8; N]>();
+            try_write_volatile(dest, &value).unwrap();
+            assert_eq!(
+                std::slice::from_raw_parts(mapping.ptr, mapping.page_size),
+                expected
+            );
+            assert_eq!(try_read_volatile(dest).unwrap(), value);
+        }
+    }
+
+    // Test: Recover from read/write faults and copy valid bytes on two threads.
+    // Expected: Typed causes, directions, and zero offsets survive per thread,
+    //           and neither thread's fault blocks a subsequent valid copy.
+    #[test]
+    fn fault_errors_preserve_causes_and_allow_subsequent_copies() {
+        let workers: Vec<_> = (0..FAULT_WORKER_COUNT)
+            .map(|worker| {
+                std::thread::spawn(move || {
+                    let source = [FAULT_SOURCE_HEAD, worker, 0, FAULT_SOURCE_TAIL];
+                    for is_write in [false, true] {
+                        verify_fault_and_recovery(source, is_write);
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    }
+
+    // Test: Compare-exchange a byte on an owned inaccessible guard page.
+    // Expected: The call recovers and returns an AccessViolation at offset 0.
+    #[test]
+    fn compare_exchange_on_guarded_page_reports_fault() {
+        let mapping = GuardedMapping::new();
+        // SAFETY: The target pointer addresses the owned inaccessible guard
+        // page of `mapping`, and the resulting fault is recovered.
+        let err = unsafe {
+            try_compare_exchange(mapping.ptr.add(mapping.page_size), 0u8, 2).unwrap_err()
+        };
+        assert_eq!(err.kind(), crate::MemoryErrorKind::AccessViolation);
+        assert_eq!(err.offset(), 0);
+        assert!(err.is_write);
+    }
+
+    // Test: Copy typed overlapping ranges left, right, self, and empty.
+    // Expected: Source snapshots determine results; neighbors stay untouched.
+    #[test]
+    fn public_copy_preserves_overlapping_elements() {
+        initialize_try_copy();
+        for (src, dest, count, expected) in OVERLAP_CASES {
+            let mut values = OVERLAP_INITIAL;
+            // SAFETY: Both ranges lie within the exclusively owned array;
+            // overlap is allowed and no Rust references are created.
+            unsafe {
+                try_copy(
+                    values.as_ptr().add(src),
+                    values.as_mut_ptr().add(dest),
+                    count,
+                )
+                .unwrap();
+            }
+            assert_eq!(values, expected, "src={src} dest={dest} count={count}");
+        }
+    }
+
+    // Test: Copy and fill ranges ending at an inaccessible page boundary.
+    // Expected: Requested bytes match, prefixes and sentinels stay untouched,
+    //           and a zero-length access at the guard page succeeds.
+    #[test]
+    fn public_copy_and_fill_stop_at_guard_boundary() {
+        let mapping = GuardedMapping::new();
+        for len in GUARD_COPY_LENS {
+            verify_guard_copy_and_fill(
+                &mapping,
+                len,
+                GUARD_PAGE_SENTINEL,
+                GUARD_DEST_SENTINEL,
+                &GUARD_FILL_VALUES,
+            );
+        }
+    }
+
+    // Test: Read and write scalar and aggregate values ending at a guard page.
+    // Expected: Exact values and surrounding bytes survive without over-access,
+    //           and zero-sized accesses do not touch the guard page.
+    #[test]
+    fn public_volatile_accesses_stop_at_guard_boundary() {
+        verify_guard_volatile::<0>(GUARD_PAGE_SENTINEL);
+        verify_guard_volatile::<1>(GUARD_PAGE_SENTINEL);
+        verify_guard_volatile::<2>(GUARD_PAGE_SENTINEL);
+        verify_guard_volatile::<3>(GUARD_PAGE_SENTINEL);
+        verify_guard_volatile::<4>(GUARD_PAGE_SENTINEL);
+        verify_guard_volatile::<7>(GUARD_PAGE_SENTINEL);
+        verify_guard_volatile::<8>(GUARD_PAGE_SENTINEL);
+        verify_guard_volatile::<9>(GUARD_PAGE_SENTINEL);
+        verify_guard_volatile::<16>(GUARD_PAGE_SENTINEL);
+        verify_guard_volatile::<17>(GUARD_PAGE_SENTINEL);
+        verify_guard_volatile::<31>(GUARD_PAGE_SENTINEL);
+        verify_guard_volatile::<32>(GUARD_PAGE_SENTINEL);
+        verify_guard_volatile::<33>(GUARD_PAGE_SENTINEL);
+    }
 }
