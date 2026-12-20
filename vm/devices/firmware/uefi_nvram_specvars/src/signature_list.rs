@@ -168,7 +168,7 @@ impl<'a> ParseSignatureLists<'a> {
             let list = list?;
             let list = match list {
                 ParseSignatureList::X509(mut certs) => {
-                    let cert = certs.next().unwrap()?;
+                    let cert = certs.next().ok_or(ParseError::X509InvalidHeader)??;
                     assert!(certs.next().is_none());
 
                     if !filter(cert.header, SignatureDataPayload::X509(&cert.data.0)) {
@@ -214,7 +214,7 @@ impl<'a> ParseSignatureLists<'a> {
             let list = list?;
             match list {
                 ParseSignatureList::X509(mut certs) => {
-                    let cert = certs.next().unwrap()?;
+                    let cert = certs.next().ok_or(ParseError::X509InvalidHeader)??;
                     assert!(certs.next().is_none());
                     sig_set.insert((cert.header, cert.data.0));
                 }
@@ -245,14 +245,19 @@ impl<'a> ParseSignatureLists<'a> {
             EFI_SIGNATURE_LIST {
                 signature_type,
                 signature_list_size,
-                signature_header_size: _,
+                signature_header_size,
                 signature_size,
             },
             buf,
         ) = EFI_SIGNATURE_LIST::read_from_prefix(self.buf)
             .map_err(|_| ParseError::InvalidHeader)?; // TODO: zerocopy: map_err (https://github.com/microsoft/openvmm/issues/759)
 
-        let expected_data_len = signature_list_size as usize - size_of::<EFI_SIGNATURE_LIST>();
+        let expected_data_len = (signature_list_size as usize)
+            .checked_sub(size_of::<EFI_SIGNATURE_LIST>())
+            .ok_or(ParseError::InvalidHeader)?;
+        if signature_header_size != 0 {
+            return Err(ParseError::InvalidHeader);
+        }
         if buf.len() < expected_data_len {
             return Err(ParseError::TruncatedData);
         }
@@ -300,6 +305,10 @@ impl<'a> ParseSignatureX509<'a> {
                 signature_size,
                 buf.len() as u32,
             ));
+        }
+
+        if buf.len() < size_of::<EFI_SIGNATURE_DATA>() {
+            return Err(ParseError::X509InvalidHeader);
         }
 
         Ok(ParseSignatureX509 { buf })
@@ -476,5 +485,92 @@ mod test {
             .unwrap();
 
         assert_eq!(lists_no_owner_1, new_lists_no_owner_1);
+    }
+
+    // Test: Parse signature lists declaring a size smaller than the header.
+    // Expected: Every undersized list returns InvalidHeader without panicking.
+    #[test]
+    fn undersized_signature_list_is_rejected_without_panicking() {
+        for size in 0..size_of::<EFI_SIGNATURE_LIST>() as u32 {
+            let header = EFI_SIGNATURE_LIST {
+                signature_type: EFI_CERT_SHA256_GUID,
+                signature_list_size: size,
+                signature_header_size: 0,
+                signature_size: (size_of::<EFI_SIGNATURE_DATA>() + 32) as u32,
+            };
+            let bytes = header.as_bytes();
+
+            assert!(matches!(
+                ParseSignatureLists::new(bytes).next(),
+                Some(Err(ParseError::InvalidHeader))
+            ));
+            assert!(matches!(
+                ParseSignatureLists::new(bytes).collect_signature_lists(|_, _| true),
+                Err(ParseError::InvalidHeader)
+            ));
+            assert!(matches!(
+                ParseSignatureLists::new(bytes).collect_signature_set(),
+                Err(ParseError::InvalidHeader)
+            ));
+        }
+    }
+
+    // Test: Parse a signature list with a non-zero signature_header_size.
+    // Expected: Parser and collectors reject it with InvalidHeader.
+    #[test]
+    fn nonzero_signature_header_size_is_rejected() {
+        let mut bytes = Vec::new();
+        let payload = [0u8; 48];
+        let header = EFI_SIGNATURE_LIST {
+            signature_type: EFI_CERT_SHA256_GUID,
+            signature_list_size: (size_of::<EFI_SIGNATURE_LIST>() + payload.len()) as u32,
+            signature_header_size: 4,
+            signature_size: payload.len() as u32,
+        };
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(&payload);
+
+        assert!(matches!(
+            ParseSignatureLists::new(&bytes).next(),
+            Some(Err(ParseError::InvalidHeader))
+        ));
+        assert!(matches!(
+            ParseSignatureLists::new(&bytes).collect_signature_lists(|_, _| true),
+            Err(ParseError::InvalidHeader)
+        ));
+        assert!(matches!(
+            ParseSignatureLists::new(&bytes).collect_signature_set(),
+            Err(ParseError::InvalidHeader)
+        ));
+    }
+
+    // Test: Parse empty and undersized X.509 signature lists.
+    // Expected: Parser and collectors return X509InvalidHeader cleanly.
+    #[test]
+    fn empty_and_undersized_x509_list_is_rejected_without_panicking() {
+        for sig_size in 0..size_of::<EFI_SIGNATURE_DATA>() as u32 {
+            let mut bytes = Vec::new();
+            let header = EFI_SIGNATURE_LIST {
+                signature_type: EFI_CERT_X509_GUID,
+                signature_list_size: (size_of::<EFI_SIGNATURE_LIST>() + sig_size as usize) as u32,
+                signature_header_size: 0,
+                signature_size: sig_size,
+            };
+            bytes.extend_from_slice(header.as_bytes());
+            bytes.resize(bytes.len() + sig_size as usize, 0);
+
+            assert!(matches!(
+                ParseSignatureLists::new(&bytes).next(),
+                Some(Err(ParseError::X509InvalidHeader))
+            ));
+            assert!(matches!(
+                ParseSignatureLists::new(&bytes).collect_signature_lists(|_, _| true),
+                Err(ParseError::X509InvalidHeader)
+            ));
+            assert!(matches!(
+                ParseSignatureLists::new(&bytes).collect_signature_set(),
+                Err(ParseError::X509InvalidHeader)
+            ));
+        }
     }
 }
