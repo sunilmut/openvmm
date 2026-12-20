@@ -136,6 +136,35 @@ impl From<VmState> for OpenVmmVmmsVmState {
     }
 }
 
+/// Guest power operation invoked via [`OpenVmmVmmsApiV1::guest_shutdown`].
+#[repr(u32)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum OpenVmmVmmsGuestPowerOp {
+    /// Cooperative guest power-off via Hyper-V Shutdown IC.
+    PowerOff = 1,
+    /// Cooperative guest reboot via Hyper-V Shutdown IC.
+    Reboot = 2,
+    /// Cooperative guest hibernate via Hyper-V Shutdown IC.
+    Hibernate = 3,
+}
+
+/// Synthetic VMBus NIC attached to a preallocated Hyper-V VMSwitch DirectIO port.
+#[repr(C)]
+pub struct OpenVmmVmmsNicConfig {
+    /// Must equal `size_of::<OpenVmmVmmsNicConfig>() as u32`.
+    pub struct_size: u32,
+    /// Required UTF-16 NUL-terminated VMBus channel instance GUID string.
+    pub nic_id: *const u16,
+    /// Required UTF-16 NUL-terminated MAC address (`12-34-56-78-9A-BC`).
+    pub mac_address: *const u16,
+    /// Required UTF-16 NUL-terminated Hyper-V VMSwitch GUID string.
+    pub switch_id: *const u16,
+    /// Required UTF-16 NUL-terminated preallocated VMSwitch port GUID string.
+    pub port_id: *const u16,
+}
+
+const MAX_NIC_COUNT: u32 = 64;
+
 /// Optional callback invoked when the guest halts on its own (e.g., guest ACPI
 /// power-off or reboot) outside an adapter-initiated teardown.
 pub type OpenVmmVmmsOnGuestHaltFn =
@@ -167,8 +196,11 @@ pub struct OpenVmmVmmsCreateParams {
     /// COM1 named-pipe connection mode (`0` = Auto, `1` = ServerOnly,
     /// `2` = ClientOnly).
     pub com1_pipe_mode: u8,
-    /// Reserved padding bytes; must be zero.
-    pub reserved: [u8; 2],
+    /// UEFI Secure Boot initial variable template (`0` = None,
+    /// `1` = MicrosoftWindows, `2` = MicrosoftUefiCertificateAuthority).
+    pub secure_boot_template: u8,
+    /// Reserved padding byte; must be zero.
+    pub reserved: [u8; 1],
     /// Optional Windows access token (e.g., Hyper-V's per-VM
     /// `NT VIRTUAL MACHINE\<VM-GUID>` `WpToken`) used to launch `openvmm.exe`
     /// via `CreateProcessAsUserW`. When null, inherits the caller's token.
@@ -178,6 +210,12 @@ pub struct OpenVmmVmmsCreateParams {
     pub on_guest_halt: Option<OpenVmmVmmsOnGuestHaltFn>,
     /// Opaque caller context pointer passed to `on_guest_halt`.
     pub on_guest_halt_context: *mut c_void,
+    /// Optional pointer to `nic_count` [`OpenVmmVmmsNicConfig`] entries.
+    pub nics: *const OpenVmmVmmsNicConfig,
+    /// Number of entries in `nics` (must be `0` when `nics` is null).
+    pub nic_count: u32,
+    /// Reserved; must be zero.
+    pub nic_reserved: u32,
 }
 
 /// Function table returned by [`OpenVmmVmmsGetApi`] for ABI version 1.
@@ -227,6 +265,14 @@ pub struct OpenVmmVmmsApiV1 {
         buffer: *mut u16,
         buffer_chars: u32,
     ) -> u32,
+    /// Invokes the Hyper-V Shutdown Integration Component (`MECHANISM_HYPERV_IC`)
+    /// for cooperative guest power-off, reboot, or hibernate without tearing down
+    /// the worker.
+    pub guest_shutdown: unsafe extern "system" fn(
+        worker: *mut OpenVmmVmmsWorker,
+        operation: OpenVmmVmmsGuestPowerOp,
+        force: u8,
+    ) -> HRESULT,
 }
 
 /// Primary DLL entry point returning the versioned [`OpenVmmVmmsApiV1`] table.
@@ -270,6 +316,7 @@ pub unsafe extern "system" fn OpenVmmVmmsGetApi(
             power_off: abi_power_off,
             query_state: abi_query_state,
             get_last_error_message: abi_get_last_error_message,
+            guest_shutdown: abi_guest_shutdown,
         };
         win32::HR_OK
     })
@@ -304,7 +351,7 @@ unsafe extern "system" fn abi_create_worker(
             set_last_thread_error("params.struct_size does not match OpenVmmVmmsCreateParams");
             return win32::HR_INVALIDARG;
         }
-        if params.reserved != [0; 2] {
+        if params.reserved != [0; 1] || params.nic_reserved != 0 {
             set_last_thread_error("params.reserved bytes must be zero");
             return win32::HR_INVALIDARG;
         }
@@ -313,10 +360,64 @@ unsafe extern "system" fn abi_create_worker(
             1 => crate::config::SerialPipeMode::ServerOnly,
             2 => crate::config::SerialPipeMode::ClientOnly,
             _ => {
-                set_last_thread_error("params.com1_pipe_mode must be 0 (Auto), 1 (ServerOnly), or 2 (ClientOnly)");
+                set_last_thread_error(
+                    "params.com1_pipe_mode must be 0 (Auto), 1 (ServerOnly), or 2 (ClientOnly)",
+                );
                 return win32::HR_INVALIDARG;
             }
         };
+        let secure_boot_template = match params.secure_boot_template {
+            0 => crate::config::SecureBootTemplate::None,
+            1 => crate::config::SecureBootTemplate::MicrosoftWindows,
+            2 => crate::config::SecureBootTemplate::MicrosoftUefiCertificateAuthority,
+            _ => {
+                set_last_thread_error(
+                    "params.secure_boot_template must be 0 (None), 1 (MicrosoftWindows), or 2 (MicrosoftUefiCA)",
+                );
+                return win32::HR_INVALIDARG;
+            }
+        };
+        if params.nic_count > MAX_NIC_COUNT || (params.nic_count > 0 && params.nics.is_null()) {
+            set_last_thread_error("params.nics/nic_count invalid");
+            return win32::HR_INVALIDARG;
+        }
+        let mut nics = Vec::with_capacity(params.nic_count as usize);
+        for idx in 0..(params.nic_count as usize) {
+            // SAFETY: Caller guarantees `params.nics` points to `params.nic_count`
+            // valid `OpenVmmVmmsNicConfig` elements.
+            let raw_nic = unsafe { &*params.nics.add(idx) };
+            if raw_nic.struct_size != size_of::<OpenVmmVmmsNicConfig>() as u32 {
+                set_last_thread_error("nics[i].struct_size does not match OpenVmmVmmsNicConfig");
+                return win32::HR_INVALIDARG;
+            }
+            // SAFETY: Caller guarantees each non-null string pointer is NUL-terminated UTF-16.
+            let Ok(nic_id) = (unsafe { read_required_wide_string(raw_nic.nic_id) }) else {
+                set_last_thread_error("nics[i].nic_id is missing or invalid UTF-16");
+                return win32::HR_INVALIDARG;
+            };
+            // SAFETY: Same contract as above.
+            let Ok(mac_address) = (unsafe { read_required_wide_string(raw_nic.mac_address) })
+            else {
+                set_last_thread_error("nics[i].mac_address is missing or invalid UTF-16");
+                return win32::HR_INVALIDARG;
+            };
+            // SAFETY: Same contract as above.
+            let Ok(switch_id) = (unsafe { read_required_wide_string(raw_nic.switch_id) }) else {
+                set_last_thread_error("nics[i].switch_id is missing or invalid UTF-16");
+                return win32::HR_INVALIDARG;
+            };
+            // SAFETY: Same contract as above.
+            let Ok(port_id) = (unsafe { read_required_wide_string(raw_nic.port_id) }) else {
+                set_last_thread_error("nics[i].port_id is missing or invalid UTF-16");
+                return win32::HR_INVALIDARG;
+            };
+            nics.push(crate::config::NicConfig {
+                nic_id,
+                mac_address,
+                switch_id,
+                port_id,
+            });
+        }
 
         // SAFETY: Caller guarantees `params.vm_id` is null or NUL-terminated UTF-16.
         let Ok(vm_id) = (unsafe { read_required_wide_string(params.vm_id) }) else {
@@ -400,6 +501,8 @@ unsafe extern "system" fn abi_create_worker(
                 params.processor_count
             },
             secure_boot_enabled: params.secure_boot_enabled != 0,
+            secure_boot_template,
+            nics,
             worker_process_token,
             on_guest_halt,
         };
@@ -557,6 +660,33 @@ unsafe extern "system" fn abi_shutdown(worker: *mut OpenVmmVmmsWorker, force: u8
         // SAFETY: `worker` is a live `OpenVmmWorker` created by `abi_create_worker`.
         let worker = unsafe { &*worker.cast::<OpenVmmWorker>() };
         match worker.shutdown(force != 0) {
+            Ok(()) => win32::HR_OK,
+            Err(err) => win32::hr_from_error(&err),
+        }
+    })
+}
+
+/// # Safety
+///
+/// `worker` must be a live handle returned by `abi_create_worker`.
+unsafe extern "system" fn abi_guest_shutdown(
+    worker: *mut OpenVmmVmmsWorker,
+    operation: OpenVmmVmmsGuestPowerOp,
+    force: u8,
+) -> HRESULT {
+    ffi_try_hr(|| {
+        if worker.is_null() {
+            return win32::HR_POINTER;
+        }
+        let op = match operation as u32 {
+            1 => crate::config::GuestPowerOp::PowerOff,
+            2 => crate::config::GuestPowerOp::Reboot,
+            3 => crate::config::GuestPowerOp::Hibernate,
+            _ => return win32::HR_INVALIDARG,
+        };
+        // SAFETY: `worker` is a live `OpenVmmWorker` created by `abi_create_worker`.
+        let worker = unsafe { &*worker.cast::<OpenVmmWorker>() };
+        match worker.guest_shutdown(op, force != 0) {
             Ok(()) => win32::HR_OK,
             Err(err) => win32::hr_from_error(&err),
         }
@@ -731,10 +861,20 @@ mod tests {
         // for 64-bit Windows (x64 & arm64).
         assert_eq!(size_of::<OpenVmmVmmsVmState>(), 4);
         assert_eq!(align_of::<OpenVmmVmmsVmState>(), 4);
+        assert_eq!(size_of::<OpenVmmVmmsGuestPowerOp>(), 4);
+        assert_eq!(align_of::<OpenVmmVmmsGuestPowerOp>(), 4);
 
         #[cfg(target_pointer_width = "64")]
         {
-            assert_eq!(size_of::<OpenVmmVmmsCreateParams>(), 96);
+            assert_eq!(size_of::<OpenVmmVmmsNicConfig>(), 40);
+            assert_eq!(align_of::<OpenVmmVmmsNicConfig>(), 8);
+            assert_eq!(offset_of!(OpenVmmVmmsNicConfig, struct_size), 0);
+            assert_eq!(offset_of!(OpenVmmVmmsNicConfig, nic_id), 8);
+            assert_eq!(offset_of!(OpenVmmVmmsNicConfig, mac_address), 16);
+            assert_eq!(offset_of!(OpenVmmVmmsNicConfig, switch_id), 24);
+            assert_eq!(offset_of!(OpenVmmVmmsNicConfig, port_id), 32);
+
+            assert_eq!(size_of::<OpenVmmVmmsCreateParams>(), 112);
             assert_eq!(align_of::<OpenVmmVmmsCreateParams>(), 8);
             assert_eq!(offset_of!(OpenVmmVmmsCreateParams, struct_size), 0);
             assert_eq!(offset_of!(OpenVmmVmmsCreateParams, vm_id), 8);
@@ -747,7 +887,11 @@ mod tests {
             assert_eq!(offset_of!(OpenVmmVmmsCreateParams, processor_count), 64);
             assert_eq!(offset_of!(OpenVmmVmmsCreateParams, secure_boot_enabled), 68);
             assert_eq!(offset_of!(OpenVmmVmmsCreateParams, com1_pipe_mode), 69);
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, reserved), 70);
+            assert_eq!(
+                offset_of!(OpenVmmVmmsCreateParams, secure_boot_template),
+                70
+            );
+            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, reserved), 71);
             assert_eq!(
                 offset_of!(OpenVmmVmmsCreateParams, worker_process_token),
                 72
@@ -757,8 +901,11 @@ mod tests {
                 offset_of!(OpenVmmVmmsCreateParams, on_guest_halt_context),
                 88
             );
+            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, nics), 96);
+            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, nic_count), 104);
+            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, nic_reserved), 108);
 
-            assert_eq!(size_of::<OpenVmmVmmsApiV1>(), 96);
+            assert_eq!(size_of::<OpenVmmVmmsApiV1>(), 104);
             assert_eq!(align_of::<OpenVmmVmmsApiV1>(), 8);
             assert_eq!(offset_of!(OpenVmmVmmsApiV1, struct_size), 0);
             assert_eq!(offset_of!(OpenVmmVmmsApiV1, abi_version), 4);
@@ -773,6 +920,7 @@ mod tests {
             assert_eq!(offset_of!(OpenVmmVmmsApiV1, power_off), 72);
             assert_eq!(offset_of!(OpenVmmVmmsApiV1, query_state), 80);
             assert_eq!(offset_of!(OpenVmmVmmsApiV1, get_last_error_message), 88);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, guest_shutdown), 96);
         }
     }
 
@@ -844,10 +992,14 @@ mod tests {
                 processor_count: 2,
                 secure_boot_enabled: 0,
                 com1_pipe_mode: 0,
-                reserved: [1, 0],
+                secure_boot_template: 0,
+                reserved: [1],
                 worker_process_token: ptr::null_mut(),
                 on_guest_halt: None,
                 on_guest_halt_context: ptr::null_mut(),
+                nics: ptr::null(),
+                nic_count: 0,
+                nic_reserved: 0,
             };
             assert_eq!(
                 abi_create_worker(&bad_reserved, &mut out_worker),
@@ -865,7 +1017,7 @@ mod tests {
             // Out-of-range com1_pipe_mode must be rejected.
             let bad_mode = OpenVmmVmmsCreateParams {
                 com1_pipe_mode: 3,
-                reserved: [0; 2],
+                reserved: [0],
                 ..bad_reserved
             };
             assert_eq!(
@@ -873,11 +1025,33 @@ mod tests {
                 win32::HR_INVALIDARG
             );
 
+            // Out-of-range secure_boot_template must be rejected.
+            let bad_sb = OpenVmmVmmsCreateParams {
+                secure_boot_template: 3,
+                reserved: [0],
+                ..bad_reserved
+            };
+            assert_eq!(
+                abi_create_worker(&bad_sb, &mut out_worker),
+                win32::HR_INVALIDARG
+            );
+
+            // Non-zero nic_count with null nics pointer must be rejected.
+            let bad_nics = OpenVmmVmmsCreateParams {
+                nic_count: 1,
+                reserved: [0],
+                ..bad_reserved
+            };
+            assert_eq!(
+                abi_create_worker(&bad_nics, &mut out_worker),
+                win32::HR_INVALIDARG
+            );
+
             // Path-traversal vm_id must be rejected.
             let bad_id = wide(r"..\escape");
             let bad_id_params = OpenVmmVmmsCreateParams {
                 vm_id: bad_id.as_ptr(),
-                reserved: [0; 2],
+                reserved: [0],
                 ..bad_reserved
             };
             assert_eq!(
@@ -889,7 +1063,7 @@ mod tests {
             let bad_pipe = wide(r"C:\Windows\win.ini");
             let bad_pipe_params = OpenVmmVmmsCreateParams {
                 com1_pipe_path: bad_pipe.as_ptr(),
-                reserved: [0; 2],
+                reserved: [0],
                 ..bad_reserved
             };
             assert_eq!(
@@ -903,7 +1077,7 @@ mod tests {
             oversized.push(0);
             let oversized_params = OpenVmmVmmsCreateParams {
                 disk_path: oversized.as_ptr(),
-                reserved: [0; 2],
+                reserved: [0],
                 ..bad_reserved
             };
             assert_eq!(
@@ -914,7 +1088,7 @@ mod tests {
             // Larger-than-v1 struct_size must be rejected cleanly.
             let oversized_struct = OpenVmmVmmsCreateParams {
                 struct_size: (size_of::<OpenVmmVmmsCreateParams>() as u32) + 8,
-                reserved: [0; 2],
+                reserved: [0],
                 ..bad_reserved
             };
             assert_eq!(

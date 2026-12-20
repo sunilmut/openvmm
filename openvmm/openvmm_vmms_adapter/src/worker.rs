@@ -18,6 +18,7 @@
 //!   last `OpenVmmWorker` drops so DLL unload (`FreeLibrary`) is always safe.
 
 use crate::config::GuestHaltCallback;
+use crate::config::GuestPowerOp;
 use crate::config::SerialPipeMode;
 use crate::config::WorkerConfig;
 use crate::win32;
@@ -204,6 +205,11 @@ enum WorkerRequest {
         force: bool,
         reply: mesh::OneshotSender<anyhow::Result<()>>,
     },
+    GuestShutdown {
+        operation: GuestPowerOp,
+        force: bool,
+        reply: mesh::OneshotSender<anyhow::Result<()>>,
+    },
     PowerOff(mesh::OneshotSender<anyhow::Result<()>>),
     QueryState(mesh::OneshotSender<anyhow::Result<VmState>>),
 }
@@ -382,6 +388,24 @@ impl OpenVmmWorker {
         }
         log_line(
             &adapter_log_path,
+            &format!(
+                "  SecureBoot={} Template={:?} NicCount={}",
+                config.secure_boot_enabled,
+                config.secure_boot_template,
+                config.nics.len()
+            ),
+        );
+        for (idx, nic) in config.nics.iter().enumerate() {
+            log_line(
+                &adapter_log_path,
+                &format!(
+                    "  Nic[{idx}]=id:{} mac:{} switch:{} port:{}",
+                    nic.nic_id, nic.mac_address, nic.switch_id, nic.port_id
+                ),
+            );
+        }
+        log_line(
+            &adapter_log_path,
             &format!("  SocketPath={}", socket_path.display()),
         );
 
@@ -483,6 +507,42 @@ impl OpenVmmWorker {
             };
             let create_req =
                 config.to_create_vm_request(&com2_pipe_path, com1_connect, com1_sddl.as_deref())?;
+
+            // Create and hold the kernel VMSwitch DIO switch ports in the host
+            // (`vmms.exe`, LocalSystem) process before `CreateVM` so the
+            // sandboxed `openvmm.exe` worker can connect its `DioNic` to them.
+            // Kernel switch ports are reference-counted by handle, so dropping
+            // `switch_ports` on init failure or VM teardown cleans them up.
+            let mut switch_ports = Vec::with_capacity(config.nics.len());
+            for (idx, nic) in config.nics.iter().enumerate() {
+                let switch_guid: guid::Guid = nic
+                    .switch_id
+                    .parse()
+                    .with_context(|| format!("invalid nic[{idx}].switch_id '{}'", nic.switch_id))?;
+                let port_guid: guid::Guid = nic
+                    .port_id
+                    .parse()
+                    .with_context(|| format!("invalid nic[{idx}].port_id '{}'", nic.port_id))?;
+                let port = vmswitch::kernel::SwitchPort::new(&vmswitch::kernel::SwitchPortId {
+                    switch: switch_guid,
+                    port: port_guid,
+                })
+                .with_context(|| {
+                    format!(
+                        "failed to create VMSwitch DIO port switch={} port={} for nic[{idx}]",
+                        nic.switch_id, nic.port_id
+                    )
+                })?;
+                log_line(
+                    &adapter_log_path,
+                    &format!(
+                        "  Created VMSwitch DIO port for nic[{idx}]: switch={} port={}",
+                        nic.switch_id, nic.port_id
+                    ),
+                );
+                switch_ports.push(port);
+            }
+
             race_rpc_with_child_exit(
                 wait_ref,
                 client
@@ -496,42 +556,49 @@ impl OpenVmmWorker {
                 &adapter_log_path,
                 "CreateVM succeeded; VM is initialized and ready for Start",
             );
-            Ok::<(), anyhow::Error>(())
+            Ok::<Vec<vmswitch::kernel::SwitchPort>, anyhow::Error>(switch_ports)
         }
         .await;
 
-        if let Err(err) = init_result {
-            log_line(
-                &adapter_log_path,
-                &format!("Initialization failed: {err:#}"),
-            );
-            let child_alive = init_guard
-                .process_wait
-                .as_ref()
-                .is_some_and(|w| matches!(win32::try_get_exit_code(w.get().as_handle()), Ok(None)));
-            if child_alive {
-                let _ = client
-                    .call()
-                    .timeout(Some(Duration::from_secs(2)))
-                    .start(vmservice::Vm::Quit, ())
-                    .await;
-            }
-            client.shutdown().await;
-            let (process_wait, job_handle, stderr_task) = init_guard.disarm();
-            if let Some(wait) = process_wait {
+        let switch_ports = match init_result {
+            Ok(ports) => ports,
+            Err(err) => {
+                log_line(
+                    &adapter_log_path,
+                    &format!("Initialization failed: {err:#}"),
+                );
+                let child_alive = init_guard.process_wait.as_ref().is_some_and(|w| {
+                    matches!(win32::try_get_exit_code(w.get().as_handle()), Ok(None))
+                });
                 if child_alive {
-                    wait_or_kill_process_async(&driver, wait, WORKER_EXIT_WAIT, &adapter_log_path)
+                    let _ = client
+                        .call()
+                        .timeout(Some(Duration::from_secs(2)))
+                        .start(vmservice::Vm::Quit, ())
                         .await;
                 }
+                client.shutdown().await;
+                let (process_wait, job_handle, stderr_task) = init_guard.disarm();
+                if let Some(wait) = process_wait {
+                    if child_alive {
+                        wait_or_kill_process_async(
+                            &driver,
+                            wait,
+                            WORKER_EXIT_WAIT,
+                            &adapter_log_path,
+                        )
+                        .await;
+                    }
+                }
+                drop(job_handle);
+                if let Some(task) = stderr_task {
+                    finish_drain_task(&driver, task).await;
+                }
+                let _ = std::fs::remove_file(&socket_path);
+                let _ = std::fs::remove_dir(&runtime_dir);
+                return Err(err);
             }
-            drop(job_handle);
-            if let Some(task) = stderr_task {
-                finish_drain_task(&driver, task).await;
-            }
-            let _ = std::fs::remove_file(&socket_path);
-            let _ = std::fs::remove_dir(&runtime_dir);
-            return Err(err);
-        }
+        };
 
         let com2_driver = driver.clone();
         let com2_task = driver.spawn(
@@ -564,6 +631,7 @@ impl OpenVmmWorker {
                 client,
                 process_wait,
                 _job_handle: job_handle,
+                switch_ports,
                 vm_created: true,
                 com2_task: Some(com2_task),
                 stderr_task,
@@ -626,6 +694,7 @@ impl OpenVmmWorker {
                 client,
                 process_wait: None,
                 _job_handle: None,
+                switch_ports: Vec::new(),
                 vm_created: true,
                 com2_task: None,
                 stderr_task: None,
@@ -711,6 +780,27 @@ impl OpenVmmWorker {
     /// Synchronous FFI wrapper around [`Self::shutdown_async`].
     pub fn shutdown(&self, force: bool) -> anyhow::Result<()> {
         block_on(self.shutdown_async(force))
+    }
+
+    /// Invokes the Hyper-V Shutdown Integration Component (`MECHANISM_HYPERV_IC`)
+    /// for cooperative guest power-off, reboot, or hibernate without tearing down
+    /// the worker. Returns once the guest IC acknowledges the request.
+    pub async fn guest_shutdown_async(
+        &self,
+        operation: GuestPowerOp,
+        force: bool,
+    ) -> anyhow::Result<()> {
+        self.send_request(|reply| WorkerRequest::GuestShutdown {
+            operation,
+            force,
+            reply,
+        })
+        .await
+    }
+
+    /// Synchronous FFI wrapper around [`Self::guest_shutdown_async`].
+    pub fn guest_shutdown(&self, operation: GuestPowerOp, force: bool) -> anyhow::Result<()> {
+        block_on(self.guest_shutdown_async(operation, force))
     }
 
     /// Tears down the guest VM via `TeardownVM` while leaving `openvmm.exe`
@@ -807,6 +897,7 @@ struct WorkerActorState {
     client: Client,
     process_wait: Option<PolledWait<OwnedHandle>>,
     _job_handle: Option<OwnedHandle>,
+    switch_ports: Vec<vmswitch::kernel::SwitchPort>,
     vm_created: bool,
     com2_task: Option<Task<()>>,
     stderr_task: Option<Task<()>>,
@@ -863,6 +954,9 @@ impl WorkerActorState {
             }
             self.vm_created = false;
         }
+        // Release kernel VMSwitch DIO port handles once the VM has torn down
+        // and disconnected its NIC endpoints.
+        self.switch_ports.clear();
     }
 
     async fn handle_shutdown(&mut self, force: bool) -> anyhow::Result<()> {
@@ -937,6 +1031,34 @@ impl WorkerActorState {
         Ok(())
     }
 
+    async fn handle_guest_shutdown(
+        &mut self,
+        operation: GuestPowerOp,
+        force: bool,
+    ) -> anyhow::Result<()> {
+        self.log(&format!(
+            "GuestShutdown(op={operation:?}, force={force}) -> ShutdownVM(HypervIc)"
+        ));
+        let proto_op = match operation {
+            GuestPowerOp::PowerOff => vmservice::shutdown_vm_request::Operation::PowerOff,
+            GuestPowerOp::Reboot => vmservice::shutdown_vm_request::Operation::Reboot,
+            GuestPowerOp::Hibernate => vmservice::shutdown_vm_request::Operation::Hibernate,
+        };
+        let req = vmservice::ShutdownVmRequest {
+            mechanism: vmservice::shutdown_vm_request::Mechanism::HypervIc as i32,
+            force,
+            operation: proto_op as i32,
+        };
+        self.client
+            .call()
+            .timeout(Some(RPC_CALL_TIMEOUT))
+            .start(vmservice::Vm::ShutdownVm, req)
+            .await
+            .map_err(|status| {
+                anyhow::anyhow!("Hyper-V IC ShutdownVM({operation:?}) failed: {status:?}")
+            })
+    }
+
     async fn handle_query_state(&mut self) -> anyhow::Result<VmState> {
         if let Some(wait) = self.process_wait.as_ref() {
             if win32::try_get_exit_code(wait.get().as_handle())?.is_some() {
@@ -979,6 +1101,14 @@ async fn run_worker_actor(mut state: WorkerActorState) {
             }
             WorkerRequest::Shutdown { force, reply } => {
                 let res = state.handle_shutdown(force).await;
+                reply.send(state.record_result(res));
+            }
+            WorkerRequest::GuestShutdown {
+                operation,
+                force,
+                reply,
+            } => {
+                let res = state.handle_guest_shutdown(operation, force).await;
                 reply.send(state.record_result(res));
             }
             WorkerRequest::PowerOff(reply) => {
@@ -1038,6 +1168,7 @@ async fn run_worker_actor(mut state: WorkerActorState) {
         }
     }
     state._job_handle.take();
+    state.switch_ports.clear();
 
     if let Some(stderr_task) = state.stderr_task.take() {
         finish_drain_task(&state.driver, stderr_task).await;
@@ -1736,5 +1867,27 @@ mod tests {
         assert!(
             resolve_com1_connect(SerialPipeMode::ClientOnly, Some(&missing)).expect("client only")
         );
+    }
+
+    #[test]
+    fn guest_shutdown_sends_hyperv_ic_power_operations_without_teardown() {
+        let mut harness = test_support::MockServerHarness::start_with_options(7777, true, None);
+        let worker = harness.worker.as_ref().expect("worker");
+
+        worker
+            .guest_shutdown(GuestPowerOp::PowerOff, true)
+            .expect("Hyper-V IC power-off");
+        worker
+            .guest_shutdown(GuestPowerOp::Reboot, true)
+            .expect("Hyper-V IC reboot");
+        worker
+            .guest_shutdown(GuestPowerOp::Hibernate, false)
+            .expect("Hyper-V IC hibernate");
+
+        assert_eq!(harness.shutdown_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 0);
+
+        harness.worker.take();
+        harness.shutdown_server();
     }
 }

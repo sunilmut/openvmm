@@ -55,6 +55,42 @@ pub enum SerialPipeMode {
     ClientOnly,
 }
 
+/// UEFI Secure Boot initial variable template.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
+pub enum SecureBootTemplate {
+    /// Do not pre-populate Secure Boot variables.
+    #[default]
+    None,
+    /// Populate the Microsoft Windows certificate database (`PK`/`KEK`/`db`/`dbx`).
+    MicrosoftWindows,
+    /// Populate the Microsoft UEFI Certificate Authority database.
+    MicrosoftUefiCertificateAuthority,
+}
+
+/// Guest power operation sent through the Hyper-V Shutdown Integration Component.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum GuestPowerOp {
+    /// Cooperative guest OS power-off (`OPERATION_POWER_OFF`).
+    PowerOff,
+    /// Cooperative guest OS reboot (`OPERATION_REBOOT`).
+    Reboot,
+    /// Cooperative guest OS hibernate (`OPERATION_HIBERNATE`).
+    Hibernate,
+}
+
+/// Synthetic VMBus NIC attached to a preallocated Hyper-V VMSwitch DIO port.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct NicConfig {
+    /// VMBus channel instance GUID string.
+    pub nic_id: String,
+    /// MAC address in hyphen-separated hex form (`12-34-56-78-9A-BC`).
+    pub mac_address: String,
+    /// Hyper-V VMSwitch GUID string.
+    pub switch_id: String,
+    /// Preallocated Hyper-V VMSwitch port GUID string.
+    pub port_id: String,
+}
+
 /// Validated configuration for launching an OpenVMM worker and creating its VM.
 pub struct WorkerConfig {
     /// VM identifier string (plain GUID without braces).
@@ -77,6 +113,10 @@ pub struct WorkerConfig {
     pub processor_count: u32,
     /// Whether UEFI Secure Boot enforcement is enabled.
     pub secure_boot_enabled: bool,
+    /// UEFI Secure Boot initial variable template.
+    pub secure_boot_template: SecureBootTemplate,
+    /// Synthetic VMBus NICs attached to Hyper-V VMSwitch DIO ports.
+    pub nics: Vec<NicConfig>,
     /// Optional per-VM Windows access token (e.g., `NT VIRTUAL MACHINE\<VM-GUID>`
     /// from VMMS's `WpToken`) used to launch `openvmm.exe` via `CreateProcessAsUserW`.
     pub worker_process_token: Option<OwnedHandle>,
@@ -108,6 +148,16 @@ impl WorkerConfig {
         }
         if self.processor_count == 0 {
             bail!("processor_count must be greater than zero");
+        }
+        for (idx, nic) in self.nics.iter().enumerate() {
+            validate_guid_string(&nic.nic_id)
+                .with_context(|| format!("invalid nics[{idx}].nic_id"))?;
+            validate_mac_address(&nic.mac_address)
+                .with_context(|| format!("invalid nics[{idx}].mac_address"))?;
+            validate_guid_string(&nic.switch_id)
+                .with_context(|| format!("invalid nics[{idx}].switch_id"))?;
+            validate_guid_string(&nic.port_id)
+                .with_context(|| format!("invalid nics[{idx}].port_id"))?;
         }
         Ok(())
     }
@@ -159,11 +209,47 @@ impl WorkerConfig {
             });
         }
 
-        let devices_config = (!scsi_disks.is_empty()).then_some(vmservice::DevicesConfig {
-            scsi_disks,
-            ..Default::default()
-        });
+        let nic_config: Vec<vmservice::NicConfig> = self
+            .nics
+            .iter()
+            .map(|nic| vmservice::NicConfig {
+                nic_id: nic.nic_id.clone(),
+                mac_address: nic.mac_address.clone(),
+                legacy_switch_id: String::new(),
+                nic_name: String::new(),
+                backend: Some(vmservice::nic_config::Backend::Dio(vmservice::DioBackend {
+                    switch_id: nic.switch_id.clone(),
+                    port_id: nic.port_id.clone(),
+                })),
+                frontend: vmservice::NicFrontend::Vmbus as i32,
+            })
+            .collect();
+
+        let devices_config = (!scsi_disks.is_empty() || !nic_config.is_empty()).then_some(
+            vmservice::DevicesConfig {
+                scsi_disks,
+                nic_config,
+                ..Default::default()
+            },
+        );
         let serial_config = (!ports.is_empty()).then_some(vmservice::SerialConfig { ports });
+
+        let initial_variables = match self.secure_boot_template {
+            SecureBootTemplate::None => None,
+            SecureBootTemplate::MicrosoftWindows => Some(vmservice::uefi::InitialVariables {
+                secure_boot_template:
+                    vmservice::uefi::initial_variables::SecureBootTemplate::MicrosoftWindows as i32,
+                custom_uefi_json_path: None,
+            }),
+            SecureBootTemplate::MicrosoftUefiCertificateAuthority => {
+                Some(vmservice::uefi::InitialVariables {
+                    secure_boot_template:
+                        vmservice::uefi::initial_variables::SecureBootTemplate::MicrosoftUefiCertificateAuthority
+                            as i32,
+                    custom_uefi_json_path: None,
+                })
+            }
+        };
 
         Ok(vmservice::CreateVmRequest {
             config: Some(vmservice::VmConfig {
@@ -179,14 +265,54 @@ impl WorkerConfig {
                 serial_config,
                 boot_config: Some(vmservice::vm_config::BootConfig::Uefi(vmservice::Uefi {
                     firmware_path,
+                    initial_variables,
                     secure_boot_enabled: self.secure_boot_enabled,
-                    ..Default::default()
                 })),
                 ..Default::default()
             }),
             log_id: self.vm_id.clone(),
         })
     }
+}
+
+/// Validates a canonical plain or braced GUID string (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+pub fn validate_guid_string(value: &str) -> anyhow::Result<()> {
+    let trimmed = value
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or(value);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() != 36 {
+        bail!("GUID must be 36 characters (optionally braced)");
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                bail!("GUID missing hyphen at position {idx}");
+            }
+        } else if !b.is_ascii_hexdigit() {
+            bail!("GUID contains non-hex character at position {idx}");
+        }
+    }
+    Ok(())
+}
+
+/// Validates a hyphen-separated MAC address (`12-34-56-78-9A-BC`).
+pub fn validate_mac_address(value: &str) -> anyhow::Result<()> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 17 {
+        bail!("MAC address must be 17 characters (XX-XX-XX-XX-XX-XX)");
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if idx % 3 == 2 {
+            if b != b'-' && b != b':' {
+                bail!("MAC address separator invalid at position {idx}");
+            }
+        } else if !b.is_ascii_hexdigit() {
+            bail!("MAC address contains non-hex character at position {idx}");
+        }
+    }
+    Ok(())
 }
 
 /// Detects the `vmservice::DiskType` from a supported disk image extension
@@ -223,7 +349,14 @@ mod tests {
             log_directory: PathBuf::from(r"C:\test\logs"),
             memory_mb: 2048,
             processor_count: 2,
-            secure_boot_enabled: false,
+            secure_boot_enabled: true,
+            secure_boot_template: SecureBootTemplate::MicrosoftWindows,
+            nics: vec![NicConfig {
+                nic_id: "11111111-2222-3333-4444-555555555555".to_owned(),
+                mac_address: "00-15-5D-01-02-03".to_owned(),
+                switch_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned(),
+                port_id: "66666666-7777-8888-9999-aaaaaaaaaaaa".to_owned(),
+            }],
             worker_process_token: None,
             on_guest_halt: None,
         }
@@ -266,12 +399,41 @@ mod tests {
         assert_eq!(vm.memory_config.expect("mem").memory_mb, 2048);
         assert_eq!(vm.processor_config.expect("proc").processor_count, 2);
 
-        let disks = vm.devices_config.expect("devices").scsi_disks;
-        assert_eq!(disks.len(), 1);
+        let devices = vm.devices_config.expect("devices");
+        assert_eq!(devices.scsi_disks.len(), 1);
         assert_eq!(
-            disks[0].r#type,
+            devices.scsi_disks[0].r#type,
             vmservice::DiskType::ScsiDiskTypeVhdx as i32
         );
+        assert_eq!(devices.nic_config.len(), 1);
+        assert_eq!(
+            devices.nic_config[0].nic_id,
+            "11111111-2222-3333-4444-555555555555"
+        );
+        assert_eq!(devices.nic_config[0].mac_address, "00-15-5D-01-02-03");
+        assert_eq!(
+            devices.nic_config[0].frontend,
+            vmservice::NicFrontend::Vmbus as i32
+        );
+        match devices.nic_config[0].backend.as_ref().expect("backend") {
+            vmservice::nic_config::Backend::Dio(dio) => {
+                assert_eq!(dio.switch_id, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+                assert_eq!(dio.port_id, "66666666-7777-8888-9999-aaaaaaaaaaaa");
+            }
+            other => panic!("unexpected NIC backend: {other:?}"),
+        }
+
+        match vm.boot_config.expect("boot") {
+            vmservice::vm_config::BootConfig::Uefi(uefi) => {
+                assert!(uefi.secure_boot_enabled);
+                let init = uefi.initial_variables.expect("initial_variables");
+                assert_eq!(
+                    init.secure_boot_template,
+                    vmservice::uefi::initial_variables::SecureBootTemplate::MicrosoftWindows as i32
+                );
+            }
+            other => panic!("unexpected boot config: {other:?}"),
+        }
 
         let ports = vm.serial_config.expect("serial").ports;
         assert_eq!(ports.len(), 2);
