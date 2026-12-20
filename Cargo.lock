@@ -7617,6 +7617,8 @@ dependencies = [
  "anyhow",
  "fs-err",
  "object 0.37.3",
+ "tempfile",
+ "test_with_tracing",
 ]
 
 [[package]]
