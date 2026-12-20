@@ -210,6 +210,7 @@ pub struct VhostUserProtocolFeatures {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
     use zerocopy::IntoBytes;
 
     #[test]
@@ -285,5 +286,130 @@ mod tests {
         let code = VhostUserRequestCode(9999);
         // Should not panic — open_enum handles unknown values.
         let _ = format!("{:?}", code);
+    }
+
+    const SAMPLE_PAYLOAD_LEN: u32 = 0x0012_3456;
+    const SAMPLE_REPLY_LEN: u32 = 0x1234_5678;
+    const SAMPLE_GUEST_PHYS: u64 = 0x1234_5678_9abc_d000;
+    const SAMPLE_MEM_SIZE: u64 = 0x0000_0002_3456_7000;
+    const SAMPLE_USER_ADDR: u64 = 0x7654_3210_abcd_e000;
+    const SAMPLE_MMAP_OFFSET: u64 = 0x0000_0003_4567_8000;
+    const MQ_AND_CONFIG_BITS: u64 = 0x201;
+    const SPARSE_FEATURES_WITH_HIGH_BIT: u64 = 0x8000_0000_0010_0201;
+    const SPARSE_FEATURES_WITHOUT_CONFIG: u64 = 0x8000_0000_0010_0001;
+    const UNKNOWN_REQUEST_ID: u32 = 9999;
+    const ALL_UNRELATED_FLAGS: u32 = 0xffff_fffd;
+
+    // Test: Encode and decode a header with distinct native-endian wire words.
+    // Expected: Request, version/need-reply flags, and payload length occupy
+    //           their documented wire word offsets.
+    #[test]
+    fn header_wire_word_positions_roundtrip() {
+        let flags = VHOST_USER_FLAG_VERSION | VHOST_USER_FLAG_NEED_REPLY;
+        let hdr = VhostUserMsgHeader {
+            request: VhostUserRequestCode::GET_FEATURES.0,
+            flags,
+            size: SAMPLE_PAYLOAD_LEN,
+        };
+        let wire = [
+            VhostUserRequestCode::GET_FEATURES.0.to_ne_bytes(),
+            flags.to_ne_bytes(),
+            SAMPLE_PAYLOAD_LEN.to_ne_bytes(),
+        ]
+        .concat();
+        assert_eq!(hdr.as_bytes(), wire);
+        let decoded = VhostUserMsgHeader::read_from_bytes(&wire).unwrap();
+        assert_eq!(
+            (decoded.request, decoded.flags, decoded.size),
+            (hdr.request, hdr.flags, hdr.size)
+        );
+    }
+
+    // Test: Round-trip a memory region with distinct 64-bit addresses/offset.
+    // Expected: Every 64-bit field matches its native-endian wire bytes and
+    //           decodes without truncation.
+    #[test]
+    fn memory_region_high_addresses_wire_roundtrip() {
+        let region = VhostUserMemoryRegion {
+            guest_phys_addr: SAMPLE_GUEST_PHYS,
+            memory_size: SAMPLE_MEM_SIZE,
+            userspace_addr: SAMPLE_USER_ADDR,
+            mmap_offset: SAMPLE_MMAP_OFFSET,
+        };
+        let wire = [
+            SAMPLE_GUEST_PHYS.to_ne_bytes(),
+            SAMPLE_MEM_SIZE.to_ne_bytes(),
+            SAMPLE_USER_ADDR.to_ne_bytes(),
+            SAMPLE_MMAP_OFFSET.to_ne_bytes(),
+        ]
+        .concat();
+        assert_eq!(region.as_bytes(), wire);
+        let decoded = VhostUserMemoryRegion::read_from_bytes(&wire).unwrap();
+        assert_eq!(decoded.guest_phys_addr, region.guest_phys_addr);
+        assert_eq!(decoded.memory_size, region.memory_size);
+        assert_eq!(decoded.userspace_addr, region.userspace_addr);
+        assert_eq!(decoded.mmap_offset, region.mmap_offset);
+    }
+
+    // Test: Negotiate sparse protocol features while retaining an unknown bit.
+    // Expected: Wire bit positions match the spec and clearing CONFIG leaves
+    //           peer and unknown high bits unchanged.
+    #[test]
+    fn protocol_features_wire_bits_and_unknown_high_bit() {
+        let pf = VhostUserProtocolFeatures::new()
+            .with_mq(true)
+            .with_config(true);
+        assert_eq!(pf.into_bits(), MQ_AND_CONFIG_BITS);
+
+        let sparse = VhostUserProtocolFeatures::from_bits(SPARSE_FEATURES_WITH_HIGH_BIT);
+        assert!(sparse.mq());
+        assert!(sparse.config());
+        assert!(sparse.get_vring_base_inflight());
+        assert!(!sparse.rarp());
+        assert_eq!(
+            sparse.with_config(false).into_bits(),
+            SPARSE_FEATURES_WITHOUT_CONFIG
+        );
+    }
+
+    // Test: Decode an unknown request code from a wire message header.
+    // Expected: Header code lookup and Debug output preserve the raw ID.
+    #[test]
+    fn unknown_request_code_decodes_from_wire_header() {
+        let wire = [
+            UNKNOWN_REQUEST_ID.to_ne_bytes(),
+            VHOST_USER_FLAG_VERSION.to_ne_bytes(),
+            0_u32.to_ne_bytes(),
+        ]
+        .concat();
+        let decoded = VhostUserMsgHeader::read_from_bytes(&wire).unwrap();
+        assert_eq!(decoded.code(), VhostUserRequestCode(UNKNOWN_REQUEST_ID));
+        assert!(format!("{:?}", decoded.code()).contains("9999"));
+    }
+
+    // Test: Build replies for known and future requests with unrelated flags.
+    // Expected: Replies preserve the request code, set the supplied size, carry
+    //           only version-1 and reply flags, and leave the request intact.
+    #[test]
+    fn reply_preserves_request_and_replaces_flags() {
+        let expected_flags = VHOST_USER_FLAG_VERSION | VHOST_USER_FLAG_REPLY;
+        for request_code in [VhostUserRequestCode::SET_CONFIG.0, u32::MAX] {
+            for flags in [0, VHOST_USER_FLAG_VERSION, ALL_UNRELATED_FLAGS] {
+                let request = VhostUserMsgHeader {
+                    request: request_code,
+                    flags,
+                    size: 17,
+                };
+                let reply = VhostUserMsgHeader::reply(&request, SAMPLE_REPLY_LEN);
+                assert_eq!(reply.code().0, request_code);
+                assert_eq!(reply.flags, expected_flags);
+                assert_eq!(reply.size, SAMPLE_REPLY_LEN);
+                assert!(reply.is_reply() && !reply.need_reply() && reply.version_valid());
+                assert_eq!(
+                    (request.request, request.flags, request.size),
+                    (request_code, flags, 17)
+                );
+            }
+        }
     }
 }

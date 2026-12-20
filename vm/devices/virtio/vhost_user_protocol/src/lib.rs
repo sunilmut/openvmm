@@ -17,3 +17,6 @@ pub use protocol::*;
 pub use socket::IncomingMessage;
 pub use socket::SocketError;
 pub use socket::VhostUserSocket;
+
+#[cfg(test)]
+mod tests;
