@@ -855,3 +855,404 @@ mod tests {
         assert!(gm.write_at(0x3fff, &buf).is_err());
     }
 }
+
+#[cfg(test)]
+mod contract_tests {
+    use super::AssignedBusRange;
+    use super::IommuTranslator;
+    use super::RetranslateInterrupts;
+    use super::RetranslateInterruptsList;
+    use super::TranslatingMemory;
+    use super::TranslationFault;
+    use super::new_dma_target;
+    use super::new_nestable_dma_target;
+    use guestmem::GuestMemory;
+    use parking_lot::Mutex;
+    use pci_core::dma::DmaPassthrough;
+    use pci_core::dma::DmaTarget;
+    use pci_core::msi::MsiConnection;
+    use pci_core::msi::SignalMsi;
+    use std::sync::Arc;
+    use test_with_tracing::test;
+
+    const MEM_SIZE: usize = 0x4000;
+    const MAX_IOVA: u64 = 0x4000;
+    const PAGE_SHIFT: u64 = 12;
+    const PAGE_OFFSET_MASK: u64 = 0xfff;
+    const INITIAL_FILL: u8 = 0x55;
+    const SENTINEL_FILL: u8 = 0x5a;
+    const WRITE_BYTE: u8 = 0x73;
+    const FILL_BYTE: u8 = 0x81;
+    const CROSS_PAGE_IOVA: u64 = 0xffa;
+    const CROSS_PAGE_FILL_IOVA: u64 = 0xffe;
+    const CROSS_PAGE_PAYLOAD: [u8; 12] = [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23];
+    const UNMAPPED_IOVA: u64 = 0x2000;
+    const OUT_OF_BACKING_IOVA: u64 = 0x3000;
+    const MSI_ADDR_BEFORE: u64 = 0xfee0_1000;
+    const MSI_ADDR_AFTER: u64 = 0xfee0_2000;
+    const MSI_DATA_BEFORE: u32 = 0xa5;
+    const MSI_DATA_AFTER: u32 = 0x5a;
+    const BASE_DEVFN: u8 = 7;
+    const VF_RID_OFFSET: u16 = 0x102;
+    const NESTING_CONTEXT_VALUE: u64 = 0x1234;
+
+    #[derive(Clone, Default)]
+    struct PagedTranslator(Arc<Mutex<Vec<(u16, u64, bool)>>>);
+
+    impl IommuTranslator for PagedTranslator {
+        type Error = std::io::Error;
+
+        fn max_iova(&self) -> u64 {
+            MAX_IOVA
+        }
+
+        fn translate<R>(
+            &self,
+            rid: u16,
+            iova: u64,
+            write: bool,
+            op: impl FnOnce(u64) -> R,
+        ) -> Result<R, TranslationFault<Self::Error>> {
+            self.0.lock().push((rid, iova, write));
+            let page = match iova >> PAGE_SHIFT {
+                0 => 2,
+                1 => 0,
+                2 => {
+                    return Err(TranslationFault {
+                        iova,
+                        error: std::io::Error::other("unmapped IOVA"),
+                    });
+                }
+                _ => 8,
+            };
+            Ok(op((page << PAGE_SHIFT) | (iova & PAGE_OFFSET_MASK)))
+        }
+    }
+
+    #[derive(Default)]
+    struct MsiRecorder(Mutex<Vec<(Option<u32>, u64, u32)>>);
+
+    impl SignalMsi for MsiRecorder {
+        fn signal_msi(&self, device: Option<u32>, address: u64, data: u32) {
+            self.0.lock().push((device, address, data));
+        }
+    }
+
+    struct Route {
+        device: u16,
+        delivered: Arc<Mutex<Vec<u16>>>,
+    }
+
+    impl RetranslateInterrupts for Route {
+        fn device_id(&self) -> u16 {
+            self.device
+        }
+
+        fn retranslate(&self) {
+            self.delivered.lock().push(self.device);
+        }
+    }
+
+    fn assigned_buses(secondary: u8, subordinate: u8) -> AssignedBusRange {
+        let buses = AssignedBusRange::new();
+        buses.set_bus_range(secondary, subordinate);
+        buses
+    }
+
+    fn allocated_memory(fill: u8) -> GuestMemory {
+        let inner = GuestMemory::allocate(MEM_SIZE);
+        inner.fill_at(0, fill, MEM_SIZE).unwrap();
+        inner
+    }
+
+    fn make_paged_memory(
+        name: &str,
+        translator: &PagedTranslator,
+        buses: AssignedBusRange,
+        inner: &GuestMemory,
+    ) -> GuestMemory {
+        TranslatingMemory::new_guest_memory(name, translator.clone(), buses, inner.clone())
+    }
+
+    fn read_all_memory(inner: &GuestMemory) -> Vec<u8> {
+        let mut physical = vec![0; MEM_SIZE];
+        inner.read_at(0, &mut physical).unwrap();
+        physical
+    }
+
+    fn make_vf_memory(
+        name: &str,
+        translator: &PagedTranslator,
+        buses: &AssignedBusRange,
+        rid_offset: u16,
+        inner: &GuestMemory,
+    ) -> GuestMemory {
+        TranslatingMemory::new_guest_memory_for_rid_offset(
+            name,
+            translator.clone(),
+            buses.clone(),
+            rid_offset,
+            inner.clone(),
+        )
+    }
+
+    fn make_dma_targets(
+        translator: &PagedTranslator,
+        buses: &AssignedBusRange,
+        devfn: u8,
+        context: &Arc<u64>,
+        connection: &MsiConnection,
+    ) -> (DmaTarget, DmaTarget) {
+        let memory = GuestMemory::allocate(MEM_SIZE);
+        let software = new_dma_target(
+            "software",
+            translator.clone(),
+            buses.clone(),
+            devfn,
+            memory.clone(),
+            connection,
+        );
+        let nested = new_nestable_dma_target(
+            "nested",
+            translator.clone(),
+            buses.clone(),
+            devfn,
+            memory,
+            context.clone(),
+            connection,
+        );
+        (software, nested)
+    }
+
+    fn exercise_vf_reassignment(target: &DmaTarget, buses: &AssignedBusRange) {
+        let vf = target.with_rid_offset(VF_RID_OFFSET);
+        vf.guest_memory().write_at(0, &[WRITE_BYTE]).unwrap();
+        vf.msi_target().signal_msi(MSI_ADDR_BEFORE, MSI_DATA_BEFORE);
+        buses.set_bus_range(8, 10);
+        let mut observed = [0];
+        vf.guest_memory().read_at(0, &mut observed).unwrap();
+        assert_eq!(observed, [WRITE_BYTE]);
+        vf.msi_target().signal_msi(MSI_ADDR_AFTER, MSI_DATA_AFTER);
+        buses.set_bus_range(4, 6);
+    }
+
+    fn make_route(device: u16, delivered: &Arc<Mutex<Vec<u16>>>) -> Arc<dyn RetranslateInterrupts> {
+        Arc::new(Route {
+            device,
+            delivered: delivered.clone(),
+        })
+    }
+
+    // Test: Access memory with a requester offset past the subordinate bus.
+    // Expected: Read and write both fault without modifying the caller buffer
+    // or backing RAM.
+    #[test]
+    fn out_of_range_rid_offset_leaves_backing_memory_untouched() {
+        let inner = allocated_memory(SENTINEL_FILL);
+        let mut buf = [0u8; 2];
+        let gm = make_vf_memory(
+            "above",
+            &PagedTranslator::default(),
+            &assigned_buses(5, 10),
+            6 << 8,
+            &inner,
+        );
+        assert!(gm.read_at(0x100, &mut buf).is_err());
+        assert!(gm.write_at(0x100, &[1, 2]).is_err());
+        assert_eq!(buf, [0; 2]);
+        let mut backing = [0; 2];
+        inner.read_at(0x100, &mut backing).unwrap();
+        assert_eq!(backing, [SENTINEL_FILL; 2]);
+    }
+
+    // Test: Perform DMA read, write, and fill across two noncontiguous
+    // translated IOVA pages.
+    // Expected: Operations split cleanly at page boundaries without modifying
+    // adjacent physical pages, and record exact RID/IOVA translations.
+    #[test]
+    fn noncontiguous_dma_splits_read_write_and_fill_at_page_boundaries() {
+        let inner = allocated_memory(INITIAL_FILL);
+        let translator = PagedTranslator::default();
+        let gm = make_paged_memory("paged", &translator, assigned_buses(4, 6), &inner);
+        gm.write_at(CROSS_PAGE_IOVA, &CROSS_PAGE_PAYLOAD).unwrap();
+        let mut read = [0; 12];
+        gm.read_at(CROSS_PAGE_IOVA, &mut read).unwrap();
+        assert_eq!(read, CROSS_PAGE_PAYLOAD);
+        gm.fill_at(CROSS_PAGE_FILL_IOVA, FILL_BYTE, 4).unwrap();
+        let mut expected = vec![INITIAL_FILL; MEM_SIZE];
+        expected[0x2ffa..0x3000].copy_from_slice(&CROSS_PAGE_PAYLOAD[..6]);
+        expected[..6].copy_from_slice(&CROSS_PAGE_PAYLOAD[6..]);
+        expected[0x2ffe..0x3000].fill(FILL_BYTE);
+        expected[..2].fill(FILL_BYTE);
+        assert_eq!(read_all_memory(&inner), expected);
+        assert_eq!(
+            *translator.0.lock(),
+            [
+                (0x400, CROSS_PAGE_IOVA, true),
+                (0x400, 0x1000, true),
+                (0x400, CROSS_PAGE_IOVA, false),
+                (0x400, 0x1000, false),
+                (0x400, CROSS_PAGE_FILL_IOVA, true),
+                (0x400, 0x1000, true),
+            ]
+        );
+    }
+
+    // Test: Trigger translation faults, out-of-backing physical addresses, and
+    // accesses at max_iova.
+    // Expected: Every fault returns an error, max_iova faults skip the
+    // translator, and backing RAM remains untouched.
+    #[test]
+    fn translation_backing_and_max_iova_faults_leave_memory_unchanged() {
+        let inner = allocated_memory(INITIAL_FILL);
+        let translator = PagedTranslator::default();
+        let gm = TranslatingMemory::new_guest_memory(
+            "paged",
+            translator.clone(),
+            assigned_buses(4, 6),
+            inner.clone(),
+        );
+        assert!(gm.write_at(UNMAPPED_IOVA, &[0xee]).is_err());
+        assert!(gm.read_at(OUT_OF_BACKING_IOVA, &mut [0]).is_err());
+        let translated = translator.0.lock().len();
+        assert!(gm.fill_at(MAX_IOVA, 0xee, 1).is_err());
+        assert_eq!(translator.0.lock().len(), translated);
+        let mut physical = vec![0; MEM_SIZE];
+        inner.read_at(0, &mut physical).unwrap();
+        assert_eq!(physical, vec![INITIAL_FILL; MEM_SIZE]);
+    }
+
+    // Test: Access through a VF whose requester offset overflows u16 at the
+    // assigned bus range.
+    // Expected: DMA faults without wrapping, invoking the translator, or
+    // modifying the caller buffer or RAM.
+    #[test]
+    fn overflowing_rid_offset_faults_without_invoking_translator() {
+        let inner = allocated_memory(SENTINEL_FILL);
+        let translator = PagedTranslator::default();
+        let vf = make_vf_memory("vf", &translator, &assigned_buses(254, 255), 0x201, &inner);
+        let mut observed = [0xcc];
+        assert!(vf.read_at(0x40, &mut observed).is_err());
+        assert!(vf.write_at(0x40, &[WRITE_BYTE]).is_err());
+        assert_eq!(observed, [0xcc]);
+        assert!(translator.0.lock().is_empty());
+    }
+
+    // Test: Reassign a live bus range so a VF moves into range, shares the bus
+    // with a peer, and later falls out of range.
+    // Expected: DMA succeeds with the updated RID while in range, leaves peer
+    // bytes intact, and faults again after narrowing the range.
+    #[test]
+    fn live_bus_reassignment_recovers_vf_dma_and_isolates_peers() {
+        let inner = allocated_memory(SENTINEL_FILL);
+        let translator = PagedTranslator::default();
+        let buses = assigned_buses(4, 6);
+        let vf = make_vf_memory("vf", &translator, &buses, 0x201, &inner);
+        let peer = make_vf_memory("peer", &translator, &buses, 0x01, &inner);
+        let mut observed = [0xcc];
+        vf.write_at(0x40, &[WRITE_BYTE]).unwrap();
+        peer.read_at(0x41, &mut observed).unwrap();
+        assert_eq!(observed, [SENTINEL_FILL]);
+        buses.set_bus_range(5, 5);
+        assert!(vf.fill_at(0x40, 0x11, 1).is_err());
+        let mut physical = [0; 3];
+        inner.read_at(0x203f, &mut physical).unwrap();
+        assert_eq!(physical, [SENTINEL_FILL, WRITE_BYTE, SENTINEL_FILL]);
+        assert_eq!(
+            *translator.0.lock(),
+            [(0x601, 0x40, true), (0x401, 0x41, false)]
+        );
+    }
+
+    // Test: Derive VF targets in software and nestable IOMMU modes and rebase
+    // their shared live bus range between DMA and MSI operations.
+    // Expected: Both DMA and MSI track the rebased RID consistently.
+    #[test]
+    fn derived_vf_dma_and_msi_track_live_bus_reassignment() {
+        let translator = PagedTranslator::default();
+        let buses = assigned_buses(4, 6);
+        let connection = MsiConnection::new();
+        let interrupts = Arc::new(MsiRecorder::default());
+        connection.connect(interrupts.clone());
+        let context = Arc::new(NESTING_CONTEXT_VALUE);
+        let (software, nested) =
+            make_dma_targets(&translator, &buses, BASE_DEVFN, &context, &connection);
+        exercise_vf_reassignment(&software, &buses);
+        exercise_vf_reassignment(&nested, &buses);
+        assert_eq!(
+            *translator.0.lock(),
+            [
+                (0x509, 0, true),
+                (0x909, 0, false),
+                (0x509, 0, true),
+                (0x909, 0, false),
+            ]
+        );
+        assert_eq!(
+            *interrupts.0.lock(),
+            [
+                (Some(0x509), MSI_ADDR_BEFORE, MSI_DATA_BEFORE),
+                (Some(0x909), MSI_ADDR_AFTER, MSI_DATA_AFTER),
+                (Some(0x509), MSI_ADDR_BEFORE, MSI_DATA_BEFORE),
+                (Some(0x909), MSI_ADDR_AFTER, MSI_DATA_AFTER),
+            ]
+        );
+    }
+
+    // Test: Query passthrough mode on software and hardware-nestable targets.
+    // Expected: Software targets block passthrough; nestable targets preserve
+    // the exact Arc assignment context pointer.
+    #[test]
+    fn dma_target_passthrough_distinguishes_software_and_nested_modes() {
+        let translator = PagedTranslator::default();
+        let buses = assigned_buses(4, 6);
+        let connection = MsiConnection::new();
+        let context = Arc::new(NESTING_CONTEXT_VALUE);
+        let (software, nested) =
+            make_dma_targets(&translator, &buses, BASE_DEVFN, &context, &connection);
+        assert!(matches!(
+            software.passthrough(),
+            DmaPassthrough::SoftwareBlocked
+        ));
+        let DmaPassthrough::HardwareNestable(handle) = nested.passthrough() else {
+            panic!("nested DMA target lost assignment context");
+        };
+        assert!(std::ptr::eq(
+            handle.downcast_ref::<u64>().unwrap(),
+            context.as_ref()
+        ));
+    }
+
+    // Test: Invalidate selectively and globally across unregister and drop.
+    // Expected: Only live matching routes are notified; unregister removes only
+    // that specific route even when another route shares the same device ID.
+    #[test]
+    fn route_lifetime_and_device_selection() {
+        let list = RetranslateInterruptsList::new();
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let first = make_route(7, &delivered);
+        let sibling = make_route(7, &delivered);
+        let other = make_route(8, &delivered);
+        let dead = make_route(9, &delivered);
+        for r in [&first, &sibling, &other, &dead] {
+            list.register(r);
+        }
+        drop(dead);
+        list.invalidate(Some(7));
+        assert_eq!(*delivered.lock(), [7, 7]);
+        delivered.lock().clear();
+        list.unregister(&first);
+        list.invalidate(None);
+        assert_eq!(*delivered.lock(), [7, 8]);
+        delivered.lock().clear();
+        drop(sibling);
+        list.invalidate(Some(7));
+        assert!(delivered.lock().is_empty());
+        list.invalidate(None);
+        assert_eq!(*delivered.lock(), [8]);
+        delivered.lock().clear();
+        list.unregister(&other);
+        list.invalidate(None);
+        assert!(delivered.lock().is_empty());
+    }
+}
