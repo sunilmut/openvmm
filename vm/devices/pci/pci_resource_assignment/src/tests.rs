@@ -10,6 +10,7 @@ use memory_range::MemoryRange;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use test_with_tracing::test;
 
 /// Mock PCI config space: a flat map from (bus, device, function, offset) → u32.
 ///
@@ -2787,5 +2788,142 @@ async fn ari_cap_without_forwarding_does_not_skip_real_devices() {
     assert!(
         (0x1000_0000..0x2000_0000).contains(&dev1_bar),
         "device 1 BAR should be programmed into the aperture, got {dev1_bar:#x}"
+    );
+}
+
+const TEST_LOW_MMIO_BASE: u64 = 0x1000_0000;
+const TEST_LOW_MMIO_END: u64 = 0x2000_0000;
+const TEST_BAR_4K: u64 = 0x1000;
+const TEST_BAR_ADDR_MASK: u32 = !0xf;
+const VF_NEXT_BUS_OFFSET: u16 = 0x100;
+const FIRST_CAP_OFFSET: u16 = 0x40;
+const LINKED_PCIE_CAP_OFFSET: u16 = 0x50;
+const DEV_STATUS2_SENTINEL: u32 = 0xa5a5_0000;
+const CMD_MMIO_ENABLE: u32 = pci_core::spec::cfg_space::Command::new()
+    .with_mmio_enabled(true)
+    .into_bits() as u32;
+const PCIE_DEV_CAPS2_OFF: u16 =
+    pci_core::spec::caps::pci_express::PciExpressCapabilityHeader::DEVICE_CAPS_2.0;
+const PCIE_DEV_CTRL2_OFF: u16 =
+    pci_core::spec::caps::pci_express::PciExpressCapabilityHeader::DEVICE_CTL_STS_2.0;
+const ARI_FWD_SUPPORTED: u32 = pci_core::spec::caps::pci_express::DeviceCapabilities2::new()
+    .with_ari_forwarding_supported(true)
+    .into_bits();
+const ARI_FWD_ENABLED: u32 = pci_core::spec::caps::pci_express::DeviceControl2::new()
+    .with_ari_forwarding_enable(true)
+    .into_bits() as u32;
+
+fn low_mmio_params(start_bus: u8, end_bus: u8) -> AssignmentParams {
+    AssignmentParams {
+        start_bus,
+        end_bus,
+        low_mmio: MemoryRange::new(TEST_LOW_MMIO_BASE..TEST_LOW_MMIO_END),
+        high_mmio: MemoryRange::EMPTY,
+        preserve_bars: false,
+    }
+}
+
+fn link_pcie_cap_after_msi(
+    mock: &MockConfigSpace,
+    bdf: (u8, u8, u8),
+    first_off: u16,
+    pcie_off: u16,
+    ctrl2_init: u32,
+) {
+    let (bus, dev, func) = bdf;
+    let msi_next = ((pcie_off as u32) << 8) | pci_core::spec::caps::CapabilityId::MSI.0 as u32;
+    let pcie_id = pci_core::spec::caps::CapabilityId::PCI_EXPRESS.0 as u32;
+    mock.write_reg(bus, dev, func, first_off, msi_next);
+    mock.write_reg(bus, dev, func, pcie_off, pcie_id);
+    mock.write_reg(
+        bus,
+        dev,
+        func,
+        pcie_off + PCIE_DEV_CAPS2_OFF,
+        ARI_FWD_SUPPORTED,
+    );
+    mock.write_reg(bus, dev, func, pcie_off + PCIE_DEV_CTRL2_OFF, ctrl2_init);
+}
+
+// Test: Enumerate a PF whose VF routing IDs collide with a sibling bridge bus.
+// Expected: Assignment rejects the conflict with the PF identity instead of
+//       publishing overlapping routes or enabling its memory decode.
+#[async_test]
+async fn vf_bus_conflict_with_preceding_bridge_is_rejected() {
+    let mock = MockConfigSpace::new();
+    mock.add_bridge(0, 0, 0);
+    mock.add_endpoint(0, 1, 0, &[(0, TEST_BAR_4K, false, false)]);
+    mock.add_sriov(0, 1, 0, 1, VF_NEXT_BUS_OFFSET, 1);
+    let params = low_mmio_params(0, u8::MAX);
+    let result = assign_pci_resources(&mut mock.clone(), &params).await;
+    assert!(matches!(
+        result,
+        Err(crate::AssignmentError::SriovBusConflict {
+            bus: 0,
+            device: 1,
+            function: 0,
+            max_vf_bus: 1,
+            next_bus: 2,
+        })
+    ));
+    assert_eq!(read_bus_numbers(&mock, 0, 0, 0), (0, 1, 1));
+    let cmd = mock.read_reg(
+        0,
+        1,
+        0,
+        pci_core::spec::cfg_space::CommonHeader::STATUS_COMMAND.0,
+    );
+    assert_eq!(cmd & CMD_MMIO_ENABLE, 0);
+}
+
+// Test: Find a downstream port's PCIe capability after another capability.
+// Expected: ARI forwarding uses the linked PCIe capability, preserves status,
+//       and leaves the unrelated register at the old offset unchanged.
+#[async_test]
+async fn ari_forwarding_follows_standard_capability_chain() {
+    let mock = MockConfigSpace::new();
+    mock.add_bridge(0, 0, 0);
+    mock.add_pcie_cap(0, 0, 0, true);
+    link_pcie_cap_after_msi(
+        &mock,
+        (0, 0, 0),
+        FIRST_CAP_OFFSET,
+        LINKED_PCIE_CAP_OFFSET,
+        DEV_STATUS2_SENTINEL,
+    );
+    mock.add_endpoint(1, 0, 0, &[(0, TEST_BAR_4K, false, false)]);
+    mock.add_sriov(1, 0, 0, 2, 1, 1);
+    assign_pci_resources(&mut mock.clone(), &low_mmio_params(0, u8::MAX))
+        .await
+        .unwrap();
+    let linked_ctrl2 = mock.read_reg(0, 0, 0, LINKED_PCIE_CAP_OFFSET + PCIE_DEV_CTRL2_OFF);
+    assert_eq!(linked_ctrl2, DEV_STATUS2_SENTINEL | ARI_FWD_ENABLED);
+    assert_eq!(
+        mock.read_reg(0, 0, 0, FIRST_CAP_OFFSET + PCIE_DEV_CTRL2_OFF),
+        0
+    );
+    assert!(ari_capable_hierarchy(&mock, 1, 0, 0));
+    let bar = read_bar32(&mock, 1, 0, 0, 0) & TEST_BAR_ADDR_MASK;
+    assert_eq!(bar, TEST_LOW_MMIO_BASE as u32);
+}
+
+// Test: Probe a PF advertising VFs with an invalid zero VF stride.
+// Expected: Its PF BAR is assigned without reserving nonexistent VF buses.
+#[async_test]
+async fn sriov_zero_stride_does_not_reserve_bus_numbers() {
+    let mock = MockConfigSpace::new();
+    mock.add_bridge(0, 0, 0);
+    mock.add_endpoint(1, 0, 0, &[(0, TEST_BAR_4K, false, false)]);
+    mock.add_sriov(1, 0, 0, 4, 1, 0);
+
+    let params = low_mmio_params(0, 1);
+    assign_pci_resources(&mut mock.clone(), &params)
+        .await
+        .unwrap();
+
+    assert_eq!(read_bus_numbers(&mock, 0, 0, 0), (0, 1, 1));
+    assert_eq!(
+        read_bar32(&mock, 1, 0, 0, 0) & TEST_BAR_ADDR_MASK,
+        TEST_LOW_MMIO_BASE as u32
     );
 }
