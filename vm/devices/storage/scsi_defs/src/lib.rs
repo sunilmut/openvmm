@@ -2597,3 +2597,592 @@ pub struct ReportLuns {
     pub reserved2: u8,
     pub control: u8,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
+
+    const FIXED_SENSE_RESPONSE_CODE: u8 = 0x70;
+    const FIXED_SENSE_ADDITIONAL_LEN: u8 = 10;
+    const SAMPLE_LBA32: u32 = 0x89ab_cdef;
+    const SAMPLE_LBA64: u64 = 0x0123_4567_89ab_cdef;
+    const SAMPLE_ALT_KEY: u64 = 0xfedc_ba98_7654_3210;
+    const SAMPLE_XFER16: u16 = 0x1234;
+    const SAMPLE_XFER32: u32 = 0x1234_5678;
+    const SAMPLE_RESERVED2: u8 = 0x17;
+    const SAMPLE_CONTROL: u8 = 0xa5;
+    const BLOCK_SIZE_4K: u32 = 4096;
+    const SRB_STATUS_MAX: u8 = 0x3f;
+    const UNKNOWN_RESERVATION_TYPE: u8 = 0x0f;
+    const UNKNOWN_SERVICE_ACTION: u8 = 0x1f;
+    const UNKNOWN_REQUEST_TYPE: u8 = 3;
+    const FUA_AND_DPO_FLAGS: u8 = 0x18;
+    const SAMPLE_CDB10_FLAGS: u8 = 0xb9;
+    const SAMPLE_CDB16_FLAGS: u8 = 0xbf;
+    const FEATURE_RANDOM_READABLE_CODE: u16 = FeatureNumber::FeatureRandomReadable as u16;
+    const UNSUPPORTED_FEATURE_IDS: [usize; 8] =
+        [4, 0x0f, 0x20, 0xff, 0x104, 0xffff, 0x1_0001, usize::MAX];
+    const CDB6_READ_WIRE: [u8; 6] = [ScsiOp::READ6.0, 0x12, 0x34, 0x56, 0, SAMPLE_CONTROL];
+    const CDB10_READ_WIRE: [u8; 10] = [
+        ScsiOp::READ.0,
+        SAMPLE_CDB10_FLAGS,
+        0x89,
+        0xab,
+        0xcd,
+        0xef,
+        SAMPLE_RESERVED2,
+        0x12,
+        0x34,
+        SAMPLE_CONTROL,
+    ];
+    const CDB12_WRITE_WIRE: [u8; 12] = [
+        ScsiOp::WRITE12.0,
+        FUA_AND_DPO_FLAGS,
+        0x89,
+        0xab,
+        0xcd,
+        0xef,
+        0x12,
+        0x34,
+        0x56,
+        0x78,
+        SAMPLE_RESERVED2,
+        SAMPLE_CONTROL,
+    ];
+    const CDB16_READ_WIRE: [u8; 16] = [
+        ScsiOp::READ16.0,
+        FUA_AND_DPO_FLAGS,
+        0x01,
+        0x23,
+        0x45,
+        0x67,
+        0x89,
+        0xab,
+        0xcd,
+        0xef,
+        0x12,
+        0x34,
+        0x56,
+        0x78,
+        SAMPLE_RESERVED2,
+        SAMPLE_CONTROL,
+    ];
+    const CDB10_WRITE_WIRE: [u8; 10] = [
+        ScsiOp::WRITE.0,
+        0x08,
+        0x89,
+        0xab,
+        0xcd,
+        0xef,
+        SAMPLE_RESERVED2,
+        0xff,
+        0xff,
+        SAMPLE_CONTROL,
+    ];
+    const CDB12_READ_WIRE: [u8; 12] = [
+        ScsiOp::READ12.0,
+        0x10,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0x12,
+        0x34,
+        0x56,
+        0x78,
+        SAMPLE_RESERVED2,
+        SAMPLE_CONTROL,
+    ];
+    const CDB16_WRITE_WIRE: [u8; 16] = [
+        ScsiOp::WRITE16.0,
+        FUA_AND_DPO_FLAGS,
+        0x01,
+        0x23,
+        0x45,
+        0x67,
+        0x89,
+        0xab,
+        0xcd,
+        0xef,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        SAMPLE_RESERVED2,
+        SAMPLE_CONTROL,
+    ];
+    const PRO_PARAM_LIST_WIRE: [u8; 24] = [
+        0x01,
+        0x23,
+        0x45,
+        0x67,
+        0x89,
+        0xab,
+        0xcd,
+        0xef,
+        0xfe,
+        0xdc,
+        0xba,
+        0x98,
+        0x76,
+        0x54,
+        0x32,
+        0x10,
+        1,
+        2,
+        3,
+        4,
+        0x0d,
+        SAMPLE_CONTROL,
+        5,
+        6,
+    ];
+    const GET_CONFIG_HEADER_WIRE: [u8; 8] = [
+        0,
+        0,
+        0x12,
+        0x34,
+        SAMPLE_CONTROL,
+        0x5a,
+        0,
+        PROFILE_DVD_ROM as u8,
+    ];
+    const FEATURE_RANDOM_READABLE_WIRE: [u8; 12] = [
+        0,
+        FEATURE_RANDOM_READABLE_CODE as u8,
+        0x17,
+        8,
+        0,
+        0,
+        8,
+        0,
+        0x12,
+        0x34,
+        1,
+        SAMPLE_CONTROL,
+    ];
+
+    // Test: Construct fixed current sense data with known and unknown values.
+    // Expected: The 18-byte SPC fixed response places key/ASC/ASCQ at the
+    //           standard offsets with a 10-byte additional length and zero pad.
+    #[test]
+    fn sense_data_matches_fixed_format_wire_layout() {
+        for (key, asc, qualifier) in [(0x05, 0x24, 0), (0x06, 0x29, 0x03), (0x0f, 0xfe, 0xff)] {
+            let sense = SenseData::new(SenseKey(key), AdditionalSenseCode(asc), qualifier);
+            assert_eq!(
+                sense.as_bytes(),
+                &[
+                    FIXED_SENSE_RESPONSE_CODE,
+                    0,
+                    key,
+                    0,
+                    0,
+                    0,
+                    0,
+                    FIXED_SENSE_ADDITIONAL_LEN,
+                    0,
+                    0,
+                    0,
+                    0,
+                    asc,
+                    qualifier,
+                    0,
+                    0,
+                    0,
+                    0,
+                ]
+            );
+        }
+    }
+
+    // Test: Replace packed persistent reservation type and service action bits.
+    // Expected: Setters and builders update only their low bits while keeping
+    //           unknown in-range values and neighboring high bits intact.
+    #[test]
+    fn packed_reservation_fields_preserve_neighbor_bits() {
+        let mut scope = PersistentReserveTypeScope::from(0xa6);
+        assert_eq!(scope.reserve_type(), ReservationType::EXCLUSIVE_REGISTRANTS);
+        scope.set_reserve_type(ReservationType::EXCLUSIVE);
+        assert_eq!(u8::from(scope), 0xa3);
+        assert_eq!(
+            u8::from(scope.with_reserve_type(ReservationType(UNKNOWN_RESERVATION_TYPE))),
+            0xaf
+        );
+
+        let mut input = PersistentReserveServiceActionIn::from(0xe2);
+        assert_eq!(input.service_action(), ServiceActionIn::REPORT_CAPABILITIES);
+        input.set_service_action(ServiceActionIn::READ_RESERVATIONS);
+        assert_eq!(u8::from(input), 0xe1);
+        assert_eq!(
+            u8::from(input.with_service_action(ServiceActionIn(UNKNOWN_SERVICE_ACTION))),
+            0xff
+        );
+
+        let mut output = PersistentReserveServiceActionOut::from(0xa5);
+        assert_eq!(output.service_action(), ServiceActionOut::PREEMPT_ABORT);
+        output.set_service_action(ServiceActionOut::REGISTER);
+        assert_eq!(u8::from(output), 0xa0);
+        assert_eq!(
+            u8::from(output.with_service_action(ServiceActionOut(UNKNOWN_SERVICE_ACTION))),
+            0xbf
+        );
+    }
+
+    // Test: Replace packed GET CONFIGURATION request-type and SRB status bits.
+    // Expected: Setters and builders touch only their low bitfields and retain
+    //           unknown in-range values and upper flag bits.
+    #[test]
+    fn packed_config_and_srb_fields_preserve_neighbor_bits() {
+        let mut flags = GetConfigurationFlags::from(0xa9);
+        assert_eq!(flags.request_type(), RequestType::CURRENT);
+        flags.set_request_type(RequestType::ONE);
+        assert_eq!(u8::from(flags), 0xaa);
+        assert_eq!(
+            u8::from(flags.with_request_type(RequestType(UNKNOWN_REQUEST_TYPE))),
+            0xab
+        );
+
+        let mut status = srb::SrbStatusAndFlags::from(0xc4);
+        assert_eq!(status.status(), srb::SrbStatus::ERROR);
+        status.set_status(srb::SrbStatus::SUCCESS);
+        assert_eq!(u8::from(status), 0xc1);
+        let unknown = status.with_status(srb::SrbStatus(SRB_STATUS_MAX));
+        assert_eq!(u8::from(unknown), 0xff);
+        assert_eq!(unknown.status(), srb::SrbStatus(SRB_STATUS_MAX));
+    }
+
+    // Test: Decode each supported GET CONFIGURATION feature and unknown IDs.
+    // Expected: Supported wire IDs map to the exact feature; unrecognized and
+    //           out-of-range IDs return FeatureUnknown without truncation.
+    #[test]
+    fn configuration_features_decode_supported_ids_without_truncation() {
+        for (wire, expected) in [
+            (0x00, FeatureNumber::FeatureProfileList),
+            (0x01, FeatureNumber::FeatureCore),
+            (0x02, FeatureNumber::FeatureMorphing),
+            (0x03, FeatureNumber::FeatureRemovableMedium),
+            (0x10, FeatureNumber::FeatureRandomReadable),
+            (0x1e, FeatureNumber::FeatureCdRead),
+            (0x1f, FeatureNumber::FeatureDvdRead),
+            (0x100, FeatureNumber::FeaturePowerManagement),
+            (0x105, FeatureNumber::FeatureTimeout),
+            (0x107, FeatureNumber::FeatureRealTimeStreaming),
+        ] {
+            assert_eq!(
+                FeatureNumber::try_from(wire).unwrap() as u16,
+                expected as u16
+            );
+        }
+        for wire in UNSUPPORTED_FEATURE_IDS {
+            assert_eq!(
+                FeatureNumber::try_from(wire).unwrap() as u16,
+                FeatureNumber::FeatureUnknown as u16
+            );
+        }
+    }
+
+    // Test: Decode 6-byte and 10-byte read/write CDBs from wire bytes.
+    // Expected: Each CDB reads big-endian address, transfer length, flags, and
+    //           control fields from its documented offsets.
+    #[test]
+    fn cdb6_and_cdb10_decode_wire_widths() {
+        let six = Cdb6ReadWrite::read_from_bytes(&CDB6_READ_WIRE).unwrap();
+        assert_eq!(six.operation_code, ScsiOp::READ6.0);
+        assert_eq!(six.logical_block, [0x12, 0x34, 0x56]);
+        assert_eq!(six.transfer_blocks, 0);
+        assert_eq!(six.control, SAMPLE_CONTROL);
+
+        let ten = Cdb10::read_from_bytes(&CDB10_READ_WIRE).unwrap();
+        assert_eq!(ten.operation_code, ScsiOp::READ);
+        assert_eq!(ten.logical_block.get(), SAMPLE_LBA32);
+        assert_eq!(ten.transfer_blocks.get(), SAMPLE_XFER16);
+        assert_eq!(u8::from(ten.flags), SAMPLE_CDB10_FLAGS);
+        assert_eq!(
+            (ten.reserved2, ten.control),
+            (SAMPLE_RESERVED2, SAMPLE_CONTROL)
+        );
+    }
+
+    // Test: Decode 12-byte and 16-byte read/write CDBs with wide LBA/counts.
+    // Expected: 32-bit transfer lengths and 64-bit addresses decode in network
+    //           byte order from their specified offsets.
+    #[test]
+    fn cdb12_and_cdb16_decode_wire_widths() {
+        let twelve = Cdb12::read_from_bytes(&CDB12_WRITE_WIRE).unwrap();
+        assert_eq!(twelve.operation_code, ScsiOp::WRITE12);
+        assert_eq!(twelve.logical_block.get(), SAMPLE_LBA32);
+        assert_eq!(twelve.transfer_blocks.get(), SAMPLE_XFER32);
+        assert_eq!(u8::from(twelve.flags), FUA_AND_DPO_FLAGS);
+        assert_eq!(
+            (twelve.reserved2, twelve.control),
+            (SAMPLE_RESERVED2, SAMPLE_CONTROL)
+        );
+
+        let sixteen = Cdb16::read_from_bytes(&CDB16_READ_WIRE).unwrap();
+        assert_eq!(sixteen.operation_code, ScsiOp::READ16);
+        assert_eq!(sixteen.logical_block.get(), SAMPLE_LBA64);
+        assert_eq!(sixteen.transfer_blocks.get(), SAMPLE_XFER32);
+        assert_eq!(u8::from(sixteen.flags), FUA_AND_DPO_FLAGS);
+        assert_eq!(
+            (sixteen.reserved2, sixteen.control),
+            (SAMPLE_RESERVED2, SAMPLE_CONTROL)
+        );
+    }
+
+    // Test: Encode 10-byte and 12-byte block commands from numeric fields.
+    // Expected: Wire bytes serialize addresses and counts in big-endian order
+    //           while preserving flag and control bytes.
+    #[test]
+    fn cdb10_and_cdb12_encode_big_endian_fields() {
+        let ten = Cdb10 {
+            operation_code: ScsiOp::WRITE,
+            flags: CdbFlags::new().with_fua(true),
+            logical_block: SAMPLE_LBA32.into(),
+            reserved2: SAMPLE_RESERVED2,
+            transfer_blocks: u16::MAX.into(),
+            control: SAMPLE_CONTROL,
+        };
+        assert_eq!(ten.as_bytes(), &CDB10_WRITE_WIRE);
+
+        let twelve = Cdb12 {
+            operation_code: ScsiOp::READ12,
+            flags: CdbFlags::new().with_disable_page_out(true),
+            logical_block: u32::MAX.into(),
+            transfer_blocks: SAMPLE_XFER32.into(),
+            reserved2: SAMPLE_RESERVED2,
+            control: SAMPLE_CONTROL,
+        };
+        assert_eq!(twelve.as_bytes(), &CDB12_READ_WIRE);
+    }
+
+    // Test: Encode a 16-byte write CDB with a 64-bit LBA and max block count.
+    // Expected: All 16 wire bytes serialize in network byte order with FUA and
+    //           DPO flags, reserved2, and control preserved.
+    #[test]
+    fn cdb16_encodes_big_endian_fields() {
+        let sixteen = Cdb16 {
+            operation_code: ScsiOp::WRITE16,
+            flags: Cdb16Flags::new().with_fua(true).with_disable_page_out(true),
+            logical_block: SAMPLE_LBA64.into(),
+            transfer_blocks: u32::MAX.into(),
+            reserved2: SAMPLE_RESERVED2,
+            control: SAMPLE_CONTROL,
+        };
+        assert_eq!(sixteen.as_bytes(), &CDB16_WRITE_WIRE);
+    }
+
+    // Test: Decode READ CAPACITY (10) and (16) responses with high LBA bits.
+    // Expected: 32-bit and 64-bit LBAs, block size, flags, exponents, and
+    //           alignment bytes decode in big-endian order.
+    #[test]
+    fn read_capacity_records_decode_network_order() {
+        let cap10 =
+            ReadCapacityData::read_from_bytes(&[0xff, 0xff, 0xff, 0xff, 0, 0, 0x10, 0]).unwrap();
+        assert_eq!(cap10.logical_block_address.get(), u32::MAX);
+        assert_eq!(cap10.bytes_per_block.get(), BLOCK_SIZE_4K);
+
+        let cap16 = ReadCapacity16Data::read_from_bytes(&[
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0, 0, 0x10, 0, 0x07, 0x23, 0xc1, 0x02,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ])
+        .unwrap();
+        assert_eq!(cap16.ex.logical_block_address.get(), SAMPLE_LBA64);
+        assert_eq!(cap16.ex.bytes_per_block.get(), BLOCK_SIZE_4K);
+        assert_eq!((cap16.flags, cap16.exponents), (0x07, 0x23));
+        assert_eq!(u8::from(cap16.lbp_flags), 0xc1);
+        assert_eq!(
+            (
+                cap16.lbp_flags.lowest_aligned_block_msb(),
+                cap16.lbp_flags.lbprz(),
+                cap16.lbp_flags.lbpme(),
+                cap16.lowest_aligned_block_lsb,
+            ),
+            (1, true, true, 0x02)
+        );
+        assert_eq!(cap16.reserved, [0; 16]);
+    }
+
+    // Test: Decode UNMAP parameter list header and block descriptor records.
+    // Expected: Big-endian lengths, 64-bit LBA, 32-bit block count, and
+    //           reserved bytes map to their exact wire slots.
+    #[test]
+    fn unmap_records_decode_network_order() {
+        let header = UnmapListHeader::read_from_bytes(&[0, 0x16, 0, 0x10, 1, 2, 3, 4]).unwrap();
+        assert_eq!(header.data_length.get(), 22);
+        assert_eq!(header.block_descriptor_data_length.get(), 16);
+        assert_eq!(header.reserved, [1, 2, 3, 4]);
+
+        let descriptor = UnmapBlockDescriptor::read_from_bytes(&[
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x89, 0xab, 0xcd, 0xef, 1, 2, 3, 4,
+        ])
+        .unwrap();
+        assert_eq!(descriptor.start_lba.get(), SAMPLE_LBA64);
+        assert_eq!(descriptor.lba_count.get(), SAMPLE_LBA32);
+        assert_eq!(descriptor.reserved, [1, 2, 3, 4]);
+    }
+
+    // Test: Decode a PERSISTENT RESERVE OUT parameter list from wire bytes.
+    // Expected: 64-bit keys are big-endian and individual flags and reserved
+    //           bytes retain their documented positions.
+    #[test]
+    fn pro_parameter_list_decodes_wire_fields() {
+        let parameters = ProParameterList::read_from_bytes(&PRO_PARAM_LIST_WIRE).unwrap();
+        assert_eq!(parameters.reservation_key.get(), SAMPLE_LBA64);
+        assert_eq!(
+            parameters.service_action_reservation_key.get(),
+            SAMPLE_ALT_KEY
+        );
+        assert!(parameters.flags.aptpl());
+        assert!(parameters.flags.all_target_ports());
+        assert!(parameters.flags.specify_initiator_ports());
+        assert_eq!(parameters.obsolete, [1, 2, 3, 4]);
+        assert_eq!(parameters.reserved3, SAMPLE_CONTROL);
+        assert_eq!(parameters.obsolete2, [5, 6]);
+    }
+
+    // Test: Decode GET CONFIGURATION header and Random Readable feature data.
+    // Expected: Big-endian length, profile, feature code, sector size, and
+    //           header flags decode at their exact wire offsets.
+    #[test]
+    fn configuration_records_decode_wire_fields() {
+        let configuration =
+            GetConfigurationHeader::read_from_bytes(&GET_CONFIG_HEADER_WIRE).unwrap();
+        assert_eq!(configuration.data_length.get(), u32::from(SAMPLE_XFER16));
+        assert_eq!(configuration.current_profile.get(), PROFILE_DVD_ROM);
+        assert_eq!(configuration.reserved, [SAMPLE_CONTROL, 0x5a]);
+
+        let feature =
+            FeatureDataRandomReadable::read_from_bytes(&FEATURE_RANDOM_READABLE_WIRE).unwrap();
+        assert_eq!(
+            feature.header.feature_code.get(),
+            FEATURE_RANDOM_READABLE_CODE
+        );
+        assert!(feature.header.flags.current() && feature.header.flags.persistent());
+        assert_eq!(
+            (
+                feature.header.flags.version(),
+                feature.header.additional_length
+            ),
+            (5, 8)
+        );
+        assert_eq!(feature.logical_block_size.get(), ISO_SECTOR_SIZE);
+        assert_eq!(feature.blocking.get(), SAMPLE_XFER16);
+        assert_eq!(
+            (feature.error_recovery_page_present, feature.reserved),
+            (1, SAMPLE_CONTROL)
+        );
+    }
+
+    // Test: Clear packed protocol fields previously containing all low bits.
+    // Expected: Zero replacement clears stale bits without altering high scope,
+    //           reserved, queue-frozen, or autosense flags; getters see zero.
+    #[test]
+    fn packed_protocol_replacements_clear_stale_bits() {
+        let mut scope = PersistentReserveTypeScope::from(0xaf);
+        scope.set_reserve_type(ReservationType(0));
+        assert_eq!(u8::from(scope), 0xa0);
+        assert_eq!(scope.reserve_type(), ReservationType(0));
+        let input =
+            PersistentReserveServiceActionIn::from(0xbf).with_service_action(ServiceActionIn(0));
+        assert_eq!(u8::from(input), 0xa0);
+        assert_eq!(input.service_action(), ServiceActionIn(0));
+        let mut output = PersistentReserveServiceActionOut::from(0x5f);
+        output.set_service_action(ServiceActionOut(0));
+        assert_eq!(u8::from(output), 0x40);
+        assert_eq!(output.service_action(), ServiceActionOut(0));
+        let flags = GetConfigurationFlags::from(0xab).with_request_type(RequestType::ALL);
+        assert_eq!(u8::from(flags), 0xa8);
+        assert_eq!(flags.request_type(), RequestType::ALL);
+    }
+
+    // Test: Replace SRB completion statuses for all two-flag combinations.
+    // Expected: Pending, success, error, and unknown 6-bit status values leave
+    //           both flags unchanged; clearing either flag keeps the status.
+    #[test]
+    fn srb_completion_flags_remain_independent_of_status() {
+        for (wire, frozen, autosense) in [
+            (0x3f, false, false),
+            (0x7f, true, false),
+            (0xbf, false, true),
+            (0xff, true, true),
+        ] {
+            for (status, expected) in [
+                (srb::SrbStatus::PENDING, wire - SRB_STATUS_MAX),
+                (srb::SrbStatus::SUCCESS, wire - (SRB_STATUS_MAX - 1)),
+                (srb::SrbStatus::ERROR, wire - (SRB_STATUS_MAX - 4)),
+                (srb::SrbStatus(SRB_STATUS_MAX), wire),
+            ] {
+                let mut packed = srb::SrbStatusAndFlags::from(wire);
+                packed.set_status(status);
+                assert_eq!(u8::from(packed), expected);
+                assert_eq!(packed.status(), status);
+                assert_eq!(packed.frozen(), frozen);
+                assert_eq!(packed.autosense_valid(), autosense);
+            }
+        }
+        let mut packed = srb::SrbStatusAndFlags::from(0xff);
+        packed.set_frozen(false);
+        assert_eq!(u8::from(packed), 0xbf);
+        packed.set_autosense_valid(false);
+        assert_eq!(u8::from(packed), SRB_STATUS_MAX);
+        assert_eq!(packed.status(), srb::SrbStatus(SRB_STATUS_MAX));
+    }
+
+    // Test: Decode and selectively clear CDB and MODE SENSE flag wire bits.
+    // Expected: FUA, DPO, protection, and page-control fields occupy distinct
+    //           bit positions and preserve all neighboring bits.
+    #[test]
+    fn cdb_and_mode_sense_flags_preserve_wire_neighbors() {
+        let mut flags = CdbFlags::from(SAMPLE_CDB10_FLAGS);
+        assert!(flags.relative_address());
+        assert!(flags.fua());
+        assert!(flags.disable_page_out());
+        assert_eq!(flags.protection(), 5);
+        flags.set_fua(false);
+        assert_eq!(u8::from(flags), 0xb1);
+        flags.set_disable_page_out(false);
+        assert_eq!(u8::from(flags), 0xa1);
+
+        let mut flags16 = Cdb16Flags::from(SAMPLE_CDB16_FLAGS);
+        assert_eq!(flags16.reserved1(), 7);
+        assert_eq!(flags16.protection(), 5);
+        flags16.set_fua(false);
+        assert_eq!(u8::from(flags16), 0xb7);
+
+        let mut mode = ModeSenseFlags::from(SAMPLE_CDB16_FLAGS);
+        assert_eq!(mode.page_code(), MODE_SENSE_RETURN_ALL);
+        assert_eq!(mode.pc(), 2);
+        mode.set_page_code(1);
+        assert_eq!(u8::from(mode), 0x81);
+    }
+
+    // Test: Decode and selectively clear feature, event, and media flag bits.
+    // Expected: Version, notification class, and media presence flags occupy
+    //           independent bit positions and preserve all neighbor bits.
+    #[test]
+    fn feature_and_optical_event_flags_preserve_wire_neighbors() {
+        let mut feature = FeatureHeaderFlags::from(0xd7);
+        assert!(feature.current());
+        assert!(feature.persistent());
+        assert_eq!(feature.version(), 5);
+        assert_eq!(feature.reserved(), 3);
+        feature.set_version(0);
+        assert_eq!(u8::from(feature), 0xc3);
+
+        let mut event = EventStatusFlags::from(0xd4);
+        assert_eq!(
+            event.notification_class(),
+            NOTIFICATION_MEDIA_STATUS_CLASS_EVENTS
+        );
+        assert!(event.nea());
+        event.set_notification_class(0);
+        assert_eq!(u8::from(event), 0xd0);
+
+        let mut media = MediaFlags::from(0xa3);
+        assert!(media.door_tray_open());
+        assert!(media.media_present());
+        media.set_media_present(false);
+        assert_eq!(u8::from(media), 0xa1);
+    }
+}
