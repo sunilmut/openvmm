@@ -4,6 +4,7 @@
 //! Configuration validation and translation into `openvmm_ttrpc_vmservice`
 //! protobuf requests.
 
+use crate::win32;
 use anyhow::Context as _;
 use anyhow::bail;
 use openvmm_ttrpc_vmservice as vmservice;
@@ -14,6 +15,25 @@ use std::path::PathBuf;
 pub const DEFAULT_MEMORY_MB: u64 = 1024;
 /// Default guest virtual processor count when the caller passes `0`.
 pub const DEFAULT_PROCESSOR_COUNT: u32 = 4;
+
+const MAX_VM_ID_LEN: usize = 64;
+
+/// Validates that `vm_id` is safe for use in socket, pipe, and log file names.
+///
+/// Only ASCII alphanumeric characters and hyphens (`-`) are permitted so
+/// caller-supplied IDs cannot traverse outside `log_directory`.
+pub fn validate_vm_id(vm_id: &str) -> anyhow::Result<()> {
+    if vm_id.is_empty() || vm_id.len() > MAX_VM_ID_LEN {
+        bail!("vm_id must be between 1 and {MAX_VM_ID_LEN} ASCII characters");
+    }
+    if !vm_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        bail!("vm_id contains disallowed characters (only ASCII alphanumeric and '-' allowed)");
+    }
+    Ok(())
+}
 
 /// Validated configuration for launching an OpenVMM worker and creating its VM.
 #[derive(Debug, Clone)]
@@ -41,9 +61,7 @@ pub struct WorkerConfig {
 impl WorkerConfig {
     /// Validates required paths and parameters before launching a worker.
     pub fn validate(&self) -> anyhow::Result<()> {
-        if self.vm_id.trim().is_empty() {
-            bail!("vm_id must not be empty");
-        }
+        validate_vm_id(&self.vm_id)?;
         if self.openvmm_path.as_os_str().is_empty() {
             bail!("openvmm_path must not be empty");
         }
@@ -52,6 +70,9 @@ impl WorkerConfig {
         }
         if self.log_directory.as_os_str().is_empty() {
             bail!("log_directory must not be empty");
+        }
+        if let Some(com1) = &self.com1_pipe_path {
+            win32::validate_named_pipe_path(com1).context("invalid com1_pipe_path")?;
         }
         if self.memory_mb == 0 {
             bail!("memory_mb must be greater than zero");
@@ -213,5 +234,30 @@ mod tests {
         let mut cfg = sample_config();
         cfg.vm_id.clear();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_path_traversal_vm_id_and_non_pipe_com1() {
+        for bad_id in [r"..\escape", "a/b", "vm id", "id\0null", "a.b"] {
+            let mut cfg = sample_config();
+            cfg.vm_id = bad_id.to_owned();
+            assert!(
+                cfg.validate().is_err(),
+                "expected vm_id '{bad_id}' to be rejected"
+            );
+        }
+
+        for bad_pipe in [
+            r"C:\Windows\System32\drivers\etc\hosts",
+            r"\\.\pipe\",
+            r"\\.\pipe\..\escape",
+        ] {
+            let mut cfg = sample_config();
+            cfg.com1_pipe_path = Some(PathBuf::from(bad_pipe));
+            assert!(
+                cfg.validate().is_err(),
+                "expected com1_pipe_path '{bad_pipe}' to be rejected"
+            );
+        }
     }
 }

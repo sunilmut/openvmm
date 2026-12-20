@@ -21,9 +21,9 @@ os.2020 repo                                  openvmm repo (this workspace)
 ```
 
 - **Cross-repo contract:** Only the versioned C ABI (`OpenVmmVmmsGetApi`,
-  `OPENVMM_VMMS_ABI_VERSION = 1` in `src/abi.rs`, mirrored by
-  `onecore/vm/vmms/openvmm/OpenVmmVmmsAbi.h` in `os.2020`) crosses the repo
-  boundary and must stay binary-compatible.
+  `OPENVMM_VMMS_ABI_VERSION = 1` in `include/openvmm_vmms_abi.h` and
+  `src/abi.rs`, mirrored by `onecore/vm/vmms/openvmm/OpenVmmVmmsAbi.h` in
+  `os.2020`) crosses the repo boundary and must stay binary-compatible.
 - **Internal OpenVMM boundary:** Because `openvmm_vmms_adapter.dll` and
   `openvmm.exe` are built from the same workspace, the `mesh_rpc` /
   `openvmm_ttrpc_vmservice` protocol between them is strictly internal and does
@@ -31,18 +31,23 @@ os.2020 repo                                  openvmm repo (this workspace)
 
 ## Module layout
 
-- `src/abi.rs` — Exports `OpenVmmVmmsGetApi`, validates `requestedAbiVersion`
-  and `struct_size`, marshals UTF-16 parameters, and wraps all FFI calls in
+- `include/openvmm_vmms_abi.h` — Canonical pure-C/C++ ABI v1 header verified by
+  compile-time size/alignment/offset tests in `src/abi.rs`.
+- `src/abi.rs` — Exports `OpenVmmVmmsGetApi`, validates `requestedAbiVersion`,
+  `struct_size`, and `reserved` bytes, marshals UTF-16 parameters, supports
+  two-call surrogate-safe error queries, and wraps all FFI entry points in
   `catch_unwind`.
-- `src/config.rs` — Safe configuration validation and
+- `src/config.rs` — Safe configuration validation (including path-traversal
+  rejection on `vm_id` and named-pipe prefix checks) and
   `openvmm_ttrpc_vmservice::CreateVmRequest` construction.
 - `src/worker.rs` — `OpenVmmWorker` lifecycle controller (`CapabilitiesVM`,
-  `CreateVM`, `ResumeVM`, `PauseVM`, `ShutdownVM`, `TeardownVM`,
+  `CreateVM`, `ResumeVM`, `PauseVM`, `ShutdownVM` + `WaitVM`, `TeardownVM`,
   `PropertiesVM`, `Quit`), `mesh_rpc::ClientBuilder` with 50 ms dial retry,
-  separate stdout (`NUL`) vs. stderr log capture, COM2 drain thread, and
-  deterministic `Drop` teardown.
-- `src/win32.rs` — Minimal Windows helpers (`DuplicateHandle`, COM1 named-pipe
-  Admin DACL via `SetNamedSecurityInfoW`, and `HRESULT` mapping).
+  separate stdout (`NUL`) vs. stderr log capture, `tracing` + bounded adapter
+  logging, COM2 drain thread, and deterministic `Drop` teardown.
+- `src/win32.rs` — Minimal Windows helpers (`DuplicateHandle`, validated local
+  COM1 named-pipe Admin DACL via `SetNamedSecurityInfoW`, and `HRESULT`
+  mapping).
 
 ## Build and test
 
@@ -50,11 +55,13 @@ From the repository root on Windows (with MSVC Build Tools on `PATH`):
 
 ```cmd
 cargo fmt -p openvmm_vmms_adapter --check
+cargo xtask fmt --pass lints
 cargo clippy -p openvmm_vmms_adapter --no-deps --all-targets -- -D warnings
+cargo doc --no-deps -p openvmm_vmms_adapter
 cargo test -p openvmm_vmms_adapter
-cargo build -p openvmm -p openvmm_vmms_adapter
+cargo build --release -p openvmm_vmms_adapter
 ```
 
-Key output:
+Key outputs:
 
-- `target\debug\openvmm_vmms_adapter.dll` (sole export: `OpenVmmVmmsGetApi`)
+- `target\debug\openvmm_vmms_adapter.dll` / `target\release\openvmm_vmms_adapter.dll` (sole export: `OpenVmmVmmsGetApi`)

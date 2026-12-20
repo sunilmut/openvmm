@@ -6590,6 +6590,7 @@ dependencies = [
  "pal_async",
  "parking_lot",
  "tempfile",
+ "tracing",
  "unix_socket",
  "windows-sys 0.61.0",
 ]

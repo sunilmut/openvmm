@@ -21,6 +21,7 @@ use windows_sys::Win32::Foundation::E_FAIL;
 use windows_sys::Win32::Foundation::E_INVALIDARG;
 use windows_sys::Win32::Foundation::E_NOINTERFACE;
 use windows_sys::Win32::Foundation::E_POINTER;
+use windows_sys::Win32::Foundation::E_UNEXPECTED;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::LocalFree;
@@ -46,8 +47,45 @@ pub const HR_INVALIDARG: HRESULT = E_INVALIDARG;
 pub const HR_NOINTERFACE: HRESULT = E_NOINTERFACE;
 /// Windows `E_FAIL`.
 pub const HR_FAIL: HRESULT = E_FAIL;
+/// Windows `E_UNEXPECTED`.
+pub const HR_UNEXPECTED: HRESULT = E_UNEXPECTED;
 /// Process creation flag suppressing a console window.
 pub const FLAG_CREATE_NO_WINDOW: u32 = CREATE_NO_WINDOW;
+
+const PIPE_PREFIX: &str = r"\\.\pipe\";
+const MAX_PIPE_NAME_CHARS: usize = 256;
+
+/// Validates that `pipe_path` is a local Win32 named pipe path (`\\.\pipe\<name>`)
+/// with a single safe pipe name segment and no path traversal characters.
+pub fn validate_named_pipe_path(pipe_path: &Path) -> io::Result<()> {
+    let raw = pipe_path.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "named pipe path is not valid UTF-8",
+        )
+    })?;
+    if raw.len() <= PIPE_PREFIX.len() || !raw[..PIPE_PREFIX.len()].eq_ignore_ascii_case(PIPE_PREFIX)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "named pipe path must start with '\\\\.\\pipe\\'",
+        ));
+    }
+    let name = &raw[PIPE_PREFIX.len()..];
+    if name.is_empty()
+        || name.len() > MAX_PIPE_NAME_CHARS
+        || name.contains('\\')
+        || name.contains('/')
+        || name.contains('\0')
+        || name.contains("..")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "named pipe name contains disallowed path characters",
+        ));
+    }
+    Ok(())
+}
 
 /// Converts a Win32 error code into an `HRESULT` matching `HRESULT_FROM_WIN32`.
 pub const fn hr_from_win32(code: u32) -> HRESULT {
@@ -117,6 +155,10 @@ impl Drop for LocalAllocGuard {
 /// `BUILTIN\Administrators` so interactive tools such as `hvc.exe serial` can
 /// connect when `openvmm.exe` runs under the `vmms` service account.
 pub fn grant_pipe_access_to_admins(pipe_path: &Path) -> io::Result<()> {
+    // Defense in depth: never invoke SetNamedSecurityInfoW(SE_FILE_OBJECT) on
+    // anything other than a validated local Win32 named pipe path.
+    validate_named_pipe_path(pipe_path)?;
+
     let sddl = encode_wide_nul(OsStr::new("D:(A;;GA;;;SY)(A;;GA;;;BA)"));
     let mut raw_sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
 
@@ -182,5 +224,17 @@ mod tests {
         assert_eq!(hr_from_win32(0), HR_OK);
         assert_eq!(hr_from_win32(2), 0x8007_0002u32 as HRESULT);
         assert_eq!(hr_from_win32(5), 0x8007_0005u32 as HRESULT);
+    }
+
+    #[test]
+    fn validate_named_pipe_path_accepts_valid_and_rejects_traversal() {
+        assert!(validate_named_pipe_path(Path::new(r"\\.\pipe\UbuntuOpenVmmL2-com1")).is_ok());
+        assert!(validate_named_pipe_path(Path::new(r"\\.\PIPE\vmms-test_01")).is_ok());
+
+        assert!(validate_named_pipe_path(Path::new(r"C:\Windows\System32\cmd.exe")).is_err());
+        assert!(validate_named_pipe_path(Path::new(r"\\.\pipe\")).is_err());
+        assert!(validate_named_pipe_path(Path::new(r"\\.\pipe\..\escape")).is_err());
+        assert!(validate_named_pipe_path(Path::new(r"\\.\pipe\nested\name")).is_err());
+        assert!(validate_named_pipe_path(Path::new(r"\\.\pipe\slash/name")).is_err());
     }
 }
