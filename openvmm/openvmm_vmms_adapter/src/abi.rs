@@ -279,10 +279,10 @@ unsafe extern "system" fn abi_create_worker(
             return win32::HR_POINTER;
         }
 
-        // SAFETY: `params` is non-null and validated via `struct_size`.
+        // SAFETY: `params` is non-null and validated via exact `struct_size`.
         let params = unsafe { &*params };
-        if params.struct_size < size_of::<OpenVmmVmmsCreateParams>() as u32 {
-            set_last_thread_error("params.struct_size is smaller than OpenVmmVmmsCreateParams");
+        if params.struct_size != size_of::<OpenVmmVmmsCreateParams>() as u32 {
+            set_last_thread_error("params.struct_size does not match OpenVmmVmmsCreateParams");
             return win32::HR_INVALIDARG;
         }
         if params.reserved != [0; 3] {
@@ -291,30 +291,36 @@ unsafe extern "system" fn abi_create_worker(
         }
 
         // SAFETY: Caller guarantees `params.vm_id` is null or NUL-terminated UTF-16.
-        let Some(vm_id) = (unsafe { read_wide_string(params.vm_id) }) else {
+        let Ok(vm_id) = (unsafe { read_required_wide_string(params.vm_id) }) else {
             set_last_thread_error("params.vm_id is missing or invalid UTF-16");
             return win32::HR_INVALIDARG;
         };
         // SAFETY: Caller guarantees `params.openvmm_path` is null or NUL-terminated UTF-16.
-        let Some(openvmm_path) = (unsafe { read_wide_path(params.openvmm_path) }) else {
+        let Ok(openvmm_path) = (unsafe { read_required_wide_path(params.openvmm_path) }) else {
             set_last_thread_error("params.openvmm_path is missing or invalid");
             return win32::HR_INVALIDARG;
         };
         // SAFETY: Caller guarantees `params.firmware_path` is null or NUL-terminated UTF-16.
-        let Some(firmware_path) = (unsafe { read_wide_path(params.firmware_path) }) else {
+        let Ok(firmware_path) = (unsafe { read_required_wide_path(params.firmware_path) }) else {
             set_last_thread_error("params.firmware_path is missing or invalid");
             return win32::HR_INVALIDARG;
         };
         // SAFETY: Caller guarantees `params.log_directory` is null or NUL-terminated UTF-16.
-        let Some(log_directory) = (unsafe { read_wide_path(params.log_directory) }) else {
+        let Ok(log_directory) = (unsafe { read_required_wide_path(params.log_directory) }) else {
             set_last_thread_error("params.log_directory is missing or invalid");
             return win32::HR_INVALIDARG;
         };
 
         // SAFETY: Caller guarantees `params.disk_path` is null or NUL-terminated UTF-16.
-        let disk_path = unsafe { read_wide_path(params.disk_path) };
+        let Ok(disk_path) = (unsafe { read_optional_wide_path(params.disk_path) }) else {
+            set_last_thread_error("params.disk_path exceeds maximum length");
+            return win32::HR_INVALIDARG;
+        };
         // SAFETY: Caller guarantees `params.com1_pipe_path` is null or NUL-terminated UTF-16.
-        let com1_pipe_path = unsafe { read_wide_path(params.com1_pipe_path) };
+        let Ok(com1_pipe_path) = (unsafe { read_optional_wide_path(params.com1_pipe_path) }) else {
+            set_last_thread_error("params.com1_pipe_path exceeds maximum length");
+            return win32::HR_INVALIDARG;
+        };
 
         let config = WorkerConfig {
             vm_id,
@@ -581,17 +587,19 @@ unsafe extern "system" fn abi_get_last_error_message(
     })
 }
 
-/// Reads a bounded NUL-terminated UTF-16 string into an `OsString`.
+/// Reads a bounded optional NUL-terminated UTF-16 string into an `OsString`.
 ///
-/// Returns `None` if `ptr` is null, empty, or exceeds [`MAX_WIDE_STRING_CHARS`].
+/// Returns `Ok(None)` when `ptr` is null or empty (`""`), and
+/// `Err(HR_INVALIDARG)` if no NUL terminator is found within
+/// [`MAX_WIDE_STRING_CHARS`].
 ///
 /// # Safety
 ///
 /// If non-null, `ptr` must point to a valid NUL-terminated UTF-16 string that
 /// remains readable for the duration of the call.
-unsafe fn read_wide_os_string(ptr: *const u16) -> Option<OsString> {
+unsafe fn read_optional_wide_os_string(ptr: *const u16) -> Result<Option<OsString>, HRESULT> {
     if ptr.is_null() {
-        return None;
+        return Ok(None);
     }
     let mut len = 0usize;
     while len < MAX_WIDE_STRING_CHARS {
@@ -602,28 +610,45 @@ unsafe fn read_wide_os_string(ptr: *const u16) -> Option<OsString> {
         }
         len += 1;
     }
-    if len == 0 || len == MAX_WIDE_STRING_CHARS {
-        return None;
+    if len == MAX_WIDE_STRING_CHARS {
+        return Err(win32::HR_INVALIDARG);
+    }
+    if len == 0 {
+        return Ok(None);
     }
     // SAFETY: `ptr` has `len` valid non-NUL UTF-16 code units.
     let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-    Some(OsString::from_wide(slice))
+    Ok(Some(OsString::from_wide(slice)))
 }
 
 /// # Safety
 ///
-/// Same preconditions as [`read_wide_os_string`].
-unsafe fn read_wide_string(ptr: *const u16) -> Option<String> {
-    // SAFETY: Forwarded to `read_wide_os_string` under the same contract.
-    unsafe { read_wide_os_string(ptr) }.and_then(|s| s.into_string().ok())
+/// Same preconditions as [`read_optional_wide_os_string`].
+unsafe fn read_required_wide_string(ptr: *const u16) -> Result<String, HRESULT> {
+    // SAFETY: Forwarded to `read_optional_wide_os_string` under the same contract.
+    match unsafe { read_optional_wide_os_string(ptr) }? {
+        Some(s) => s.into_string().map_err(|_| win32::HR_INVALIDARG),
+        None => Err(win32::HR_INVALIDARG),
+    }
 }
 
 /// # Safety
 ///
-/// Same preconditions as [`read_wide_os_string`].
-unsafe fn read_wide_path(ptr: *const u16) -> Option<PathBuf> {
-    // SAFETY: Forwarded to `read_wide_os_string` under the same contract.
-    unsafe { read_wide_os_string(ptr) }.map(PathBuf::from)
+/// Same preconditions as [`read_optional_wide_os_string`].
+unsafe fn read_required_wide_path(ptr: *const u16) -> Result<PathBuf, HRESULT> {
+    // SAFETY: Forwarded to `read_optional_wide_os_string` under the same contract.
+    match unsafe { read_optional_wide_os_string(ptr) }? {
+        Some(s) => Ok(PathBuf::from(s)),
+        None => Err(win32::HR_INVALIDARG),
+    }
+}
+
+/// # Safety
+///
+/// Same preconditions as [`read_optional_wide_os_string`].
+unsafe fn read_optional_wide_path(ptr: *const u16) -> Result<Option<PathBuf>, HRESULT> {
+    // SAFETY: Forwarded to `read_optional_wide_os_string` under the same contract.
+    Ok(unsafe { read_optional_wide_os_string(ptr) }?.map(PathBuf::from))
 }
 
 #[cfg(test)]
@@ -782,6 +807,31 @@ mod tests {
             };
             assert_eq!(
                 abi_create_worker(&bad_pipe_params, &mut out_worker),
+                win32::HR_INVALIDARG
+            );
+
+            // Oversized optional disk_path must fail with E_INVALIDARG instead
+            // of being silently dropped to None.
+            let mut oversized = vec![b'a' as u16; MAX_WIDE_STRING_CHARS + 16];
+            oversized.push(0);
+            let oversized_params = OpenVmmVmmsCreateParams {
+                disk_path: oversized.as_ptr(),
+                reserved: [0; 3],
+                ..bad_reserved
+            };
+            assert_eq!(
+                abi_create_worker(&oversized_params, &mut out_worker),
+                win32::HR_INVALIDARG
+            );
+
+            // Larger-than-v1 struct_size must be rejected cleanly.
+            let oversized_struct = OpenVmmVmmsCreateParams {
+                struct_size: (size_of::<OpenVmmVmmsCreateParams>() as u32) + 8,
+                reserved: [0; 3],
+                ..bad_reserved
+            };
+            assert_eq!(
+                abi_create_worker(&oversized_struct, &mut out_worker),
                 win32::HR_INVALIDARG
             );
         }

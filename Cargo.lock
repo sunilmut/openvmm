@@ -6584,6 +6584,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "futures",
+ "getrandom 0.4.2",
  "mesh",
  "mesh_rpc",
  "openvmm_ttrpc_vmservice",

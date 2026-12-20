@@ -37,6 +37,8 @@ use windows_sys::Win32::Security::Authorization::SetNamedSecurityInfoW;
 use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::GetSecurityDescriptorDacl;
 use windows_sys::Win32::Security::PSECURITY_DESCRIPTOR;
+use windows_sys::Win32::Storage::FileSystem::SECURITY_ANONYMOUS;
+use windows_sys::Win32::Storage::FileSystem::SECURITY_SQOS_PRESENT;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::HRESULT;
@@ -55,6 +57,9 @@ pub const HR_FAIL: HRESULT = E_FAIL;
 pub const HR_UNEXPECTED: HRESULT = E_UNEXPECTED;
 /// Process creation flag suppressing a console window.
 pub const FLAG_CREATE_NO_WINDOW: u32 = CREATE_NO_WINDOW;
+/// Security Quality of Service flags preventing a named-pipe server from
+/// impersonating the calling `vmms.exe` service account.
+pub const PIPE_CLIENT_SQOS_FLAGS: u32 = SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS;
 
 const PIPE_PREFIX: &str = r"\\.\pipe\";
 const MAX_PIPE_NAME_CHARS: usize = 256;
@@ -163,15 +168,16 @@ impl Drop for LocalAllocGuard {
     }
 }
 
-/// Grants full access on an existing Win32 named pipe to `LocalSystem` and
-/// `BUILTIN\Administrators` so interactive tools such as `hvc.exe serial` can
-/// connect when `openvmm.exe` runs under the `vmms` service account.
+/// Grants read/write access on an existing Win32 named pipe to
+/// `BUILTIN\Administrators` (while keeping full control for `LocalSystem`) so
+/// interactive tools such as `hvc.exe serial` can connect when `openvmm.exe`
+/// runs under the `vmms` service account.
 pub fn grant_pipe_access_to_admins(pipe_path: &Path) -> io::Result<()> {
     // Defense in depth: never invoke SetNamedSecurityInfoW(SE_FILE_OBJECT) on
     // anything other than a validated local Win32 named pipe path.
     validate_named_pipe_path(pipe_path)?;
 
-    let sddl = encode_wide_nul(OsStr::new("D:(A;;GA;;;SY)(A;;GA;;;BA)"));
+    let sddl = encode_wide_nul(OsStr::new("D:(A;;GA;;;SY)(A;;GRGW;;;BA)"));
     let mut raw_sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
 
     // SAFETY: `sddl` is a NUL-terminated UTF-16 string and `raw_sd` is a valid

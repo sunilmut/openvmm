@@ -71,6 +71,9 @@ impl WorkerConfig {
         if self.log_directory.as_os_str().is_empty() {
             bail!("log_directory must not be empty");
         }
+        if let Some(disk_path) = &self.disk_path {
+            detect_disk_type(disk_path)?;
+        }
         if let Some(com1) = &self.com1_pipe_path {
             win32::validate_named_pipe_path(com1).context("invalid com1_pipe_path")?;
         }
@@ -96,11 +99,12 @@ impl WorkerConfig {
         let mut scsi_disks = Vec::new();
         if let Some(disk_path) = &self.disk_path {
             let host_path = path_to_utf8(disk_path).context("disk_path is not valid UTF-8")?;
+            let disk_type = detect_disk_type(disk_path)?;
             scsi_disks.push(vmservice::ScsiDisk {
                 controller: 0,
                 lun: 0,
                 host_path,
-                r#type: detect_disk_type(disk_path) as i32,
+                r#type: disk_type as i32,
                 read_only: false,
             });
         }
@@ -151,11 +155,16 @@ impl WorkerConfig {
     }
 }
 
-/// Detects the `vmservice::DiskType` from a file path extension.
-pub fn detect_disk_type(path: &Path) -> vmservice::DiskType {
+/// Detects the `vmservice::DiskType` from a supported disk image extension
+/// (`.vhd` or `.vhdx`), rejecting unsupported file types.
+pub fn detect_disk_type(path: &Path) -> anyhow::Result<vmservice::DiskType> {
     match path.extension().and_then(|ext| ext.to_str()) {
-        Some(ext) if ext.eq_ignore_ascii_case("vhdx") => vmservice::DiskType::ScsiDiskTypeVhdx,
-        _ => vmservice::DiskType::ScsiDiskTypeVhd1,
+        Some(ext) if ext.eq_ignore_ascii_case("vhdx") => Ok(vmservice::DiskType::ScsiDiskTypeVhdx),
+        Some(ext) if ext.eq_ignore_ascii_case("vhd") => Ok(vmservice::DiskType::ScsiDiskTypeVhd1),
+        other => bail!(
+            "unsupported disk image extension {:?} (expected .vhd or .vhdx)",
+            other.unwrap_or("<none>")
+        ),
     }
 }
 
@@ -186,17 +195,23 @@ mod tests {
     #[test]
     fn detect_disk_type_handles_vhdx_case_insensitively() {
         assert_eq!(
-            detect_disk_type(Path::new(r"C:\a\disk.vhdx")),
+            detect_disk_type(Path::new(r"C:\a\disk.vhdx")).expect("vhdx"),
             vmservice::DiskType::ScsiDiskTypeVhdx
         );
         assert_eq!(
-            detect_disk_type(Path::new(r"C:\a\disk.VHDX")),
+            detect_disk_type(Path::new(r"C:\a\disk.VHDX")).expect("VHDX"),
             vmservice::DiskType::ScsiDiskTypeVhdx
         );
         assert_eq!(
-            detect_disk_type(Path::new(r"C:\a\disk.vhd")),
+            detect_disk_type(Path::new(r"C:\a\disk.vhd")).expect("vhd"),
             vmservice::DiskType::ScsiDiskTypeVhd1
         );
+        assert_eq!(
+            detect_disk_type(Path::new(r"C:\a\disk.VHD")).expect("VHD"),
+            vmservice::DiskType::ScsiDiskTypeVhd1
+        );
+        assert!(detect_disk_type(Path::new(r"C:\a\image.iso")).is_err());
+        assert!(detect_disk_type(Path::new(r"C:\a\noext")).is_err());
     }
 
     #[test]
