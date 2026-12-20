@@ -18,6 +18,7 @@
 //!   last `OpenVmmWorker` drops so DLL unload (`FreeLibrary`) is always safe.
 
 use crate::config::GuestHaltCallback;
+use crate::config::SerialPipeMode;
 use crate::config::WorkerConfig;
 use crate::win32;
 use anyhow::Context as _;
@@ -70,6 +71,21 @@ const MAX_AF_UNIX_PATH_BYTES: usize = 107;
 
 static LAUNCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static ADAPTER_LOG_LOCK: Mutex<()> = Mutex::new(());
+
+fn resolve_com1_connect(
+    mode: SerialPipeMode,
+    com1_pipe_path: Option<&Path>,
+) -> anyhow::Result<bool> {
+    let Some(path) = com1_pipe_path else {
+        return Ok(false);
+    };
+    match mode {
+        SerialPipeMode::ServerOnly => Ok(false),
+        SerialPipeMode::ClientOnly => Ok(true),
+        SerialPipeMode::Auto => win32::named_pipe_exists(path)
+            .with_context(|| format!("failed to probe COM1 named pipe '{}'", path.display())),
+    }
+}
 
 fn generate_nonce_hex() -> anyhow::Result<String> {
     let mut bytes = [0u8; 16];
@@ -443,13 +459,30 @@ impl OpenVmmWorker {
                 ),
             );
 
-            let com1_sddl = config
-                .com1_pipe_path
-                .as_ref()
-                .map(|_| win32::build_com1_pipe_sddl(vm_sid.as_deref()))
-                .transpose()
-                .context("failed to build COM1 pipe SDDL")?;
-            let create_req = config.to_create_vm_request(&com2_pipe_path, com1_sddl.as_deref())?;
+            let com1_connect =
+                resolve_com1_connect(config.com1_pipe_mode, config.com1_pipe_path.as_deref())?;
+            if config.com1_pipe_path.is_some() {
+                log_line(
+                    &adapter_log_path,
+                    &format!(
+                        "  Com1PipeMode={:?} -> {}",
+                        config.com1_pipe_mode,
+                        if com1_connect { "client" } else { "server" }
+                    ),
+                );
+            }
+            let com1_sddl = if !com1_connect {
+                config
+                    .com1_pipe_path
+                    .as_ref()
+                    .map(|_| win32::build_com1_pipe_sddl(vm_sid.as_deref()))
+                    .transpose()
+                    .context("failed to build COM1 pipe SDDL")?
+            } else {
+                None
+            };
+            let create_req =
+                config.to_create_vm_request(&com2_pipe_path, com1_connect, com1_sddl.as_deref())?;
             race_rpc_with_child_exit(
                 wait_ref,
                 client
@@ -1687,5 +1720,21 @@ mod tests {
         let reported = block_on(rx).expect("guest halt callback should fire");
         assert_eq!(reported, VmState::Halted);
         harness.shutdown_server();
+    }
+
+    #[test]
+    fn resolve_com1_connect_respects_mode_and_auto_detection() {
+        let missing = PathBuf::from(format!(
+            r"\\.\pipe\ov-test-mode-{}",
+            generate_nonce_hex().expect("nonce")
+        ));
+        assert!(!resolve_com1_connect(SerialPipeMode::Auto, None).expect("none"));
+        assert!(!resolve_com1_connect(SerialPipeMode::Auto, Some(&missing)).expect("auto missing"));
+        assert!(
+            !resolve_com1_connect(SerialPipeMode::ServerOnly, Some(&missing)).expect("server only")
+        );
+        assert!(
+            resolve_com1_connect(SerialPipeMode::ClientOnly, Some(&missing)).expect("client only")
+        );
     }
 }

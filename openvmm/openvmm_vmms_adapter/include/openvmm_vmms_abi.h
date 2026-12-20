@@ -28,6 +28,18 @@ typedef enum OpenVmmVmmsVmState {
     OpenVmmVmmsVmState_Halted = 3,
 } OpenVmmVmmsVmState;
 
+// COM1 named-pipe connection mode stored in `OpenVmmVmmsCreateParams.com1PipeMode`.
+typedef enum OpenVmmVmmsSerialPipeMode {
+    // Match Hyper-V semantics: connect as a named-pipe client when the pipe
+    // already exists (e.g., Azure HostAgent RDNPC `SerialPort_Listen`);
+    // otherwise create the pipe server atomically with an explicit SDDL.
+    OpenVmmVmmsSerialPipeMode_Auto = 0,
+    // Always create the named pipe as a server (`FILE_CREATE` + atomic SDDL).
+    OpenVmmVmmsSerialPipeMode_ServerOnly = 1,
+    // Always connect as a client to an already-created named pipe server.
+    OpenVmmVmmsSerialPipeMode_ClientOnly = 2,
+} OpenVmmVmmsSerialPipeMode;
+
 // Optional callback invoked when the guest halts on its own (e.g., guest ACPI
 // power-off or reboot) outside of an adapter-initiated `powerOff`/`destroyWorker`.
 // Guaranteed never to run after `destroyWorker` returns.
@@ -46,7 +58,9 @@ typedef struct OpenVmmVmmsCreateParams {
     uint64_t memoryMb;
     uint32_t processorCount;
     uint8_t secureBootEnabled;
-    uint8_t reserved[3];
+    // `OpenVmmVmmsSerialPipeMode` (0 = Auto, 1 = ServerOnly, 2 = ClientOnly).
+    uint8_t com1PipeMode;
+    uint8_t reserved[2];
     // Optional Windows access token (e.g., Hyper-V's per-VM
     // `NT VIRTUAL MACHINE\<VM-GUID>` WpToken) used to launch `openvmm.exe`
     // via `CreateProcessAsUserW`. When NULL, inherits the caller's token.

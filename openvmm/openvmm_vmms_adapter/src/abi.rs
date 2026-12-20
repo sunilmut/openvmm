@@ -164,8 +164,11 @@ pub struct OpenVmmVmmsCreateParams {
     pub processor_count: u32,
     /// Non-zero to enable UEFI Secure Boot enforcement.
     pub secure_boot_enabled: u8,
+    /// COM1 named-pipe connection mode (`0` = Auto, `1` = ServerOnly,
+    /// `2` = ClientOnly).
+    pub com1_pipe_mode: u8,
     /// Reserved padding bytes; must be zero.
-    pub reserved: [u8; 3],
+    pub reserved: [u8; 2],
     /// Optional Windows access token (e.g., Hyper-V's per-VM
     /// `NT VIRTUAL MACHINE\<VM-GUID>` `WpToken`) used to launch `openvmm.exe`
     /// via `CreateProcessAsUserW`. When null, inherits the caller's token.
@@ -301,10 +304,19 @@ unsafe extern "system" fn abi_create_worker(
             set_last_thread_error("params.struct_size does not match OpenVmmVmmsCreateParams");
             return win32::HR_INVALIDARG;
         }
-        if params.reserved != [0; 3] {
+        if params.reserved != [0; 2] {
             set_last_thread_error("params.reserved bytes must be zero");
             return win32::HR_INVALIDARG;
         }
+        let com1_pipe_mode = match params.com1_pipe_mode {
+            0 => crate::config::SerialPipeMode::Auto,
+            1 => crate::config::SerialPipeMode::ServerOnly,
+            2 => crate::config::SerialPipeMode::ClientOnly,
+            _ => {
+                set_last_thread_error("params.com1_pipe_mode must be 0 (Auto), 1 (ServerOnly), or 2 (ClientOnly)");
+                return win32::HR_INVALIDARG;
+            }
+        };
 
         // SAFETY: Caller guarantees `params.vm_id` is null or NUL-terminated UTF-16.
         let Ok(vm_id) = (unsafe { read_required_wide_string(params.vm_id) }) else {
@@ -375,6 +387,7 @@ unsafe extern "system" fn abi_create_worker(
             firmware_path,
             disk_path,
             com1_pipe_path,
+            com1_pipe_mode,
             log_directory,
             memory_mb: if params.memory_mb == 0 {
                 DEFAULT_MEMORY_MB
@@ -733,7 +746,8 @@ mod tests {
             assert_eq!(offset_of!(OpenVmmVmmsCreateParams, memory_mb), 56);
             assert_eq!(offset_of!(OpenVmmVmmsCreateParams, processor_count), 64);
             assert_eq!(offset_of!(OpenVmmVmmsCreateParams, secure_boot_enabled), 68);
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, reserved), 69);
+            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, com1_pipe_mode), 69);
+            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, reserved), 70);
             assert_eq!(
                 offset_of!(OpenVmmVmmsCreateParams, worker_process_token),
                 72
@@ -829,7 +843,8 @@ mod tests {
                 memory_mb: 1024,
                 processor_count: 2,
                 secure_boot_enabled: 0,
-                reserved: [0, 1, 0],
+                com1_pipe_mode: 0,
+                reserved: [1, 0],
                 worker_process_token: ptr::null_mut(),
                 on_guest_halt: None,
                 on_guest_halt_context: ptr::null_mut(),
@@ -847,11 +862,22 @@ mod tests {
             let msg = String::from_utf16_lossy(&buf[..written as usize]);
             assert!(msg.contains("reserved"));
 
+            // Out-of-range com1_pipe_mode must be rejected.
+            let bad_mode = OpenVmmVmmsCreateParams {
+                com1_pipe_mode: 3,
+                reserved: [0; 2],
+                ..bad_reserved
+            };
+            assert_eq!(
+                abi_create_worker(&bad_mode, &mut out_worker),
+                win32::HR_INVALIDARG
+            );
+
             // Path-traversal vm_id must be rejected.
             let bad_id = wide(r"..\escape");
             let bad_id_params = OpenVmmVmmsCreateParams {
                 vm_id: bad_id.as_ptr(),
-                reserved: [0; 3],
+                reserved: [0; 2],
                 ..bad_reserved
             };
             assert_eq!(
@@ -863,7 +889,7 @@ mod tests {
             let bad_pipe = wide(r"C:\Windows\win.ini");
             let bad_pipe_params = OpenVmmVmmsCreateParams {
                 com1_pipe_path: bad_pipe.as_ptr(),
-                reserved: [0; 3],
+                reserved: [0; 2],
                 ..bad_reserved
             };
             assert_eq!(
@@ -877,7 +903,7 @@ mod tests {
             oversized.push(0);
             let oversized_params = OpenVmmVmmsCreateParams {
                 disk_path: oversized.as_ptr(),
-                reserved: [0; 3],
+                reserved: [0; 2],
                 ..bad_reserved
             };
             assert_eq!(
@@ -888,7 +914,7 @@ mod tests {
             // Larger-than-v1 struct_size must be rejected cleanly.
             let oversized_struct = OpenVmmVmmsCreateParams {
                 struct_size: (size_of::<OpenVmmVmmsCreateParams>() as u32) + 8,
-                reserved: [0; 3],
+                reserved: [0; 2],
                 ..bad_reserved
             };
             assert_eq!(

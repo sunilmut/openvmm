@@ -27,7 +27,10 @@ use windows_sys::Win32::Foundation::E_INVALIDARG;
 use windows_sys::Win32::Foundation::E_NOINTERFACE;
 use windows_sys::Win32::Foundation::E_POINTER;
 use windows_sys::Win32::Foundation::E_UNEXPECTED;
+use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+use windows_sys::Win32::Foundation::ERROR_SEM_TIMEOUT;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT;
@@ -74,6 +77,7 @@ use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 use windows_sys::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION;
 use windows_sys::Win32::System::JobObjects::JobObjectExtendedLimitInformation;
 use windows_sys::Win32::System::JobObjects::SetInformationJobObject;
+use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
 use windows_sys::Win32::System::Threading::CreateProcessAsUserW;
 use windows_sys::Win32::System::Threading::CreateProcessW;
@@ -144,6 +148,31 @@ pub fn validate_named_pipe_path(pipe_path: &Path) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Checks whether a local Windows named pipe server already exists at
+/// `pipe_path` without consuming a server instance or opening the pipe.
+///
+/// Mirrors Hyper-V's `CreateSerialNamedPipe` auto-detection: returns `Ok(true)`
+/// when a pipe server is already listening (e.g., Azure HostAgent's RDNPC
+/// `SerialPort_Listen`), and `Ok(false)` when no pipe exists yet so the worker
+/// should create a new server atomically via `FILE_CREATE`.
+pub fn named_pipe_exists(pipe_path: &Path) -> io::Result<bool> {
+    validate_named_pipe_path(pipe_path)?;
+    let wide = encode_wide_nul(pipe_path.as_os_str());
+    // SAFETY: `wide` is a NUL-terminated UTF-16 pipe path; timeout `0` performs
+    // a non-blocking existence check without opening a handle.
+    if unsafe { WaitNamedPipeW(wide.as_ptr(), 0) } != 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error().map(|c| c as u32) {
+        Some(ERROR_FILE_NOT_FOUND) => Ok(false),
+        // `ERROR_SEM_TIMEOUT` means the pipe exists but no instance was free in 0 ms.
+        // `ERROR_ACCESS_DENIED` also proves a pipe object already exists at that name.
+        Some(ERROR_SEM_TIMEOUT | ERROR_ACCESS_DENIED) => Ok(true),
+        _ => Err(err),
+    }
 }
 
 /// Converts a Win32 error code into an `HRESULT` matching `HRESULT_FROM_WIN32`.
@@ -880,6 +909,50 @@ mod tests {
         assert!(validate_named_pipe_path(Path::new(r"\\.\pipe\..\escape")).is_err());
         assert!(validate_named_pipe_path(Path::new(r"\\.\pipe\nested\name")).is_err());
         assert!(validate_named_pipe_path(Path::new(r"\\.\pipe\slash/name")).is_err());
+    }
+
+    #[test]
+    fn named_pipe_exists_detects_missing_and_active_pipe_servers() {
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_FIRST_PIPE_INSTANCE;
+        use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+        use windows_sys::Win32::System::Pipes::CreateNamedPipeW;
+        use windows_sys::Win32::System::Pipes::PIPE_READMODE_BYTE;
+        use windows_sys::Win32::System::Pipes::PIPE_TYPE_BYTE;
+        use windows_sys::Win32::System::Pipes::PIPE_WAIT;
+
+        let mut raw = [0u8; 8];
+        getrandom::fill(&mut raw).expect("random bytes");
+        let suffix: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let pipe_path = std::path::PathBuf::from(format!(r"\\.\pipe\ov-test-exists-{suffix}"));
+
+        assert!(
+            !named_pipe_exists(&pipe_path).expect("missing pipe check"),
+            "non-existent pipe must report false"
+        );
+
+        let wide = encode_wide_nul(pipe_path.as_os_str());
+        // SAFETY: Creating a temporary named pipe server for existence testing;
+        // closed when `_server` drops at end of scope.
+        let server_raw = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                0,
+                ptr::null(),
+            )
+        };
+        assert_ne!(server_raw, INVALID_HANDLE_VALUE);
+        // SAFETY: `server_raw` is a newly created pipe handle owned by this test.
+        let _server = unsafe { OwnedHandle::from_raw_handle(server_raw) };
+
+        assert!(
+            named_pipe_exists(&pipe_path).expect("active pipe check"),
+            "active pipe server must report true"
+        );
     }
 
     #[test]

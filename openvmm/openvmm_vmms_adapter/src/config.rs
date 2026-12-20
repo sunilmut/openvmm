@@ -41,6 +41,20 @@ pub fn validate_vm_id(vm_id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// COM1 Win32 named-pipe connection mode.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
+pub enum SerialPipeMode {
+    /// Match Hyper-V's `CreateSerialNamedPipe`: connect as a client when the
+    /// named pipe already exists (e.g., Azure HostAgent RDNPC), otherwise
+    /// create the named pipe server atomically with an explicit SDDL.
+    #[default]
+    Auto,
+    /// Always create the named pipe as a server (`FILE_CREATE` + atomic SDDL).
+    ServerOnly,
+    /// Always connect as a client to an already-existing named pipe server.
+    ClientOnly,
+}
+
 /// Validated configuration for launching an OpenVMM worker and creating its VM.
 pub struct WorkerConfig {
     /// VM identifier string (plain GUID without braces).
@@ -53,6 +67,8 @@ pub struct WorkerConfig {
     pub disk_path: Option<PathBuf>,
     /// Optional COM1 Win32 named pipe path (`\\.\pipe\...`).
     pub com1_pipe_path: Option<PathBuf>,
+    /// COM1 named-pipe server/client negotiation mode.
+    pub com1_pipe_mode: SerialPipeMode,
     /// Directory where worker sockets and logs are written.
     pub log_directory: PathBuf,
     /// Guest RAM in MiB.
@@ -100,6 +116,7 @@ impl WorkerConfig {
     pub fn to_create_vm_request(
         &self,
         com2_pipe_path: &str,
+        com1_connect: bool,
         com1_sddl: Option<&str>,
     ) -> anyhow::Result<vmservice::CreateVmRequest> {
         self.validate()?;
@@ -125,8 +142,12 @@ impl WorkerConfig {
             ports.push(vmservice::serial_config::Config {
                 port: 0,
                 socket_path: path_to_utf8(com1).context("com1_pipe_path is not valid UTF-8")?,
-                connect: false,
-                windows_security_descriptor: com1_sddl.unwrap_or_default().to_owned(),
+                connect: com1_connect,
+                windows_security_descriptor: if com1_connect {
+                    String::new()
+                } else {
+                    com1_sddl.unwrap_or_default().to_owned()
+                },
             });
         }
         if !com2_pipe_path.is_empty() {
@@ -198,6 +219,7 @@ mod tests {
             firmware_path: PathBuf::from(r"C:\test\MSVM.fd"),
             disk_path: Some(PathBuf::from(r"C:\vhds\ubuntu\bionic.VHDX")),
             com1_pipe_path: Some(PathBuf::from(r"\\.\pipe\Ubuntu-com1")),
+            com1_pipe_mode: SerialPipeMode::Auto,
             log_directory: PathBuf::from(r"C:\test\logs"),
             memory_mb: 2048,
             processor_count: 2,
@@ -235,6 +257,7 @@ mod tests {
         let req = cfg
             .to_create_vm_request(
                 r"\\.\pipe\vmms-openvmm-test-com2",
+                false,
                 Some("D:P(A;;GA;;;SY)(A;;GRGW;;;BA)"),
             )
             .expect("valid request");
@@ -254,13 +277,32 @@ mod tests {
         assert_eq!(ports.len(), 2);
         assert_eq!(ports[0].port, 0);
         assert_eq!(ports[0].socket_path, r"\\.\pipe\Ubuntu-com1");
+        assert!(!ports[0].connect);
         assert_eq!(
             ports[0].windows_security_descriptor,
             "D:P(A;;GA;;;SY)(A;;GRGW;;;BA)"
         );
         assert_eq!(ports[1].port, 1);
         assert_eq!(ports[1].socket_path, r"\\.\pipe\vmms-openvmm-test-com2");
+        assert!(!ports[1].connect);
         assert!(ports[1].windows_security_descriptor.is_empty());
+
+        // Client mode must set connect=true and omit server SDDL.
+        let client_req = cfg
+            .to_create_vm_request(
+                r"\\.\pipe\vmms-openvmm-test-com2",
+                true,
+                Some("D:P(A;;GA;;;SY)(A;;GRGW;;;BA)"),
+            )
+            .expect("valid client-mode request");
+        let client_ports = client_req
+            .config
+            .expect("vm config")
+            .serial_config
+            .expect("serial")
+            .ports;
+        assert!(client_ports[0].connect);
+        assert!(client_ports[0].windows_security_descriptor.is_empty());
     }
 
     #[test]
