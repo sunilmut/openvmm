@@ -557,4 +557,167 @@ mod tests {
         client_task.await;
         leader.shutdown().await;
     }
+
+    const MAX_INVITATION_DATA_LEN: usize = 4096;
+    const MAX_INVITATION_FD_COUNT: usize = 4;
+    const SAMPLE_FILE_TAGS: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
+    const FOLLOWUP_PAYLOAD: [u8; 3] = [0xfe, 0, 0x81];
+    const PATTERN_MODULUS: usize = 251;
+
+    fn file_identity(file: &std::fs::File) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata().unwrap();
+        (m.dev(), m.ino())
+    }
+
+    fn make_tagged_files(tags: &[u8]) -> (Vec<std::fs::File>, Vec<(u64, u64)>) {
+        let mut files = Vec::with_capacity(tags.len());
+        let mut ids = Vec::with_capacity(tags.len());
+        for &tag in tags {
+            let mut file = tempfile::tempfile().unwrap();
+            Write::write_all(&mut file, &[tag]).unwrap();
+            ids.push(file_identity(&file));
+            files.push(file);
+        }
+        (files, ids)
+    }
+
+    fn resource_fd_identities(resources: Vec<Resource>) -> Vec<(u64, u64)> {
+        resources
+            .into_iter()
+            .map(|resource| {
+                let Resource::Os(OsResource::Fd(fd)) = resource else {
+                    panic!("expected a file descriptor");
+                };
+                file_identity(&std::fs::File::from(fd))
+            })
+            .collect()
+    }
+
+    async fn join_raw_frame(
+        driver: &DefaultDriver,
+        dir: &Path,
+        name: &str,
+        frame: &[u8],
+    ) -> JoinByPathError {
+        use futures::AsyncWriteExt;
+
+        let path = dir.join(name);
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut listener = PolledSocket::new(driver, listener).unwrap();
+        let (_send, recv) = mesh_channel::channel::<u32>();
+        let ((), result) = futures::join!(
+            async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = PolledSocket::new(driver, stream).unwrap();
+                stream.write_all(frame).await.unwrap();
+            },
+            UnixNode::join_by_path(driver.clone(), &path, recv.into())
+        );
+        result.err().expect("invalid invitation was accepted")
+    }
+
+    fn encode_frame_header(data_len: usize, fd_count: usize) -> [u8; 8] {
+        let mut header = [0u8; 8];
+        header[..4].copy_from_slice(&(data_len as u32).to_le_bytes());
+        header[4..].copy_from_slice(&(fd_count as u32).to_le_bytes());
+        header
+    }
+
+    // Test: Receive two independently framed messages, one at both size caps.
+    // Expected: Full bytes and file identities survive without frame overlap.
+    #[async_test]
+    async fn payload_frame_boundaries_preserve_bytes_and_descriptors(driver: DefaultDriver) {
+        use futures::AsyncWriteExt;
+
+        let (left, right) = UnixStream::pair().unwrap();
+        let mut left = PolledSocket::new(&driver, left).unwrap();
+        let mut right = PolledSocket::new(&driver, right).unwrap();
+        let (files, identities) = make_tagged_files(&SAMPLE_FILE_TAGS);
+        let payload: Vec<_> = (0..MAX_INVITATION_DATA_LEN)
+            .map(|i| (i % PATTERN_MODULUS) as u8)
+            .collect();
+        let header = encode_frame_header(payload.len(), files.len());
+        let sent = send_with_fds(
+            left.get().as_fd(),
+            &[IoSlice::new(&header), IoSlice::new(&payload)],
+            files.iter().map(|file| file.as_fd()),
+        )
+        .unwrap();
+        assert_eq!(sent, header.len() + payload.len());
+        drop(files);
+        let second_header = encode_frame_header(FOLLOWUP_PAYLOAD.len(), 0);
+        left.write_all(&[&second_header[..], &FOLLOWUP_PAYLOAD].concat())
+            .await
+            .unwrap();
+        let first = recv_serialized(&mut right).await.unwrap();
+        assert_eq!(first.data, payload);
+        assert_eq!(resource_fd_identities(first.resources), identities);
+        let second = recv_serialized(&mut right).await.unwrap();
+        assert_eq!(second.data, FOLLOWUP_PAYLOAD);
+        assert!(second.resources.is_empty());
+    }
+
+    // Test: Send oversized data, too many fds, and mismatched fd counts from a
+    //       raw Unix listener during join_by_path.
+    // Expected: Public join rejects each with the exact typed RecvPayloadError.
+    #[async_test]
+    async fn join_by_path_rejects_oversized_and_mismatched_frames(driver: DefaultDriver) {
+        let dir = tempfile::tempdir().unwrap();
+        let err = join_raw_frame(&driver, dir.path(), "len.sock", &[1, 16, 0, 0, 0, 0, 0, 0]).await;
+        assert!(matches!(
+            err,
+            JoinByPathError::Recv(RecvPayloadError::DataTooLarge {
+                len: 4097,
+                max: MAX_INVITATION_DATA_LEN
+            })
+        ));
+        let err = join_raw_frame(&driver, dir.path(), "fds.sock", &[0, 0, 0, 0, 5, 0, 0, 0]).await;
+        assert!(matches!(
+            err,
+            JoinByPathError::Recv(RecvPayloadError::TooManyFds {
+                count: 5,
+                max: MAX_INVITATION_FD_COUNT
+            })
+        ));
+        let err = join_raw_frame(&driver, dir.path(), "miss.sock", &[0, 0, 0, 0, 4, 0, 0, 0]).await;
+        assert!(matches!(
+            err,
+            JoinByPathError::Recv(RecvPayloadError::FdCountMismatch {
+                expected: MAX_INVITATION_FD_COUNT,
+                actual: 0
+            })
+        ));
+    }
+
+    // Test: Send truncated header, truncated payload, and invalid protobuf
+    //       bytes from a raw Unix listener during join_by_path.
+    // Expected: Truncations yield UnexpectedEof and corrupt bytes yield
+    //       Deserialize.
+    #[async_test]
+    async fn join_by_path_rejects_truncated_and_corrupt_frames(driver: DefaultDriver) {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, frame) in [
+            ("short-hdr.sock", &[0u8, 0, 0][..]),
+            ("short-body.sock", &[2, 0, 0, 0, 0, 0, 0, 0, 1][..]),
+        ] {
+            let err = join_raw_frame(&driver, dir.path(), name, frame).await;
+            assert!(matches!(
+                err,
+                JoinByPathError::Recv(RecvPayloadError::Io(e))
+                    if e.kind() == io::ErrorKind::UnexpectedEof
+            ));
+        }
+        let err = join_raw_frame(
+            &driver,
+            dir.path(),
+            "corrupt.sock",
+            &[1, 0, 0, 0, 0, 0, 0, 0, 0xff],
+        )
+        .await;
+        assert!(matches!(
+            err,
+            JoinByPathError::Recv(RecvPayloadError::Deserialize(_))
+        ));
+    }
 }

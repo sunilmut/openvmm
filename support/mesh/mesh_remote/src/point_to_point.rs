@@ -341,4 +341,119 @@ mod tests {
         let result = receiver.recv().await;
         assert!(result.is_err(), "expected error, got {:?}", result);
     }
+
+    const MESH_HEADER_MAGIC: &[u8; 4] = b"mesh";
+    const ADDRESS_HEADER_LEN: usize = 36;
+    const HEADER_FILL_BYTE: u8 = 0x33;
+
+    // Test: Exchange address identities against an independently encoded peer
+    //       header.
+    // Expected: Both UUIDs retain byte order, and the emitted header uses the
+    //       mesh wire format.
+    #[async_test]
+    async fn address_handshake_preserves_wire_identities() {
+        use futures::io::Cursor;
+        use mesh_node::common::Address;
+        use mesh_node::common::NodeId;
+        use mesh_node::common::PortId;
+        use mesh_node::common::Uuid;
+
+        let local = Address::new(
+            NodeId(Uuid(std::array::from_fn(|i| i as u8))),
+            PortId(Uuid(std::array::from_fn(|i| 0x10 + i as u8))),
+        );
+        let mut peer = MESH_HEADER_MAGIC.to_vec();
+        peer.extend(0x30..0x40);
+        peer.extend(0x50..0x60);
+        let mut input = Cursor::new(peer);
+        let mut output = Cursor::new(Vec::new());
+        let address = super::exchange_addresses(local, &mut output, &mut input)
+            .await
+            .unwrap();
+        assert_eq!((address.node.0).0, std::array::from_fn(|i| 0x30 + i as u8));
+        assert_eq!((address.port.0).0, std::array::from_fn(|i| 0x50 + i as u8));
+        let mut expected = MESH_HEADER_MAGIC.to_vec();
+        expected.extend(0x00..0x10);
+        expected.extend(0x10..0x20);
+        assert_eq!(*output.get_ref(), expected);
+    }
+
+    // Test: Present a full-length peer address header with an invalid magic
+    //       prefix.
+    // Expected: Handshake fails with InvalidData and the header error message.
+    #[async_test]
+    async fn address_handshake_rejects_bad_magic() {
+        use futures::io::Cursor;
+        use mesh_node::common::Address;
+        use mesh_node::common::NodeId;
+        use mesh_node::common::PortId;
+
+        let mut header = b"Mesh".to_vec();
+        header.extend([HEADER_FILL_BYTE; ADDRESS_HEADER_LEN - 4]);
+        let mut input = Cursor::new(header);
+        let mut output = Cursor::new(Vec::new());
+        let error = super::exchange_addresses(
+            Address::new(NodeId::new(), PortId::new()),
+            &mut output,
+            &mut input,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "invalid address header");
+    }
+
+    // Test: Present every truncated peer address header length below 36 bytes.
+    // Expected: Every truncation returns UnexpectedEof.
+    #[async_test]
+    async fn address_handshake_rejects_all_truncated_headers() {
+        use futures::io::Cursor;
+        use mesh_node::common::Address;
+        use mesh_node::common::NodeId;
+        use mesh_node::common::PortId;
+
+        for length in 0..ADDRESS_HEADER_LEN {
+            let mut header = MESH_HEADER_MAGIC.to_vec();
+            header.extend([HEADER_FILL_BYTE; ADDRESS_HEADER_LEN - 4]);
+            header.truncate(length);
+            let mut input = Cursor::new(header);
+            let mut output = Cursor::new(Vec::new());
+            let error = super::exchange_addresses(
+                Address::new(NodeId::new(), PortId::new()),
+                &mut output,
+                &mut input,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof,
+                "length {length}"
+            );
+        }
+    }
+
+    // Test: Shut down a mesh after its header reaches a silent peer.
+    // Expected: Cancellation closes the stream and the unbridged channel.
+    #[async_test]
+    async fn shutdown_cancels_pending_address_exchange(driver: DefaultDriver) {
+        use futures::AsyncReadExt;
+
+        let (left, right) = UnixStream::pair().unwrap();
+        let left = PolledSocket::new(&driver, left).unwrap();
+        let mut peer = PolledSocket::new(&driver, right).unwrap();
+        let (send, mut recv) = channel::<u32>();
+        let mesh = PointToPointMesh::new(&driver, left, send.into());
+        let mut header = [0; ADDRESS_HEADER_LEN];
+        peer.read_exact(&mut header).await.unwrap();
+        assert_eq!(&header[..4], MESH_HEADER_MAGIC);
+        mesh.shutdown().await;
+        assert!(matches!(
+            recv.recv().await.unwrap_err(),
+            mesh_channel::RecvError::Closed
+        ));
+        let mut remaining = Vec::new();
+        peer.read_to_end(&mut remaining).await.unwrap();
+        assert!(remaining.is_empty());
+    }
 }

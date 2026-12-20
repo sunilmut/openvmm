@@ -2267,5 +2267,133 @@ mod tests {
                 assert_read_ends_closed(writers);
             }
         }
+
+        const SHUTDOWN_BATCH_SPECS: [(usize, usize); 3] =
+            [(1, 1), (254, MAX_SMALL_EVENT_SIZE + 0x1000), (1, 37)];
+
+        fn queue_fd_batch(
+            send: &Sender<FdBatch>,
+            seq: u32,
+            count: usize,
+            length: usize,
+        ) -> (Vec<u8>, Vec<(u64, u64)>, Vec<PipeWriter>) {
+            let (readers, writers) = pipes(count);
+            let ids: Vec<_> = readers.iter().map(|fd| file_id(fd.as_fd())).collect();
+            let payload: Vec<u8> = (0..length).map(|i| i as u8).collect();
+            send.send(FdBatch {
+                seq,
+                payload: payload.clone(),
+                fds: readers,
+            });
+            (payload, ids, writers)
+        }
+
+        // Test: Send an EVENT packet over SEQPACKET and STREAM UnixSockets to
+        //       a raw peer socket.
+        // Expected: SEQPACKET sends raw packet bytes while STREAM prepends a
+        //       4-byte little-endian length prefix.
+        #[async_test]
+        async fn framing_wire_bytes_match_socket_type(driver: DefaultDriver) {
+            for ty in SOCKET_TYPES {
+                let (a, b) = Socket::pair(Domain::UNIX, ty, None).unwrap();
+                let socket = UnixSocket::new(&driver, a).unwrap();
+                let mut packet = [EVENT, 0, 0, 0, 0, 0, 0, 0];
+                socket.send_packet(&mut packet, &[]).await.unwrap();
+                let mut wire = [0u8; 12];
+                let n = unix_socket::ScmReceiver::new(0)
+                    .recv(b.as_fd(), &mut wire)
+                    .unwrap();
+                let expected: &[u8] = if ty == Type::SEQPACKET {
+                    &[1, 0, 0, 0, 0, 0, 0, 0]
+                } else {
+                    &[8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+                };
+                assert_eq!(&wire[..n], expected, "{ty:?}");
+            }
+        }
+
+        // Test: Queue inline and split/memfd messages with pipe descriptors,
+        //       shut down the sender node, and only then receive them.
+        // Expected: Ordered payloads and descriptor identities survive sender
+        //       shutdown; dropping each batch closes every pipe reader.
+        #[async_test]
+        async fn queued_descriptor_batches_survive_sender_shutdown(driver: DefaultDriver) {
+            use crate::unix_node::UnixNode;
+
+            let leader = UnixNode::new(driver.clone());
+            let (leader_send, mut recv) = channel::<FdBatch>();
+            let invitation = leader.invite(leader_send.into()).await.unwrap();
+            let (send, follower_recv) = channel::<FdBatch>();
+            let follower = UnixNode::join(driver, invitation, follower_recv.into())
+                .await
+                .unwrap();
+            let expected: Vec<_> = SHUTDOWN_BATCH_SPECS
+                .into_iter()
+                .enumerate()
+                .map(|(seq, (count, len))| queue_fd_batch(&send, seq as u32, count, len))
+                .collect();
+            drop(send);
+            follower.shutdown().await;
+            for (seq, (payload, ids, writers)) in expected.into_iter().enumerate() {
+                let got = recv.recv().await.unwrap();
+                assert_eq!(got.seq, seq as u32);
+                assert_eq!(got.payload, payload);
+                let got_ids: Vec<_> = got.fds.iter().map(|fd| file_id(fd.as_fd())).collect();
+                assert_eq!(got_ids, ids);
+                drop(got);
+                assert_read_ends_closed(writers);
+            }
+            drop(recv);
+            leader.shutdown().await;
+        }
+    }
+
+    // Test: Drop a joined follower while its local application receiver stays
+    //       open on the leader side.
+    // Expected: The receiver observes RecvError::Error and leader shuts down.
+    #[async_test]
+    async fn dropped_follower_fails_local_receiver(driver: DefaultDriver) {
+        let leader = UnixNode::new(driver.clone());
+        let (_send, recv) = channel::<u32>();
+        let invitation = leader.invite(recv.into()).await.unwrap();
+        let (send2, mut recv2) = channel::<u32>();
+        let follower = UnixNode::join(driver, invitation, send2.into())
+            .await
+            .unwrap();
+        drop(follower);
+        assert!(matches!(
+            recv2.recv().await.unwrap_err(),
+            RecvError::Error(_)
+        ));
+        leader.shutdown().await;
+    }
+
+    // Test: Drop one invitation without joining, then invite and join another
+    //       peer on the same leader node.
+    // Expected: The dropped invitation errors while the second peer delivers
+    //       its exact byte payload.
+    #[async_test]
+    async fn failed_invitation_preserves_subsequent_peer_delivery(driver: DefaultDriver) {
+        let leader = UnixNode::new(driver.clone());
+        let (bad_send, mut bad_recv) = channel::<()>();
+        drop(leader.invite(bad_send.into()).await.unwrap());
+        assert!(matches!(
+            bad_recv.recv().await.unwrap_err(),
+            RecvError::Error(_)
+        ));
+        drop(bad_recv);
+
+        let (send, recv) = channel::<Vec<u8>>();
+        let invitation = leader.invite(recv.into()).await.unwrap();
+        let (remote_send, mut remote_recv) = channel::<Vec<u8>>();
+        let follower = UnixNode::join(driver, invitation, remote_send.into())
+            .await
+            .unwrap();
+        let payload = vec![0, 0xff, 0x80, 7];
+        send.send(payload.clone());
+        assert_eq!(remote_recv.recv().await.unwrap(), payload);
+        drop((send, remote_recv));
+        follower.shutdown().await;
+        leader.shutdown().await;
     }
 }
