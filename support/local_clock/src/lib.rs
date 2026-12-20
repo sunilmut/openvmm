@@ -344,3 +344,138 @@ mod inspect_ext {
     pub trait InspectableLocalClock: LocalClock + Inspect {}
     impl<T: LocalClock + Inspect> InspectableLocalClock for T {}
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use std::time::SystemTime;
+    use std::time::UNIX_EPOCH;
+    use test_with_tracing::test;
+
+    const ONE_DAY_PLUS_ONE_MS: i64 = 86_400_001;
+    const EPOCH_ROUND_TRIP_SAMPLES: [i64; 7] = [
+        -ONE_DAY_PLUS_ONE_MS,
+        -1001,
+        -1,
+        0,
+        1,
+        1001,
+        ONE_DAY_PLUS_ONE_MS,
+    ];
+    const SUBMILLI_MAX_NANOS: u64 = 999_999;
+    const ROUND_TRIP_DELTA_MS: i64 = 37;
+    #[cfg(feature = "jiff_exts")]
+    const JIFF_SAMPLE_MILLIS: [i64; 3] = [-123_456_789, 0, 123_456_789];
+    #[cfg(feature = "jiff_exts")]
+    const JIFF_OFFSET_HOURS: i8 = 5;
+
+    // Test: Convert epoch-relative times between SystemTime and LocalClockTime.
+    // Expected: Whole milliseconds round-trip across the epoch and sub-ms
+    //           inputs truncate toward zero.
+    #[test]
+    fn epoch_conversions_preserve_milliseconds_and_truncate_submillis() {
+        let step = LocalClockDelta::from_millis(ROUND_TRIP_DELTA_MS);
+        for millis in EPOCH_ROUND_TRIP_SAMPLES {
+            let time = LocalClockTime::from_millis_since_unix_epoch(millis);
+            let system = if millis < 0 {
+                UNIX_EPOCH - Duration::from_millis(millis.unsigned_abs())
+            } else {
+                UNIX_EPOCH + Duration::from_millis(millis as u64)
+            };
+            assert_eq!(
+                LocalClockTime::from(system).as_millis_since_unix_epoch(),
+                millis
+            );
+            assert_eq!(SystemTime::from(time), system);
+            assert_eq!((time + step - step).as_millis_since_unix_epoch(), millis);
+        }
+        let sub = Duration::from_nanos(SUBMILLI_MAX_NANOS);
+        assert_eq!(
+            LocalClockTime::from(UNIX_EPOCH - sub).as_millis_since_unix_epoch(),
+            0
+        );
+        assert_eq!(
+            LocalClockTime::from(UNIX_EPOCH + sub).as_millis_since_unix_epoch(),
+            0
+        );
+    }
+
+    // Test: Compute signed deltas across epoch and convert Duration/Default.
+    // Expected: Time differences preserve sign, delta add/sub stay exact,
+    //           Duration truncates to millis, and Default yields zero.
+    #[test]
+    fn signed_time_and_delta_arithmetic_preserve_direction() {
+        let earlier = LocalClockTime::from_millis_since_unix_epoch(-1250);
+        let later = LocalClockTime::from_millis_since_unix_epoch(750);
+        assert_eq!((later - earlier).as_millis(), 2000);
+        assert_eq!((earlier - later).as_millis(), -2000);
+        assert_eq!(
+            (LocalClockDelta::from_millis(-3) + LocalClockDelta::from_millis(8)).as_millis(),
+            5
+        );
+        assert_eq!(
+            (LocalClockDelta::from_millis(-3) - LocalClockDelta::from_millis(8)).as_millis(),
+            -11
+        );
+        assert_eq!(
+            LocalClockDelta::from(Duration::from_micros(1234)).as_millis(),
+            1
+        );
+        assert_eq!(LocalClockDelta::default().as_millis(), 0);
+        assert_eq!(LocalClockTime::default().as_millis_since_unix_epoch(), 0);
+    }
+
+    // Test: Share mock clock accessors across reprogramming, forward/backward
+    //       ticks, and dropping the owning MockLocalClock.
+    // Expected: Accessors observe one shared clock, an independent clock stays
+    //           untouched, and surviving accessors remain usable.
+    #[test]
+    fn mock_accessors_share_reprogrammed_time_but_not_other_clocks() {
+        let mut clock = MockLocalClock::new();
+        let mut independent = MockLocalClock::new();
+        let untouched = independent.get_time();
+        let accessor = clock.accessor();
+        let clone = accessor.clone();
+        clock.set_time(LocalClockTime::from_millis_since_unix_epoch(-10));
+        clone.tick(Duration::from_millis(15));
+        assert_eq!(clock.get_time().as_millis_since_unix_epoch(), 5);
+        accessor.tick_backwards(Duration::from_millis(8));
+        assert_eq!(clone.get_time().as_millis_since_unix_epoch(), -3);
+        assert_eq!(clock.get_time().as_millis_since_unix_epoch(), -3);
+        assert_eq!(independent.get_time(), untouched);
+        drop(clock);
+        clone.tick(Duration::from_micros(1999));
+        assert_eq!(accessor.get_time().as_millis_since_unix_epoch(), -2);
+    }
+
+    // Test: Convert UTC timestamps, zoned timestamps, and signed durations at
+    //       ordinary and out-of-range boundaries.
+    // Expected: Zone offsets preserve the instant, milliseconds round-trip,
+    //           and values outside Jiff's range return Err.
+    #[cfg(feature = "jiff_exts")]
+    #[test]
+    fn jiff_conversions_preserve_instant_and_reject_out_of_range_time() {
+        let tz = jiff::tz::TimeZone::fixed(jiff::tz::offset(JIFF_OFFSET_HOURS));
+        for millis in JIFF_SAMPLE_MILLIS {
+            let timestamp = jiff::Timestamp::from_millisecond(millis).unwrap();
+            let local = LocalClockTime::from(timestamp);
+            assert_eq!(local.as_millis_since_unix_epoch(), millis);
+            assert_eq!(jiff::Timestamp::try_from(local).unwrap(), timestamp);
+            assert_eq!(LocalClockTime::from(timestamp.to_zoned(tz.clone())), local);
+            let duration = jiff::SignedDuration::from_millis(millis);
+            let delta = LocalClockDelta::from(duration);
+            assert_eq!(delta.as_millis(), millis);
+            assert_eq!(jiff::SignedDuration::from(delta), duration);
+        }
+        for millis in [i64::MIN, i64::MAX] {
+            assert!(
+                jiff::Timestamp::try_from(LocalClockTime::from_millis_since_unix_epoch(millis))
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod compliance_tests;
