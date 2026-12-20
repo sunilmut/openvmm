@@ -4085,4 +4085,6 @@ mod tests {
         assert!(!distributor.irq_pending(&redistributor, true));
         assert_eq!(distributor.ack(&mut redistributor, true), 1023);
     }
+
+    mod behavior;
 }
