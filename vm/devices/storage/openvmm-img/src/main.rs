@@ -1350,3 +1350,234 @@ mod tests {
         assert_eq!(std::fs::read(output_path).unwrap(), data);
     }
 }
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    use pal_async::DefaultDriver;
+    use std::path::Path;
+    use test_with_tracing::test;
+
+    fn command(args: &[&str]) -> Command {
+        CliArgs::try_parse_from(std::iter::once("openvmm-img").chain(args.iter().copied()))
+            .unwrap()
+            .command
+    }
+
+    fn arg(path: &Path) -> &str {
+        path.to_str().unwrap()
+    }
+
+    async fn run_cli(driver: &DefaultDriver, args: &[&str]) {
+        run(command(args), driver)
+            .await
+            .unwrap_or_else(|e| panic!("{args:?}: {e:#}"));
+    }
+
+    async fn assert_cli_err(driver: &DefaultDriver, args: &[&str], expected: &str) {
+        let error = run(command(args), driver).await.unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains(expected), "{args:?}: {message}");
+    }
+
+    fn convert_args<'a>(
+        src: &'a str,
+        dst: &'a str,
+        fmt: &'a str,
+        opts: Option<&'a str>,
+    ) -> Vec<&'a str> {
+        let mut args = vec!["convert", src, "-o", dst, "--output-format", fmt];
+        if let Some(opts) = opts {
+            args.extend(["--format-options", opts]);
+        }
+        args
+    }
+
+    async fn run_convert(
+        driver: &DefaultDriver,
+        src: &Path,
+        dst: &Path,
+        fmt: &str,
+        opts: Option<&str>,
+    ) {
+        let args = convert_args(arg(src), arg(dst), fmt, opts);
+        run_cli(driver, &args).await;
+    }
+
+    async fn assert_convert_err(
+        driver: &DefaultDriver,
+        src: &Path,
+        dst: &Path,
+        fmt: &str,
+        opts: Option<&str>,
+        expected: &str,
+    ) {
+        let args = convert_args(arg(src), arg(dst), fmt, opts);
+        assert_cli_err(driver, &args, expected).await;
+        assert!(!dst.exists(), "{args:?}");
+    }
+
+    fn patterned_raw_bytes() -> Vec<u8> {
+        let mut data = vec![0u8; 3 * 1024 * 1024 + 4096];
+        data[..4096].fill(0x11);
+        data[2 * 1024 * 1024 + 512..2 * 1024 * 1024 + 1024].fill(0x22);
+        data[3 * 1024 * 1024..].fill(0x33);
+        data
+    }
+
+    async fn assert_vhdx_allocation(path: &Path, expected_size: u64, fully_allocated: bool) {
+        let image = VhdxFile::open(BlockingFile::open(path, true).unwrap())
+            .read_only()
+            .await
+            .unwrap();
+        assert_eq!(image.disk_size(), expected_size);
+        assert_eq!(
+            image.is_fully_allocated(),
+            fully_allocated,
+            "{}",
+            path.display()
+        );
+    }
+
+    // Test: Convert patterned raw -> dynamic VHDX -> fixed VHDX -> raw via CLI.
+    // Expected: Allocation modes and disk sizes match, and final raw bytes
+    // equal the original byte-for-byte including partial final chunk and zeros.
+    #[pal_async::async_test]
+    async fn cli_converts_through_both_vhdx_allocations(driver: DefaultDriver) {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("in.img");
+        let dynamic = dir.path().join("dyn.vhdx");
+        let fixed = dir.path().join("fixed.vhdx");
+        let out = dir.path().join("out.raw");
+        let data = patterned_raw_bytes();
+        fs_err::write(&raw, &data).unwrap();
+
+        run_convert(&driver, &raw, &dynamic, "vhdx", None).await;
+        run_convert(&driver, &dynamic, &fixed, "vhdx", Some("allocation=fixed")).await;
+        run_convert(&driver, &fixed, &out, "raw", None).await;
+
+        assert_eq!(fs_err::read(&out).unwrap(), data);
+        assert_vhdx_allocation(&dynamic, data.len() as u64, false).await;
+        assert_vhdx_allocation(&fixed, data.len() as u64, true).await;
+    }
+
+    // Test: Run info, map, check, and format-options CLI subcommands on VHDX.
+    // Expected: Text and JSON reporting modes succeed for dynamic and fixed
+    // VHDX images as well as format-options queries.
+    #[pal_async::async_test]
+    async fn cli_reports_info_map_check_and_format_options(driver: DefaultDriver) {
+        let dir = tempfile::tempdir().unwrap();
+        let dynamic = dir.path().join("dyn.vhdx");
+        let fixed = dir.path().join("fixed.vhdx");
+        run_cli(&driver, &["create", arg(&dynamic), "--size", "4M"]).await;
+        run_convert(&driver, &dynamic, &fixed, "vhdx", Some("allocation=fixed")).await;
+
+        let commands: &[&[&str]] = &[
+            &["info", arg(&fixed), "--json"],
+            &["info", arg(&dynamic)],
+            &["map", arg(&dynamic), "--json"],
+            &["map", arg(&fixed)],
+            &["check", arg(&fixed)],
+            &["format-options"],
+            &["format-options", "raw"],
+            &["format-options", "vhdx"],
+        ];
+        for args in commands {
+            run_cli(&driver, args).await;
+        }
+    }
+
+    // Test: Request raw-to-raw, invalid format-options, or ambiguous input
+    // conversions through the CLI dispatcher.
+    // Expected: Each invalid conversion fails with an explanation and creates
+    // no output file.
+    #[pal_async::async_test]
+    async fn cli_rejects_invalid_raw_and_unknown_conversions(driver: DefaultDriver) {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("in.img");
+        let unknown = dir.path().join("in.bin");
+        let out = dir.path().join("out");
+        fs_err::write(&raw, vec![1u8; 1024 * 1024]).unwrap();
+        fs_err::write(&unknown, vec![1u8; 512]).unwrap();
+
+        let opts = Some("allocation=fixed");
+        assert_convert_err(&driver, &raw, &out, "raw", None, "raw-to-raw").await;
+        assert_convert_err(
+            &driver,
+            &raw,
+            &out,
+            "raw",
+            opts,
+            "does not accept --format-options",
+        )
+        .await;
+        assert_convert_err(
+            &driver,
+            &unknown,
+            &out,
+            "vhdx",
+            None,
+            "specify --input-format",
+        )
+        .await;
+    }
+
+    // Test: Request conversion of a differencing VHDX through the CLI.
+    // Expected: Conversion fails with a differencing-input error and creates
+    // no output file.
+    #[pal_async::async_test]
+    async fn cli_rejects_differencing_vhdx_conversion(driver: DefaultDriver) {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("parent.vhdx");
+        let child = dir.path().join("child.vhdx");
+        let out = dir.path().join("out");
+        run_cli(&driver, &["create", arg(&parent), "--size", "4M"]).await;
+        let child_args = [
+            "create",
+            arg(&child),
+            "--size",
+            "4M",
+            "--parent",
+            arg(&parent),
+        ];
+        run_cli(&driver, &child_args).await;
+
+        assert_convert_err(
+            &driver,
+            &child,
+            &out,
+            "raw",
+            None,
+            "differencing VHDX inputs",
+        )
+        .await;
+    }
+
+    // Test: Request unsupported create operations through the CLI dispatcher.
+    // Expected: Raw creation fails while preserving existing bytes, and an
+    // unknown extension fails without creating the target file.
+    #[pal_async::async_test]
+    async fn cli_rejects_unsupported_creations(driver: DefaultDriver) {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("existing.img");
+        let raw_bytes = vec![0x5au8; 512];
+        fs_err::write(&raw, &raw_bytes).unwrap();
+        let unknown = dir.path().join("new.bin");
+
+        assert_cli_err(
+            &driver,
+            &["create", arg(&raw), "--size", "1M", "--force"],
+            "creating raw images is not supported",
+        )
+        .await;
+        assert_eq!(fs_err::read(&raw).unwrap(), raw_bytes);
+
+        assert_cli_err(
+            &driver,
+            &["create", arg(&unknown), "--size", "1M"],
+            "specify --format",
+        )
+        .await;
+        assert!(!unknown.exists());
+    }
+}
