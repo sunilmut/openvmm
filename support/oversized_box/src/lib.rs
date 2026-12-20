@@ -323,3 +323,56 @@ mod tests {
         assert_eq!(replacement_drops.get(), 1);
     }
 }
+
+#[cfg(test)]
+mod additional_tests {
+    use crate::OversizedBox;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    struct Counted(Arc<AtomicUsize>);
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // Test: Replace and empty a dynamically dispatched value holding owned
+    //       resources, both unpinned and pinned.
+    // Expected: Each resource is released once across empty and empty_pinned.
+    #[test]
+    fn erased_and_pinned_contents_drop_once() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let value = OversizedBox::<_, [usize; 8]>::new(Counted(drops.clone()));
+        let erased: OversizedBox<dyn Send, _> = coerce!(value);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        let empty = OversizedBox::empty(erased);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        let next = OversizedBox::refill(empty, Counted(drops.clone()));
+        let pinned = OversizedBox::into_pin(next);
+        let empty = OversizedBox::empty_pinned(pinned);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        drop(empty);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    }
+
+    // Test: Mutate an unsized slice, refill with another type, and pin via
+    //       From and OversizedBox::pin.
+    // Expected: Mutable views update owned data and pinned views preserve it.
+    #[test]
+    fn unsized_mutation_and_pin_conversion_preserve_values() {
+        let value = OversizedBox::<_, [u64; 8]>::new([1u32, 2, 3]);
+        let mut slice: OversizedBox<[u32], _> = coerce!(value);
+        slice.as_mut()[1] = 9;
+        slice[2] = 7;
+        assert_eq!(slice.as_ref(), [1, 9, 7]);
+        let value = OversizedBox::refill(slice, String::from("new"));
+        let mut pinned: std::pin::Pin<_> = value.into();
+        pinned.as_mut().get_mut().push_str(" value");
+        assert_eq!(pinned.as_ref().get_ref(), "new value");
+        let pinned = OversizedBox::<_, [u64; 8]>::pin(17u64);
+        assert_eq!(*pinned, 17);
+    }
+}
