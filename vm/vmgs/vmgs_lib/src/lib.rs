@@ -572,3 +572,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod c_api_tests;
