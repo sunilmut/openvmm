@@ -375,6 +375,77 @@ async fn reads_across_ordered_extents() {
     );
 }
 
+const SECTOR_LEN: usize = SECTOR_SIZE as usize;
+const FIRST_EXTENT_BYTE: u8 = 0x31;
+const PARTIAL_SECTOR_BYTE: u8 = 0x42;
+const SECOND_EXTENT_LEAD_BYTE: u8 = 0x91;
+const SECOND_EXTENT_DATA_BYTE: u8 = 0xa2;
+const TWO_GB_FLAT_TYPE: &str = "twoGbMaxExtentFlat";
+
+fn write_chunks(dir: &tempfile::TempDir, name: &str, chunks: &[&[u8]]) -> PathBuf {
+    let path = dir.path().join(name);
+    std::fs::write(&path, chunks.concat()).unwrap();
+    path
+}
+
+#[cfg(target_os = "linux")]
+fn open_native_disk(path: &Path, driver: pal_async::DefaultDriver) -> Disk {
+    let handle = open_flat_vmdk(path, true).unwrap();
+    Disk::new(FlatVmdkDisk::new(handle, Some(Box::new(driver))).unwrap()).unwrap()
+}
+
+// Test: Read across a partial intermediate source sector and an offset extent.
+// Expected: Zero-padding ends at the extent boundary; the next source bytes
+//           immediately follow.
+#[cfg(target_os = "linux")]
+#[async_test]
+async fn preserves_padding_at_intermediate_extent_boundary(driver: pal_async::DefaultDriver) {
+    let dir = tempfile::tempdir().unwrap();
+    let s1 = [FIRST_EXTENT_BYTE; SECTOR_LEN];
+    let s2_lead = [SECOND_EXTENT_LEAD_BYTE; SECTOR_LEN];
+    let s2_data = [SECOND_EXTENT_DATA_BYTE; SECTOR_LEN];
+    write_chunks(&dir, "first.bin", &[&s1, &[PARTIAL_SECTOR_BYTE]]);
+    write_chunks(&dir, "second.bin", &[&s2_lead, &s2_data]);
+    let extents = "RW 2 FLAT \"first.bin\" 0\nRDONLY 1 FLAT \"second.bin\" 1";
+    let path = write_descriptor(&dir, &descriptor(TWO_GB_FLAT_TYPE, extents));
+    let expected = [&[PARTIAL_SECTOR_BYTE][..], &[0u8; SECTOR_LEN - 1], &s2_data].concat();
+
+    for disk in [open_disk(&path), open_native_disk(&path, driver)] {
+        assert_eq!(disk.sector_count(), 3);
+        assert_eq!(read_sectors(&disk, 1, 2).await, expected);
+    }
+}
+
+// Test: A missing later source must not yield a readable partial disk.
+// Expected: Opening identifies that source; fixing it restores ordered reads.
+#[async_test]
+async fn rejects_missing_later_extent_and_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    write_chunks(&dir, "first.bin", &[&[FIRST_EXTENT_BYTE; SECTOR_LEN]]);
+    let extents = "RW 1 FLAT \"first.bin\" 0\nRW 1 FLAT \"second.bin\" 0";
+    let path = write_descriptor(&dir, &descriptor(TWO_GB_FLAT_TYPE, extents));
+    let missing = dir.path().join("second.bin");
+    assert!(matches!(
+        open_flat_vmdk(&path, true),
+        Err(OpenError::OpenExtent { path, source })
+            if path == missing && source.kind() == io::ErrorKind::NotFound
+    ));
+
+    write_chunks(
+        &dir,
+        "second.bin",
+        &[&[SECOND_EXTENT_DATA_BYTE; SECTOR_LEN]],
+    );
+    let disk = open_disk(&path);
+    assert_eq!(disk.sector_count(), 2);
+    let expected = [
+        &[FIRST_EXTENT_BYTE; SECTOR_LEN][..],
+        &[SECOND_EXTENT_DATA_BYTE; SECTOR_LEN],
+    ]
+    .concat();
+    assert_eq!(read_sectors(&disk, 0, 2).await, expected);
+}
+
 /// Checks that 513 extents reuse one source handle and honor per-extent offsets.
 #[async_test]
 async fn reuses_source_file_across_more_than_512_extents() {
