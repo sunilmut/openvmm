@@ -396,3 +396,6 @@ mod tests {
         assert_eq!(guid, TEST_GUID);
     }
 }
+
+#[cfg(test)]
+mod compliance_tests;
