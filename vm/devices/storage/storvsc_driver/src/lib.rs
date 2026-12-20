@@ -202,7 +202,7 @@ impl<T: 'static + Send + Sync + RingMem> StorvscDriver<T> {
             .build("storvsc");
         let (new_request_sender, new_request_receiver) = mesh_channel::channel::<StorvscRequest>();
         let mut storvsc = Storvsc::new(channel, self.version, new_request_receiver)?;
-        storvsc.negotiate().await.unwrap();
+        storvsc.negotiate().await?;
         self.new_request_sender = Some(new_request_sender);
 
         self.storvsc.insert(&driver, "storvsc", storvsc);
@@ -715,9 +715,13 @@ fn parse_completion<T: RingMem>(packet: &CompletionPacket<'_, T>) -> Result<Pack
         return Err(PacketError::NotTransactional);
     }
     let data_size = reader.len();
+    if data_size > storvsp_protocol::SCSI_REQUEST_LEN_MAX {
+        return Err(PacketError::InvalidDataTransferLength);
+    }
     let mut data = [0_u8; storvsp_protocol::SCSI_REQUEST_LEN_MAX];
-    let data_temp: Vec<u8> = reader.read_n(data_size).map_err(PacketError::Access)?;
-    data[..data_size].clone_from_slice(data_temp.as_slice());
+    reader
+        .read(&mut data[..data_size])
+        .map_err(PacketError::Access)?;
     Ok(Packet::Completion(StorvscCompletionPacket {
         transaction_id: packet.transaction_id(),
         status: header.status,
@@ -754,6 +758,10 @@ fn parse_data<T: RingMem>(packet: &DataPacket<'_, T>) -> Result<Packet, PacketEr
 
 #[cfg(test)]
 mod tests {
+    use crate::PacketError;
+    use crate::StorvscDriver;
+    use crate::StorvscError;
+    use crate::StorvscErrorInner;
     use crate::test_helpers::TestStorvscWorker;
     use crate::test_helpers::TestStorvspWorker;
     use guestmem::GuestMemory;
@@ -762,8 +770,13 @@ mod tests {
     use pal_async::timer::PolledTimer;
     use scsi_defs::ScsiOp;
     use test_with_tracing::test;
+    use vmbus_async::queue::IncomingPacket;
+    use vmbus_async::queue::OutgoingPacket;
     use vmbus_async::queue::Queue;
     use vmbus_channel::connected_async_channels;
+    use vmbus_ring::OutgoingPacketType;
+    use vmcore::vm_task::SingleDriverBackend;
+    use vmcore::vm_task::VmTaskDriverSource;
     use zerocopy::FromZeros;
     use zerocopy::IntoBytes;
 
@@ -937,5 +950,72 @@ mod tests {
 
         storvsc.teardown().await;
         storvsp.teardown().await;
+    }
+
+    // Test: Drop the host channel before StorvscDriver::run negotiates.
+    // Expected: run returns a Queue error without panicking or initializing.
+    #[async_test]
+    async fn test_run_returns_error_when_peer_disconnects_during_negotiation(
+        driver: DefaultDriver,
+    ) {
+        let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
+        let version = storvsp_protocol::ProtocolVersion {
+            major_minor: storvsp_protocol::VERSION_BLUE,
+            reserved: 0,
+        };
+        let mut storvsc = StorvscDriver::new(&source, version);
+        let (guest, host) = connected_async_channels(16384);
+        drop(host);
+        let err = storvsc.run(guest, 0).await.unwrap_err();
+        assert!(matches!(err, StorvscError(StorvscErrorInner::Queue(_))));
+        let req = generate_read_packet(0, 0, 0, 0, 512);
+        assert!(matches!(
+            storvsc.send_request(&req, 0, 512).await,
+            Err(StorvscError(StorvscErrorInner::Uninitialized))
+        ));
+    }
+
+    // Test: Reply during negotiation with an oversized completion payload.
+    // Expected: run returns InvalidDataTransferLength instead of panicking.
+    #[async_test]
+    async fn test_run_returns_error_on_oversized_negotiation_completion(driver: DefaultDriver) {
+        let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
+        let version = storvsp_protocol::ProtocolVersion {
+            major_minor: storvsp_protocol::VERSION_BLUE,
+            reserved: 0,
+        };
+        let mut storvsc = StorvscDriver::new(&source, version);
+        let (guest, host) = connected_async_channels(16384);
+        let server = async {
+            let mut queue = Queue::new(host).unwrap();
+            let (mut reader, mut writer) = queue.split();
+            let packet = reader.read().await.unwrap();
+            let IncomingPacket::Data(data) = &*packet else {
+                panic!("expected negotiation data packet");
+            };
+            let transaction_id = data.transaction_id().unwrap();
+            drop(packet);
+            let header = storvsp_protocol::Packet {
+                operation: storvsp_protocol::Operation::COMPLETE_IO,
+                flags: 0,
+                status: storvsp_protocol::NtStatus::SUCCESS,
+            };
+            let oversized = [0u8; storvsp_protocol::SCSI_REQUEST_LEN_MAX + 8];
+            writer
+                .write(OutgoingPacket {
+                    transaction_id,
+                    packet_type: OutgoingPacketType::Completion,
+                    payload: &[header.as_bytes(), &oversized],
+                })
+                .await
+                .unwrap();
+        };
+        let (err, ()) = futures::join!(storvsc.run(guest, 0), server);
+        assert!(matches!(
+            err,
+            Err(StorvscError(StorvscErrorInner::PacketError(
+                PacketError::InvalidDataTransferLength
+            )))
+        ));
     }
 }
