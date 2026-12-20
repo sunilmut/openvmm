@@ -1,27 +1,37 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Minimal Windows API helpers for process handle duplication, named-pipe
-//! security descriptors, and `HRESULT` conversion.
+//! Minimal Windows API helpers built on `pal::windows` for process launch,
+//! handle duplication, atomic security descriptors, named-pipe probing, and
+//! `HRESULT` conversion.
 
-// UNSAFETY: Calling Windows C APIs (`DuplicateHandle`, `CreateProcessAsUserW`,
-// `CreateProcessW`, `CreateJobObjectW`, `GetTokenInformation`,
-// `SetNamedSecurityInfoW`, `ConvertStringSecurityDescriptorToSecurityDescriptorW`,
-// `LocalFree`, `GetFileAttributesW`).
+// UNSAFETY: Calling Windows C APIs not wrapped directly by `pal::windows`
+// (`WaitNamedPipeW`, `GetTokenInformation`, `ConvertSidToStringSidW`,
+// `SetNamedSecurityInfoW`, `GetSecurityDescriptorDacl`, `GetFileAttributesW`,
+// `DuplicateTokenEx`, `AdjustTokenPrivileges`, `GetExitCodeProcess`,
+// `TerminateProcess`).
 #![expect(unsafe_code)]
 
+use pal::windows::BorrowedHandleExt as _;
+use pal::windows::job::Job;
+use pal::windows::process::Builder as ProcessBuilder;
+use pal::windows::process::ChildProcessPolicy;
+use pal::windows::process::MitigationPolicy;
+use pal::windows::process::MitigationPolicyAction;
+use pal::windows::process::Stdio;
+use pal::windows::security::LocalSecurityDescriptor;
+use pal::windows::security::create_directory_with_security;
 use std::ffi::OsStr;
-use std::fs::OpenOptions;
 use std::io;
 use std::os::windows::ffi::OsStrExt as _;
+use std::os::windows::io::AsHandle as _;
 use std::os::windows::io::AsRawHandle as _;
 use std::os::windows::io::BorrowedHandle;
 use std::os::windows::io::FromRawHandle as _;
+use std::os::windows::io::IntoRawHandle as _;
 use std::os::windows::io::OwnedHandle;
 use std::path::Path;
 use std::ptr;
-use windows_sys::Win32::Foundation::DUPLICATE_SAME_ACCESS;
-use windows_sys::Win32::Foundation::DuplicateHandle;
 use windows_sys::Win32::Foundation::E_FAIL;
 use windows_sys::Win32::Foundation::E_INVALIDARG;
 use windows_sys::Win32::Foundation::E_NOINTERFACE;
@@ -33,17 +43,13 @@ use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 use windows_sys::Win32::Foundation::ERROR_SEM_TIMEOUT;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Foundation::LUID;
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Foundation::S_OK;
 use windows_sys::Win32::Foundation::STILL_ACTIVE;
-use windows_sys::Win32::Foundation::SetHandleInformation;
 use windows_sys::Win32::Security::AdjustTokenPrivileges;
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-use windows_sys::Win32::Security::Authorization::SDDL_REVISION_1;
 use windows_sys::Win32::Security::Authorization::SE_FILE_OBJECT;
 use windows_sys::Win32::Security::Authorization::SetNamedSecurityInfoW;
 use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
@@ -53,7 +59,6 @@ use windows_sys::Win32::Security::GetTokenInformation;
 use windows_sys::Win32::Security::LUID_AND_ATTRIBUTES;
 use windows_sys::Win32::Security::LookupPrivilegeValueW;
 use windows_sys::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION;
-use windows_sys::Win32::Security::PSECURITY_DESCRIPTOR;
 use windows_sys::Win32::Security::SE_PRIVILEGE_ENABLED;
 use windows_sys::Win32::Security::SecurityImpersonation;
 use windows_sys::Win32::Security::TOKEN_ADJUST_DEFAULT;
@@ -71,31 +76,9 @@ use windows_sys::Win32::Storage::FileSystem::GetFileAttributesW;
 use windows_sys::Win32::Storage::FileSystem::INVALID_FILE_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::SECURITY_ANONYMOUS;
 use windows_sys::Win32::Storage::FileSystem::SECURITY_SQOS_PRESENT;
-use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
-use windows_sys::Win32::System::JobObjects::CreateJobObjectW;
-use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-use windows_sys::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION;
-use windows_sys::Win32::System::JobObjects::JobObjectExtendedLimitInformation;
-use windows_sys::Win32::System::JobObjects::SetInformationJobObject;
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
-use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
-use windows_sys::Win32::System::Threading::CreateProcessAsUserW;
-use windows_sys::Win32::System::Threading::CreateProcessW;
-use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
-use windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList;
-use windows_sys::Win32::System::Threading::EXTENDED_STARTUPINFO_PRESENT;
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
-use windows_sys::Win32::System::Threading::InitializeProcThreadAttributeList;
-use windows_sys::Win32::System::Threading::LPPROC_THREAD_ATTRIBUTE_LIST;
-use windows_sys::Win32::System::Threading::OpenProcessToken;
-use windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_HANDLE_LIST;
-use windows_sys::Win32::System::Threading::PROCESS_INFORMATION;
-use windows_sys::Win32::System::Threading::ResumeThread;
-use windows_sys::Win32::System::Threading::STARTF_USESTDHANDLES;
-use windows_sys::Win32::System::Threading::STARTUPINFOEXW;
 use windows_sys::Win32::System::Threading::TerminateProcess;
-use windows_sys::Win32::System::Threading::UpdateProcThreadAttribute;
 use windows_sys::core::HRESULT;
 use windows_sys::core::PWSTR;
 
@@ -196,40 +179,19 @@ pub fn hr_from_error(err: &anyhow::Error) -> HRESULT {
     HR_FAIL
 }
 
-/// Duplicates a borrowed Windows handle into the current process.
+/// Duplicates a borrowed Windows handle into an [`OwnedHandle`] in the current
+/// process.
+pub fn duplicate_handle_owned(source: BorrowedHandle<'_>) -> io::Result<OwnedHandle> {
+    source.duplicate(false, None)
+}
+
+/// Duplicates a borrowed Windows handle into the current process and returns
+/// the raw `HANDLE`.
 ///
 /// The caller takes ownership of the returned raw `HANDLE` and is responsible
 /// for closing it via `CloseHandle`.
 pub fn duplicate_handle_raw(source: BorrowedHandle<'_>) -> io::Result<HANDLE> {
-    let raw = source.as_raw_handle() as HANDLE;
-    let mut duplicated: HANDLE = ptr::null_mut();
-
-    // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle, `source` is
-    // borrowed from a live handle, and `duplicated` is a valid out-pointer.
-    let ok = unsafe {
-        let current = GetCurrentProcess();
-        DuplicateHandle(
-            current,
-            raw,
-            current,
-            &mut duplicated,
-            0,
-            0,
-            DUPLICATE_SAME_ACCESS,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(duplicated)
-}
-
-/// Duplicates a borrowed Windows handle into an [`OwnedHandle`] in the current
-/// process.
-pub fn duplicate_handle_owned(source: BorrowedHandle<'_>) -> io::Result<OwnedHandle> {
-    let raw = duplicate_handle_raw(source)?;
-    // SAFETY: `raw` is a newly duplicated handle owned exclusively by this caller.
-    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+    Ok(duplicate_handle_owned(source)?.into_raw_handle() as HANDLE)
 }
 
 /// Duplicates a caller-supplied raw `HANDLE` into an [`OwnedHandle`].
@@ -255,6 +217,21 @@ fn is_valid_sid_string(sid: &str) -> bool {
         && sid.len() > 4
         && sid.len() <= 128
         && sid[4..].bytes().all(|b| b.is_ascii_digit() || b == b'-')
+}
+
+/// RAII guard for strings allocated by Win32 `LocalAlloc` (`ConvertSidToStringSidW`).
+struct LocalAllocGuard(*mut core::ffi::c_void);
+
+impl Drop for LocalAllocGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by `LocalAlloc` via `ConvertSidToStringSidW`
+            // and has not yet been freed.
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
 }
 
 /// Extracts the string SID (e.g., `S-1-5-83-1-...`) of the user represented by
@@ -345,67 +322,67 @@ pub fn reject_reparse_point(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// RAII guard for buffers allocated by `LocalAlloc` (such as security descriptors
-/// and string SIDs).
-struct LocalAllocGuard(PSECURITY_DESCRIPTOR);
-
-impl Drop for LocalAllocGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` was allocated by `LocalAlloc` via Win32 security
-            // APIs and has not yet been freed.
-            unsafe {
-                LocalFree(self.0);
+fn build_protected_directory_sddl(vm_sid: Option<&str>) -> io::Result<String> {
+    match vm_sid {
+        Some(sid) => {
+            if !is_valid_sid_string(sid) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid VM SID string",
+                ));
             }
+            Ok(format!("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;{sid})"))
         }
+        None => Ok("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)".to_owned()),
     }
 }
 
-fn apply_sddl_dacl(path: &Path, sddl_str: &str, protect: bool) -> io::Result<()> {
-    let sddl = encode_wide_nul(OsStr::new(sddl_str));
-    let mut raw_sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+/// Atomically creates a new directory at `dir_path` with a protected DACL
+/// (`D:P`) granting access only to `LocalSystem` and `vm_sid` (or
+/// `BUILTIN\Administrators` when `vm_sid` is `None`).
+///
+/// Uses `CreateDirectoryW` with explicit `SECURITY_ATTRIBUTES` via
+/// `pal::windows::security::create_directory_with_security`, avoiding any
+/// create-then-ACL TOCTOU window and failing if the directory already exists.
+pub fn create_protected_directory(dir_path: &Path, vm_sid: Option<&str>) -> io::Result<()> {
+    let sddl = build_protected_directory_sddl(vm_sid)?;
+    let sd: LocalSecurityDescriptor = sddl.parse()?;
+    create_directory_with_security(dir_path, &sd)
+}
 
-    // SAFETY: `sddl` is a NUL-terminated UTF-16 string and `raw_sd` is a valid
-    // out-pointer; on success `LocalAllocGuard` frees `raw_sd`.
-    let converted = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut raw_sd,
-            ptr::null_mut(),
-        )
-    };
-    if converted == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let _sd_guard = LocalAllocGuard(raw_sd);
+/// Applies a protected DACL (`D:P`) to an existing directory so only
+/// `LocalSystem` and `vm_sid` (or `BUILTIN\Administrators` when `vm_sid` is
+/// `None`) can access it.
+pub fn set_protected_directory_dacl(dir_path: &Path, vm_sid: Option<&str>) -> io::Result<()> {
+    reject_reparse_point(dir_path)?;
+    let sddl = build_protected_directory_sddl(vm_sid)?;
+    let sd: LocalSecurityDescriptor = sddl.parse()?;
 
     let mut dacl_present = 0;
     let mut dacl_defaulted = 0;
     let mut dacl = ptr::null_mut();
 
-    // SAFETY: `raw_sd` is a valid security descriptor owned by `_sd_guard`.
+    // SAFETY: `sd.as_ptr()` is a valid self-relative security descriptor owned by `sd`.
     let got_dacl = unsafe {
-        GetSecurityDescriptorDacl(raw_sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+        GetSecurityDescriptorDacl(
+            sd.as_ptr(),
+            &mut dacl_present,
+            &mut dacl,
+            &mut dacl_defaulted,
+        )
     };
     if got_dacl == 0 || dacl_present == 0 {
         return Err(io::Error::last_os_error());
     }
 
-    let mut wide_path = encode_wide_nul(path.as_os_str());
-    let sec_info = if protect {
-        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
-    } else {
-        DACL_SECURITY_INFORMATION
-    };
-
+    let mut wide_path = encode_wide_nul(dir_path.as_os_str());
     // SAFETY: `wide_path` is a NUL-terminated mutable UTF-16 buffer and `dacl`
-    // remains valid while `_sd_guard` is alive.
+    // remains valid while `sd` is alive.
     let status = unsafe {
         SetNamedSecurityInfoW(
             wide_path.as_mut_ptr(),
             SE_FILE_OBJECT,
-            sec_info,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             ptr::null_mut(),
             ptr::null_mut(),
             dacl,
@@ -416,27 +393,6 @@ fn apply_sddl_dacl(path: &Path, sddl_str: &str, protect: bool) -> io::Result<()>
         return Err(io::Error::from_raw_os_error(status as i32));
     }
     Ok(())
-}
-
-/// Applies a protected DACL (`D:P`) to a per-VM runtime directory so only
-/// `LocalSystem` and the VM's SID (`NT VIRTUAL MACHINE\<VM-GUID>` when running
-/// under `WpToken`, or `BUILTIN\Administrators` otherwise) can access the
-/// directory or its `AF_UNIX` TTRPC socket.
-pub fn set_protected_directory_dacl(dir_path: &Path, vm_sid: Option<&str>) -> io::Result<()> {
-    reject_reparse_point(dir_path)?;
-    let sddl = match vm_sid {
-        Some(sid) => {
-            if !is_valid_sid_string(sid) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid VM SID string",
-                ));
-            }
-            format!("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;{sid})")
-        }
-        None => "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)".to_owned(),
-    };
-    apply_sddl_dacl(dir_path, &sddl, true)
 }
 
 /// Builds the Windows SDDL string applied atomically at `CreateNamedPipeW`
@@ -458,138 +414,53 @@ pub fn build_com1_pipe_sddl(vm_sid: Option<&str>) -> io::Result<String> {
     }
 }
 
+/// Builds the Windows SDDL string applied atomically at `CreateNamedPipeW`
+/// (`FILE_CREATE`) time for the internal COM2 diagnostic pipe, restricting
+/// access strictly to `LocalSystem` and `vm_sid` (or `BUILTIN\Administrators`
+/// when `vm_sid` is `None`).
+pub fn build_com2_pipe_sddl(vm_sid: Option<&str>) -> io::Result<String> {
+    match vm_sid {
+        Some(sid) => {
+            if !is_valid_sid_string(sid) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid VM SID string",
+                ));
+            }
+            Ok(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"))
+        }
+        None => Ok("D:P(A;;GA;;;SY)(A;;GA;;;BA)".to_owned()),
+    }
+}
+
 /// A spawned worker child process, its owning Job Object (`KILL_ON_JOB_CLOSE`),
 /// and the parent read end of its redirected stderr pipe.
 pub struct SpawnedProcess {
     pub process_handle: OwnedHandle,
     pub process_id: u32,
-    pub job_handle: OwnedHandle,
+    pub job_handle: Job,
     pub stderr_read: io::PipeReader,
 }
 
-// Win32 `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY` and
-// `PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY` constants (`WinBase.h`).
-const ATTR_MITIGATION_POLICY: usize = 0x0002_0007;
-const ATTR_CHILD_PROCESS_POLICY: usize = 0x0002_000E;
-const CHILD_PROCESS_RESTRICTED: u32 = 0x0000_0001;
-
-// Defense-in-depth 64-bit Windows process mitigation policy (compatible with
-// unsigned dev builds and Windows 10/11/Server): Heap Terminate, Bottom-Up &
-// High-Entropy ASLR, Strict Handle Checks, Extension Point Disable, and
-// blocking remote / low-integrity DLL image loads.
-const WORKER_MITIGATION_POLICY: u64 = (0x1 << 12) // HEAP_TERMINATE_ALWAYS_ON
-    | (0x1 << 16) // BOTTOM_UP_ASLR_ALWAYS_ON
-    | (0x1 << 20) // HIGH_ENTROPY_ASLR_ALWAYS_ON
-    | (0x1 << 24) // STRICT_HANDLE_CHECKS_ALWAYS_ON
-    | (0x1 << 32) // EXTENSION_POINT_DISABLE_ALWAYS_ON
-    | (0x1 << 52) // IMAGE_LOAD_NO_REMOTE_ALWAYS_ON
-    | (0x1 << 56); // IMAGE_LOAD_NO_LOW_LABEL_ALWAYS_ON
-
-struct ProcThreadAttrList {
-    buf: Vec<u64>,
-    initialized: bool,
-}
-
-impl ProcThreadAttrList {
-    fn new(
-        handles: &mut [HANDLE],
-        mitigation_policy: &mut u64,
-        child_process_policy: &mut u32,
-    ) -> io::Result<Self> {
-        let mut size: usize = 0;
-        // SAFETY: First call queries required attribute-list byte count for 3 attributes.
-        unsafe {
-            InitializeProcThreadAttributeList(ptr::null_mut(), 3, 0, &mut size);
-        }
-        if size == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let words = size.div_ceil(size_of::<u64>());
-        let mut list = Self {
-            buf: vec![0u64; words],
-            initialized: false,
-        };
-        // SAFETY: `list.buf` has at least `size` bytes and 8-byte alignment.
-        let ok = unsafe { InitializeProcThreadAttributeList(list.as_mut_ptr(), 3, 0, &mut size) };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        list.initialized = true;
-
-        // SAFETY: `handles`, `mitigation_policy`, and `child_process_policy`
-        // remain alive until after `CreateProcess*` returns.
-        unsafe {
-            if UpdateProcThreadAttribute(
-                list.as_mut_ptr(),
-                0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                handles.as_mut_ptr().cast(),
-                size_of_val(handles),
-                ptr::null_mut(),
-                ptr::null_mut(),
-            ) == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            if UpdateProcThreadAttribute(
-                list.as_mut_ptr(),
-                0,
-                ATTR_MITIGATION_POLICY,
-                (&raw mut *mitigation_policy).cast(),
-                size_of::<u64>(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-            ) == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            if UpdateProcThreadAttribute(
-                list.as_mut_ptr(),
-                0,
-                ATTR_CHILD_PROCESS_POLICY,
-                (&raw mut *child_process_policy).cast(),
-                size_of::<u32>(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-            ) == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(list)
-    }
-
-    fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.buf.as_mut_ptr().cast()
-    }
-}
-
-impl Drop for ProcThreadAttrList {
-    fn drop(&mut self) {
-        if self.initialized {
-            // SAFETY: `self.buf` was initialized by `InitializeProcThreadAttributeList`.
-            unsafe {
-                DeleteProcThreadAttributeList(self.as_mut_ptr());
-            }
-        }
-    }
+fn worker_mitigation_policy() -> MitigationPolicy {
+    // Defense-in-depth process mitigations compatible with unsigned dev builds
+    // and Windows 10/11/Server.
+    MitigationPolicy::new()
+        .heap_terminate(MitigationPolicyAction::AlwaysOn)
+        .bottom_up_aslr(MitigationPolicyAction::AlwaysOn)
+        .high_entropy_aslr(MitigationPolicyAction::AlwaysOn)
+        .strict_handle_checks(MitigationPolicyAction::AlwaysOn)
+        .extension_point_disable(MitigationPolicyAction::AlwaysOn)
+        .image_load_no_remote(MitigationPolicyAction::AlwaysOn)
+        .image_load_no_low_label(MitigationPolicyAction::AlwaysOn)
 }
 
 fn enable_process_privilege(privilege_name: &str) {
-    let mut token: HANDLE = ptr::null_mut();
-    // SAFETY: Opening current process token to adjust privileges best-effort.
-    let opened = unsafe {
-        OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-            &mut token,
-        )
-    };
-    if opened == 0 || token.is_null() {
+    let Ok(token) =
+        pal::windows::security::open_process_token(TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)
+    else {
         return;
-    }
-    // SAFETY: `token` was returned by `OpenProcessToken`.
-    let _token_guard = unsafe { OwnedHandle::from_raw_handle(token) };
+    };
 
     let wide_name = encode_wide_nul(OsStr::new(privilege_name));
     let mut luid = LUID {
@@ -610,37 +481,39 @@ fn enable_process_privilege(privilege_name: &str) {
     };
     // SAFETY: `token` has `TOKEN_ADJUST_PRIVILEGES` and `tp` is valid.
     unsafe {
-        AdjustTokenPrivileges(token, 0, &tp, 0, ptr::null_mut(), ptr::null_mut());
+        AdjustTokenPrivileges(
+            token.as_raw_handle() as HANDLE,
+            0,
+            &tp,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        );
     }
 }
 
-fn create_kill_on_close_job() -> io::Result<OwnedHandle> {
-    // SAFETY: Creating an unnamed private Job Object.
-    let raw_job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
-    if raw_job.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `raw_job` is owned exclusively by this caller.
-    let job = unsafe { OwnedHandle::from_raw_handle(raw_job) };
-
-    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION =
-        // SAFETY: All-zero initialization is valid for this Win32 POD struct.
-        unsafe { std::mem::zeroed() };
-    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-
-    // SAFETY: `info` has exact size for `JobObjectExtendedLimitInformation`.
-    let ok = unsafe {
-        SetInformationJobObject(
-            raw_job,
-            JobObjectExtendedLimitInformation,
-            (&raw const info).cast(),
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+fn duplicate_primary_token(token: BorrowedHandle<'_>) -> io::Result<OwnedHandle> {
+    let mut primary_raw: HANDLE = ptr::null_mut();
+    // SAFETY: Duplicating `token` into a Primary token for `CreateProcessAsUserW`.
+    let dup_ok = unsafe {
+        DuplicateTokenEx(
+            token.as_raw_handle() as HANDLE,
+            TOKEN_ASSIGN_PRIMARY
+                | TOKEN_DUPLICATE
+                | TOKEN_QUERY
+                | TOKEN_ADJUST_DEFAULT
+                | TOKEN_ADJUST_SESSIONID,
+            ptr::null(),
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary_raw,
         )
     };
-    if ok == 0 {
+    if dup_ok == 0 || primary_raw.is_null() {
         return Err(io::Error::last_os_error());
     }
-    Ok(job)
+    // SAFETY: `primary_raw` is a newly duplicated primary token owned exclusively here.
+    Ok(unsafe { OwnedHandle::from_raw_handle(primary_raw) })
 }
 
 fn quote_windows_arg(arg: &OsStr) -> String {
@@ -676,11 +549,13 @@ fn quote_windows_arg(arg: &OsStr) -> String {
 }
 
 /// Spawns `exe_path` with `args` inside a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
-/// Job Object, inheriting ONLY `NUL` (stdin/stdout) and a freshly created
-/// stderr pipe via `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
+/// Job Object using `pal::windows::process::Builder`, inheriting only `NUL`
+/// (stdin/stdout) and a freshly created stderr pipe, with `DETACHED_PROCESS`,
+/// [`ChildProcessPolicy::Disallow`], and defense-in-depth process mitigations.
 ///
-/// When `worker_token` is `Some`, launches via `CreateProcessAsUserW` under
-/// that token (e.g., Hyper-V's per-VM `NT VIRTUAL MACHINE\<VM-GUID>` token).
+/// When `worker_token` is `Some`, duplicates it to a Primary token and launches
+/// via `CreateProcessAsUserW` under that token (e.g., Hyper-V's per-VM
+/// `NT VIRTUAL MACHINE\<VM-GUID>` token).
 pub fn spawn_worker_process(
     exe_path: &Path,
     args: &[&OsStr],
@@ -689,34 +564,16 @@ pub fn spawn_worker_process(
 ) -> io::Result<SpawnedProcess> {
     let (stderr_read, stderr_write) = io::pipe()?;
 
-    // Open a distinct NUL handle for stdin and stdout so OpenVMM closing stdout
-    // (`pal::close_stdout`) never closes stderr.
-    let nul_file = OpenOptions::new().read(true).write(true).open(r"\\.\NUL")?;
+    let job = Job::new()?;
+    job.set_terminate_on_close()?;
 
-    let nul_raw = nul_file.as_raw_handle() as HANDLE;
-    let stderr_write_raw = stderr_write.as_raw_handle() as HANDLE;
-
-    // SAFETY: Marking ONLY `nul_raw` and `stderr_write_raw` inheritable for the
-    // explicit `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
-    unsafe {
-        if SetHandleInformation(nul_raw, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if SetHandleInformation(stderr_write_raw, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-
-    let mut inherit_handles = [nul_raw, stderr_write_raw];
-    let mut mitigation_policy = WORKER_MITIGATION_POLICY;
-    let mut child_process_policy = CHILD_PROCESS_RESTRICTED;
-    let mut attr_list = ProcThreadAttrList::new(
-        &mut inherit_handles,
-        &mut mitigation_policy,
-        &mut child_process_policy,
-    )?;
-
-    let job = create_kill_on_close_job()?;
+    let primary_token = if let Some(token) = worker_token {
+        enable_process_privilege("SeAssignPrimaryTokenPrivilege");
+        enable_process_privilege("SeIncreaseQuotaPrivilege");
+        Some(duplicate_primary_token(token)?)
+    } else {
+        None
+    };
 
     let mut cmdline = quote_windows_arg(exe_path.as_os_str());
     for arg in args {
@@ -724,136 +581,31 @@ pub fn spawn_worker_process(
         cmdline.push_str(&quote_windows_arg(arg));
     }
 
-    let wide_app = encode_wide_nul(exe_path.as_os_str());
-    let mut wide_cmd = encode_wide_nul(OsStr::new(&cmdline));
-    let wide_dir = encode_wide_nul(current_dir.as_os_str());
-
-    // SAFETY: Zero-initializing Win32 POD structs `STARTUPINFOEXW` and `PROCESS_INFORMATION`.
-    let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
-    si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    si.StartupInfo.hStdInput = nul_raw;
-    si.StartupInfo.hStdOutput = nul_raw;
-    si.StartupInfo.hStdError = stderr_write_raw;
-    si.lpAttributeList = attr_list.as_mut_ptr();
-
-    // SAFETY: Zero-initializing Win32 POD struct `PROCESS_INFORMATION`.
-    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    // Use `DETACHED_PROCESS` rather than `CREATE_NO_WINDOW`: `CREATE_NO_WINDOW`
-    // spawns a hidden `conhost.exe` child, which `CHILD_PROCESS_RESTRICTED`
-    // blocks. All stdio handles are redirected (`NUL` + stderr pipe), so no
-    // console host is needed.
-    let creation_flags = EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS | CREATE_SUSPENDED;
-
-    let created = if let Some(token) = worker_token {
-        enable_process_privilege("SeAssignPrimaryTokenPrivilege");
-        enable_process_privilege("SeIncreaseQuotaPrivilege");
-
-        let mut primary_raw: HANDLE = ptr::null_mut();
-        // SAFETY: Duplicating `token` into a Primary token for `CreateProcessAsUserW`.
-        let dup_ok = unsafe {
-            DuplicateTokenEx(
-                token.as_raw_handle() as HANDLE,
-                TOKEN_ASSIGN_PRIMARY
-                    | TOKEN_DUPLICATE
-                    | TOKEN_QUERY
-                    | TOKEN_ADJUST_DEFAULT
-                    | TOKEN_ADJUST_SESSIONID,
-                ptr::null(),
-                SecurityImpersonation,
-                TokenPrimary,
-                &mut primary_raw,
-            )
-        };
-        if dup_ok == 0 || primary_raw.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `primary_raw` is owned exclusively by this scope.
-        let _primary_guard = unsafe { OwnedHandle::from_raw_handle(primary_raw) };
-
-        // SAFETY: All pointers (`wide_app`, `wide_cmd`, `wide_dir`, `si`, `pi`)
-        // are valid for the duration of `CreateProcessAsUserW`.
-        unsafe {
-            CreateProcessAsUserW(
-                primary_raw,
-                wide_app.as_ptr(),
-                wide_cmd.as_mut_ptr(),
-                ptr::null(),
-                ptr::null(),
-                1,
-                creation_flags,
-                ptr::null(),
-                wide_dir.as_ptr(),
-                &si.StartupInfo,
-                &mut pi,
-            )
-        }
-    } else {
-        // SAFETY: All pointers (`wide_app`, `wide_cmd`, `wide_dir`, `si`, `pi`)
-        // are valid for the duration of `CreateProcessW`.
-        unsafe {
-            CreateProcessW(
-                wide_app.as_ptr(),
-                wide_cmd.as_mut_ptr(),
-                ptr::null(),
-                ptr::null(),
-                1,
-                creation_flags,
-                ptr::null(),
-                wide_dir.as_ptr(),
-                &si.StartupInfo,
-                &mut pi,
-            )
-        }
-    };
-
-    if created == 0 {
-        return Err(io::Error::last_os_error());
+    let mut builder = ProcessBuilder::new(&cmdline);
+    builder
+        .application_name(exe_path)
+        .current_directory(current_dir)
+        .detached_process(true)
+        .stdin(Stdio::Null)
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Handle(stderr_write.as_handle()))
+        .job(job.as_handle())
+        .mitigation_policy(worker_mitigation_policy())
+        .child_process_policy(ChildProcessPolicy::Disallow);
+    if let Some(token) = &primary_token {
+        builder.token(token.as_handle());
     }
 
-    // SAFETY: `pi.hProcess` is a newly created OS process handle owned by this caller.
-    let process_handle = unsafe { OwnedHandle::from_raw_handle(pi.hProcess) };
-    // SAFETY: `pi.hThread` is a newly created OS thread handle owned by this caller.
-    let thread_handle = unsafe { OwnedHandle::from_raw_handle(pi.hThread) };
+    let process = builder.spawn()?;
+    let process_id = process.id();
 
-    // Assign to the Job Object while still suspended so the process can never
-    // run outside the job boundary even briefly.
-    // SAFETY: Both `job` and `process_handle` are valid live OS handles.
-    let assigned = unsafe {
-        AssignProcessToJobObject(
-            job.as_raw_handle() as HANDLE,
-            process_handle.as_raw_handle() as HANDLE,
-        )
-    };
-    if assigned == 0 {
-        let err = io::Error::last_os_error();
-        // SAFETY: Process is suspended and failed job assignment; terminate cleanly.
-        unsafe {
-            TerminateProcess(process_handle.as_raw_handle() as HANDLE, 1);
-        }
-        return Err(err);
-    }
-
-    // Close parent copies of inherited handles before resuming so `stderr_read`
-    // sees EOF immediately when the child exits.
-    drop(attr_list);
+    // Drop parent write end of stderr pipe immediately so `stderr_read` observes
+    // EOF as soon as the child exits.
     drop(stderr_write);
-    drop(nul_file);
-
-    // SAFETY: Resuming the newly created primary thread of the child process.
-    if unsafe { ResumeThread(thread_handle.as_raw_handle() as HANDLE) } == u32::MAX {
-        let err = io::Error::last_os_error();
-        // SAFETY: Failed to resume child; terminate cleanly to avoid leaked process.
-        unsafe {
-            TerminateProcess(process_handle.as_raw_handle() as HANDLE, 1);
-        }
-        return Err(err);
-    }
-    drop(thread_handle);
 
     Ok(SpawnedProcess {
-        process_handle,
-        process_id: pi.dwProcessId,
+        process_handle: process.into(),
+        process_id,
         job_handle: job,
         stderr_read,
     })
@@ -912,6 +664,29 @@ mod tests {
     }
 
     #[test]
+    fn pipe_sddl_builders_validate_sid_and_scope_access() {
+        let vm_sid = "S-1-5-83-1-12345-67890";
+        assert_eq!(
+            build_com1_pipe_sddl(Some(vm_sid)).expect("com1 with sid"),
+            "D:P(A;;GA;;;SY)(A;;GA;;;S-1-5-83-1-12345-67890)(A;;GRGW;;;BA)"
+        );
+        assert_eq!(
+            build_com1_pipe_sddl(None).expect("com1 without sid"),
+            "D:P(A;;GA;;;SY)(A;;GRGW;;;BA)"
+        );
+        assert_eq!(
+            build_com2_pipe_sddl(Some(vm_sid)).expect("com2 with sid"),
+            "D:P(A;;GA;;;SY)(A;;GA;;;S-1-5-83-1-12345-67890)"
+        );
+        assert_eq!(
+            build_com2_pipe_sddl(None).expect("com2 without sid"),
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+        );
+        assert!(build_com1_pipe_sddl(Some("S-1-5-83)(A;;GA;;;WD")).is_err());
+        assert!(build_com2_pipe_sddl(Some("not-a-sid")).is_err());
+    }
+
+    #[test]
     fn named_pipe_exists_detects_missing_and_active_pipe_servers() {
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_FIRST_PIPE_INSTANCE;
         use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
@@ -956,35 +731,34 @@ mod tests {
     }
 
     #[test]
-    fn token_sid_protected_dir_and_job_spawn_work() {
+    fn token_sid_atomic_protected_dir_and_job_spawn_work() {
         use std::io::Read as _;
-        use std::os::windows::io::AsHandle as _;
 
         // Verify current process token SID extraction.
-        let mut raw_token: HANDLE = ptr::null_mut();
-        // SAFETY: Opening current process token with TOKEN_QUERY.
-        let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) };
-        assert_ne!(opened, 0);
-        // SAFETY: `raw_token` was returned by `OpenProcessToken`.
-        let token = unsafe { OwnedHandle::from_raw_handle(raw_token) };
+        let token = pal::windows::security::open_process_token(TOKEN_QUERY).expect("open token");
         let sid = get_token_user_sid_string(token.as_handle()).expect("token user SID");
         assert!(sid.starts_with("S-1-"));
 
-        // Verify reparse-point check + protected directory DACL on a tempdir.
+        // Verify atomic protected directory creation (fails if already exists)
+        // and reparse-point check + post-hoc DACL update on an existing directory.
         let dir = tempfile::tempdir().expect("tempdir");
         reject_reparse_point(dir.path()).expect("normal dir is not a reparse point");
+        let isolated = dir.path().join("atomic-vm-run");
+        create_protected_directory(&isolated, Some(&sid)).expect("create protected dir");
+        assert!(
+            create_protected_directory(&isolated, Some(&sid)).is_err(),
+            "creating an already-existing protected dir must fail atomically"
+        );
         set_protected_directory_dacl(dir.path(), Some(&sid)).expect("set protected DACL");
 
-        // Verify spawn_worker_process launches in a Job Object under
-        // DETACHED_PROCESS + mitigation policy + CHILD_PROCESS_RESTRICTED and
-        // streams stderr over our anonymous pipe. Using the current Rust test
-        // binary with an unknown flag exercises the Rust CRT directly without
-        // recursing into any tests.
+        // Verify spawn_worker_process launches in a Job Object via
+        // `pal::windows::process::Builder` under DETACHED_PROCESS + mitigations
+        // + ChildProcessPolicy::Disallow and streams stderr over our pipe.
         let self_exe = std::env::current_exe().expect("current_exe");
         let spawned = spawn_worker_process(
             &self_exe,
             &[OsStr::new("--invalid-option-for-stderr-test")],
-            dir.path(),
+            &isolated,
             None,
         )
         .expect("spawn child test binary");

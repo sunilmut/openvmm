@@ -8,7 +8,9 @@ use crate::win32;
 use crate::worker::VmState;
 use anyhow::Context as _;
 use anyhow::bail;
+use guid::Guid;
 use openvmm_ttrpc_vmservice as vmservice;
+use std::collections::HashSet;
 use std::os::windows::io::OwnedHandle;
 use std::path::Path;
 use std::path::PathBuf;
@@ -78,17 +80,30 @@ pub enum GuestPowerOp {
     Hibernate,
 }
 
-/// Synthetic VMBus NIC attached to a preallocated Hyper-V VMSwitch DIO port.
+impl TryFrom<u32> for GuestPowerOp {
+    type Error = anyhow::Error;
+
+    fn try_from(raw: u32) -> Result<Self, Self::Error> {
+        match raw {
+            1 => Ok(Self::PowerOff),
+            2 => Ok(Self::Reboot),
+            3 => Ok(Self::Hibernate),
+            other => bail!("invalid GuestPowerOp value {other} (expected 1..=3)"),
+        }
+    }
+}
+
+/// Synthetic VMBus NIC attached to a Hyper-V VMSwitch DirectIO port.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct NicConfig {
-    /// VMBus channel instance GUID string.
-    pub nic_id: String,
-    /// MAC address in hyphen-separated hex form (`12-34-56-78-9A-BC`).
+    /// VMBus channel instance GUID.
+    pub nic_id: Guid,
+    /// Validated MAC address in canonical hyphen-separated hex form (`12-34-56-78-9A-BC`).
     pub mac_address: String,
-    /// Hyper-V VMSwitch GUID string.
-    pub switch_id: String,
-    /// Preallocated Hyper-V VMSwitch port GUID string.
-    pub port_id: String,
+    /// Hyper-V VMSwitch GUID.
+    pub switch_id: Guid,
+    /// Hyper-V VMSwitch DIO port GUID (created and held by the adapter for the VM lifetime).
+    pub port_id: Guid,
 }
 
 /// Validated configuration for launching an OpenVMM worker and creating its VM.
@@ -149,15 +164,30 @@ impl WorkerConfig {
         if self.processor_count == 0 {
             bail!("processor_count must be greater than zero");
         }
+        let mut seen_nic_ids = HashSet::with_capacity(self.nics.len());
+        let mut seen_switch_ports = HashSet::with_capacity(self.nics.len());
         for (idx, nic) in self.nics.iter().enumerate() {
-            validate_guid_string(&nic.nic_id)
-                .with_context(|| format!("invalid nics[{idx}].nic_id"))?;
-            validate_mac_address(&nic.mac_address)
+            if nic.nic_id == Guid::ZERO {
+                bail!("nics[{idx}].nic_id must not be all-zero GUID");
+            }
+            if nic.switch_id == Guid::ZERO {
+                bail!("nics[{idx}].switch_id must not be all-zero GUID");
+            }
+            if nic.port_id == Guid::ZERO {
+                bail!("nics[{idx}].port_id must not be all-zero GUID");
+            }
+            if !seen_nic_ids.insert(nic.nic_id) {
+                bail!("duplicate nics[{idx}].nic_id '{}'", nic.nic_id);
+            }
+            if !seen_switch_ports.insert((nic.switch_id, nic.port_id)) {
+                bail!(
+                    "duplicate VMSwitch port ({}, {}) at nics[{idx}]",
+                    nic.switch_id,
+                    nic.port_id
+                );
+            }
+            normalize_mac_address(&nic.mac_address)
                 .with_context(|| format!("invalid nics[{idx}].mac_address"))?;
-            validate_guid_string(&nic.switch_id)
-                .with_context(|| format!("invalid nics[{idx}].switch_id"))?;
-            validate_guid_string(&nic.port_id)
-                .with_context(|| format!("invalid nics[{idx}].port_id"))?;
         }
         Ok(())
     }
@@ -166,6 +196,7 @@ impl WorkerConfig {
     pub fn to_create_vm_request(
         &self,
         com2_pipe_path: &str,
+        com2_sddl: Option<&str>,
         com1_connect: bool,
         com1_sddl: Option<&str>,
     ) -> anyhow::Result<vmservice::CreateVmRequest> {
@@ -205,25 +236,25 @@ impl WorkerConfig {
                 port: 1,
                 socket_path: com2_pipe_path.to_owned(),
                 connect: false,
-                windows_security_descriptor: String::new(),
+                windows_security_descriptor: com2_sddl.unwrap_or_default().to_owned(),
             });
         }
 
-        let nic_config: Vec<vmservice::NicConfig> = self
-            .nics
-            .iter()
-            .map(|nic| vmservice::NicConfig {
-                nic_id: nic.nic_id.clone(),
-                mac_address: nic.mac_address.clone(),
+        let mut nic_config = Vec::with_capacity(self.nics.len());
+        for nic in &self.nics {
+            let normalized_mac = normalize_mac_address(&nic.mac_address)?;
+            nic_config.push(vmservice::NicConfig {
+                nic_id: nic.nic_id.to_string(),
+                mac_address: normalized_mac,
                 legacy_switch_id: String::new(),
                 nic_name: String::new(),
                 backend: Some(vmservice::nic_config::Backend::Dio(vmservice::DioBackend {
-                    switch_id: nic.switch_id.clone(),
-                    port_id: nic.port_id.clone(),
+                    switch_id: nic.switch_id.to_string(),
+                    port_id: nic.port_id.to_string(),
                 })),
                 frontend: vmservice::NicFrontend::Vmbus as i32,
-            })
-            .collect();
+            });
+        }
 
         let devices_config = (!scsi_disks.is_empty() || !nic_config.is_empty()).then_some(
             vmservice::DevicesConfig {
@@ -275,44 +306,51 @@ impl WorkerConfig {
     }
 }
 
-/// Validates a canonical plain or braced GUID string (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
-pub fn validate_guid_string(value: &str) -> anyhow::Result<()> {
+/// Parses a canonical plain or braced GUID string
+/// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`), rejecting the all-zero GUID.
+pub fn parse_non_zero_guid(value: &str) -> anyhow::Result<Guid> {
     let trimmed = value
         .strip_prefix('{')
         .and_then(|s| s.strip_suffix('}'))
         .unwrap_or(value);
-    let bytes = trimmed.as_bytes();
-    if bytes.len() != 36 {
-        bail!("GUID must be 36 characters (optionally braced)");
+    let parsed: Guid = trimmed
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid GUID string '{value}'"))?;
+    if parsed == Guid::ZERO {
+        bail!("GUID must not be all-zero");
     }
-    for (idx, &b) in bytes.iter().enumerate() {
-        if matches!(idx, 8 | 13 | 18 | 23) {
-            if b != b'-' {
-                bail!("GUID missing hyphen at position {idx}");
-            }
-        } else if !b.is_ascii_hexdigit() {
-            bail!("GUID contains non-hex character at position {idx}");
-        }
-    }
-    Ok(())
+    Ok(parsed)
 }
 
-/// Validates a hyphen-separated MAC address (`12-34-56-78-9A-BC`).
-pub fn validate_mac_address(value: &str) -> anyhow::Result<()> {
+/// Validates and normalizes a MAC address (`XX-XX-XX-XX-XX-XX` or
+/// `XX:XX:XX:XX:XX:XX`, never mixed) into canonical uppercase hyphen-separated
+/// form, rejecting all-zero and broadcast addresses.
+pub fn normalize_mac_address(value: &str) -> anyhow::Result<String> {
     let bytes = value.as_bytes();
     if bytes.len() != 17 {
         bail!("MAC address must be 17 characters (XX-XX-XX-XX-XX-XX)");
     }
-    for (idx, &b) in bytes.iter().enumerate() {
-        if idx % 3 == 2 {
-            if b != b'-' && b != b':' {
-                bail!("MAC address separator invalid at position {idx}");
-            }
-        } else if !b.is_ascii_hexdigit() {
-            bail!("MAC address contains non-hex character at position {idx}");
-        }
+    let sep = bytes[2];
+    if sep != b'-' && sep != b':' {
+        bail!("MAC address separator must be '-' or ':'");
     }
-    Ok(())
+    let mut octets = [0u8; 6];
+    for (octet_idx, slot) in octets.iter_mut().enumerate() {
+        let base = octet_idx * 3;
+        if octet_idx < 5 && bytes[base + 2] != sep {
+            bail!("MAC address mixes separators at position {}", base + 2);
+        }
+        let hex_pair = &value[base..base + 2];
+        *slot = u8::from_str_radix(hex_pair, 16)
+            .map_err(|_| anyhow::anyhow!("MAC address contains non-hex byte '{hex_pair}'"))?;
+    }
+    if octets == [0u8; 6] || octets == [0xFFu8; 6] {
+        bail!("MAC address must not be all-zero or broadcast");
+    }
+    Ok(format!(
+        "{:02X}-{:02X}-{:02X}-{:02X}-{:02X}-{:02X}",
+        octets[0], octets[1], octets[2], octets[3], octets[4], octets[5]
+    ))
 }
 
 /// Detects the `vmservice::DiskType` from a supported disk image extension
@@ -352,10 +390,16 @@ mod tests {
             secure_boot_enabled: true,
             secure_boot_template: SecureBootTemplate::MicrosoftWindows,
             nics: vec![NicConfig {
-                nic_id: "11111111-2222-3333-4444-555555555555".to_owned(),
-                mac_address: "00-15-5D-01-02-03".to_owned(),
-                switch_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned(),
-                port_id: "66666666-7777-8888-9999-aaaaaaaaaaaa".to_owned(),
+                nic_id: "11111111-2222-3333-4444-555555555555"
+                    .parse()
+                    .expect("guid"),
+                mac_address: "00:15:5d:01:02:03".to_owned(),
+                switch_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                    .parse()
+                    .expect("guid"),
+                port_id: "66666666-7777-8888-9999-aaaaaaaaaaaa"
+                    .parse()
+                    .expect("guid"),
             }],
             worker_process_token: None,
             on_guest_halt: None,
@@ -390,6 +434,7 @@ mod tests {
         let req = cfg
             .to_create_vm_request(
                 r"\\.\pipe\vmms-openvmm-test-com2",
+                Some("D:P(A;;GA;;;SY)(A;;GA;;;BA)"),
                 false,
                 Some("D:P(A;;GA;;;SY)(A;;GRGW;;;BA)"),
             )
@@ -447,12 +492,17 @@ mod tests {
         assert_eq!(ports[1].port, 1);
         assert_eq!(ports[1].socket_path, r"\\.\pipe\vmms-openvmm-test-com2");
         assert!(!ports[1].connect);
-        assert!(ports[1].windows_security_descriptor.is_empty());
+        assert_eq!(
+            ports[1].windows_security_descriptor,
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+        );
 
-        // Client mode must set connect=true and omit server SDDL.
+        // Client mode must set connect=true and omit server SDDL on COM1 while
+        // still preserving COM2's atomic server SDDL.
         let client_req = cfg
             .to_create_vm_request(
                 r"\\.\pipe\vmms-openvmm-test-com2",
+                Some("D:P(A;;GA;;;SY)(A;;GA;;;BA)"),
                 true,
                 Some("D:P(A;;GA;;;SY)(A;;GRGW;;;BA)"),
             )
@@ -465,6 +515,57 @@ mod tests {
             .ports;
         assert!(client_ports[0].connect);
         assert!(client_ports[0].windows_security_descriptor.is_empty());
+        assert_eq!(
+            client_ports[1].windows_security_descriptor,
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+        );
+    }
+
+    #[test]
+    fn mac_guid_and_duplicate_nic_validation_rejects_malformed_inputs() {
+        assert_eq!(
+            normalize_mac_address("00:15:5d:aa:bb:cc").expect("colon mac"),
+            "00-15-5D-AA-BB-CC"
+        );
+        assert_eq!(
+            normalize_mac_address("00-15-5D-AA-BB-CC").expect("hyphen mac"),
+            "00-15-5D-AA-BB-CC"
+        );
+        for bad_mac in [
+            "00-15:5D-AA-BB-CC",
+            "00-00-00-00-00-00",
+            "FF-FF-FF-FF-FF-FF",
+            "00-15-5D-AA-BB",
+            "ZZ-15-5D-AA-BB-CC",
+        ] {
+            assert!(
+                normalize_mac_address(bad_mac).is_err(),
+                "expected MAC '{bad_mac}' to be rejected"
+            );
+        }
+
+        assert!(parse_non_zero_guid("{11111111-2222-3333-4444-555555555555}").is_ok());
+        assert!(parse_non_zero_guid("00000000-0000-0000-0000-000000000000").is_err());
+
+        // Duplicate nic_id and duplicate (switch_id, port_id) must be rejected.
+        let mut dup_id = sample_config();
+        let first = dup_id.nics[0].clone();
+        dup_id.nics.push(NicConfig {
+            port_id: "77777777-7777-8888-9999-aaaaaaaaaaaa"
+                .parse()
+                .expect("guid"),
+            ..first.clone()
+        });
+        assert!(dup_id.validate().is_err());
+
+        let mut dup_port = sample_config();
+        dup_port.nics.push(NicConfig {
+            nic_id: "22222222-2222-3333-4444-555555555555"
+                .parse()
+                .expect("guid"),
+            ..first
+        });
+        assert!(dup_port.validate().is_err());
     }
 
     #[test]

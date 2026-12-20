@@ -6589,6 +6589,7 @@ dependencies = [
  "mesh",
  "mesh_rpc",
  "openvmm_ttrpc_vmservice",
+ "pal",
  "pal_async",
  "parking_lot",
  "tempfile",

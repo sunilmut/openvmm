@@ -17,6 +17,7 @@ guid.workspace = true
 mesh.workspace = true
 mesh_rpc.workspace = true
 openvmm_ttrpc_vmservice.workspace = true
+pal.workspace = true
 pal_async.workspace = true
 parking_lot.workspace = true
 tracing.workspace = true
@@ -26,8 +27,6 @@ windows-sys = { workspace = true, features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
-    "Win32_System_JobObjects",
-    "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }

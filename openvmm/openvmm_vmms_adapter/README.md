@@ -37,23 +37,29 @@ os.2020 repo                                  openvmm repo (this workspace)
   `struct_size`, and `reserved` bytes, marshals UTF-16 parameters, supports
   two-call surrogate-safe error queries, and wraps all FFI entry points in
   `catch_unwind`.
-- `src/config.rs` — Safe configuration validation (including path-traversal
-  rejection on `vm_id` and named-pipe prefix checks) and
-  `openvmm_ttrpc_vmservice::CreateVmRequest` construction.
-- `src/worker.rs` — Fully async `OpenVmmWorker` running on a shared,
-  ref-counted `pal_async::DefaultPool` runtime (cleanly joined on last worker
-  drop for safe `FreeLibrary`), launching `openvmm.exe` via
-  `CreateProcessAsUserW` under VMMS's per-VM `WpToken`
-  (`NT VIRTUAL MACHINE\<VM-GUID>`) inside a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
-  Job Object, isolating each VM's `AF_UNIX` socket inside a `D:P`-protected
-  per-VM `run\<nonce>\` directory (`SYSTEM + VM-SID`) with reparse-point checks,
-  driving `mesh_rpc::Client` through a `mesh` actor task, capturing both COM2
-  (4 MiB cap, `SECURITY_ANONYMOUS` SQOS) and worker stderr (16 MiB cap) over
-  async `PolledPipe` tasks, and waiting on process exit with `PolledWait`.
-- `src/win32.rs` — Windows helpers (`CreateProcessAsUserW` / `CreateProcessW`
-  with explicit `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, Job Objects, `TokenUser`
-  SID extraction, protected directory DACLs, reparse-point rejection,
-  `DuplicateHandle`, validated COM1 named-pipe ACLs, and `HRESULT` mapping).
+- `src/config.rs` — Strongly typed configuration validation (path-traversal
+  rejection on `vm_id`, named-pipe validation, non-zero `guid::Guid` NIC fields,
+  strict MAC normalization, duplicate NIC/port rejection) and
+  `openvmm_ttrpc_vmservice::CreateVmRequest` construction (UEFI Secure Boot
+  templates, COM1/COM2 atomic pipe SDDLs, and VMBus Synthetic NICs with
+  `DioBackend`).
+- `src/runtime.rs` — Ref-counted shared `pal_async::DefaultPool` runtime
+  (`SharedRuntimeLease` with thread-local re-entrancy detection so `FreeLibrary`
+  is always safe and callbacks can never deadlock the runtime) plus bounded
+  async `PolledPipe` COM2 (4 MiB cap, `SECURITY_ANONYMOUS` SQOS) and worker
+  stderr (16 MiB cap) log sinks.
+- `src/worker.rs` — Async `OpenVmmWorker` actor (`run_worker_actor`) creating
+  and holding kernel VMSwitch DIO switch ports (`vmswitch::kernel::SwitchPort`)
+  in `vmms.exe` for the VM lifetime, atomically creating each VM's `D:P`-protected
+  `run\<nonce>\` directory (`RuntimeDirGuard` / `ChildInitGuard`), driving
+  `mesh_rpc::Client` TTRPC calls (including `ShutdownVM(MECHANISM_HYPERV_IC)`
+  and `WaitVM` guest-halt watching), and awaiting process exit via `PolledWait`.
+- `src/win32.rs` — Minimal Windows interop helpers built on `pal::windows`
+  (`Job`, `process::Builder` with `MitigationPolicy` and
+  `ChildProcessPolicy::Disallow`, `LocalSecurityDescriptor`,
+  `create_directory_with_security`, `BorrowedHandleExt`), plus named-pipe
+  existence probing (`WaitNamedPipeW`), `TokenUser` SID extraction, reparse-point
+  rejection, COM1/COM2 SDDL builders, and `HRESULT` mapping.
 
 ## Build and test
 

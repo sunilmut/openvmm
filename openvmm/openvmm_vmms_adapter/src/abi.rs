@@ -148,7 +148,7 @@ pub enum OpenVmmVmmsGuestPowerOp {
     Hibernate = 3,
 }
 
-/// Synthetic VMBus NIC attached to a preallocated Hyper-V VMSwitch DirectIO port.
+/// Synthetic VMBus NIC attached to a Hyper-V VMSwitch DirectIO port.
 #[repr(C)]
 pub struct OpenVmmVmmsNicConfig {
     /// Must equal `size_of::<OpenVmmVmmsNicConfig>() as u32`.
@@ -159,14 +159,18 @@ pub struct OpenVmmVmmsNicConfig {
     pub mac_address: *const u16,
     /// Required UTF-16 NUL-terminated Hyper-V VMSwitch GUID string.
     pub switch_id: *const u16,
-    /// Required UTF-16 NUL-terminated preallocated VMSwitch port GUID string.
+    /// Required UTF-16 NUL-terminated VMSwitch DIO port GUID string.
     pub port_id: *const u16,
 }
 
 const MAX_NIC_COUNT: u32 = 64;
 
 /// Optional callback invoked when the guest halts on its own (e.g., guest ACPI
-/// power-off or reboot) outside an adapter-initiated teardown.
+/// power-off or Hyper-V IC shutdown) outside an adapter-initiated teardown.
+///
+/// Runs on the adapter's internal async runtime thread; implementations must
+/// be thread-safe, non-blocking, and must not synchronously invoke adapter
+/// functions (including `destroy_worker`) from inside the callback.
 pub type OpenVmmVmmsOnGuestHaltFn =
     unsafe extern "system" fn(context: *mut c_void, new_state: OpenVmmVmmsVmState);
 
@@ -267,10 +271,11 @@ pub struct OpenVmmVmmsApiV1 {
     ) -> u32,
     /// Invokes the Hyper-V Shutdown Integration Component (`MECHANISM_HYPERV_IC`)
     /// for cooperative guest power-off, reboot, or hibernate without tearing down
-    /// the worker.
+    /// the worker. `operation` is an [`OpenVmmVmmsGuestPowerOp`] discriminant
+    /// passed as raw `u32` to avoid UB on out-of-range values across FFI.
     pub guest_shutdown: unsafe extern "system" fn(
         worker: *mut OpenVmmVmmsWorker,
-        operation: OpenVmmVmmsGuestPowerOp,
+        operation: u32,
         force: u8,
     ) -> HRESULT,
 }
@@ -387,29 +392,63 @@ unsafe extern "system" fn abi_create_worker(
             // valid `OpenVmmVmmsNicConfig` elements.
             let raw_nic = unsafe { &*params.nics.add(idx) };
             if raw_nic.struct_size != size_of::<OpenVmmVmmsNicConfig>() as u32 {
-                set_last_thread_error("nics[i].struct_size does not match OpenVmmVmmsNicConfig");
+                set_last_thread_error(format!(
+                    "nics[{idx}].struct_size does not match OpenVmmVmmsNicConfig"
+                ));
                 return win32::HR_INVALIDARG;
             }
             // SAFETY: Caller guarantees each non-null string pointer is NUL-terminated UTF-16.
-            let Ok(nic_id) = (unsafe { read_required_wide_string(raw_nic.nic_id) }) else {
-                set_last_thread_error("nics[i].nic_id is missing or invalid UTF-16");
+            let Ok(nic_id_str) = (unsafe { read_required_wide_string(raw_nic.nic_id) }) else {
+                set_last_thread_error(format!("nics[{idx}].nic_id is missing or invalid UTF-16"));
                 return win32::HR_INVALIDARG;
             };
+            let nic_id = match crate::config::parse_non_zero_guid(&nic_id_str) {
+                Ok(g) => g,
+                Err(err) => {
+                    set_last_thread_error(format!("nics[{idx}].nic_id: {err:#}"));
+                    return win32::HR_INVALIDARG;
+                }
+            };
             // SAFETY: Same contract as above.
-            let Ok(mac_address) = (unsafe { read_required_wide_string(raw_nic.mac_address) })
+            let Ok(mac_raw) = (unsafe { read_required_wide_string(raw_nic.mac_address) }) else {
+                set_last_thread_error(format!(
+                    "nics[{idx}].mac_address is missing or invalid UTF-16"
+                ));
+                return win32::HR_INVALIDARG;
+            };
+            let mac_address = match crate::config::normalize_mac_address(&mac_raw) {
+                Ok(m) => m,
+                Err(err) => {
+                    set_last_thread_error(format!("nics[{idx}].mac_address: {err:#}"));
+                    return win32::HR_INVALIDARG;
+                }
+            };
+            // SAFETY: Same contract as above.
+            let Ok(switch_id_str) = (unsafe { read_required_wide_string(raw_nic.switch_id) })
             else {
-                set_last_thread_error("nics[i].mac_address is missing or invalid UTF-16");
+                set_last_thread_error(format!(
+                    "nics[{idx}].switch_id is missing or invalid UTF-16"
+                ));
                 return win32::HR_INVALIDARG;
             };
-            // SAFETY: Same contract as above.
-            let Ok(switch_id) = (unsafe { read_required_wide_string(raw_nic.switch_id) }) else {
-                set_last_thread_error("nics[i].switch_id is missing or invalid UTF-16");
-                return win32::HR_INVALIDARG;
+            let switch_id = match crate::config::parse_non_zero_guid(&switch_id_str) {
+                Ok(g) => g,
+                Err(err) => {
+                    set_last_thread_error(format!("nics[{idx}].switch_id: {err:#}"));
+                    return win32::HR_INVALIDARG;
+                }
             };
             // SAFETY: Same contract as above.
-            let Ok(port_id) = (unsafe { read_required_wide_string(raw_nic.port_id) }) else {
-                set_last_thread_error("nics[i].port_id is missing or invalid UTF-16");
+            let Ok(port_id_str) = (unsafe { read_required_wide_string(raw_nic.port_id) }) else {
+                set_last_thread_error(format!("nics[{idx}].port_id is missing or invalid UTF-16"));
                 return win32::HR_INVALIDARG;
+            };
+            let port_id = match crate::config::parse_non_zero_guid(&port_id_str) {
+                Ok(g) => g,
+                Err(err) => {
+                    set_last_thread_error(format!("nics[{idx}].port_id: {err:#}"));
+                    return win32::HR_INVALIDARG;
+                }
             };
             nics.push(crate::config::NicConfig {
                 nic_id,
@@ -671,18 +710,15 @@ unsafe extern "system" fn abi_shutdown(worker: *mut OpenVmmVmmsWorker, force: u8
 /// `worker` must be a live handle returned by `abi_create_worker`.
 unsafe extern "system" fn abi_guest_shutdown(
     worker: *mut OpenVmmVmmsWorker,
-    operation: OpenVmmVmmsGuestPowerOp,
+    operation: u32,
     force: u8,
 ) -> HRESULT {
     ffi_try_hr(|| {
         if worker.is_null() {
             return win32::HR_POINTER;
         }
-        let op = match operation as u32 {
-            1 => crate::config::GuestPowerOp::PowerOff,
-            2 => crate::config::GuestPowerOp::Reboot,
-            3 => crate::config::GuestPowerOp::Hibernate,
-            _ => return win32::HR_INVALIDARG,
+        let Ok(op) = crate::config::GuestPowerOp::try_from(operation) else {
+            return win32::HR_INVALIDARG;
         };
         // SAFETY: `worker` is a live `OpenVmmWorker` created by `abi_create_worker`.
         let worker = unsafe { &*worker.cast::<OpenVmmWorker>() };
@@ -1116,6 +1152,10 @@ mod tests {
             assert_eq!(abi_pause(ptr::null_mut()), win32::HR_POINTER);
             assert_eq!(abi_resume(ptr::null_mut()), win32::HR_POINTER);
             assert_eq!(abi_shutdown(ptr::null_mut(), 0), win32::HR_POINTER);
+            assert_eq!(
+                abi_guest_shutdown(ptr::null_mut(), OpenVmmVmmsGuestPowerOp::PowerOff as u32, 0),
+                win32::HR_POINTER
+            );
             assert_eq!(abi_power_off(ptr::null_mut()), win32::HR_POINTER);
             assert_eq!(
                 abi_query_state(ptr::null_mut(), &mut state),
@@ -1195,6 +1235,13 @@ mod tests {
             assert_eq!(state, OpenVmmVmmsVmState::Paused);
 
             assert_eq!(abi_resume(raw), win32::HR_OK);
+            // Out-of-range GuestPowerOp values must return E_INVALIDARG cleanly without UB.
+            assert_eq!(abi_guest_shutdown(raw, 0, 0), win32::HR_INVALIDARG);
+            assert_eq!(abi_guest_shutdown(raw, 99, 1), win32::HR_INVALIDARG);
+            assert_eq!(
+                abi_guest_shutdown(raw, OpenVmmVmmsGuestPowerOp::Reboot as u32, 1),
+                win32::HR_OK
+            );
             assert_eq!(abi_shutdown(raw, 0), win32::HR_OK);
             assert_eq!(abi_power_off(raw), win32::HR_OK);
 

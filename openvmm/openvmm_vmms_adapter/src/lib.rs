@@ -12,5 +12,6 @@
 
 pub mod abi;
 mod config;
+mod runtime;
 mod win32;
 mod worker;

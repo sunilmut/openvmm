@@ -24,6 +24,7 @@ use windows_sys::Win32::System::Console::STD_OUTPUT_HANDLE;
 use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
 use windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT;
 use windows_sys::Win32::System::Threading::CreateProcessAsUserW;
+use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
 use windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList;
 use windows_sys::Win32::System::Threading::EXTENDED_STARTUPINFO_PRESENT;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -721,6 +722,23 @@ impl<'a> Builder<'a> {
         self
     }
 
+    /// Sets the working directory for the new process.
+    pub fn current_directory(&mut self, path: impl AsRef<OsStr>) -> &mut Self {
+        self.current_directory = Some(U16String::from_os_str(&path));
+        self
+    }
+
+    /// Launches the new process without inheriting or creating a console
+    /// (`DETACHED_PROCESS`), avoiding hidden `conhost.exe` creation under
+    /// [`ChildProcessPolicy::Disallow`].
+    pub fn detached_process(&mut self, detached: bool) -> &mut Self {
+        self.creation_flags &= !DETACHED_PROCESS;
+        if detached {
+            self.creation_flags |= DETACHED_PROCESS;
+        }
+        self
+    }
+
     pub fn handle(&mut self, handle: &'a impl AsHandle) -> &mut Self {
         self.handles.push(handle.as_handle());
         self
@@ -1063,6 +1081,28 @@ mod tests {
     fn test_empty() {
         let EmptyProcess { process, job } = empty_process().unwrap();
         drop(job);
+        process.wait();
+        assert_eq!(process.exit_code(), 0);
+    }
+
+    #[test]
+    fn test_current_directory_and_detached_process() {
+        let expected_dir = std::env::temp_dir();
+        let expected_trimmed = expected_dir
+            .to_string_lossy()
+            .trim_end_matches('\\')
+            .to_owned();
+        let command_line = format!(
+            r#"cmd.exe /d /c for %I in (.) do @if /i "%~fI"=="{expected_trimmed}" (exit /b 0) else (exit /b 1)"#
+        );
+        let mut builder = Builder::new(command_line);
+        builder
+            .current_directory(&expected_dir)
+            .detached_process(true)
+            .stdin(super::Stdio::Null)
+            .stdout(super::Stdio::Null)
+            .stderr(super::Stdio::Null);
+        let process = builder.spawn().unwrap();
         process.wait();
         assert_eq!(process.exit_code(), 0);
     }

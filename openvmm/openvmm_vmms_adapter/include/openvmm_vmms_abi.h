@@ -66,8 +66,13 @@ typedef struct OpenVmmVmmsNicConfig {
 } OpenVmmVmmsNicConfig;
 
 // Optional callback invoked when the guest halts on its own (e.g., guest ACPI
-// power-off or reboot) outside of an adapter-initiated `powerOff`/`destroyWorker`.
-// Guaranteed never to run after `destroyWorker` returns.
+// power-off or Hyper-V IC shutdown) outside of an adapter-initiated
+// `powerOff`/`destroyWorker`.
+//
+// Runs on the adapter's internal async runtime thread: implementations must be
+// thread-safe, non-blocking, and must not synchronously call back into adapter
+// entry points (including `destroyWorker`). Guaranteed never to run after
+// `destroyWorker` returns.
 typedef void(WINAPI* OpenVmmVmmsOnGuestHaltFn)(
     void* context,
     OpenVmmVmmsVmState newState);
