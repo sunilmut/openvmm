@@ -168,3 +168,6 @@ impl prost_build::ServiceGenerator for MeshServiceGenerator {
         .to_string();
     }
 }
+
+#[cfg(test)]
+mod contract_tests;
