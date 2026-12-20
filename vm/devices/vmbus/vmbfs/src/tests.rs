@@ -3,6 +3,8 @@
 
 use super::*;
 use futures::FutureExt;
+
+mod behavior_tests;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
 use task_control::AsyncRun;
