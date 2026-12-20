@@ -3320,4 +3320,6 @@ mod tests {
         );
         assert_eq!(evtq_event_count(&state), 0);
     }
+
+    mod contract_tests;
 }
