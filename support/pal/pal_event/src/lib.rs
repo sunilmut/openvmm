@@ -144,3 +144,6 @@ mod tests {
         assert!(!event.try_wait());
     }
 }
+
+#[cfg(test)]
+mod tests_extra;
