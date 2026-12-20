@@ -142,9 +142,8 @@ impl BootCommandLineOptions {
     pub fn parse(&mut self, cmdline: &str) {
         let mut override_vtl2_gpa_pool: Option<Vtl2GpaPoolConfig> = None;
         for arg in cmdline.split_whitespace() {
-            if arg.starts_with(OPENHCL_CONFIDENTIAL_DEBUG_ENV_VAR_NAME) {
-                let arg = arg.split_once('=').map(|(_, arg)| arg);
-                if arg.is_some_and(|a| a != "0") {
+            if let Some((OPENHCL_CONFIDENTIAL_DEBUG_ENV_VAR_NAME, val)) = arg.split_once('=') {
+                if !val.is_empty() && val != "0" {
                     self.confidential_debug = true;
                 }
             } else if arg.starts_with(IGVM_VTL2_GPA_POOL_CONFIG) {
@@ -312,5 +311,23 @@ mod tests {
                 ..BootCommandLineOptions::new()
             }
         );
+    }
+
+    // Test: Parse confidential debug with exact keys and a prefix-sharing key.
+    // Expected: Only exact OPENHCL_CONFIDENTIAL_DEBUG=<non-zero> enables it.
+    #[test]
+    fn test_confidential_debug_parsing() {
+        assert!(parse_boot_command_line("OPENHCL_CONFIDENTIAL_DEBUG=1").confidential_debug);
+        for cmdline in [
+            "OPENHCL_CONFIDENTIAL_DEBUG=0",
+            "OPENHCL_CONFIDENTIAL_DEBUG=",
+            "OPENHCL_CONFIDENTIAL_DEBUG",
+            "OPENHCL_CONFIDENTIAL_DEBUG_OTHER=1",
+        ] {
+            assert!(
+                !parse_boot_command_line(cmdline).confidential_debug,
+                "{cmdline}"
+            );
+        }
     }
 }
