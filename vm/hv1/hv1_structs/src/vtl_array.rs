@@ -218,6 +218,7 @@ impl From<VtlSet> for u16 {
 
 #[cfg(test)]
 mod tests {
+    use super::VtlArray;
     use super::VtlSet;
     use hvdef::Vtl;
     use test_with_tracing::test;
@@ -252,5 +253,206 @@ mod tests {
 
         set.clear(Vtl::Vtl2);
         assert!(!set.is_higher_vtl_set_than(Vtl::Vtl0));
+    }
+
+    const SAMPLE_VTL_SLOTS: [u32; 3] = [11, 22, 33];
+    const RAW_RESERVED_VTL_MASK: u16 = 0x8005;
+    const ALL_VTL_STATES: [(u16, &[Vtl]); 8] = [
+        (0, &[]),
+        (1, &[Vtl::Vtl0]),
+        (2, &[Vtl::Vtl1]),
+        (3, &[Vtl::Vtl1, Vtl::Vtl0]),
+        (4, &[Vtl::Vtl2]),
+        (5, &[Vtl::Vtl2, Vtl::Vtl0]),
+        (6, &[Vtl::Vtl2, Vtl::Vtl1]),
+        (7, &[Vtl::Vtl2, Vtl::Vtl1, Vtl::Vtl0]),
+    ];
+
+    fn poll_inspect_update<T: inspect::InspectMut>(
+        path: &str,
+        value: &str,
+        target: &mut T,
+    ) -> Result<inspect::Value, inspect::Error> {
+        use std::future::Future;
+        use std::task::Context;
+        use std::task::Poll;
+        use std::task::Waker;
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut update = std::pin::pin!(inspect::update(path, value, target));
+        match update.as_mut().poll(&mut cx) {
+            Poll::Ready(result) => result,
+            Poll::Pending => panic!("synchronous VtlArray update should not pend"),
+        }
+    }
+
+    fn assert_invalid_vtl_array_shape<const N: usize>() {
+        assert!(std::panic::catch_unwind(|| VtlArray::<u8, N>::new(0)).is_err());
+        assert!(std::panic::catch_unwind(VtlArray::<u8, N>::default).is_err());
+        let called = std::cell::Cell::new(false);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                VtlArray::<u8, N>::from_fn(|_| {
+                    called.set(true);
+                    0
+                })
+            }))
+            .is_err()
+        );
+        assert!(!called.get());
+    }
+
+    // Test: Mutate separate VTL slots through indexing, array borrowing, and
+    // per-element references, then map their values.
+    // Expected: Slot identity and order survive every operation without
+    // cross-VTL mutation.
+    #[test]
+    fn vtl_array_preserves_slot_identity_through_borrows_and_mapping() {
+        let mut values = VtlArray::<u32, 3>::new(9);
+        values[Vtl::Vtl1] = 17;
+        *values.get_mut(2).unwrap() = 21;
+        let borrowed: &[u32; 3] = &values;
+        assert_eq!(borrowed, &[9, 17, 21]);
+        assert_eq!(
+            values.each_ref().map(|value| *value).into_inner(),
+            [9, 17, 21]
+        );
+        let mut references = values.each_mut();
+        *references[Vtl::Vtl0] = 30;
+        *references[Vtl::Vtl2] = 42;
+        assert_eq!(values[Vtl::Vtl1], 17);
+        assert_eq!(values.map(|value| value + 1).into_inner(), [31, 18, 43]);
+
+        let mut visited = Vec::new();
+        let values = VtlArray::<String, 3>::from_fn(|vtl| {
+            visited.push(vtl);
+            format!("slot{}", vtl as u8)
+        });
+        assert_eq!(visited, [Vtl::Vtl0, Vtl::Vtl1, Vtl::Vtl2]);
+        assert_eq!(values.into_inner(), ["slot0", "slot1", "slot2"]);
+    }
+
+    // Test: Construct VtlArray values via From and Default for 1, 2, and 3
+    // slots.
+    // Expected: Each slot preserves its exact input or default element.
+    #[test]
+    fn vtl_array_from_and_default_preserve_slots() {
+        assert_eq!(
+            VtlArray::from([SAMPLE_VTL_SLOTS[0]]).into_inner(),
+            [SAMPLE_VTL_SLOTS[0]]
+        );
+        assert_eq!(
+            VtlArray::from([SAMPLE_VTL_SLOTS[0], SAMPLE_VTL_SLOTS[1]]).into_inner(),
+            [SAMPLE_VTL_SLOTS[0], SAMPLE_VTL_SLOTS[1]]
+        );
+        assert_eq!(
+            VtlArray::from(SAMPLE_VTL_SLOTS).into_inner(),
+            SAMPLE_VTL_SLOTS
+        );
+        let mut defaults = VtlArray::<String, 2>::default();
+        defaults[Vtl::Vtl0].push_str("first");
+        assert_eq!(defaults.into_inner(), ["first", ""]);
+    }
+
+    // Test: Construct shorter arrays and consume non-Copy values via mapping.
+    // Expected: Closures see only available VTLs; clones own separate slots.
+    #[test]
+    fn vtl_array_short_shapes_and_owned_mapping() {
+        let mut visited = Vec::new();
+        let one = VtlArray::<_, 1>::from_fn(|vtl| {
+            visited.push(vtl);
+            String::from("first")
+        });
+        assert_eq!(visited, [Vtl::Vtl0]);
+        assert_eq!(one.into_inner(), ["first"]);
+        visited.clear();
+        let mut two = VtlArray::<_, 2>::from_fn(|vtl| {
+            visited.push(vtl);
+            match vtl {
+                Vtl::Vtl0 => String::from("lower"),
+                Vtl::Vtl1 => String::from("upper"),
+                Vtl::Vtl2 => panic!("a two-slot array has no VTL2"),
+            }
+        });
+        assert_eq!(visited, [Vtl::Vtl0, Vtl::Vtl1]);
+        let original = two.clone();
+        two[Vtl::Vtl1].push('!');
+        assert_eq!(original.into_inner(), ["lower", "upper"]);
+        let lengths = two.map(|value| value.len());
+        assert_eq!(lengths.into_inner(), [5, 6]);
+    }
+
+    // Test: Update a VtlArray slot through InspectMut and submit invalid
+    // values and out-of-range paths.
+    // Expected: Valid updates modify only the target slot; errors leave all
+    // slots unchanged.
+    #[test]
+    fn vtl_array_inspect_mut_updates_preserve_other_slots() {
+        let mut values = VtlArray::from(SAMPLE_VTL_SLOTS);
+        assert_eq!(
+            poll_inspect_update("1", "99", &mut values),
+            Ok(inspect::Value::new(99u64))
+        );
+        assert_eq!(values[Vtl::Vtl1], 99);
+        assert!(matches!(
+            poll_inspect_update("1", "invalid", &mut values),
+            Err(inspect::Error::Update(_))
+        ));
+        assert_eq!(
+            poll_inspect_update("3", "44", &mut values),
+            Err(inspect::Error::NotFound)
+        );
+        assert_eq!(values.into_inner(), [11, 99, 33]);
+    }
+
+    // Test: Construct a VtlSet from a raw mask with reserved upper bits set.
+    // Expected: Known VTL queries see the low bits while raw u16 conversion
+    // preserves the reserved bit.
+    #[test]
+    fn vtl_set_preserves_raw_reserved_bits() {
+        let mut set = VtlSet::from(RAW_RESERVED_VTL_MASK);
+        assert!(set.is_set(Vtl::Vtl0));
+        assert!(set.is_clear(Vtl::Vtl1));
+        assert!(set.is_set(Vtl::Vtl2));
+        assert_eq!(u16::from(set), RAW_RESERVED_VTL_MASK);
+        set.clear(Vtl::Vtl0);
+        assert_eq!(
+            u16::from(set),
+            RAW_RESERVED_VTL_MASK & !(1 << Vtl::Vtl0 as u8)
+        );
+    }
+
+    // Test: Reject array construction outside the supported one-to-three slots.
+    // Expected: Constructors and Default panic without invoking the closure.
+    #[test]
+    fn vtl_array_invalid_shapes_are_rejected() {
+        assert_invalid_vtl_array_shape::<0>();
+        assert_invalid_vtl_array_shape::<4>();
+    }
+
+    // Test: Enumerate all eight three-VTL membership masks and toggle each VTL.
+    // Expected: Membership, highest-first order, higher-VTL queries, raw masks,
+    // and idempotent set/clear match the explicit state table.
+    #[test]
+    fn vtl_membership_matches_all_eight_states() {
+        for (bits, expected) in ALL_VTL_STATES {
+            let set = VtlSet::from(bits);
+            assert_eq!(u16::from(set), bits);
+            assert_eq!(set.iter_highest_first().collect::<Vec<_>>(), expected);
+            assert_eq!(set.highest_set(), expected.first().copied());
+            for vtl in [Vtl::Vtl0, Vtl::Vtl1, Vtl::Vtl2] {
+                assert_eq!(set.is_set(vtl), expected.contains(&vtl));
+                assert_eq!(set.is_clear(vtl), !expected.contains(&vtl));
+                assert_eq!(
+                    set.is_higher_vtl_set_than(vtl),
+                    expected.iter().any(|&member| member > vtl)
+                );
+                let mut changed = set.with_vtl(vtl).with_vtl(vtl);
+                assert_eq!(u16::from(changed), bits | (1 << vtl as u8));
+                changed.clear(vtl);
+                changed.clear(vtl);
+                assert_eq!(u16::from(changed), bits & !(1 << vtl as u8));
+            }
+        }
     }
 }

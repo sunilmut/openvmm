@@ -132,4 +132,90 @@ mod test {
             assert_eq!(set.into_iter().next(), None);
         }
     }
+
+    const BANKS_PER_4K_SET: u32 = 64;
+    const PROCESSORS_PER_BANK: u32 = 64;
+    const MAX_4K_PROCESSORS: usize = (BANKS_PER_4K_SET * PROCESSORS_PER_BANK) as usize;
+    const BANK_EDGE_BITS: u64 = 0x8000_0000_0000_0001;
+    const BANKS_0_1_AND_63: u64 = 0x8000_0000_0000_0003;
+    const BANK_BITS_1_AND_63: u64 = 0x8000_0000_0000_0002;
+    const BANKS_0_2_AND_63: u64 = 0x8000_0000_0000_0005;
+    const BANK_BITS_0_AND_7: u64 = 0x81;
+
+    // Test: Visit every processor in a full 4K set and sparse single-bank sets.
+    // Expected: IDs are ascending, complete, unique, and exhausted permanently.
+    #[test]
+    fn processor_set_full_width_and_each_sparse_bank() {
+        let masks = [u64::MAX; BANKS_PER_4K_SET as usize];
+        let set = ProcessorSet::from_processor_masks(u64::MAX, &masks).unwrap();
+        assert_eq!(set.count(), MAX_4K_PROCESSORS);
+        assert!(!set.is_empty());
+        assert_eq!(
+            set.iter().collect::<Vec<_>>(),
+            (0..MAX_4K_PROCESSORS as u32).collect::<Vec<_>>()
+        );
+        for bank in 0..BANKS_PER_4K_SET {
+            let set = ProcessorSet::from_processor_masks(1 << bank, &[BANK_EDGE_BITS]).unwrap();
+            let first = bank * PROCESSORS_PER_BANK;
+            let last = first + PROCESSORS_PER_BANK - 1;
+            assert_eq!(set.count(), 2);
+            assert_eq!(set.iter().collect::<Vec<_>>(), [first, last]);
+            let mut iter = set.into_iter();
+            assert_eq!(iter.nth(1), Some(last));
+            assert_eq!(iter.next(), None);
+            assert_eq!(iter.next(), None);
+        }
+    }
+
+    // Test: Reject extra sparse-bank payloads and skip leading/trailing zero
+    // banks.
+    // Expected: Exact bank counts are required; only processors 65 and 127
+    // appear in iteration order.
+    #[test]
+    fn processor_set_length_and_zero_bank_boundaries() {
+        for (valid, masks) in [(0, &[0][..]), (1, &[1, 2][..]), (3, &[1, 2, 3][..])] {
+            assert!(ProcessorSet::from_processor_masks(valid, masks).is_none());
+            let words: Vec<_> = [valid].into_iter().chain(masks.iter().copied()).collect();
+            assert!(
+                ProcessorSet::from_generic_set(hvdef::hypercall::HV_GENERIC_SET_SPARSE_4K, &words)
+                    .is_none()
+            );
+        }
+        let set = ProcessorSet::from_processor_masks(BANKS_0_1_AND_63, &[0, BANK_BITS_1_AND_63, 0])
+            .unwrap();
+        assert_eq!(set.count(), 2);
+        assert!(!set.is_empty());
+        assert_eq!(set.iter().collect::<Vec<_>>(), [65, 127]);
+        assert_eq!(
+            set.as_generic_set().collect::<Vec<_>>(),
+            [BANKS_0_1_AND_63, 0, BANK_BITS_1_AND_63, 0]
+        );
+    }
+
+    // Test: Decode a sparse generic set with an empty interior bank and
+    // highest-bank processors, and reject malformed lengths or formats.
+    // Expected: IDs, count, and wire words match exactly; empty sets stay
+    // empty; malformed inputs return None.
+    #[test]
+    fn generic_processor_set_preserves_sparse_wire_identity() {
+        let words = [BANKS_0_2_AND_63, BANK_BITS_0_AND_7, 0, BANK_EDGE_BITS];
+        let format = hvdef::hypercall::HV_GENERIC_SET_SPARSE_4K;
+        let set = ProcessorSet::from_generic_set(format, &words).unwrap();
+        assert_eq!(set.iter().collect::<Vec<_>>(), [0, 7, 4032, 4095]);
+        assert_eq!(set.count(), 4);
+        assert!(!set.is_empty());
+        assert_eq!(set.as_generic_set().collect::<Vec<_>>(), words);
+        assert!(ProcessorSet::from_generic_set(u64::MAX, &words).is_none());
+        assert!(ProcessorSet::from_generic_set(format, &[]).is_none());
+        assert!(ProcessorSet::from_generic_set(format, &words[..3]).is_none());
+        assert!(ProcessorSet::from_processor_masks(0, &[1]).is_none());
+        assert!(ProcessorSet::from_processor_masks(3, &[1]).is_none());
+        for empty_words in [&[0][..], &[1, 0][..]] {
+            let set = ProcessorSet::from_generic_set(format, empty_words).unwrap();
+            assert!(set.is_empty());
+            assert_eq!(set.count(), 0);
+            assert_eq!(set.iter().next(), None);
+            assert_eq!(set.as_generic_set().collect::<Vec<_>>(), empty_words);
+        }
+    }
 }
