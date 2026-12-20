@@ -17,5 +17,12 @@ inspect.workspace = true
 
 async-trait.workspace = true
 
+[dev-dependencies]
+mesh.workspace = true
+pal_async.workspace = true
+
+anyhow.workspace = true
+parking_lot.workspace = true
+
 [lints]
 workspace = true

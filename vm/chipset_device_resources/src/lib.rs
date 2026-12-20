@@ -223,3 +223,6 @@ impl AsyncProtobufSaveRestore for ErasedChipsetDevice {
         self.0.restore(state).await
     }
 }
+
+#[cfg(test)]
+mod tests;
