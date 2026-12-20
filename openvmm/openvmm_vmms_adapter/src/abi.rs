@@ -159,6 +159,10 @@ pub struct OpenVmmVmmsCreateParams {
     pub secure_boot_enabled: u8,
     /// Reserved padding bytes; must be zero.
     pub reserved: [u8; 3],
+    /// Optional Windows access token (e.g., Hyper-V's per-VM
+    /// `NT VIRTUAL MACHINE\<VM-GUID>` `WpToken`) used to launch `openvmm.exe`
+    /// via `CreateProcessAsUserW`. When null, inherits the caller's token.
+    pub worker_process_token: HANDLE,
 }
 
 /// Function table returned by [`OpenVmmVmmsGetApi`] for ABI version 1.
@@ -322,6 +326,23 @@ unsafe extern "system" fn abi_create_worker(
             return win32::HR_INVALIDARG;
         };
 
+        let worker_process_token = if params.worker_process_token.is_null() {
+            None
+        } else {
+            // SAFETY: Caller guarantees `params.worker_process_token` is null
+            // or a valid live Windows access token handle for the duration of
+            // `create_worker`. We duplicate it immediately into an owned handle.
+            match unsafe { win32::duplicate_raw_handle_owned(params.worker_process_token) } {
+                Ok(tok) => Some(tok),
+                Err(err) => {
+                    set_last_thread_error(format!(
+                        "failed to duplicate worker_process_token: {err}"
+                    ));
+                    return win32::hr_from_win32(err.raw_os_error().unwrap_or(87) as u32);
+                }
+            }
+        };
+
         let config = WorkerConfig {
             vm_id,
             openvmm_path,
@@ -340,6 +361,7 @@ unsafe extern "system" fn abi_create_worker(
                 params.processor_count
             },
             secure_boot_enabled: params.secure_boot_enabled != 0,
+            worker_process_token,
         };
 
         if let Err(err) = config.validate() {
@@ -672,7 +694,7 @@ mod tests {
 
         #[cfg(target_pointer_width = "64")]
         {
-            assert_eq!(size_of::<OpenVmmVmmsCreateParams>(), 72);
+            assert_eq!(size_of::<OpenVmmVmmsCreateParams>(), 80);
             assert_eq!(align_of::<OpenVmmVmmsCreateParams>(), 8);
             assert_eq!(offset_of!(OpenVmmVmmsCreateParams, struct_size), 0);
             assert_eq!(offset_of!(OpenVmmVmmsCreateParams, vm_id), 8);
@@ -685,6 +707,10 @@ mod tests {
             assert_eq!(offset_of!(OpenVmmVmmsCreateParams, processor_count), 64);
             assert_eq!(offset_of!(OpenVmmVmmsCreateParams, secure_boot_enabled), 68);
             assert_eq!(offset_of!(OpenVmmVmmsCreateParams, reserved), 69);
+            assert_eq!(
+                offset_of!(OpenVmmVmmsCreateParams, worker_process_token),
+                72
+            );
 
             assert_eq!(size_of::<OpenVmmVmmsApiV1>(), 96);
             assert_eq!(align_of::<OpenVmmVmmsApiV1>(), 8);
@@ -772,6 +798,7 @@ mod tests {
                 processor_count: 2,
                 secure_boot_enabled: 0,
                 reserved: [0, 1, 0],
+                worker_process_token: ptr::null_mut(),
             };
             assert_eq!(
                 abi_create_worker(&bad_reserved, &mut out_worker),

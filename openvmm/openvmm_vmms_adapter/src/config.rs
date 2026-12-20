@@ -8,6 +8,7 @@ use crate::win32;
 use anyhow::Context as _;
 use anyhow::bail;
 use openvmm_ttrpc_vmservice as vmservice;
+use std::os::windows::io::OwnedHandle;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -36,7 +37,7 @@ pub fn validate_vm_id(vm_id: &str) -> anyhow::Result<()> {
 }
 
 /// Validated configuration for launching an OpenVMM worker and creating its VM.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct WorkerConfig {
     /// VM identifier string (plain GUID without braces).
     pub vm_id: String,
@@ -56,6 +57,9 @@ pub struct WorkerConfig {
     pub processor_count: u32,
     /// Whether UEFI Secure Boot enforcement is enabled.
     pub secure_boot_enabled: bool,
+    /// Optional per-VM Windows access token (e.g., `NT VIRTUAL MACHINE\<VM-GUID>`
+    /// from VMMS's `WpToken`) used to launch `openvmm.exe` via `CreateProcessAsUserW`.
+    pub worker_process_token: Option<OwnedHandle>,
 }
 
 impl WorkerConfig {
@@ -189,6 +193,7 @@ mod tests {
             memory_mb: 2048,
             processor_count: 2,
             secure_boot_enabled: false,
+            worker_process_token: None,
         }
     }
 

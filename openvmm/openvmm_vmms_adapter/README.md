@@ -42,16 +42,18 @@ os.2020 repo                                  openvmm repo (this workspace)
   `openvmm_ttrpc_vmservice::CreateVmRequest` construction.
 - `src/worker.rs` — Fully async `OpenVmmWorker` running on a shared,
   ref-counted `pal_async::DefaultPool` runtime (cleanly joined on last worker
-  drop for safe `FreeLibrary`), with a per-VM async actor task driving
-  `mesh_rpc::Client` (`CapabilitiesVM`, `CreateVM`, `ResumeVM`, `PauseVM`,
-  `ShutdownVM` + `WaitVM`, `TeardownVM`, `PropertiesVM`, `Quit`),
-  `PolledChild` + `PolledTimer` async exit waits, `PolledPipe` async COM2
-  serial capture (zero per-VM OS threads), lock-free `process_id` /
-  `duplicate_process_handle`, separate stdout (`NUL`) vs. stderr log capture,
-  and `tracing` + bounded adapter logging.
-- `src/win32.rs` — Minimal Windows helpers (`DuplicateHandle`, validated local
-  COM1 named-pipe Admin DACL via `SetNamedSecurityInfoW`, and `HRESULT`
-  mapping).
+  drop for safe `FreeLibrary`), launching `openvmm.exe` via
+  `CreateProcessAsUserW` under VMMS's per-VM `WpToken`
+  (`NT VIRTUAL MACHINE\<VM-GUID>`) inside a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+  Job Object, isolating each VM's `AF_UNIX` socket inside a `D:P`-protected
+  per-VM `run\<nonce>\` directory (`SYSTEM + VM-SID`) with reparse-point checks,
+  driving `mesh_rpc::Client` through a `mesh` actor task, capturing both COM2
+  (4 MiB cap, `SECURITY_ANONYMOUS` SQOS) and worker stderr (16 MiB cap) over
+  async `PolledPipe` tasks, and waiting on process exit with `PolledWait`.
+- `src/win32.rs` — Windows helpers (`CreateProcessAsUserW` / `CreateProcessW`
+  with explicit `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, Job Objects, `TokenUser`
+  SID extraction, protected directory DACLs, reparse-point rejection,
+  `DuplicateHandle`, validated COM1 named-pipe ACLs, and `HRESULT` mapping).
 
 ## Build and test
 

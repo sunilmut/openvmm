@@ -40,6 +40,10 @@ typedef struct OpenVmmVmmsCreateParams {
     uint32_t processorCount;
     uint8_t secureBootEnabled;
     uint8_t reserved[3];
+    // Optional Windows access token (e.g., Hyper-V's per-VM
+    // `NT VIRTUAL MACHINE\<VM-GUID>` WpToken) used to launch `openvmm.exe`
+    // via `CreateProcessAsUserW`. When NULL, inherits the caller's token.
+    HANDLE workerProcessToken;
 } OpenVmmVmmsCreateParams;
 
 typedef struct OpenVmmVmmsApiV1 {

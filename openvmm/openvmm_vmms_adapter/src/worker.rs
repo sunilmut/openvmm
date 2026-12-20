@@ -32,22 +32,19 @@ use openvmm_ttrpc_vmservice as vmservice;
 use pal_async::DefaultDriver;
 use pal_async::DefaultPool;
 use pal_async::pipe::PolledPipe;
-use pal_async::process::PolledChild;
 use pal_async::task::Spawn as _;
 use pal_async::task::Task;
 use pal_async::timer::PolledTimer;
+use pal_async::wait::PolledWait;
 use parking_lot::Mutex;
+use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::AsHandle as _;
 use std::os::windows::io::OwnedHandle;
-use std::os::windows::process::CommandExt as _;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Child;
-use std::process::Command;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -66,6 +63,7 @@ const COM2_PIPE_CONNECT_ATTEMPTS: usize = 50;
 const COM2_PIPE_RETRY_DELAY: Duration = Duration::from_millis(100);
 const MAX_ADAPTER_LOG_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_COM2_LOG_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_WORKER_STDERR_LOG_BYTES: u64 = 16 * 1024 * 1024;
 // Win32 `SOCKADDR_UN.sun_path` is 108 bytes including the trailing NUL.
 const MAX_AF_UNIX_PATH_BYTES: usize = 107;
 
@@ -206,26 +204,42 @@ pub struct OpenVmmWorker {
     _runtime: SharedRuntimeLease,
 }
 
-/// RAII fallback guard that kills a newly launched child process and removes
-/// its socket file if initialization fails or its future is cancelled before
-/// ownership moves into the actor task.
+/// RAII fallback guard that terminates a newly launched child process, closes
+/// its Job Object, and removes its per-VM runtime directory if initialization
+/// fails or its future is cancelled before ownership moves into the actor task.
 struct ChildInitGuard {
-    child: Option<PolledChild<Child>>,
+    process_wait: Option<PolledWait<OwnedHandle>>,
+    job_handle: Option<OwnedHandle>,
+    stderr_task: Option<Task<()>>,
     socket_path: PathBuf,
+    runtime_dir: PathBuf,
 }
 
 impl ChildInitGuard {
-    fn disarm(mut self) -> Option<PolledChild<Child>> {
-        self.child.take()
+    fn disarm(
+        mut self,
+    ) -> (
+        Option<PolledWait<OwnedHandle>>,
+        Option<OwnedHandle>,
+        Option<Task<()>>,
+    ) {
+        (
+            self.process_wait.take(),
+            self.job_handle.take(),
+            self.stderr_task.take(),
+        )
     }
 }
 
 impl Drop for ChildInitGuard {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.get_mut().kill();
-            let _ = child.get_mut().wait();
+        if let Some(wait) = self.process_wait.take() {
+            let _ = win32::terminate_process(wait.get().as_handle(), 1);
+            drop(wait);
+            self.job_handle.take();
+            self.stderr_task.take();
             let _ = std::fs::remove_file(&self.socket_path);
+            let _ = std::fs::remove_dir(&self.runtime_dir);
         }
     }
 }
@@ -236,12 +250,21 @@ impl OpenVmmWorker {
     /// asynchronously on the shared `pal_async` runtime.
     pub async fn create_async(config: WorkerConfig) -> anyhow::Result<Self> {
         config.validate()?;
+        win32::reject_reparse_point(&config.log_directory)
+            .context("log_directory must not be a reparse point")?;
         std::fs::create_dir_all(&config.log_directory).with_context(|| {
             format!(
                 "failed to create log directory '{}'",
                 config.log_directory.display()
             )
         })?;
+
+        let vm_sid = config
+            .worker_process_token
+            .as_ref()
+            .map(|token| win32::get_token_user_sid_string(token.as_handle()))
+            .transpose()
+            .context("failed to read SID from worker_process_token")?;
 
         let seq = LAUNCH_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
         let nonce = generate_nonce_hex()?;
@@ -253,12 +276,41 @@ impl OpenVmmWorker {
             .log_directory
             .join(format!("com2-{}.log", config.vm_id));
         let com2_pipe_path = format!(r"\\.\pipe\vmms-openvmm-{nonce}-com2");
-        let socket_path = config.log_directory.join(format!("ov-{nonce}.sock"));
+
+        let run_root = config.log_directory.join("run");
+        win32::reject_reparse_point(&run_root).context("run root must not be a reparse point")?;
+        std::fs::create_dir_all(&run_root).with_context(|| {
+            format!(
+                "failed to create runtime root directory '{}'",
+                run_root.display()
+            )
+        })?;
+
+        let runtime_dir = run_root.join(&nonce);
+        win32::reject_reparse_point(&runtime_dir)
+            .context("runtime_dir must not be a reparse point")?;
+        std::fs::create_dir_all(&runtime_dir).with_context(|| {
+            format!(
+                "failed to create per-VM runtime directory '{}'",
+                runtime_dir.display()
+            )
+        })?;
+        win32::set_protected_directory_dacl(&runtime_dir, vm_sid.as_deref()).with_context(
+            || {
+                format!(
+                    "failed to apply protected DACL to runtime directory '{}'",
+                    runtime_dir.display()
+                )
+            },
+        )?;
+
+        let socket_path = runtime_dir.join("rpc.sock");
         let socket_path_len = socket_path
             .to_str()
             .context("socket path is not valid UTF-8")?
             .len();
         if socket_path_len > MAX_AF_UNIX_PATH_BYTES {
+            let _ = std::fs::remove_dir(&runtime_dir);
             bail!(
                 "AF_UNIX socket path length ({socket_path_len}) exceeds Win32 SUN_LEN limit ({MAX_AF_UNIX_PATH_BYTES}); use a shorter log_directory"
             );
@@ -266,6 +318,10 @@ impl OpenVmmWorker {
         let worker_log_path = config
             .log_directory
             .join(format!("openvmm-{log_suffix}.log"));
+
+        win32::reject_reparse_point(&adapter_log_path)?;
+        win32::reject_reparse_point(&com2_log_path)?;
+        win32::reject_reparse_point(&worker_log_path)?;
 
         log_line(
             &adapter_log_path,
@@ -282,6 +338,9 @@ impl OpenVmmWorker {
             &adapter_log_path,
             &format!("  FirmwarePath={}", config.firmware_path.display()),
         );
+        if let Some(sid) = &vm_sid {
+            log_line(&adapter_log_path, &format!("  WorkerTokenSid={sid}"));
+        }
         if let Some(disk) = &config.disk_path {
             log_line(&adapter_log_path, &format!("  DiskPath={}", disk.display()));
         }
@@ -296,38 +355,24 @@ impl OpenVmmWorker {
             &format!("  SocketPath={}", socket_path.display()),
         );
 
-        let _ = std::fs::remove_file(&socket_path);
-
-        let worker_stderr = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&worker_log_path)
-            .with_context(|| {
-                format!(
-                    "failed to open worker log file '{}'",
-                    worker_log_path.display()
-                )
-            })?;
-
         let rpc_arg = format!("path={},transport=ttrpc", socket_path.display());
 
-        // OpenVMM closes stdout immediately after binding its --rpc listener
-        // (`pal::close_stdout`), so stdout must use a distinct NUL handle while
-        // stderr carries continuous VmWorker tracing into `worker_log_path`.
-        let child = Command::new(&config.openvmm_path)
-            .arg("--rpc")
-            .arg(&rpc_arg)
-            .current_dir(&config.log_directory)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(worker_stderr))
-            .creation_flags(win32::FLAG_CREATE_NO_WINDOW)
-            .spawn()
-            .with_context(|| format!("failed to launch '{}'", config.openvmm_path.display()))?;
+        // Spawn `openvmm.exe` under `worker_process_token` (when provided) inside
+        // a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object with explicit handle
+        // inheritance (`NUL` stdin/stdout + redirected stderr pipe).
+        let spawned = win32::spawn_worker_process(
+            &config.openvmm_path,
+            &[OsStr::new("--rpc"), OsStr::new(&rpc_arg)],
+            &runtime_dir,
+            config
+                .worker_process_token
+                .as_ref()
+                .map(|token| token.as_handle()),
+        )
+        .with_context(|| format!("failed to launch '{}'", config.openvmm_path.display()))?;
 
-        let process_id = child.id();
-        let process_handle = win32::duplicate_process_handle_owned(&child)
+        let process_id = spawned.process_id;
+        let process_handle = win32::duplicate_handle_owned(spawned.process_handle.as_handle())
             .context("DuplicateHandle failed for newly spawned worker process")?;
         log_line(
             &adapter_log_path,
@@ -336,23 +381,38 @@ impl OpenVmmWorker {
 
         let runtime = SharedRuntimeLease::acquire();
         let driver = runtime.driver();
-        let polled_child = PolledChild::new(&driver, child)
+        let process_wait = PolledWait::new(&driver, spawned.process_handle)
             .context("failed to register async process wait for openvmm.exe")?;
 
+        let stderr_pipe = PolledPipe::new(&driver, spawned.stderr_read)
+            .context("failed to register async stderr pipe reader")?;
+        let stderr_log = worker_log_path.clone();
+        let stderr_task = driver.spawn(format!("openvmm-stderr-{log_suffix}"), async move {
+            drain_polled_pipe_to_file_bounded(
+                stderr_pipe,
+                &stderr_log,
+                MAX_WORKER_STDERR_LOG_BYTES,
+            )
+            .await;
+        });
+
         let mut init_guard = ChildInitGuard {
-            child: Some(polled_child),
+            process_wait: Some(process_wait),
+            job_handle: Some(spawned.job_handle),
+            stderr_task: Some(stderr_task),
             socket_path: socket_path.clone(),
+            runtime_dir: runtime_dir.clone(),
         };
 
         let client = build_rpc_client(&driver, &socket_path);
 
         let init_result = async {
-            let child_ref = init_guard
-                .child
+            let wait_ref = init_guard
+                .process_wait
                 .as_mut()
-                .context("worker child handle unavailable during initialization")?;
+                .context("worker process handle unavailable during initialization")?;
             let caps = race_rpc_with_child_exit(
-                child_ref,
+                wait_ref,
                 client
                     .call()
                     .timeout(Some(RPC_CONNECT_TIMEOUT))
@@ -371,7 +431,7 @@ impl OpenVmmWorker {
 
             let create_req = config.to_create_vm_request(&com2_pipe_path)?;
             race_rpc_with_child_exit(
-                child_ref,
+                wait_ref,
                 client
                     .call()
                     .timeout(Some(RPC_CALL_TIMEOUT))
@@ -393,9 +453,9 @@ impl OpenVmmWorker {
                 &format!("Initialization failed: {err:#}"),
             );
             let child_alive = init_guard
-                .child
-                .as_mut()
-                .is_some_and(|c| matches!(c.get_mut().try_wait(), Ok(None)));
+                .process_wait
+                .as_ref()
+                .is_some_and(|w| matches!(win32::try_get_exit_code(w.get().as_handle()), Ok(None)));
             if child_alive {
                 let _ = client
                     .call()
@@ -404,18 +464,24 @@ impl OpenVmmWorker {
                     .await;
             }
             client.shutdown().await;
-            if let Some(child) = init_guard.disarm() {
+            let (process_wait, job_handle, stderr_task) = init_guard.disarm();
+            if let Some(wait) = process_wait {
                 if child_alive {
-                    wait_or_kill_child_async(&driver, child, WORKER_EXIT_WAIT, &adapter_log_path)
+                    wait_or_kill_process_async(&driver, wait, WORKER_EXIT_WAIT, &adapter_log_path)
                         .await;
                 }
-                let _ = std::fs::remove_file(&socket_path);
             }
+            drop(job_handle);
+            if let Some(task) = stderr_task {
+                finish_drain_task(&driver, task).await;
+            }
+            let _ = std::fs::remove_file(&socket_path);
+            let _ = std::fs::remove_dir(&runtime_dir);
             return Err(err);
         }
 
         if let Some(com1) = &config.com1_pipe_path {
-            match win32::grant_pipe_access_to_admins(com1) {
+            match win32::grant_pipe_access_to_admins(com1, vm_sid.as_deref()) {
                 Ok(()) => log_line(
                     &adapter_log_path,
                     &format!("Granted Admin DACL on COM1 pipe {}", com1.display()),
@@ -436,7 +502,7 @@ impl OpenVmmWorker {
             drain_com2_pipe_async(com2_driver, com2_pipe_path, com2_log_path),
         );
 
-        let child = init_guard.disarm();
+        let (process_wait, job_handle, stderr_task) = init_guard.disarm();
         let last_error = Arc::new(Mutex::new(String::new()));
         let (req_tx, req_rx) = mesh::channel();
 
@@ -447,12 +513,15 @@ impl OpenVmmWorker {
             run_worker_actor(WorkerActorState {
                 driver: actor_driver,
                 client,
-                child,
+                process_wait,
+                _job_handle: job_handle,
                 vm_created: true,
                 com2_task: Some(com2_task),
+                stderr_task,
                 last_error: actor_last_error,
                 adapter_log_path,
                 socket_path,
+                runtime_dir: Some(runtime_dir),
                 req_rx,
             }),
         );
@@ -490,12 +559,15 @@ impl OpenVmmWorker {
             run_worker_actor(WorkerActorState {
                 driver: actor_driver,
                 client,
-                child: None,
+                process_wait: None,
+                _job_handle: None,
                 vm_created: true,
                 com2_task: None,
+                stderr_task: None,
                 last_error: actor_last_error,
                 adapter_log_path,
                 socket_path,
+                runtime_dir: None,
                 req_rx,
             }),
         );
@@ -632,12 +704,15 @@ impl Drop for OpenVmmWorker {
 struct WorkerActorState {
     driver: DefaultDriver,
     client: Client,
-    child: Option<PolledChild<Child>>,
+    process_wait: Option<PolledWait<OwnedHandle>>,
+    _job_handle: Option<OwnedHandle>,
     vm_created: bool,
     com2_task: Option<Task<()>>,
+    stderr_task: Option<Task<()>>,
     last_error: Arc<Mutex<String>>,
     adapter_log_path: PathBuf,
     socket_path: PathBuf,
+    runtime_dir: Option<PathBuf>,
     req_rx: mesh::Receiver<WorkerRequest>,
 }
 
@@ -717,8 +792,8 @@ impl WorkerActorState {
     }
 
     async fn handle_query_state(&mut self) -> anyhow::Result<VmState> {
-        if let Some(child) = self.child.as_mut() {
-            if child.get_mut().try_wait()?.is_some() {
+        if let Some(wait) = self.process_wait.as_ref() {
+            if win32::try_get_exit_code(wait.get().as_handle())?.is_some() {
                 bail!("openvmm.exe worker process has exited");
             }
         }
@@ -775,12 +850,12 @@ async fn run_worker_actor(mut state: WorkerActorState) {
 
     // Channel closed (`OpenVmmWorker::drop`): tear down remaining VM state
     // (skipping RPCs if `openvmm.exe` already exited, e.g., after crash or
-    // `VmmsWorkerProcess::Terminate`), wait asynchronously for exit, cancel
-    // the async COM2 pipe drain task, and remove the socket file.
+    // `VmmsWorkerProcess::Terminate`), wait asynchronously for exit, flush/
+    // cancel async pipe readers, and remove the socket and per-VM runtime dir.
     let child_alive = state
-        .child
-        .as_mut()
-        .is_none_or(|c| matches!(c.get_mut().try_wait(), Ok(None)));
+        .process_wait
+        .as_ref()
+        .is_none_or(|w| matches!(win32::try_get_exit_code(w.get().as_handle()), Ok(None)));
     if child_alive {
         if state.vm_created {
             let _ = state
@@ -800,16 +875,21 @@ async fn run_worker_actor(mut state: WorkerActorState) {
     }
     state.client.shutdown().await;
 
-    if let Some(child) = state.child.take() {
+    if let Some(wait) = state.process_wait.take() {
         if child_alive {
-            wait_or_kill_child_async(
+            wait_or_kill_process_async(
                 &state.driver,
-                child,
+                wait,
                 WORKER_EXIT_WAIT,
                 &state.adapter_log_path,
             )
             .await;
         }
+    }
+    state._job_handle.take();
+
+    if let Some(stderr_task) = state.stderr_task.take() {
+        finish_drain_task(&state.driver, stderr_task).await;
     }
 
     if let Some(com2_task) = state.com2_task.take() {
@@ -817,6 +897,9 @@ async fn run_worker_actor(mut state: WorkerActorState) {
     }
 
     let _ = std::fs::remove_file(&state.socket_path);
+    if let Some(runtime_dir) = state.runtime_dir.take() {
+        let _ = std::fs::remove_dir(&runtime_dir);
+    }
 }
 
 fn build_rpc_client(driver: &DefaultDriver, socket_path: &Path) -> Client {
@@ -825,38 +908,63 @@ fn build_rpc_client(driver: &DefaultDriver, socket_path: &Path) -> Client {
         .build(driver, UnixDialier::new(driver.clone(), socket_path))
 }
 
+async fn finish_drain_task(driver: &DefaultDriver, mut task: Task<()>) {
+    let mut timer = PolledTimer::new(driver);
+    let timed_out = {
+        let task_fut = std::pin::pin!(&mut task);
+        let timeout_fut = std::pin::pin!(timer.sleep(Duration::from_secs(1)));
+        matches!(
+            futures::future::select(task_fut, timeout_fut).await,
+            Either::Right(_)
+        )
+    };
+    if timed_out {
+        task.cancel().await;
+    }
+}
+
 async fn race_rpc_with_child_exit<T, F>(
-    child: &mut PolledChild<Child>,
+    process_wait: &mut PolledWait<OwnedHandle>,
     rpc_fut: F,
     rpc_name: &str,
 ) -> anyhow::Result<T>
 where
     F: Future<Output = Result<T, mesh_rpc::service::Status>>,
 {
-    let rpc_fut = std::pin::pin!(rpc_fut);
-    let exit_fut = std::pin::pin!(child.wait());
-    match futures::future::select(rpc_fut, exit_fut).await {
-        Either::Left((res, _)) => {
-            res.map_err(|status| anyhow::anyhow!("{rpc_name} failed: {status:?}"))
+    let outcome = {
+        let rpc_fut = std::pin::pin!(rpc_fut);
+        let exit_fut = std::pin::pin!(process_wait.wait());
+        match futures::future::select(rpc_fut, exit_fut).await {
+            Either::Left((res, _)) => Either::Left(res),
+            Either::Right((exit_res, _)) => Either::Right(exit_res),
         }
-        Either::Right((exit_res, _)) => match exit_res {
-            Ok(status) => {
-                bail!("openvmm.exe exited prematurely ({status}) while waiting for {rpc_name}")
+    };
+    match outcome {
+        Either::Left(res) => res.map_err(|status| anyhow::anyhow!("{rpc_name} failed: {status:?}")),
+        Either::Right(exit_res) => match exit_res {
+            Ok(()) => {
+                let code = win32::try_get_exit_code(process_wait.get().as_handle())
+                    .ok()
+                    .flatten()
+                    .map_or_else(|| "unknown".to_owned(), |c| format!("0x{c:x} ({c})"));
+                bail!(
+                    "openvmm.exe exited prematurely (exit code: {code}) while waiting for {rpc_name}"
+                )
             }
             Err(err) => bail!("failed while monitoring openvmm.exe during {rpc_name}: {err}"),
         },
     }
 }
 
-async fn wait_or_kill_child_async(
+async fn wait_or_kill_process_async(
     driver: &DefaultDriver,
-    mut child: PolledChild<Child>,
+    mut process_wait: PolledWait<OwnedHandle>,
     timeout: Duration,
     log_path: &Path,
 ) {
     let mut timer = PolledTimer::new(driver);
     let timed_out = {
-        let wait_fut = std::pin::pin!(child.wait());
+        let wait_fut = std::pin::pin!(process_wait.wait());
         let timeout_fut = std::pin::pin!(timer.sleep(timeout));
         matches!(
             futures::future::select(wait_fut, timeout_fut).await,
@@ -865,8 +973,8 @@ async fn wait_or_kill_child_async(
     };
     if timed_out {
         log_line(log_path, "openvmm.exe did not exit within timeout; killing");
-        let _ = child.get_mut().kill();
-        let _ = child.wait().await;
+        let _ = win32::terminate_process(process_wait.get().as_handle(), 1);
+        let _ = process_wait.wait().await;
     }
 }
 
@@ -911,6 +1019,9 @@ async fn drain_com2_pipe_async(driver: DefaultDriver, pipe_path: String, log_pat
 }
 
 async fn drain_polled_pipe_to_file_bounded(mut pipe: PolledPipe, log_path: &Path, max_bytes: u64) {
+    if win32::reject_reparse_point(log_path).is_err() {
+        return;
+    }
     let Ok(mut out) = OpenOptions::new()
         .create(true)
         .write(true)
@@ -953,6 +1064,9 @@ async fn drain_polled_pipe_to_file_bounded(mut pipe: PolledPipe, log_path: &Path
 fn log_line(path: &Path, line: &str) {
     tracing::info!(target: "openvmm_vmms_adapter", "{line}");
     let _guard = ADAPTER_LOG_LOCK.lock();
+    if win32::reject_reparse_point(path).is_err() {
+        return;
+    }
     let truncate = std::fs::metadata(path)
         .map(|meta| meta.len() >= MAX_ADAPTER_LOG_BYTES)
         .unwrap_or(false);
@@ -1418,10 +1532,12 @@ mod tests {
         assert!(a.bytes().all(|ch| ch.is_ascii_hexdigit()));
         assert_ne!(a, b);
 
-        // Verify socket path fits comfortably under Win32 AF_UNIX SUN_LEN (107 bytes)
-        // even for the default ProgramData directory.
+        // Verify per-VM runtime socket path fits comfortably under Win32 AF_UNIX
+        // SUN_LEN (107 bytes) even for the default ProgramData directory.
         let default_sock = PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Hyper-V\OpenVmm")
-            .join(format!("ov-{a}.sock"));
+            .join("run")
+            .join(&a)
+            .join("rpc.sock");
         assert!(default_sock.to_str().expect("utf8").len() <= MAX_AF_UNIX_PATH_BYTES);
     }
 }
