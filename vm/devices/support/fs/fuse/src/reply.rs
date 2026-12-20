@@ -61,7 +61,7 @@ pub trait ReplySender {
     ) -> io::Result<()> {
         tracing::trace!(unique, ?arg, len = data.len(), "reply");
 
-        let header = make_header(unique, size_of_val(&arg), 0);
+        let header = make_header(unique, size_of_val(&arg) + data.len(), 0);
         let header = header.as_bytes();
         let arg = arg.as_bytes();
         self.send(&[
@@ -201,4 +201,49 @@ impl DirEntryWriter for Vec<u8> {
 fn write_padding(writer: &mut impl Write, count: usize) {
     const PADDING: [u8; 8] = [0; 8];
     writer.write_all(&PADDING[..count]).unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
+    use zerocopy::FromBytes;
+
+    #[derive(Default)]
+    struct CapturingSender {
+        bytes: Vec<u8>,
+    }
+
+    impl ReplySender for CapturingSender {
+        fn send(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<()> {
+            self.bytes = bufs.iter().flat_map(|s| s.iter()).copied().collect();
+            Ok(())
+        }
+    }
+
+    // Test: Send a struct argument followed by trailing payload via send_arg_data.
+    // Expected: Header len equals header + arg + data length with exact bytes.
+    #[test]
+    fn send_arg_data_includes_data_len_in_header() {
+        let mut sender = CapturingSender::default();
+        let arg = fuse_ioctl_out {
+            result: 17,
+            ..FromZeros::new_zeroed()
+        };
+        let payload = b"reply";
+        sender.send_arg_data(0x1234, arg, payload).unwrap();
+
+        let expected_len =
+            size_of::<fuse_out_header>() + size_of::<fuse_ioctl_out>() + payload.len();
+        assert_eq!(sender.bytes.len(), expected_len);
+
+        let (header, rest) = fuse_out_header::read_from_prefix(&sender.bytes).unwrap();
+        assert_eq!(header.len as usize, expected_len);
+        assert_eq!(header.error, 0);
+        assert_eq!(header.unique, 0x1234);
+
+        let (reply, data) = fuse_ioctl_out::read_from_prefix(rest).unwrap();
+        assert_eq!(reply.result, 17);
+        assert_eq!(data, payload);
+    }
 }

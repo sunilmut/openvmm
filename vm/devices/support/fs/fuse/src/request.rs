@@ -131,23 +131,25 @@ impl Request {
     }
 
     fn read_operation(header: &fuse_in_header, mut reader: impl RequestReader) -> FuseOperation {
-        if header.len as usize > reader.remaining_len() + size_of_val(header) {
+        let Some(payload_len) = (header.len as usize)
+            .checked_sub(size_of_val(header))
+            .filter(|&payload_len| payload_len <= reader.remaining_len())
+        else {
             tracelimit::error_ratelimited!(
                 opcode = header.opcode,
                 unique = header.unique,
                 header_len = header.len,
-                len = reader.remaining_len() + size_of_val(header),
+                len = reader.remaining_len().saturating_add(size_of_val(header)),
                 "Invalid message length",
             );
             return FuseOperation::Invalid;
-        }
+        };
 
         // FUSE_INIT requires special handling: the kernel may send either the
         // legacy 16-byte payload or the extended 64-byte payload (when
         // FUSE_INIT_EXT is supported). Read whatever is available and
         // zero-fill the rest so that flags2 defaults to 0 for old kernels.
         if header.opcode == FUSE_INIT {
-            let payload_len = (header.len as usize) - size_of::<fuse_in_header>();
             let available = payload_len.min(size_of::<fuse_init_in>());
             if available < FUSE_COMPAT_INIT_IN_SIZE as usize {
                 tracelimit::error_ratelimited!(
@@ -304,6 +306,33 @@ pub(crate) mod tests {
         data.extend_from_slice(&[7, 0, 0, 0, 27, 0, 0, 0]); // only major + minor
         let request = Request::new(data.as_slice()).unwrap();
         assert!(matches!(request.operation, FuseOperation::Invalid));
+    }
+
+    // Test: Parse FUSE_INIT and FUSE_STATFS with header.len below header size.
+    // Expected: Malformed requests become FuseOperation::Invalid without panic.
+    #[test]
+    fn parse_header_len_smaller_than_header_is_invalid() {
+        for (opcode, len) in [
+            (FUSE_INIT, 0),
+            (FUSE_INIT, (size_of::<fuse_in_header>() - 1) as u32),
+            (FUSE_STATFS, (size_of::<fuse_in_header>() - 1) as u32),
+        ] {
+            let header = fuse_in_header {
+                len,
+                opcode,
+                unique: 1,
+                nodeid: 0,
+                uid: 0,
+                gid: 0,
+                pid: 0,
+                padding: 0,
+            };
+            let mut data = Vec::new();
+            data.extend_from_slice(header.as_bytes());
+            data.extend_from_slice(fuse_init_in::new_zeroed().as_bytes());
+            let request = Request::new(data.as_slice()).unwrap();
+            assert!(matches!(request.operation, FuseOperation::Invalid));
+        }
     }
 
     #[test]

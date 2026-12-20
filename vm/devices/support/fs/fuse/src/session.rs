@@ -357,7 +357,7 @@ impl Session {
                         in_iovs: 0,
                         out_iovs: 0,
                     },
-                    data,
+                    &out.1,
                 )?;
             }
             FuseOperation::Poll { arg: _ } => {
@@ -1213,6 +1213,69 @@ mod tests {
             init_out.max_pages, 2,
             "max_pages must round up to cover max_write"
         );
+    }
+
+    // Test: Dispatch FUSE_IOCTL when backend output differs from request input.
+    // Expected: Reply carries backend output and accurate header length.
+    #[test]
+    fn dispatch_ioctl_sends_backend_output() {
+        struct IoctlFs;
+
+        impl Fuse for IoctlFs {
+            fn ioctl(
+                &self,
+                _request: &Request,
+                arg: &fuse_ioctl_in,
+                data: &[u8],
+            ) -> lx::Result<(i32, Vec<u8>)> {
+                assert_eq!((arg.fh, arg.cmd), (42, 73));
+                assert_eq!(data, b"input");
+                Ok((17, b"output".to_vec()))
+            }
+        }
+
+        let session = Session::new(IoctlFs);
+        let mut sender = CapturingSender::default();
+        session.dispatch(Request::new(FUSE_INIT_REQUEST).unwrap(), &mut sender, None);
+        assert!(session.is_initialized());
+
+        let ioctl_in = fuse_ioctl_in {
+            fh: 42,
+            cmd: 73,
+            in_size: 5,
+            out_size: 6,
+            ..FromZeros::new_zeroed()
+        };
+        let input = b"input";
+        let header = fuse_in_header {
+            len: (size_of::<fuse_in_header>() + size_of::<fuse_ioctl_in>() + input.len()) as u32,
+            opcode: FUSE_IOCTL,
+            unique: 99,
+            nodeid: 1,
+            uid: 0,
+            gid: 0,
+            pid: 0,
+            padding: 0,
+        };
+        let mut raw = Vec::new();
+        raw.extend_from_slice(header.as_bytes());
+        raw.extend_from_slice(ioctl_in.as_bytes());
+        raw.extend_from_slice(input);
+
+        session.dispatch(Request::new(raw.as_slice()).unwrap(), &mut sender, None);
+
+        let expected_len =
+            size_of::<fuse_out_header>() + size_of::<fuse_ioctl_out>() + b"output".len();
+        assert_eq!(sender.data.len(), expected_len);
+
+        let (out_header, rest) = fuse_out_header::read_from_prefix(&sender.data).unwrap();
+        assert_eq!(out_header.len as usize, expected_len);
+        assert_eq!(out_header.error, 0);
+        assert_eq!(out_header.unique, 99);
+
+        let (out_arg, out_data) = fuse_ioctl_out::read_from_prefix(rest).unwrap();
+        assert_eq!(out_arg.result, 17);
+        assert_eq!(out_data, b"output");
     }
 
     /// Creates a FUSE_LOOKUP request with a name that's too long (256 bytes, exceeds NAME_MAX of 255)
