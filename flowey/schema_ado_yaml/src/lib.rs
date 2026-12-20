@@ -287,3 +287,290 @@ pub struct Job {
     // snippets.
     pub steps: Vec<serde_yaml::Value>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::CiTrigger;
+    use super::Job;
+    use super::Parameter;
+    use super::ParameterType;
+    use super::Pipeline;
+    use super::Pool;
+    use super::PrTrigger;
+    use super::Resources;
+    use super::ResourcesRepository;
+    use super::ResourcesRepositoryType;
+    use super::Schedule;
+    use super::Stage;
+    use super::TriggerBranches;
+    use super::TriggerPaths;
+    use super::TriggerTags;
+    use super::Variable;
+    use serde::Serialize;
+    use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
+
+    fn job(name: &str) -> Job {
+        Job {
+            job: name.into(),
+            display_name: "Job".into(),
+            pool: Pool::Pool("ubuntu".into()),
+            depends_on: BTreeSet::new(),
+            timeout_in_minutes: None,
+            condition: None,
+            variables: None,
+            steps: vec![],
+        }
+    }
+
+    fn yaml<T: Serialize>(value: &T) -> Result<serde_yaml::Value, serde_yaml::Error> {
+        serde_yaml::to_value(value)
+    }
+
+    fn param(ty: ParameterType) -> Parameter {
+        Parameter {
+            name: "p".into(),
+            display_name: "P".into(),
+            ty,
+        }
+    }
+
+    fn empty_pipeline() -> Pipeline {
+        Pipeline {
+            name: None,
+            trigger: None,
+            pr: None,
+            schedules: None,
+            variables: None,
+            parameters: None,
+            resources: None,
+            stages: None,
+            jobs: None,
+            extends: None,
+        }
+    }
+
+    fn sample_pipeline() -> Pipeline {
+        let mut metadata = BTreeMap::new();
+        metadata.insert("name".to_string(), serde_yaml::Value::from("pool-a"));
+        let mut pool_job = job("with_pool");
+        pool_job.pool = Pool::PoolWithMetadata(metadata);
+        Pipeline {
+            name: Some("$(Date)".into()),
+            trigger: Some(CiTrigger::None(())),
+            pr: Some(PrTrigger::None(())),
+            variables: Some(vec![Variable {
+                name: "V".into(),
+                value: "1".into(),
+            }]),
+            parameters: Some(vec![param(ParameterType::String {
+                default: Some("a".into()),
+                values: Some(vec!["a".into(), "b".into()]),
+            })]),
+            resources: Some(Resources {
+                repositories: vec![ResourcesRepository {
+                    repository: "tools".into(),
+                    endpoint: Some("svc".into()),
+                    name: "org/tools".into(),
+                    r#ref: "refs/heads/main".into(),
+                    r#type: ResourcesRepositoryType::GitHub,
+                }],
+            }),
+            jobs: Some(vec![job("plain"), pool_job]),
+            ..empty_pipeline()
+        }
+    }
+
+    // Test: Serialize jobs and stages with valid and invalid names.
+    // Expected: Only ASCII alphanumeric/underscore names not starting with a
+    // digit serialize; invalid names fail with matching validation errors.
+    #[test]
+    fn job_and_stage_names_are_validated() {
+        for valid in ["build", "_x", "Job_2"] {
+            assert_eq!(yaml(&job(valid)).unwrap()["job"], valid);
+        }
+        for (invalid, expected) in [
+            ("", "name cannot be empty"),
+            ("2build", "name cannot start with a number"),
+            ("build-x", "ascii alphanumeric"),
+            ("build x", "ascii alphanumeric"),
+            ("bü", "ascii alphanumeric"),
+        ] {
+            let job_err = yaml(&job(invalid)).unwrap_err().to_string();
+            assert!(job_err.contains(expected), "{invalid:?}: {job_err}");
+            let stage = Stage {
+                stage: invalid.into(),
+                display_name: "S".into(),
+                depends_on: BTreeSet::new(),
+                condition: None,
+                jobs: vec![],
+            };
+            let stage_err = yaml(&stage).unwrap_err().to_string();
+            assert!(stage_err.contains(expected), "{invalid:?}: {stage_err}");
+        }
+    }
+
+    // Test: Serialize disabled and enabled PR triggers with branch/path lists.
+    // Expected: Disabled PR triggers emit "none"; enabled triggers use
+    // camelCase names and omit empty includes and absent excludes.
+    #[test]
+    fn pr_triggers_use_ado_field_names() {
+        assert_eq!(yaml(&PrTrigger::None(())).unwrap(), "none");
+        let pr = PrTrigger::Some {
+            auto_cancel: true,
+            drafts: false,
+            branches: TriggerBranches {
+                include: vec!["main".into()],
+                exclude: None,
+            },
+            paths: Some(TriggerPaths {
+                include: vec![],
+                exclude: Some(vec!["Guide/*".into()]),
+            }),
+        };
+        assert_eq!(
+            serde_yaml::to_string(&pr).unwrap(),
+            "autoCancel: true\ndrafts: false\nbranches:\n  include:\n  - main\npaths:\n  exclude:\n  - Guide/*\n"
+        );
+    }
+
+    // Test: Serialize disabled and enabled CI triggers with tag filters.
+    // Expected: Disabled CI triggers emit "none"; enabled triggers omit absent
+    // branch/path filters and serialize tag includes.
+    #[test]
+    fn ci_triggers_use_ado_field_names() {
+        assert_eq!(yaml(&CiTrigger::None(())).unwrap(), "none");
+        let ci = CiTrigger::Some {
+            batch: true,
+            branches: None,
+            tags: Some(TriggerTags {
+                include: vec!["v*".into()],
+                exclude: None,
+            }),
+            paths: None,
+        };
+        assert_eq!(
+            serde_yaml::to_string(&ci).unwrap(),
+            "batch: true\ntags:\n  include:\n  - v*\n"
+        );
+    }
+
+    // Test: Serialize schedules with false/true batch and parse missing batch.
+    // Expected: False batch is omitted on serialize, true batch is emitted,
+    // and omitted batch deserializes as false.
+    #[test]
+    fn schedules_omit_false_batch_and_default_on_parse() {
+        let schedule = |batch| Schedule {
+            cron: "0 0 * * *".into(),
+            display_name: "Nightly".into(),
+            branches: TriggerBranches {
+                include: vec!["main".into()],
+                exclude: None,
+            },
+            batch,
+        };
+        assert!(yaml(&schedule(false)).unwrap().get("batch").is_none());
+        assert_eq!(yaml(&schedule(true)).unwrap()["batch"], true);
+        let parsed: Schedule = serde_yaml::from_str(
+            "cron: '0 0 * * *'\ndisplayName: Nightly\nbranches:\n  include: [main]\n",
+        )
+        .unwrap();
+        assert!(!parsed.batch && parsed.display_name == "Nightly");
+    }
+
+    // Test: Serialize boolean, number, and object parameter variants.
+    // Expected: Each parameter serializes with camelCase fields and a
+    // lowercase `type` tag matching its variant.
+    #[test]
+    fn parameters_serialize_with_lowercase_type_tags() {
+        let bool_param = param(ParameterType::Boolean {
+            default: Some(true),
+        });
+        assert_eq!(
+            serde_yaml::to_string(&bool_param).unwrap(),
+            "name: p\ndisplayName: P\ntype: boolean\ndefault: true\n"
+        );
+        let num_param = param(ParameterType::Number {
+            default: None,
+            values: Some(vec![1, 2]),
+        });
+        assert_eq!(yaml(&num_param).unwrap()["type"], "number");
+        let obj_param = param(ParameterType::Object { default: None });
+        assert_eq!(yaml(&obj_param).unwrap()["type"], "object");
+    }
+
+    // Test: Serialize all repository resource types without an endpoint.
+    // Expected: Repositories use `ref` and lowercase `type` names and omit the
+    // absent `endpoint` field.
+    #[test]
+    fn repositories_use_ado_field_names() {
+        for (ty, name) in [
+            (ResourcesRepositoryType::Git, "git"),
+            (ResourcesRepositoryType::GitHub, "github"),
+            (
+                ResourcesRepositoryType::GitHubEnterprise,
+                "githubenterprise",
+            ),
+            (ResourcesRepositoryType::Bitbucket, "bitbucket"),
+        ] {
+            let repo = ResourcesRepository {
+                repository: "self_alias".into(),
+                endpoint: None,
+                name: "org/repo".into(),
+                r#ref: "refs/heads/main".into(),
+                r#type: ty,
+            };
+            let value = yaml(&repo).unwrap();
+            assert_eq!(
+                (value["type"].as_str(), value["ref"].as_str()),
+                (Some(name), Some("refs/heads/main"))
+            );
+            assert!(value.get("endpoint").is_none());
+        }
+    }
+
+    // Test: Round-trip a complete pipeline with both pool forms through YAML.
+    // Expected: Disabled triggers emit "none", pools emit string or map, and
+    // reparsed YAML re-serializes identically.
+    #[test]
+    fn complete_pipeline_round_trips_through_yaml() {
+        let pipeline = sample_pipeline();
+        let text = serde_yaml::to_string(&pipeline).unwrap();
+        let reparsed: Pipeline = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(serde_yaml::to_string(&reparsed).unwrap(), text);
+        assert!(text.contains("trigger: none\npr: none\n"), "{text}");
+        assert!(
+            text.contains("pool: ubuntu\n") && text.contains("pool:\n    name: pool-a\n"),
+            "{text}"
+        );
+    }
+
+    // IGNORED: entry348-bug1; fields skipped when empty on serialize
+    // (`Resources::repositories`, trigger `include` lists) are required on
+    // deserialize, so emitted YAML cannot be parsed back. Latent: nothing in
+    // the repository deserializes these types today.
+    //
+    // Test: Serialize a pipeline with empty resources and an exclude-only
+    // branch filter, then parse the YAML back.
+    // Expected: The emitted YAML parses back into the same structure.
+    #[test]
+    #[ignore = "entry348-bug1: empty-skipped fields are required when parsing"]
+    fn empty_skipped_fields_parse_back() {
+        let pipeline = Pipeline {
+            trigger: Some(CiTrigger::Some {
+                batch: false,
+                branches: Some(TriggerBranches {
+                    include: vec![],
+                    exclude: Some(vec!["old".into()]),
+                }),
+                tags: None,
+                paths: None,
+            }),
+            resources: Some(Resources::default()),
+            ..empty_pipeline()
+        };
+        let text = serde_yaml::to_string(&pipeline).unwrap();
+        let reparsed: Pipeline = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(serde_yaml::to_string(&reparsed).unwrap(), text);
+    }
+}
