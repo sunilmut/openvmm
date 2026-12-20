@@ -28,6 +28,13 @@ typedef enum OpenVmmVmmsVmState {
     OpenVmmVmmsVmState_Halted = 3,
 } OpenVmmVmmsVmState;
 
+// Optional callback invoked when the guest halts on its own (e.g., guest ACPI
+// power-off or reboot) outside of an adapter-initiated `powerOff`/`destroyWorker`.
+// Guaranteed never to run after `destroyWorker` returns.
+typedef void(WINAPI* OpenVmmVmmsOnGuestHaltFn)(
+    void* context,
+    OpenVmmVmmsVmState newState);
+
 typedef struct OpenVmmVmmsCreateParams {
     uint32_t structSize;
     PCWSTR vmId;
@@ -44,6 +51,9 @@ typedef struct OpenVmmVmmsCreateParams {
     // `NT VIRTUAL MACHINE\<VM-GUID>` WpToken) used to launch `openvmm.exe`
     // via `CreateProcessAsUserW`. When NULL, inherits the caller's token.
     HANDLE workerProcessToken;
+    // Optional callback fired when `WaitVM` observes a guest-initiated halt.
+    OpenVmmVmmsOnGuestHaltFn onGuestHalt;
+    void* onGuestHaltContext;
 } OpenVmmVmmsCreateParams;
 
 typedef struct OpenVmmVmmsApiV1 {

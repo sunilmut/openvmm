@@ -19,10 +19,12 @@ use crate::worker::VmState;
 use std::any::Any;
 use std::cell::RefCell;
 use std::ffi::OsString;
+use std::ffi::c_void;
 use std::os::windows::ffi::OsStringExt as _;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::ptr;
+use std::sync::Arc;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::core::HRESULT;
 
@@ -134,6 +136,11 @@ impl From<VmState> for OpenVmmVmmsVmState {
     }
 }
 
+/// Optional callback invoked when the guest halts on its own (e.g., guest ACPI
+/// power-off or reboot) outside an adapter-initiated teardown.
+pub type OpenVmmVmmsOnGuestHaltFn =
+    unsafe extern "system" fn(context: *mut c_void, new_state: OpenVmmVmmsVmState);
+
 /// Parameters passed to [`OpenVmmVmmsApiV1::create_worker`].
 #[repr(C)]
 pub struct OpenVmmVmmsCreateParams {
@@ -163,6 +170,11 @@ pub struct OpenVmmVmmsCreateParams {
     /// `NT VIRTUAL MACHINE\<VM-GUID>` `WpToken`) used to launch `openvmm.exe`
     /// via `CreateProcessAsUserW`. When null, inherits the caller's token.
     pub worker_process_token: HANDLE,
+    /// Optional callback invoked when `WaitVM` observes a guest-initiated halt.
+    /// Guaranteed never to run after `destroy_worker` returns.
+    pub on_guest_halt: Option<OpenVmmVmmsOnGuestHaltFn>,
+    /// Opaque caller context pointer passed to `on_guest_halt`.
+    pub on_guest_halt_context: *mut c_void,
 }
 
 /// Function table returned by [`OpenVmmVmmsGetApi`] for ABI version 1.
@@ -343,6 +355,20 @@ unsafe extern "system" fn abi_create_worker(
             }
         };
 
+        let on_guest_halt = params.on_guest_halt.map(|cb| {
+            let ctx_addr = params.on_guest_halt_context as usize;
+            Arc::new(move |state: VmState| {
+                ffi_try_void(|| {
+                    // SAFETY: Caller guarantees `on_guest_halt` is thread-safe
+                    // and `ctx_addr` remains valid until `destroy_worker`
+                    // returns (which cancels and joins `wait_vm_task` first).
+                    unsafe {
+                        cb(ctx_addr as *mut c_void, OpenVmmVmmsVmState::from(state));
+                    }
+                });
+            }) as crate::config::GuestHaltCallback
+        });
+
         let config = WorkerConfig {
             vm_id,
             openvmm_path,
@@ -362,6 +388,7 @@ unsafe extern "system" fn abi_create_worker(
             },
             secure_boot_enabled: params.secure_boot_enabled != 0,
             worker_process_token,
+            on_guest_halt,
         };
 
         if let Err(err) = config.validate() {
@@ -694,7 +721,7 @@ mod tests {
 
         #[cfg(target_pointer_width = "64")]
         {
-            assert_eq!(size_of::<OpenVmmVmmsCreateParams>(), 80);
+            assert_eq!(size_of::<OpenVmmVmmsCreateParams>(), 96);
             assert_eq!(align_of::<OpenVmmVmmsCreateParams>(), 8);
             assert_eq!(offset_of!(OpenVmmVmmsCreateParams, struct_size), 0);
             assert_eq!(offset_of!(OpenVmmVmmsCreateParams, vm_id), 8);
@@ -710,6 +737,11 @@ mod tests {
             assert_eq!(
                 offset_of!(OpenVmmVmmsCreateParams, worker_process_token),
                 72
+            );
+            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, on_guest_halt), 80);
+            assert_eq!(
+                offset_of!(OpenVmmVmmsCreateParams, on_guest_halt_context),
+                88
             );
 
             assert_eq!(size_of::<OpenVmmVmmsApiV1>(), 96);
@@ -799,6 +831,8 @@ mod tests {
                 secure_boot_enabled: 0,
                 reserved: [0, 1, 0],
                 worker_process_token: ptr::null_mut(),
+                on_guest_halt: None,
+                on_guest_halt_context: ptr::null_mut(),
             };
             assert_eq!(
                 abi_create_worker(&bad_reserved, &mut out_worker),

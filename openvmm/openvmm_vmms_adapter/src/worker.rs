@@ -17,6 +17,7 @@
 //! - The shared `DefaultPool` thread shuts down and joins cleanly when the
 //!   last `OpenVmmWorker` drops so DLL unload (`FreeLibrary`) is always safe.
 
+use crate::config::GuestHaltCallback;
 use crate::config::WorkerConfig;
 use crate::win32;
 use anyhow::Context as _;
@@ -258,6 +259,19 @@ impl OpenVmmWorker {
                 config.log_directory.display()
             )
         })?;
+        // Under VMMS (`LocalSystem` + `WpToken`), lock the parent log directory
+        // to `SYSTEM` + `Administrators` so standard users cannot plant symlinks
+        // or tamper with log files between checks.
+        if config.worker_process_token.is_some() {
+            win32::set_protected_directory_dacl(&config.log_directory, None).with_context(
+                || {
+                    format!(
+                        "failed to apply protected DACL to log directory '{}'",
+                        config.log_directory.display()
+                    )
+                },
+            )?;
+        }
 
         let vm_sid = config
             .worker_process_token
@@ -429,7 +443,13 @@ impl OpenVmmWorker {
                 ),
             );
 
-            let create_req = config.to_create_vm_request(&com2_pipe_path)?;
+            let com1_sddl = config
+                .com1_pipe_path
+                .as_ref()
+                .map(|_| win32::build_com1_pipe_sddl(vm_sid.as_deref()))
+                .transpose()
+                .context("failed to build COM1 pipe SDDL")?;
+            let create_req = config.to_create_vm_request(&com2_pipe_path, com1_sddl.as_deref())?;
             race_rpc_with_child_exit(
                 wait_ref,
                 client
@@ -480,26 +500,22 @@ impl OpenVmmWorker {
             return Err(err);
         }
 
-        if let Some(com1) = &config.com1_pipe_path {
-            match win32::grant_pipe_access_to_admins(com1, vm_sid.as_deref()) {
-                Ok(()) => log_line(
-                    &adapter_log_path,
-                    &format!("Granted Admin DACL on COM1 pipe {}", com1.display()),
-                ),
-                Err(err) => log_line(
-                    &adapter_log_path,
-                    &format!(
-                        "Warning: failed to set COM1 pipe ACL on {}: {err}",
-                        com1.display()
-                    ),
-                ),
-            }
-        }
-
         let com2_driver = driver.clone();
         let com2_task = driver.spawn(
             format!("openvmm-com2-{log_suffix}"),
             drain_com2_pipe_async(com2_driver, com2_pipe_path, com2_log_path),
+        );
+
+        let halt_coord = Arc::new(Mutex::new(WaitVmCoordination::default()));
+        let wait_vm_call = client.call().start(vmservice::Vm::WaitVm, ());
+        let wait_vm_task = driver.spawn(
+            format!("openvmm-waitvm-{log_suffix}"),
+            watch_guest_halt(
+                wait_vm_call,
+                Arc::clone(&halt_coord),
+                config.on_guest_halt,
+                adapter_log_path.clone(),
+            ),
         );
 
         let (process_wait, job_handle, stderr_task) = init_guard.disarm();
@@ -518,6 +534,8 @@ impl OpenVmmWorker {
                 vm_created: true,
                 com2_task: Some(com2_task),
                 stderr_task,
+                wait_vm_task: Some(wait_vm_task),
+                halt_coord,
                 last_error: actor_last_error,
                 adapter_log_path,
                 socket_path,
@@ -548,10 +566,24 @@ impl OpenVmmWorker {
         runtime: SharedRuntimeLease,
         socket_path: PathBuf,
         adapter_log_path: PathBuf,
+        on_guest_halt: Option<GuestHaltCallback>,
     ) -> Self {
         let driver = runtime.driver();
         let last_error = Arc::new(Mutex::new(String::new()));
         let (req_tx, req_rx) = mesh::channel();
+        let halt_coord = Arc::new(Mutex::new(WaitVmCoordination::default()));
+        let wait_vm_task = on_guest_halt.map(|cb| {
+            let wait_vm_call = client.call().start(vmservice::Vm::WaitVm, ());
+            driver.spawn(
+                "openvmm-waitvm-test",
+                watch_guest_halt(
+                    wait_vm_call,
+                    Arc::clone(&halt_coord),
+                    Some(cb),
+                    adapter_log_path.clone(),
+                ),
+            )
+        });
         let actor_driver = driver.clone();
         let actor_last_error = Arc::clone(&last_error);
         let actor_task = driver.spawn(
@@ -564,6 +596,8 @@ impl OpenVmmWorker {
                 vm_created: true,
                 com2_task: None,
                 stderr_task: None,
+                wait_vm_task,
+                halt_coord,
                 last_error: actor_last_error,
                 adapter_log_path,
                 socket_path,
@@ -701,6 +735,40 @@ impl Drop for OpenVmmWorker {
     }
 }
 
+#[derive(Default)]
+struct WaitVmCoordination {
+    halted: bool,
+    expected_shutdown: bool,
+    shutdown_waiter: Option<mesh::OneshotSender<()>>,
+}
+
+async fn watch_guest_halt(
+    wait_vm_call: mesh_rpc::client::Call<()>,
+    coord: Arc<Mutex<WaitVmCoordination>>,
+    on_guest_halt: Option<GuestHaltCallback>,
+    log_path: PathBuf,
+) {
+    if wait_vm_call.await.is_ok() {
+        let (notify_host, shutdown_waiter) = {
+            let mut guard = coord.lock();
+            guard.halted = true;
+            (!guard.expected_shutdown, guard.shutdown_waiter.take())
+        };
+        if let Some(waiter) = shutdown_waiter {
+            waiter.send(());
+        }
+        if notify_host {
+            log_line(
+                &log_path,
+                "Guest halted (WaitVM completed); notifying host callback",
+            );
+            if let Some(cb) = on_guest_halt {
+                cb(VmState::Halted);
+            }
+        }
+    }
+}
+
 struct WorkerActorState {
     driver: DefaultDriver,
     client: Client,
@@ -709,6 +777,8 @@ struct WorkerActorState {
     vm_created: bool,
     com2_task: Option<Task<()>>,
     stderr_task: Option<Task<()>>,
+    wait_vm_task: Option<Task<()>>,
+    halt_coord: Arc<Mutex<WaitVmCoordination>>,
     last_error: Arc<Mutex<String>>,
     adapter_log_path: PathBuf,
     socket_path: PathBuf,
@@ -770,21 +840,64 @@ impl WorkerActorState {
                 force: false,
                 operation: vmservice::shutdown_vm_request::Operation::PowerOff as i32,
             };
-            self.client
+
+            let halt_waiter = if self.wait_vm_task.is_some() {
+                let mut coord = self.halt_coord.lock();
+                coord.expected_shutdown = true;
+                if coord.halted {
+                    None
+                } else {
+                    let (tx, rx) = mesh::oneshot();
+                    coord.shutdown_waiter = Some(tx);
+                    Some(rx)
+                }
+            } else {
+                None
+            };
+
+            let shutdown_res = self
+                .client
                 .call()
                 .timeout(Some(RPC_CALL_TIMEOUT))
                 .start(vmservice::Vm::ShutdownVm, req)
-                .await
-                .map_err(|status| anyhow::anyhow!("ACPI ShutdownVM failed: {status:?}"))?;
-            self.client
-                .call()
-                .timeout(Some(SHUTDOWN_WAIT_TIMEOUT))
-                .start(vmservice::Vm::WaitVm, ())
-                .await
-                .map_err(|status| {
-                    anyhow::anyhow!("guest did not halt within ACPI shutdown timeout: {status:?}")
-                })?;
+                .await;
+            if let Err(status) = shutdown_res {
+                let mut coord = self.halt_coord.lock();
+                coord.expected_shutdown = false;
+                coord.shutdown_waiter.take();
+                bail!("ACPI ShutdownVM failed: {status:?}");
+            }
+
+            if let Some(rx) = halt_waiter {
+                let mut timer = PolledTimer::new(&self.driver);
+                let timed_out = {
+                    let rx_fut = std::pin::pin!(rx);
+                    let timeout_fut = std::pin::pin!(timer.sleep(SHUTDOWN_WAIT_TIMEOUT));
+                    matches!(
+                        futures::future::select(rx_fut, timeout_fut).await,
+                        Either::Right(_)
+                    )
+                };
+                if timed_out {
+                    let mut coord = self.halt_coord.lock();
+                    coord.expected_shutdown = false;
+                    coord.shutdown_waiter.take();
+                    bail!("guest did not halt within ACPI shutdown timeout");
+                }
+            } else if self.wait_vm_task.is_none() {
+                self.client
+                    .call()
+                    .timeout(Some(SHUTDOWN_WAIT_TIMEOUT))
+                    .start(vmservice::Vm::WaitVm, ())
+                    .await
+                    .map_err(|status| {
+                        anyhow::anyhow!(
+                            "guest did not halt within ACPI shutdown timeout: {status:?}"
+                        )
+                    })?;
+            }
         }
+        self.halt_coord.lock().expected_shutdown = true;
         self.log("PowerOff -> TeardownVM");
         self.teardown_vm().await;
         self.log("PowerOff (TeardownVM) completed");
@@ -836,6 +949,7 @@ async fn run_worker_actor(mut state: WorkerActorState) {
                 reply.send(state.record_result(res));
             }
             WorkerRequest::PowerOff(reply) => {
+                state.halt_coord.lock().expected_shutdown = true;
                 state.log("PowerOff -> TeardownVM");
                 state.teardown_vm().await;
                 state.log("PowerOff (TeardownVM) completed");
@@ -848,10 +962,14 @@ async fn run_worker_actor(mut state: WorkerActorState) {
         }
     }
 
-    // Channel closed (`OpenVmmWorker::drop`): tear down remaining VM state
-    // (skipping RPCs if `openvmm.exe` already exited, e.g., after crash or
-    // `VmmsWorkerProcess::Terminate`), wait asynchronously for exit, flush/
-    // cancel async pipe readers, and remove the socket and per-VM runtime dir.
+    // Channel closed (`OpenVmmWorker::drop`): mark expected shutdown and cancel
+    // the guest-halt watcher first so the host callback can never run after
+    // `destroy_worker` returns.
+    state.halt_coord.lock().expected_shutdown = true;
+    if let Some(wait_vm_task) = state.wait_vm_task.take() {
+        wait_vm_task.cancel().await;
+    }
+
     let child_alive = state
         .process_wait
         .as_ref()
@@ -1108,6 +1226,14 @@ pub(crate) mod test_support {
 
     impl MockServerHarness {
         pub(crate) fn start(process_id: u32, accept_acpi_shutdown: bool) -> Self {
+            Self::start_with_options(process_id, accept_acpi_shutdown, None)
+        }
+
+        pub(crate) fn start_with_options(
+            process_id: u32,
+            accept_acpi_shutdown: bool,
+            on_guest_halt: Option<GuestHaltCallback>,
+        ) -> Self {
             let tempdir = tempfile::tempdir().expect("tempdir");
             let sock_path = tempdir.path().join("mock-worker.sock");
             let log_path = tempdir.path().join("adapter-mock.log");
@@ -1187,7 +1313,12 @@ pub(crate) mod test_support {
             let client_driver = runtime.driver();
             let client = build_rpc_client(&client_driver, &sock_path);
             let worker = OpenVmmWorker::from_test_connection(
-                process_id, client, runtime, sock_path, log_path,
+                process_id,
+                client,
+                runtime,
+                sock_path,
+                log_path,
+                on_guest_halt,
             );
 
             Self {
@@ -1539,5 +1670,22 @@ mod tests {
             .join(&a)
             .join("rpc.sock");
         assert!(default_sock.to_str().expect("utf8").len() <= MAX_AF_UNIX_PATH_BYTES);
+    }
+
+    #[test]
+    fn guest_initiated_halt_fires_on_guest_halt_callback() {
+        let (tx, rx) = mesh::oneshot::<VmState>();
+        let tx_slot = Arc::new(Mutex::new(Some(tx)));
+        let cb: GuestHaltCallback = Arc::new(move |state| {
+            if let Some(sender) = tx_slot.lock().take() {
+                sender.send(state);
+            }
+        });
+
+        let harness = test_support::MockServerHarness::start_with_options(8888, true, Some(cb));
+        // MockServerHarness responds immediately to WaitVm, simulating a guest-initiated halt.
+        let reported = block_on(rx).expect("guest halt callback should fire");
+        assert_eq!(reported, VmState::Halted);
+        harness.shutdown_server();
     }
 }

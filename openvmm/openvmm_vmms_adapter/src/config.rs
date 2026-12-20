@@ -5,12 +5,17 @@
 //! protobuf requests.
 
 use crate::win32;
+use crate::worker::VmState;
 use anyhow::Context as _;
 use anyhow::bail;
 use openvmm_ttrpc_vmservice as vmservice;
 use std::os::windows::io::OwnedHandle;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Callback invoked when the guest halts outside an adapter-initiated teardown.
+pub type GuestHaltCallback = Arc<dyn Fn(VmState) + Send + Sync>;
 
 /// Default guest memory size in MiB when the caller passes `0`.
 pub const DEFAULT_MEMORY_MB: u64 = 1024;
@@ -37,7 +42,6 @@ pub fn validate_vm_id(vm_id: &str) -> anyhow::Result<()> {
 }
 
 /// Validated configuration for launching an OpenVMM worker and creating its VM.
-#[derive(Debug)]
 pub struct WorkerConfig {
     /// VM identifier string (plain GUID without braces).
     pub vm_id: String,
@@ -60,6 +64,8 @@ pub struct WorkerConfig {
     /// Optional per-VM Windows access token (e.g., `NT VIRTUAL MACHINE\<VM-GUID>`
     /// from VMMS's `WpToken`) used to launch `openvmm.exe` via `CreateProcessAsUserW`.
     pub worker_process_token: Option<OwnedHandle>,
+    /// Optional callback invoked when `WaitVM` observes a guest-initiated halt.
+    pub on_guest_halt: Option<GuestHaltCallback>,
 }
 
 impl WorkerConfig {
@@ -94,6 +100,7 @@ impl WorkerConfig {
     pub fn to_create_vm_request(
         &self,
         com2_pipe_path: &str,
+        com1_sddl: Option<&str>,
     ) -> anyhow::Result<vmservice::CreateVmRequest> {
         self.validate()?;
 
@@ -119,6 +126,7 @@ impl WorkerConfig {
                 port: 0,
                 socket_path: path_to_utf8(com1).context("com1_pipe_path is not valid UTF-8")?,
                 connect: false,
+                windows_security_descriptor: com1_sddl.unwrap_or_default().to_owned(),
             });
         }
         if !com2_pipe_path.is_empty() {
@@ -126,6 +134,7 @@ impl WorkerConfig {
                 port: 1,
                 socket_path: com2_pipe_path.to_owned(),
                 connect: false,
+                windows_security_descriptor: String::new(),
             });
         }
 
@@ -194,6 +203,7 @@ mod tests {
             processor_count: 2,
             secure_boot_enabled: false,
             worker_process_token: None,
+            on_guest_halt: None,
         }
     }
 
@@ -223,7 +233,10 @@ mod tests {
     fn to_create_vm_request_maps_fields() {
         let cfg = sample_config();
         let req = cfg
-            .to_create_vm_request(r"\\.\pipe\vmms-openvmm-test-com2")
+            .to_create_vm_request(
+                r"\\.\pipe\vmms-openvmm-test-com2",
+                Some("D:P(A;;GA;;;SY)(A;;GRGW;;;BA)"),
+            )
             .expect("valid request");
         assert_eq!(req.log_id, cfg.vm_id);
         let vm = req.config.expect("vm config");
@@ -241,8 +254,13 @@ mod tests {
         assert_eq!(ports.len(), 2);
         assert_eq!(ports[0].port, 0);
         assert_eq!(ports[0].socket_path, r"\\.\pipe\Ubuntu-com1");
+        assert_eq!(
+            ports[0].windows_security_descriptor,
+            "D:P(A;;GA;;;SY)(A;;GRGW;;;BA)"
+        );
         assert_eq!(ports[1].port, 1);
         assert_eq!(ports[1].socket_path, r"\\.\pipe\vmms-openvmm-test-com2");
+        assert!(ports[1].windows_security_descriptor.is_empty());
     }
 
     #[test]

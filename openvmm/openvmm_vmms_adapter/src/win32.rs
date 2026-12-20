@@ -74,10 +74,10 @@ use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 use windows_sys::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION;
 use windows_sys::Win32::System::JobObjects::JobObjectExtendedLimitInformation;
 use windows_sys::Win32::System::JobObjects::SetInformationJobObject;
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
 use windows_sys::Win32::System::Threading::CreateProcessAsUserW;
 use windows_sys::Win32::System::Threading::CreateProcessW;
+use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
 use windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList;
 use windows_sys::Win32::System::Threading::EXTENDED_STARTUPINFO_PRESENT;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -410,16 +410,12 @@ pub fn set_protected_directory_dacl(dir_path: &Path, vm_sid: Option<&str>) -> io
     apply_sddl_dacl(dir_path, &sddl, true)
 }
 
-/// Grants read/write access on an existing Win32 named pipe to
-/// `BUILTIN\Administrators` while preserving full control for `LocalSystem`
-/// (and for `vm_sid` when `openvmm.exe` runs under `WpToken`) so interactive
-/// tools such as `hvc.exe serial` can connect.
-pub fn grant_pipe_access_to_admins(pipe_path: &Path, vm_sid: Option<&str>) -> io::Result<()> {
-    // Defense in depth: never invoke SetNamedSecurityInfoW(SE_FILE_OBJECT) on
-    // anything other than a validated local Win32 named pipe path.
-    validate_named_pipe_path(pipe_path)?;
-
-    let sddl = match vm_sid {
+/// Builds the Windows SDDL string applied atomically at `CreateNamedPipeW`
+/// (`FILE_CREATE`) time for COM1, granting `LocalSystem` (and `vm_sid` when
+/// `openvmm.exe` runs under `WpToken`) full control and `BUILTIN\Administrators`
+/// read/write access for interactive `hvc.exe serial` connections.
+pub fn build_com1_pipe_sddl(vm_sid: Option<&str>) -> io::Result<String> {
+    match vm_sid {
         Some(sid) => {
             if !is_valid_sid_string(sid) {
                 return Err(io::Error::new(
@@ -427,11 +423,10 @@ pub fn grant_pipe_access_to_admins(pipe_path: &Path, vm_sid: Option<&str>) -> io
                     "invalid VM SID string",
                 ));
             }
-            format!("D:(A;;GA;;;SY)(A;;GA;;;{sid})(A;;GRGW;;;BA)")
+            Ok(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})(A;;GRGW;;;BA)"))
         }
-        None => "D:(A;;GA;;;SY)(A;;GRGW;;;BA)".to_owned(),
-    };
-    apply_sddl_dacl(pipe_path, &sddl, false)
+        None => Ok("D:P(A;;GA;;;SY)(A;;GRGW;;;BA)".to_owned()),
+    }
 }
 
 /// A spawned worker child process, its owning Job Object (`KILL_ON_JOB_CLOSE`),
@@ -443,17 +438,39 @@ pub struct SpawnedProcess {
     pub stderr_read: io::PipeReader,
 }
 
+// Win32 `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY` and
+// `PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY` constants (`WinBase.h`).
+const ATTR_MITIGATION_POLICY: usize = 0x0002_0007;
+const ATTR_CHILD_PROCESS_POLICY: usize = 0x0002_000E;
+const CHILD_PROCESS_RESTRICTED: u32 = 0x0000_0001;
+
+// Defense-in-depth 64-bit Windows process mitigation policy (compatible with
+// unsigned dev builds and Windows 10/11/Server): Heap Terminate, Bottom-Up &
+// High-Entropy ASLR, Strict Handle Checks, Extension Point Disable, and
+// blocking remote / low-integrity DLL image loads.
+const WORKER_MITIGATION_POLICY: u64 = (0x1 << 12) // HEAP_TERMINATE_ALWAYS_ON
+    | (0x1 << 16) // BOTTOM_UP_ASLR_ALWAYS_ON
+    | (0x1 << 20) // HIGH_ENTROPY_ASLR_ALWAYS_ON
+    | (0x1 << 24) // STRICT_HANDLE_CHECKS_ALWAYS_ON
+    | (0x1 << 32) // EXTENSION_POINT_DISABLE_ALWAYS_ON
+    | (0x1 << 52) // IMAGE_LOAD_NO_REMOTE_ALWAYS_ON
+    | (0x1 << 56); // IMAGE_LOAD_NO_LOW_LABEL_ALWAYS_ON
+
 struct ProcThreadAttrList {
     buf: Vec<u64>,
     initialized: bool,
 }
 
 impl ProcThreadAttrList {
-    fn new_with_handle_list(handles: &mut [HANDLE]) -> io::Result<Self> {
+    fn new(
+        handles: &mut [HANDLE],
+        mitigation_policy: &mut u64,
+        child_process_policy: &mut u32,
+    ) -> io::Result<Self> {
         let mut size: usize = 0;
-        // SAFETY: First call queries required attribute-list byte count.
+        // SAFETY: First call queries required attribute-list byte count for 3 attributes.
         unsafe {
-            InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size);
+            InitializeProcThreadAttributeList(ptr::null_mut(), 3, 0, &mut size);
         }
         if size == 0 {
             return Err(io::Error::last_os_error());
@@ -464,15 +481,16 @@ impl ProcThreadAttrList {
             initialized: false,
         };
         // SAFETY: `list.buf` has at least `size` bytes and 8-byte alignment.
-        let ok = unsafe { InitializeProcThreadAttributeList(list.as_mut_ptr(), 1, 0, &mut size) };
+        let ok = unsafe { InitializeProcThreadAttributeList(list.as_mut_ptr(), 3, 0, &mut size) };
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
         list.initialized = true;
 
-        // SAFETY: `handles` remains valid until after `CreateProcess*` returns.
-        let ok = unsafe {
-            UpdateProcThreadAttribute(
+        // SAFETY: `handles`, `mitigation_policy`, and `child_process_policy`
+        // remain alive until after `CreateProcess*` returns.
+        unsafe {
+            if UpdateProcThreadAttribute(
                 list.as_mut_ptr(),
                 0,
                 PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
@@ -480,10 +498,34 @@ impl ProcThreadAttrList {
                 size_of_val(handles),
                 ptr::null_mut(),
                 ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if UpdateProcThreadAttribute(
+                list.as_mut_ptr(),
+                0,
+                ATTR_MITIGATION_POLICY,
+                (&raw mut *mitigation_policy).cast(),
+                size_of::<u64>(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if UpdateProcThreadAttribute(
+                list.as_mut_ptr(),
+                0,
+                ATTR_CHILD_PROCESS_POLICY,
+                (&raw mut *child_process_policy).cast(),
+                size_of::<u32>(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
         }
         Ok(list)
     }
@@ -637,7 +679,13 @@ pub fn spawn_worker_process(
     }
 
     let mut inherit_handles = [nul_raw, stderr_write_raw];
-    let mut attr_list = ProcThreadAttrList::new_with_handle_list(&mut inherit_handles)?;
+    let mut mitigation_policy = WORKER_MITIGATION_POLICY;
+    let mut child_process_policy = CHILD_PROCESS_RESTRICTED;
+    let mut attr_list = ProcThreadAttrList::new(
+        &mut inherit_handles,
+        &mut mitigation_policy,
+        &mut child_process_policy,
+    )?;
 
     let job = create_kill_on_close_job()?;
 
@@ -662,7 +710,11 @@ pub fn spawn_worker_process(
 
     // SAFETY: Zero-initializing Win32 POD struct `PROCESS_INFORMATION`.
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    let creation_flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_SUSPENDED;
+    // Use `DETACHED_PROCESS` rather than `CREATE_NO_WINDOW`: `CREATE_NO_WINDOW`
+    // spawns a hidden `conhost.exe` child, which `CHILD_PROCESS_RESTRICTED`
+    // blocks. All stdio handles are redirected (`NUL` + stderr pipe), so no
+    // console host is needed.
+    let creation_flags = EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS | CREATE_SUSPENDED;
 
     let created = if let Some(token) = worker_token {
         enable_process_privilege("SeAssignPrimaryTokenPrivilege");
@@ -850,15 +902,19 @@ mod tests {
         reject_reparse_point(dir.path()).expect("normal dir is not a reparse point");
         set_protected_directory_dacl(dir.path(), Some(&sid)).expect("set protected DACL");
 
-        // Verify spawn_worker_process launches in a Job Object and streams stderr via pipe.
-        let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
+        // Verify spawn_worker_process launches in a Job Object under
+        // DETACHED_PROCESS + mitigation policy + CHILD_PROCESS_RESTRICTED and
+        // streams stderr over our anonymous pipe. Using the current Rust test
+        // binary with an unknown flag exercises the Rust CRT directly without
+        // recursing into any tests.
+        let self_exe = std::env::current_exe().expect("current_exe");
         let spawned = spawn_worker_process(
-            cmd,
-            &[OsStr::new("/c"), OsStr::new("echo hello-stderr 1>&2")],
+            &self_exe,
+            &[OsStr::new("--invalid-option-for-stderr-test")],
             dir.path(),
             None,
         )
-        .expect("spawn cmd.exe");
+        .expect("spawn child test binary");
         assert!(spawned.process_id != 0);
 
         let mut stderr_output = String::new();
@@ -866,9 +922,11 @@ mod tests {
         reader
             .read_to_string(&mut stderr_output)
             .expect("read stderr pipe");
-        assert!(stderr_output.contains("hello-stderr"));
+        assert!(
+            stderr_output.contains("invalid-option-for-stderr-test"),
+            "unexpected stderr: {stderr_output:?}"
+        );
 
-        // Wait briefly for exit code to settle after stderr EOF.
         let mut exit_code = None;
         for _ in 0..50 {
             if let Some(code) =
@@ -879,6 +937,9 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert_eq!(exit_code, Some(0));
+        assert!(
+            matches!(exit_code, Some(code) if code != 0 && code < 0x8000_0000),
+            "expected clean non-crash exit code, got {exit_code:?}"
+        );
     }
 }
