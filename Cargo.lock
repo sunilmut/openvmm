@@ -4993,6 +4993,8 @@ dependencies = [
  "inspect",
  "mesh",
  "pal_async",
+ "parking_lot",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]
