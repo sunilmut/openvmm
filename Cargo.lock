@@ -1521,6 +1521,7 @@ dependencies = [
  "futures",
  "guestmem",
  "inspect",
+ "parking_lot",
  "scsi_buffers",
  "stackfuture",
  "thiserror 2.0.16",
