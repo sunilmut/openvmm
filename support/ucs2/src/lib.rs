@@ -326,3 +326,186 @@ mod test {
         assert_eq!(format!("{s:?}"), "\"a\u{fffd}b\"");
     }
 }
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use std::borrow::Borrow;
+    use std::borrow::Cow;
+    use std::collections::BTreeMap;
+    use test_with_tracing::test;
+
+    const PAD_BYTE: u8 = 0xcc;
+    const TRAIL_PAD_BYTE: u8 = 0xdd;
+    const NUL_CODE_UNIT: [u8; 2] = [0, 0];
+    const MAP_SENTINEL: usize = 42;
+    // Misaligned slice at offset 1: "A\u{03a9}\u{0100}\0X" in UTF-16LE.
+    const MISALIGNED_BMP_RAW: [u8; 11] = [PAD_BYTE, b'A', 0, 0xa9, 0x03, 0, 0x01, 0, 0, b'X', 0];
+    const EXPECTED_MISALIGNED_BMP: &[u8] = &[b'A', 0, 0xa9, 0x03, 0, 0x01, 0, 0];
+    const BMP_SAMPLE_TEXT: &str = "A\u{03a9}\u{0100}\n\"";
+    const BMP_SAMPLE_LE_BYTES: &[u8] = &[b'A', 0, 0xa9, 0x03, 0, 0x01, b'\n', 0, b'"', 0, 0, 0];
+    const ASCII_HELLO_TEXT: &str = "hello!";
+    const ASCII_HELLO_LE_BYTES: &[u8] = b"h\0e\0l\0l\0o\0!\0\0\0";
+    // Cross-unit zero pair at offsets 2..4 ('A' high byte + U+0100 low byte).
+    const CROSS_UNIT_ZERO_RAW: [u8; 10] = [PAD_BYTE, 0x41, 0, 0, 1, 0, 0, 0x42, 0, TRAIL_PAD_BYTE];
+    const EXPECTED_CROSS_UNIT_LE: &[u8] = &[0x41, 0, 0, 1, 0, 0];
+    const OWNED_COPY_RAW: [u8; 8] = [0x41, 0, 0xa9, 0x03, 0, 0, 0x42, 0];
+    const OWNED_COPY_WITHOUT_NUL: &[u8] = &[0x41, 0, 0xa9, 0x03];
+    const OWNED_COPY_WITH_NUL: &[u8] = &[0x41, 0, 0xa9, 0x03, 0, 0];
+    // U+D7FF, U+E000, U+FFFF, orphan low U+DC00, 'A', orphan high U+DBFF, NUL.
+    const BMP_BOUNDARY_SURROGATE_RAW: [u8; 14] = [
+        0xff, 0xd7, 0x00, 0xe0, 0xff, 0xff, 0x00, 0xdc, 0x41, 0x00, 0xff, 0xdb, 0x00, 0x00,
+    ];
+    const BMP_BOUNDARY_SURROGATE_TEXT: &str = "\u{d7ff}\u{e000}\u{ffff}\u{fffd}A\u{fffd}";
+    const OWNED_MISSING_NUL_CASES: &[&[u8]] = &[&[], &[b'A', 0]];
+    const OWNED_ODD_LEN_CASES: &[&[u8]] = &[&[0], &[0, 0, 1]];
+    const BORROWED_ODD_LEN_CASES: &[&[u8]] = &[&[0], &[0, 0, 0x41], &[0x41, 0, 0]];
+    const BORROWED_MISSING_NUL_CASES: &[&[u8]] = &[&[], &[0x41, 0], &[0, 1]];
+
+    // Test: Parse a misaligned BMP name through owned, borrowed, and Cow forms.
+    // Expected: The first code-unit NUL ends the view; exact bytes survive
+    //           ownership, and borrowing never copies source storage.
+    #[test]
+    fn misaligned_bmp_names_preserve_bytes_across_ownership_forms() {
+        let slice = Ucs2LeSlice::from_slice_with_nul(&MISALIGNED_BMP_RAW[1..]).unwrap();
+        assert_eq!(slice.as_bytes(), EXPECTED_MISALIGNED_BMP);
+        assert_eq!(slice.as_bytes().as_ptr(), MISALIGNED_BMP_RAW[1..].as_ptr());
+        assert_eq!(slice.as_bytes_without_nul(), &EXPECTED_MISALIGNED_BMP[..6]);
+        let borrowed: Cow<'_, Ucs2LeSlice> = slice.into();
+        assert!(matches!(borrowed, Cow::Borrowed(v) if std::ptr::eq(v, slice)));
+        let owned = slice.to_owned();
+        assert_eq!(owned.as_ref(), slice);
+        assert_ne!(owned.as_bytes().as_ptr(), slice.as_bytes().as_ptr());
+        let map = BTreeMap::from([(owned.clone(), MAP_SENTINEL)]);
+        assert_eq!(map.get(slice), Some(&MAP_SENTINEL));
+        assert!(std::ptr::eq(
+            <Ucs2LeVec as Borrow<Ucs2LeSlice>>::borrow(&owned),
+            owned.as_ref()
+        ));
+        let cow: Cow<'_, Ucs2LeSlice> = owned.into();
+        assert!(matches!(cow, Cow::Owned(_)));
+        assert_eq!(cow.into_owned().into_inner(), EXPECTED_MISALIGNED_BMP);
+        let parsed = Ucs2LeVec::from_vec_with_nul(MISALIGNED_BMP_RAW[1..].to_vec()).unwrap();
+        assert_eq!(parsed.into_inner(), EXPECTED_MISALIGNED_BMP);
+    }
+
+    // Test: Convert BMP text and defaults through constructors and formatting.
+    // Expected: Exact LE bytes and a terminal NUL survive; Display is text,
+    //           and Debug uses escaped quoted text.
+    #[test]
+    fn string_defaults_and_formatting_preserve_bmp_names() {
+        let owned = Ucs2LeVec::from(BMP_SAMPLE_TEXT);
+        assert_eq!(owned.as_bytes(), BMP_SAMPLE_LE_BYTES);
+        assert_eq!(Ucs2LeVec::from(BMP_SAMPLE_TEXT.to_owned()), owned);
+        assert_eq!(format!("{owned}"), BMP_SAMPLE_TEXT);
+        assert_eq!(format!("{}", owned.as_ref()), BMP_SAMPLE_TEXT);
+        assert_eq!(format!("{owned:?}"), format!("{BMP_SAMPLE_TEXT:?}"));
+        assert_eq!(
+            format!("{:?}", owned.as_ref()),
+            format!("{BMP_SAMPLE_TEXT:?}")
+        );
+        let empty = Ucs2LeVec::default();
+        let empty_slice: &Ucs2LeSlice = Default::default();
+        assert_eq!(empty.as_bytes(), &NUL_CODE_UNIT);
+        assert_eq!(empty.as_ref(), empty_slice);
+        assert_eq!(empty.as_bytes_without_nul(), &[]);
+        assert_eq!(empty.to_string(), "");
+        assert_eq!(empty_slice.to_ucs2_le_vec().into_inner(), NUL_CODE_UNIT);
+    }
+
+    // Test: Parse a NUL-terminated ASCII UTF-16LE buffer into Ucs2LeSlice.
+    // Expected: Every literal LE byte including the NUL terminator and the
+    //           displayed ASCII string survive verbatim.
+    #[test]
+    fn ascii_name_preserves_exact_le_bytes_and_display() {
+        let slice = Ucs2LeSlice::from_slice_with_nul(ASCII_HELLO_LE_BYTES).unwrap();
+        assert_eq!(slice.as_bytes(), ASCII_HELLO_LE_BYTES);
+        assert_eq!(slice.to_string(), ASCII_HELLO_TEXT);
+    }
+
+    // Test: Feed owned parsing empty, unterminated, or odd-length buffers.
+    // Expected: Exact structural errors survive, including rejecting odd
+    //           trailing bytes after an apparent NUL terminator.
+    #[test]
+    fn owned_parsing_preserves_structural_errors() {
+        for &bytes in OWNED_MISSING_NUL_CASES {
+            assert!(matches!(
+                Ucs2LeVec::from_vec_with_nul(bytes.to_vec()),
+                Err(Ucs2ParseError::MissingNullTerm)
+            ));
+        }
+        for &bytes in OWNED_ODD_LEN_CASES {
+            assert!(matches!(
+                Ucs2LeVec::from_vec_with_nul(bytes.to_vec()),
+                Err(Ucs2ParseError::NotMultiple2)
+            ));
+        }
+    }
+
+    // Test: Parse a NUL byte pair spanning two nonzero LE code units.
+    // Expected: Only a code-unit-aligned NUL terminates borrowed/owned names;
+    //           cross-boundary zero bytes alone cannot terminate a buffer.
+    #[test]
+    fn nul_detection_respects_code_unit_boundaries() {
+        let window = &CROSS_UNIT_ZERO_RAW[1..9];
+        let slice = Ucs2LeSlice::from_slice_with_nul(window).unwrap();
+        assert_eq!(slice.as_bytes(), EXPECTED_CROSS_UNIT_LE);
+        assert_eq!(slice.to_string(), "A\u{0100}");
+        let owned = Ucs2LeVec::from_vec_with_nul(window.to_vec()).unwrap();
+        assert_eq!(owned.into_inner(), EXPECTED_CROSS_UNIT_LE);
+        assert!(matches!(
+            Ucs2LeSlice::from_slice_with_nul(&EXPECTED_CROSS_UNIT_LE[..4]),
+            Err(Ucs2ParseError::MissingNullTerm)
+        ));
+    }
+
+    // Test: Parse borrowed empty, odd, and even unterminated byte buffers.
+    // Expected: Odd length wins even after an early NUL; empty/even buffers
+    //           without a complete NUL code unit report MissingNullTerm.
+    #[test]
+    fn borrowed_parsing_preserves_structural_errors() {
+        for &bytes in BORROWED_ODD_LEN_CASES {
+            assert!(matches!(
+                Ucs2LeSlice::from_slice_with_nul(bytes),
+                Err(Ucs2ParseError::NotMultiple2)
+            ));
+        }
+        for &bytes in BORROWED_MISSING_NUL_CASES {
+            assert!(matches!(
+                Ucs2LeSlice::from_slice_with_nul(bytes),
+                Err(Ucs2ParseError::MissingNullTerm)
+            ));
+        }
+    }
+
+    // Test: Copy a borrowed name, then overwrite its original backing buffer.
+    // Expected: ToOwned, explicit copying, and clone retain the original name
+    //           without trailing data after the source buffer is overwritten.
+    #[test]
+    fn owned_copies_survive_source_overwrite() {
+        let mut raw = OWNED_COPY_RAW;
+        let (owned, copied, cloned) = {
+            let slice = Ucs2LeSlice::from_slice_with_nul(&raw).unwrap();
+            let owned = slice.to_owned();
+            let cloned = owned.clone();
+            (owned, slice.to_ucs2_le_vec(), cloned)
+        };
+        raw.fill(PAD_BYTE);
+        assert_eq!(raw, [PAD_BYTE; OWNED_COPY_RAW.len()]);
+        for name in [owned, copied, cloned] {
+            assert_eq!(name.as_bytes_without_nul(), OWNED_COPY_WITHOUT_NUL);
+            assert_eq!(name.to_string(), "A\u{03a9}");
+            assert_eq!(name.into_inner(), OWNED_COPY_WITH_NUL);
+        }
+    }
+
+    // Test: Decode BMP boundary values, a low orphan, and a final high orphan.
+    // Expected: Non-surrogate BMP values survive; each orphan becomes one
+    //           replacement character without losing adjacent text.
+    #[test]
+    fn display_preserves_bmp_boundaries_around_orphan_surrogates() {
+        let slice = Ucs2LeSlice::from_slice_with_nul(&BMP_BOUNDARY_SURROGATE_RAW).unwrap();
+        assert_eq!(slice.to_string(), BMP_BOUNDARY_SURROGATE_TEXT);
+        assert_eq!(slice.to_owned().to_string(), BMP_BOUNDARY_SURROGATE_TEXT);
+    }
+}
