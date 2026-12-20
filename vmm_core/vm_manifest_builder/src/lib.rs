@@ -1490,4 +1490,273 @@ mod tests {
                 .any(|device| device.name == "missing-pci")
         );
     }
+
+    const DEBUGCON_IO_PORT: u16 = 0xe9;
+    const GUEST_WATCHDOG_RESOURCE_ID: &str = "hyperv_guest_watchdog";
+    const BATTERY_DEVICE_NAME: &str = "battery";
+    const BATTERY_X64_RESOURCE_ID: &str = "batteryX64";
+    const BATTERY_AARCH64_RESOURCE_ID: &str = "batteryAArch64";
+
+    fn assert_build_error(builder: VmManifestBuilder, expected_msg: &str) {
+        let error = builder.build().err().unwrap();
+        assert_eq!(error.to_string(), expected_msg);
+    }
+
+    fn assert_battery_manifest(builder: impl Fn() -> VmManifestBuilder, expected_id: &str) {
+        let baseline = builder().build().unwrap();
+        assert!(
+            baseline
+                .chipset_devices
+                .iter()
+                .all(|device| device.name != BATTERY_DEVICE_NAME)
+        );
+
+        let (_, recv) = mesh::channel();
+        let result = builder().with_battery(recv).build().unwrap();
+        let batteries: Vec<_> = result
+            .chipset_devices
+            .iter()
+            .filter(|device| device.name == BATTERY_DEVICE_NAME)
+            .collect();
+        assert_eq!(batteries.len(), 1);
+        assert_eq!(batteries[0].resource.id(), expected_id);
+        assert_eq!(
+            result
+                .chipset_devices
+                .iter()
+                .filter(|device| device.name != BATTERY_DEVICE_NAME)
+                .map(|device| (&device.name, device.resource.id()))
+                .collect::<Vec<_>>(),
+            baseline
+                .chipset_devices
+                .iter()
+                .map(|device| (&device.name, device.resource.id()))
+                .collect::<Vec<_>>()
+        );
+        let pci_inventory = |result: &VmChipsetResult| {
+            result
+                .pci_chipset_devices
+                .iter()
+                .map(|device| {
+                    (
+                        device.name.clone(),
+                        device.resource.id().to_owned(),
+                        device.pci_bus_name.clone(),
+                        device.bdf,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pci_inventory(&result), pci_inventory(&baseline));
+        assert_eq!(
+            result.isa_dma_controller.as_ref().map(Resource::id),
+            baseline.isa_dma_controller.as_ref().map(Resource::id)
+        );
+    }
+
+    // Test: Generate COM handles with mixed null, absent, and disconnected
+    // backends.
+    // Expected: Each COM port keeps its assigned backend and defaults absent
+    // slots to disconnected.
+    #[test]
+    fn com_resources_preserve_mixed_backend_order() {
+        let devices = serial_16550_devices(
+            false,
+            [false; 4],
+            [
+                Some(serial_core::resources::NullSerialBackendHandle.into_resource()),
+                None,
+                Some(DisconnectedSerialBackendHandle.into_resource()),
+                Some(serial_core::resources::NullSerialBackendHandle.into_resource()),
+            ],
+        );
+        assert_eq!(
+            devices.each_ref().map(|device| device.io.id()),
+            ["null", "disconnected", "disconnected", "null"]
+        );
+    }
+
+    // Test: Build ARM serial and PCAT configurations outside the supported
+    // port and architecture combinations.
+    // Expected: COM3/4, wait-for-RTS, x86 debugcon, and ARM PCAT mismatches
+    // return errors instead of panicking.
+    #[test]
+    fn unsupported_arch_serial_configurations() {
+        for index in [2, 3] {
+            let mut serial = no_serial_backends();
+            serial[index] = Some(DisconnectedSerialBackendHandle.into_resource());
+            assert_build_error(
+                VmManifestBuilder::new(BaseChipsetType::HclHost, MachineArch::Aarch64)
+                    .with_serial(serial),
+                "unsupported serial port count",
+            );
+        }
+        assert_build_error(
+            VmManifestBuilder::new(BaseChipsetType::HclHost, MachineArch::Aarch64)
+                .with_serial(no_serial_backends())
+                .with_serial_wait_for_rts(),
+            "wait for RTS not supported with this serial type",
+        );
+        assert_build_error(
+            VmManifestBuilder::new(BaseChipsetType::HclHost, MachineArch::Aarch64).with_debugcon(
+                DisconnectedSerialBackendHandle.into_resource(),
+                DEBUGCON_IO_PORT,
+            ),
+            "unsupported debugcon architecture",
+        );
+        assert_build_error(
+            VmManifestBuilder::new(BaseChipsetType::HypervGen1, MachineArch::Aarch64),
+            "unsupported architecture",
+        );
+    }
+
+    // Test: Build the PCAT compatibility options used by Underhill.
+    // Expected: Host VGA proxy replaces emulated VGA and framebuffer; stub
+    // floppy replaces the full device without removing IDE or RTC.
+    #[test]
+    fn pcat_compatibility_devices() {
+        let baseline = VmManifestBuilder::new(BaseChipsetType::HypervGen1, MachineArch::X86_64)
+            .build()
+            .unwrap();
+        assert!(baseline.chipset.with_hyperv_vga);
+        assert!(baseline.chipset.with_hyperv_framebuffer);
+        assert!(baseline.chipset.with_winbond_super_io_and_floppy_full);
+        assert!(!baseline.chipset.with_underhill_vga_proxy);
+        let compatible = VmManifestBuilder::new(BaseChipsetType::HypervGen1, MachineArch::X86_64)
+            .with_proxy_vga()
+            .with_stub_floppy()
+            .build()
+            .unwrap();
+        assert!(compatible.chipset.with_underhill_vga_proxy);
+        assert!(!compatible.chipset.with_hyperv_vga);
+        assert!(!compatible.chipset.with_hyperv_framebuffer);
+        assert!(compatible.chipset.with_winbond_super_io_and_floppy_stub);
+        assert!(!compatible.chipset.with_winbond_super_io_and_floppy_full);
+        assert!(compatible.chipset.with_hyperv_ide);
+        assert!(compatible.chipset.with_piix4_cmos_rtc);
+        assert!(compatible.isa_dma_controller.is_some());
+    }
+
+    // Test: Build direct-boot optional framebuffer, PSP, and watchdog devices.
+    // Expected: Opt-in capabilities and device resources agree, while an
+    // ordinary direct-boot manifest omits these optional devices.
+    #[test]
+    fn direct_boot_optional_devices() {
+        let builder = || {
+            VmManifestBuilder::new(
+                BaseChipsetType::UnenlightenedLinuxDirect,
+                MachineArch::X86_64,
+            )
+        };
+        let baseline = builder().build().unwrap();
+        assert!(!baseline.chipset.with_hyperv_framebuffer);
+        assert!(!baseline.capabilities.with_psp);
+        assert!(!baseline.capabilities.with_guest_watchdog);
+        let result = builder()
+            .with_framebuffer()
+            .with_psp()
+            .with_guest_watchdog()
+            .build()
+            .unwrap();
+        assert!(result.chipset.with_hyperv_framebuffer);
+        assert!(result.chipset.with_generic_psp);
+        assert!(result.capabilities.with_psp);
+        assert!(result.capabilities.with_guest_watchdog);
+        assert_eq!(
+            result
+                .chipset_devices
+                .iter()
+                .filter(|device| device.resource.id() == GUEST_WATCHDOG_RESOURCE_ID)
+                .count(),
+            1
+        );
+    }
+
+    // Test: Disable VMBus for either guest architecture and HCL hosting.
+    // Expected: Only the VMBus high-MMIO reservation disappears; low MMIO and
+    // HCL VTL2 reservations are preserved.
+    #[test]
+    fn vmbus_layout_reservations() {
+        for arch in [MachineArch::X86_64, MachineArch::Aarch64] {
+            for hcl in [false, true] {
+                let builder = || {
+                    VmManifestBuilder::new(
+                        if hcl {
+                            BaseChipsetType::HclHost
+                        } else {
+                            BaseChipsetType::HyperVGen2LinuxDirect
+                        },
+                        arch,
+                    )
+                };
+                let with = builder().layout_config();
+                let without = builder().without_vmbus().layout_config();
+                assert!(with.chipset_high_mmio_size > 0);
+                assert_eq!(without.chipset_high_mmio_size, 0);
+                assert_eq!(without.chipset_low_mmio_size, with.chipset_low_mmio_size);
+                assert!(without.chipset_low_mmio_size > 0);
+                assert_eq!(without.vtl2_chipset_mmio_size, with.vtl2_chipset_mmio_size);
+                assert_eq!(without.vtl2_chipset_mmio_size > 0, hcl);
+            }
+        }
+    }
+
+    // Test: Opt into a battery on PCAT, direct boot, UEFI, and HCL manifests.
+    // Expected: Exactly one architecture-specific battery is added; unrelated
+    // chipset devices, PCI placement, and ISA DMA resources are unchanged.
+    #[test]
+    fn battery_is_opt_in_and_preserves_chipset_peers() {
+        assert_battery_manifest(
+            || VmManifestBuilder::new(BaseChipsetType::HypervGen1, MachineArch::X86_64),
+            BATTERY_X64_RESOURCE_ID,
+        );
+        let builders: [fn(MachineArch) -> VmManifestBuilder; 4] = [
+            |arch| VmManifestBuilder::new(BaseChipsetType::HyperVGen2LinuxDirect, arch),
+            |arch| VmManifestBuilder::new(BaseChipsetType::UnenlightenedLinuxDirect, arch),
+            |arch| VmManifestBuilder::new(BaseChipsetType::HclHost, arch),
+            uefi_builder,
+        ];
+        for builder in builders {
+            for (arch, expected_id) in [
+                (MachineArch::X86_64, BATTERY_X64_RESOURCE_ID),
+                (MachineArch::Aarch64, BATTERY_AARCH64_RESOURCE_ID),
+            ] {
+                assert_battery_manifest(|| builder(arch), expected_id);
+            }
+        }
+    }
+
+    // Test: Generate ARM serial handles with every backend combination.
+    // Expected: MMIO bases and SPIs stay with their port, absent backends
+    // become disconnected, and debugger mode follows each port.
+    #[test]
+    fn pl011_resources_preserve_backend_and_register_mapping() {
+        for mask in 0..4 {
+            let backends = std::array::from_fn(|index| {
+                (index < 2 && mask & (1 << index) != 0)
+                    .then(|| serial_core::resources::NullSerialBackendHandle.into_resource())
+            });
+            let devices = serial_pl011_devices([true, false, false, false], backends).unwrap();
+            for (index, (device, (base, irq))) in zip(
+                devices,
+                [
+                    (PL011_SERIAL0_BASE, PL011_SERIAL0_SPI),
+                    (PL011_SERIAL1_BASE, PL011_SERIAL1_SPI),
+                ],
+            )
+            .enumerate()
+            {
+                assert_eq!((device.base, device.irq), (base, irq));
+                assert_eq!(
+                    device.io.id(),
+                    if mask & (1 << index) == 0 {
+                        "disconnected"
+                    } else {
+                        "null"
+                    }
+                );
+                assert_eq!(device.debugger_mode, index == 0);
+            }
+        }
+    }
 }
