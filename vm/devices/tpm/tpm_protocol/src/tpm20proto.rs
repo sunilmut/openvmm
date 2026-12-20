@@ -844,6 +844,11 @@ pub mod protocol {
         }
 
         impl ReplyHeader {
+            /// Returns whether `response_code` indicates command success.
+            pub(super) fn is_success(&self) -> bool {
+                self.response_code.get() == ResponseCode::Success as u32
+            }
+
             /// Performs a few command-agnostic validation checks:
             /// - Ensures the size matches the size_of the provided `FullReply` type
             /// - Compares provided session_tag
@@ -858,9 +863,7 @@ pub mod protocol {
             ) -> Result<bool, ResponseValidationError> {
                 // Response code other than Success indicates that the command fails
                 // See Section 6.2, "Trusted Platform Module Library Part 3: Commands", revision 1.38.
-                let command_succeeded = ResponseCode::from_u32(self.response_code.get())
-                    .map(|c| matches!(c, ResponseCode::Success))
-                    .unwrap_or(false);
+                let command_succeeded = self.is_success();
 
                 let (expected_tag, expected_size) = if command_succeeded {
                     (session_tag, expected_size as usize)
@@ -978,6 +981,19 @@ pub mod protocol {
         fn payload_size(&self) -> usize;
     }
 
+    /// Deserializes a fixed-size reply, accepting header-only TPM error
+    /// responses (`response_code != Success`) without requiring success body
+    /// or session authorization bytes.
+    fn deserialize_fixed_reply<R: TpmReply>(bytes: &[u8]) -> Option<R> {
+        let (header, _) = ReplyHeader::read_from_prefix(bytes).ok()?;
+        if !header.is_success() {
+            let mut reply = R::new_zeroed();
+            *ReplyHeader::mut_from_prefix(reply.as_mut_bytes()).ok()?.0 = header;
+            return Some(reply);
+        }
+        Some(R::read_from_prefix(bytes).ok()?.0)
+    }
+
     /// General type for TPM 2.0 sized buffers.
     #[repr(C)]
     #[derive(Debug, Copy, Clone, FromBytes, IntoBytes, Immutable, KnownLayout)]
@@ -1022,30 +1038,17 @@ pub mod protocol {
 
         /// Parses a TPM 2B buffer from bytes.
         pub fn deserialize(bytes: &[u8]) -> Option<Self> {
-            let mut start = 0;
-            let mut end = size_of::<u16_be>();
-            if bytes.len() < end {
+            let (size, rest) = u16_be::read_from_prefix(bytes).ok()?;
+            let size_usize = size.get() as usize;
+            if size_usize > MAX_DIGEST_BUFFER_SIZE {
                 return None;
             }
 
-            let size: u16 = u16_be::read_from_bytes(&bytes[start..end]).ok()?.into(); // TODO: zerocopy: simplify (https://github.com/microsoft/openvmm/issues/759)
-            if size as usize > MAX_DIGEST_BUFFER_SIZE {
-                return None;
-            }
-
-            start = end;
-            end += size as usize;
-            if bytes.len() < end {
-                return None;
-            }
-
+            let payload = rest.get(..size_usize)?;
             let mut buffer = [0u8; MAX_DIGEST_BUFFER_SIZE];
-            buffer[..size as usize].copy_from_slice(&bytes[start..end]);
+            buffer[..size_usize].copy_from_slice(payload);
 
-            Some(Self {
-                size: size.into(),
-                buffer,
-            })
+            Some(Self { size, buffer })
         }
 
         /// Returns the number of payload bytes occupied by this structure.
@@ -1100,27 +1103,19 @@ pub mod protocol {
 
         /// Attempts to parse a PCR selection list from bytes.
         pub fn deserialize(bytes: &[u8]) -> Option<Self> {
-            let mut start = 0;
-            let mut end = size_of::<u32_be>();
-
-            if bytes.len() < end {
-                return None;
-            }
-
-            let count: u32 = u32_be::read_from_bytes(&bytes[start..end]).ok()?.into(); // TODO: zerocopy: simplify (https://github.com/microsoft/openvmm/issues/759)
-            if count > 5 {
+            let (count, mut rest) = u32_be::read_from_prefix(bytes).ok()?;
+            if count.get() > 5 {
                 return None;
             }
 
             let mut pcr_selections = [PcrSelection::new_zeroed(); 5];
-            for i in 0..count {
-                start = end;
-                pcr_selections[i as usize] = PcrSelection::deserialize(&bytes[start..])?;
-                end += pcr_selections[i as usize].payload_size();
+            for selection in &mut pcr_selections[..count.get() as usize] {
+                *selection = PcrSelection::deserialize(rest)?;
+                rest = rest.get(selection.payload_size()..)?;
             }
 
             Some(Self {
-                count: count.into(),
+                count,
                 pcr_selections,
             })
         }
@@ -1312,22 +1307,10 @@ pub mod protocol {
 
         /// Deserializes the structure from a byte buffer.
         pub fn deserialize(bytes: &[u8]) -> Option<Self> {
-            let mut start = 0;
-            let mut end = size_of::<AlgId>();
-
-            if bytes.len() < end {
-                return None;
-            }
-
-            let scheme = AlgId::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+            let (scheme, rest) = AlgId::read_from_prefix(bytes).ok()?;
 
             let hash_alg = if scheme != AlgIdEnum::NULL.into() {
-                start = end;
-                end += size_of::<AlgId>();
-                if bytes.len() < end {
-                    return None;
-                }
-                AlgId::read_from_prefix(&bytes[start..end]).ok()?.0 // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+                AlgId::read_from_prefix(rest).ok()?.0
             } else {
                 AlgId::new(0)
             };
@@ -1391,30 +1374,11 @@ pub mod protocol {
 
         /// Deserializes the structure from a byte buffer.
         pub fn deserialize(bytes: &[u8]) -> Option<Self> {
-            let mut start = 0;
-            let mut end = size_of::<AlgId>();
-
-            if bytes.len() < end {
-                return None;
-            }
-
-            let algorithm = AlgId::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+            let (algorithm, rest) = AlgId::read_from_prefix(bytes).ok()?;
 
             let (key_bits, mode) = if algorithm != AlgIdEnum::NULL.into() {
-                start = end;
-                end += size_of::<u16_be>();
-                if bytes.len() < end {
-                    return None;
-                }
-                let key_bits = u16_be::read_from_bytes(&bytes[start..end]).ok()?; // TODO: zerocopy: simplify (https://github.com/microsoft/openvmm/issues/759)
-
-                start = end;
-                end += size_of::<AlgId>();
-                if bytes.len() < end {
-                    return None;
-                }
-                let mode = AlgId::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
-
+                let (key_bits, rest) = u16_be::read_from_prefix(rest).ok()?;
+                let (mode, _) = AlgId::read_from_prefix(rest).ok()?;
                 (key_bits, mode)
             } else {
                 (new_u16_be(0), AlgId::new(0))
@@ -1486,33 +1450,14 @@ pub mod protocol {
 
         /// Deserializes parameters from TPM wire format.
         pub fn deserialize(bytes: &[u8]) -> Option<Self> {
-            let mut start = 0;
-            let mut end = 0;
+            let symmetric = TpmtSymDefObject::deserialize(bytes)?;
+            let rest = bytes.get(symmetric.payload_size()..)?;
 
-            let symmetric = TpmtSymDefObject::deserialize(&bytes[start..])?;
-            end += symmetric.payload_size();
+            let scheme = TpmtRsaScheme::deserialize(rest)?;
+            let rest = rest.get(scheme.payload_size()..)?;
 
-            start = end;
-            let scheme = TpmtRsaScheme::deserialize(&bytes[start..])?;
-            end += scheme.payload_size();
-
-            // TODO: zerocopy: as of zerocopy 0.8 this can be simplified with `read_from_bytes`....ok()?, to avoid (https://github.com/microsoft/openvmm/issues/759)
-            // manual size checks. Leaving this code as-is to reduce risk of the 0.7 -> 0.8 move.
-            start = end;
-            end += size_of::<u16_be>();
-            if bytes.len() < end {
-                return None;
-            }
-            let key_bits = u16_be::read_from_bytes(&bytes[start..end]).ok()?;
-
-            // TODO: zerocopy: as of zerocopy 0.8 this can be simplified with `read_from_bytes`....ok()?, to avoid (https://github.com/microsoft/openvmm/issues/759)
-            // manual size checks. Leaving this code as-is to reduce risk of the 0.7 -> 0.8 move.
-            start = end;
-            end += size_of::<u32_be>();
-            if bytes.len() < end {
-                return None;
-            }
-            let exponent = u32_be::read_from_bytes(&bytes[start..end]).ok()?;
+            let (key_bits, rest) = u16_be::read_from_prefix(rest).ok()?;
+            let (exponent, _) = u32_be::read_from_prefix(rest).ok()?;
 
             Some(Self {
                 symmetric,
@@ -1594,45 +1539,22 @@ pub mod protocol {
 
         /// Parses the public area from TPM wire format.
         pub fn deserialize(bytes: &[u8]) -> Option<Self> {
-            let mut start = 0;
-            let mut end = size_of::<AlgId>();
-            if bytes.len() < end {
-                return None;
-            }
-            let r#type = AlgId::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+            let (my_type, rest) = AlgId::read_from_prefix(bytes).ok()?;
+            let (name_alg, rest) = AlgId::read_from_prefix(rest).ok()?;
+            let (object_attributes, rest) = u32_be::read_from_prefix(rest).ok()?;
 
-            start = end;
-            end += size_of::<AlgId>();
-            if bytes.len() < end {
-                return None;
-            }
-            let name_alg = AlgId::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+            let auth_policy = Tpm2bBuffer::deserialize(rest)?;
+            let rest = rest.get(auth_policy.payload_size()..)?;
 
-            start = end;
-            end += size_of::<TpmaObject>();
-            if bytes.len() < end {
-                return None;
-            }
-            let object_attributes: u32 = u32_be::read_from_bytes(&bytes[start..end]).ok()?.into(); // TODO: zerocopy: simplify (https://github.com/microsoft/openvmm/issues/759)
+            let parameters = TpmsRsaParams::deserialize(rest)?;
+            let rest = rest.get(parameters.payload_size()..)?;
 
-            start = end;
-            let auth_policy = Tpm2bBuffer::deserialize(&bytes[start..])?;
-            end += auth_policy.payload_size();
-            if bytes.len() < end {
-                return None;
-            }
-
-            start = end;
-            let parameters = TpmsRsaParams::deserialize(&bytes[start..])?;
-            end += parameters.payload_size();
-
-            start = end;
-            let unique = Tpm2bBuffer::deserialize(&bytes[start..])?;
+            let unique = Tpm2bBuffer::deserialize(rest)?;
 
             Some(Self {
-                my_type: r#type,
+                my_type,
                 name_alg,
-                object_attributes: object_attributes.into(),
+                object_attributes: object_attributes.get().into(),
                 auth_policy,
                 parameters,
                 unique,
@@ -1686,18 +1608,8 @@ pub mod protocol {
 
         /// Parses the wrapper from TPM wire format.
         pub fn deserialize(bytes: &[u8]) -> Option<Self> {
-            let mut start = 0;
-            let end = size_of::<u16_be>();
-
-            if bytes.len() < end {
-                return None;
-            }
-
-            let size = u16_be::read_from_bytes(&bytes[start..end]).ok()?; // TODO: zerocopy: simplify (https://github.com/microsoft/openvmm/issues/759)
-
-            start = end;
-            let end = start.checked_add(size.get() as usize)?;
-            let public_area = TpmtPublic::deserialize(bytes.get(start..end)?)?;
+            let (size, rest) = u16_be::read_from_prefix(bytes).ok()?;
+            let public_area = TpmtPublic::deserialize(rest.get(..size.get() as usize)?)?;
             if public_area.payload_size() != size.get() as usize {
                 return None;
             }
@@ -1732,40 +1644,22 @@ pub mod protocol {
     impl TpmsCreationData {
         /// Attempts to parse a creation data structure from the TPM wire representation.
         pub fn deserialize(bytes: &[u8]) -> Option<Self> {
-            let mut start = 0;
-            let mut end = 0;
+            let pcr_select = TpmlPcrSelection::deserialize(bytes)?;
+            let rest = bytes.get(pcr_select.payload_size()..)?;
 
-            let pcr_select = TpmlPcrSelection::deserialize(&bytes[start..])?;
-            end += pcr_select.payload_size();
+            let pcr_digest = Tpm2bBuffer::deserialize(rest)?;
+            let rest = rest.get(pcr_digest.payload_size()..)?;
 
-            start = end;
-            let pcr_digest = Tpm2bBuffer::deserialize(&bytes[start..])?;
-            end += pcr_digest.payload_size();
+            let (&locality, rest) = rest.split_first()?;
+            let (parent_name_alg, rest) = AlgId::read_from_prefix(rest).ok()?;
 
-            start = end;
-            end += size_of::<u8>();
-            if bytes.len() < end {
-                return None;
-            }
-            let locality = bytes[start];
+            let parent_name = Tpm2bBuffer::deserialize(rest)?;
+            let rest = rest.get(parent_name.payload_size()..)?;
 
-            start = end;
-            end += size_of::<AlgId>();
-            if bytes.len() < end {
-                return None;
-            }
-            let parent_name_alg = AlgId::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+            let parent_qualified_name = Tpm2bBuffer::deserialize(rest)?;
+            let rest = rest.get(parent_qualified_name.payload_size()..)?;
 
-            start = end;
-            let parent_name = Tpm2bBuffer::deserialize(&bytes[start..])?;
-            end += parent_name.payload_size();
-
-            start = end;
-            let parent_qualified_name = Tpm2bBuffer::deserialize(&bytes[start..])?;
-            end += parent_qualified_name.payload_size();
-
-            start = end;
-            let outside_info = Tpm2bBuffer::deserialize(&bytes[start..])?;
+            let outside_info = Tpm2bBuffer::deserialize(rest)?;
 
             Some(Self {
                 pcr_select,
@@ -1805,17 +1699,8 @@ pub mod protocol {
     impl Tpm2bCreationData {
         /// Parses a size-prefixed creation data blob from the TPM wire format.
         pub fn deserialize(bytes: &[u8]) -> Option<Self> {
-            let mut start = 0;
-            let end = size_of::<u16_be>();
-
-            if bytes.len() < end {
-                return None;
-            }
-
-            let size = u16_be::read_from_bytes(&bytes[start..end]).ok()?; // TODO: zerocopy: simplify (https://github.com/microsoft/openvmm/issues/759)
-
-            start = end;
-            let creation_data = TpmsCreationData::deserialize(&bytes[start..])?;
+            let (size, rest) = u16_be::read_from_prefix(bytes).ok()?;
+            let creation_data = TpmsCreationData::deserialize(rest)?;
 
             Some(Self {
                 size,
@@ -1846,22 +1731,9 @@ pub mod protocol {
     impl TpmtTkCreation {
         /// Parses a creation ticket (`TPMT_TK_CREATION`) from the TPM wire encoding.
         pub fn deserialize(bytes: &[u8]) -> Option<Self> {
-            let mut start = 0;
-            let mut end = size_of::<SessionTag>();
-            if bytes.len() < end {
-                return None;
-            }
-            let tag = SessionTag::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
-
-            start = end;
-            end += size_of::<ReservedHandle>();
-            if bytes.len() < end {
-                return None;
-            }
-            let hierarchy = ReservedHandle::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
-
-            start = end;
-            let digest = Tpm2bBuffer::deserialize(&bytes[start..])?;
+            let (tag, rest) = SessionTag::read_from_prefix(bytes).ok()?;
+            let (hierarchy, rest) = ReservedHandle::read_from_prefix(rest).ok()?;
+            let digest = Tpm2bBuffer::deserialize(rest)?;
 
             Some(Self {
                 tag,
@@ -1931,42 +1803,19 @@ pub mod protocol {
 
         /// Deserializes an NV public structure from TPM wire format.
         pub fn deserialize(bytes: &[u8]) -> Option<Self> {
-            let mut start = 0;
-            let mut end = size_of::<u32_be>();
-            if bytes.len() < end {
-                return None;
-            }
-            let nv_index: u32 = u32_be::read_from_bytes(&bytes[start..end]).ok()?.into(); // TODO: zerocopy: simplify (https://github.com/microsoft/openvmm/issues/759)
+            let (nv_index, rest) = u32_be::read_from_prefix(bytes).ok()?;
+            let (name_alg, rest) = AlgId::read_from_prefix(rest).ok()?;
+            let (attributes, rest) = u32_be::read_from_prefix(rest).ok()?;
 
-            start = end;
-            end += size_of::<AlgId>();
-            if bytes.len() < end {
-                return None;
-            }
-            let name_alg = AlgId::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+            let auth_policy = Tpm2bBuffer::deserialize(rest)?;
+            let rest = rest.get(auth_policy.payload_size()..)?;
 
-            start = end;
-            end += size_of::<TpmaNv>();
-            if bytes.len() < end {
-                return None;
-            }
-            let attributes: u32 = u32_be::read_from_bytes(&bytes[start..end]).ok()?.into(); // TODO: zerocopy: simplify (https://github.com/microsoft/openvmm/issues/759)
-
-            start = end;
-            let auth_policy = Tpm2bBuffer::deserialize(&bytes[start..])?;
-            end += auth_policy.payload_size();
-
-            start = end;
-            end += size_of::<u16_be>();
-            if bytes.len() < end {
-                return None;
-            }
-            let data_size = u16_be::read_from_bytes(&bytes[start..end]).ok()?; // TODO: zerocopy: simplify (https://github.com/microsoft/openvmm/issues/759)
+            let (data_size, _) = u16_be::read_from_prefix(rest).ok()?;
 
             Some(Self {
-                nv_index: nv_index.into(),
+                nv_index,
                 name_alg,
-                attributes: attributes.into(),
+                attributes: attributes.get().into(),
                 auth_policy,
                 data_size,
             })
@@ -2021,17 +1870,8 @@ pub mod protocol {
 
         /// Parses the wrapper from TPM wire format.
         pub fn deserialize(bytes: &[u8]) -> Option<Self> {
-            let mut start = 0;
-            let end = size_of::<u16_be>();
-
-            if bytes.len() < end {
-                return None;
-            }
-
-            let size = u16_be::read_from_bytes(&bytes[start..end]).ok()?; // TODO: zerocopy: simplify (https://github.com/microsoft/openvmm/issues/759)
-
-            start = end;
-            let nv_public = TpmsNvPublic::deserialize(&bytes[start..])?;
+            let (size, rest) = u16_be::read_from_prefix(bytes).ok()?;
+            let nv_public = TpmsNvPublic::deserialize(rest)?;
 
             Some(Self { size, nv_public })
         }
@@ -2098,7 +1938,7 @@ pub mod protocol {
         type Command = ClearControlCmd;
 
         fn deserialize(bytes: &[u8]) -> Option<Self> {
-            Some(Self::read_from_prefix(bytes).ok()?.0) // TODO: zerocopy: tpm better error? (https://github.com/microsoft/openvmm/issues/759)
+            deserialize_fixed_reply(bytes)
         }
 
         fn payload_size(&self) -> usize {
@@ -2155,7 +1995,7 @@ pub mod protocol {
         type Command = ClearCmd;
 
         fn deserialize(bytes: &[u8]) -> Option<Self> {
-            Some(Self::read_from_prefix(bytes).ok()?.0) // TODO: zerocopy: tpm better error? (https://github.com/microsoft/openvmm/issues/759)
+            deserialize_fixed_reply(bytes)
         }
 
         fn payload_size(&self) -> usize {
@@ -2291,30 +2131,15 @@ pub mod protocol {
 
         /// Parses a selection from TPM wire format.
         pub fn deserialize(bytes: &[u8]) -> Option<Self> {
-            let mut start = 0;
-            let mut end = size_of::<AlgId>();
-            if bytes.len() < end {
-                return None;
-            }
-            let hash = AlgId::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
-
-            start = end;
-            end += size_of::<u8>();
-            if bytes.len() < end {
-                return None;
-            }
-            let size_of_select = bytes[start];
+            let (hash, rest) = AlgId::read_from_prefix(bytes).ok()?;
+            let (&size_of_select, rest) = rest.split_first()?;
             if size_of_select > 3 {
                 return None;
             }
 
-            start = end;
-            end += size_of_select as usize;
-            if bytes.len() < end {
-                return None;
-            }
+            let select_bytes = rest.get(..size_of_select as usize)?;
             let mut bitmap = [0u8; 3];
-            bitmap[..size_of_select as usize].copy_from_slice(&bytes[start..end]);
+            bitmap[..size_of_select as usize].copy_from_slice(select_bytes);
 
             Some(Self {
                 hash,
@@ -2437,7 +2262,7 @@ pub mod protocol {
         type Command = PcrAllocateCmd;
 
         fn deserialize(bytes: &[u8]) -> Option<Self> {
-            Some(Self::read_from_prefix(bytes).ok()?.0) // TODO: zerocopy: tpm better error? (https://github.com/microsoft/openvmm/issues/759)
+            deserialize_fixed_reply(bytes)
         }
 
         fn payload_size(&self) -> usize {
@@ -2495,7 +2320,7 @@ pub mod protocol {
         type Command = ChangeSeedCmd;
 
         fn deserialize(bytes: &[u8]) -> Option<Self> {
-            Some(Self::read_from_prefix(bytes).ok()?.0) // TODO: zerocopy: option-to-error (https://github.com/microsoft/openvmm/issues/759)
+            deserialize_fixed_reply(bytes)
         }
 
         fn payload_size(&self) -> usize {
@@ -2621,52 +2446,45 @@ pub mod protocol {
         type Command = CreatePrimaryCmd;
 
         fn deserialize(bytes: &[u8]) -> Option<Self> {
-            let mut start = 0;
-            let mut end = size_of::<ReplyHeader>();
-            let header = ReplyHeader::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+            let (header, _) = ReplyHeader::read_from_prefix(bytes).ok()?;
 
             // Handle the command failure.
-            if header.size.get() as usize == end {
+            if !header.is_success() {
                 let mut cmd = CreatePrimaryReply::new_zeroed();
                 cmd.header = header;
                 return Some(cmd);
             }
 
-            start = end;
-            end += size_of::<ReservedHandle>();
-            let object_handle = ReservedHandle::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
-
-            start = end;
-            end += size_of::<u32_be>();
-            let param_size = u32_be::read_from_bytes(&bytes[start..end]).ok()?; // TODO: zerocopy: simplify (https://github.com/microsoft/openvmm/issues/759)
-
-            start = end;
-            let out_public = Tpm2bPublic::deserialize(&bytes[start..])?;
-            end += out_public.payload_size();
-
-            start = end;
-            let creation_data = Tpm2bCreationData::deserialize(&bytes[start..])?;
-            end += creation_data.payload_size();
-
-            start = end;
-            let creation_hash = Tpm2bBuffer::deserialize(&bytes[start..])?;
-            end += creation_hash.payload_size();
-
-            start = end;
-            let creation_ticket = TpmtTkCreation::deserialize(&bytes[start..])?;
-            end += creation_ticket.payload_size();
-
-            start = end;
-            let name = Tpm2bBuffer::deserialize(&bytes[start..])?;
-            end += name.payload_size();
-
-            start = end;
-            end += size_of::<common::ReplyAuth>();
-            let auth = common::ReplyAuth::read_from_prefix(&bytes[start..end])
+            let mut offset = size_of::<ReplyHeader>();
+            let object_handle = ReservedHandle::read_from_prefix(bytes.get(offset..)?)
                 .ok()?
-                .0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+                .0;
+            offset += size_of::<ReservedHandle>();
 
-            if header.size.get() as usize != end {
+            let param_size = u32_be::read_from_prefix(bytes.get(offset..)?).ok()?.0;
+            offset += size_of::<u32_be>();
+
+            let out_public = Tpm2bPublic::deserialize(bytes.get(offset..)?)?;
+            offset += out_public.payload_size();
+
+            let creation_data = Tpm2bCreationData::deserialize(bytes.get(offset..)?)?;
+            offset += creation_data.payload_size();
+
+            let creation_hash = Tpm2bBuffer::deserialize(bytes.get(offset..)?)?;
+            offset += creation_hash.payload_size();
+
+            let creation_ticket = TpmtTkCreation::deserialize(bytes.get(offset..)?)?;
+            offset += creation_ticket.payload_size();
+
+            let name = Tpm2bBuffer::deserialize(bytes.get(offset..)?)?;
+            offset += name.payload_size();
+
+            let auth = common::ReplyAuth::read_from_prefix(bytes.get(offset..)?)
+                .ok()?
+                .0;
+            offset += size_of::<common::ReplyAuth>();
+
+            if header.size.get() as usize != offset {
                 return None;
             }
 
@@ -2849,13 +2667,10 @@ pub mod protocol {
         type Command = ReadPublicCmd;
 
         fn deserialize(bytes: &[u8]) -> Option<Self> {
-            let mut start = 0;
-            let mut end = size_of::<ReplyHeader>();
-
-            let header = ReplyHeader::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+            let (header, _) = ReplyHeader::read_from_prefix(bytes).ok()?;
 
             // Handle the command failure.
-            if header.size.get() as usize == end {
+            if !header.is_success() {
                 return Some(Self {
                     header,
                     out_public: Tpm2bPublic::new_zeroed(),
@@ -2864,19 +2679,17 @@ pub mod protocol {
                 });
             }
 
-            start = end;
-            let out_public = Tpm2bPublic::deserialize(&bytes[start..])?;
-            end += out_public.payload_size();
+            let mut offset = size_of::<ReplyHeader>();
+            let out_public = Tpm2bPublic::deserialize(bytes.get(offset..)?)?;
+            offset += out_public.payload_size();
 
-            start = end;
-            let name = Tpm2bBuffer::deserialize(&bytes[start..])?;
-            end += name.payload_size();
+            let name = Tpm2bBuffer::deserialize(bytes.get(offset..)?)?;
+            offset += name.payload_size();
 
-            start = end;
-            let qualified_name = Tpm2bBuffer::deserialize(&bytes[start..])?;
-            end += qualified_name.payload_size();
+            let qualified_name = Tpm2bBuffer::deserialize(bytes.get(offset..)?)?;
+            offset += qualified_name.payload_size();
 
-            if header.size.get() as usize != end {
+            if header.size.get() as usize != offset {
                 return None;
             }
 
@@ -3094,13 +2907,10 @@ pub mod protocol {
         type Command = NvReadPublicCmd;
 
         fn deserialize(bytes: &[u8]) -> Option<Self> {
-            let mut start = 0;
-            let mut end = size_of::<ReplyHeader>();
-
-            let header = ReplyHeader::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+            let (header, _) = ReplyHeader::read_from_prefix(bytes).ok()?;
 
             // Handle the command failure.
-            if header.size.get() as usize == end {
+            if !header.is_success() {
                 return Some(Self {
                     header,
                     nv_public: Tpm2bNvPublic::new_zeroed(),
@@ -3108,15 +2918,14 @@ pub mod protocol {
                 });
             }
 
-            start = end;
-            let nv_public = Tpm2bNvPublic::deserialize(&bytes[start..])?;
-            end += nv_public.payload_size();
+            let mut offset = size_of::<ReplyHeader>();
+            let nv_public = Tpm2bNvPublic::deserialize(bytes.get(offset..)?)?;
+            offset += nv_public.payload_size();
 
-            start = end;
-            let nv_name = Tpm2bBuffer::deserialize(&bytes[start..])?;
-            end += nv_name.payload_size();
+            let nv_name = Tpm2bBuffer::deserialize(bytes.get(offset..)?)?;
+            offset += nv_name.payload_size();
 
-            if header.size.get() as usize != end {
+            if header.size.get() as usize != offset {
                 return None;
             }
 
@@ -3314,54 +3123,19 @@ pub mod protocol {
 
         /// Attempts to parse an NV read command from raw TPM command bytes.
         pub fn deserialize(bytes: &[u8]) -> Option<Self> {
-            let mut start = 0;
-            let mut end = size_of::<CmdHeader>();
-            if bytes.len() < end {
-                return None;
-            }
-            let header = CmdHeader::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
-
+            let (header, rest) = CmdHeader::read_from_prefix(bytes).ok()?;
             if header.command_code != CommandCodeEnum::NV_Read.into() {
                 return None;
             }
 
-            start = end;
-            end += size_of::<ReservedHandle>();
-            if bytes.len() < end {
-                return None;
-            }
-            let auth_handle = ReservedHandle::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
-
-            start = end;
-            end += size_of::<u32_be>();
-            if bytes.len() < end {
-                return None;
-            }
-            let nv_index = u32_be::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
-
-            start = end;
-            end += size_of::<u32_be>();
-            if bytes.len() < end {
-                return None;
-            }
-            let auth_size = u32_be::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+            let (auth_handle, rest) = ReservedHandle::read_from_prefix(rest).ok()?;
+            let (nv_index, rest) = u32_be::read_from_prefix(rest).ok()?;
+            let (auth_size, rest) = u32_be::read_from_prefix(rest).ok()?;
 
             // Skip authorization area
-            end += auth_size.get() as usize;
-
-            start = end;
-            end += size_of::<u16_be>();
-            if bytes.len() < end {
-                return None;
-            }
-            let size = u16_be::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
-
-            start = end;
-            end += size_of::<u16_be>();
-            if bytes.len() < end {
-                return None;
-            }
-            let offset = u16_be::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+            let rest = rest.get(auth_size.get() as usize..)?;
+            let (size, rest) = u16_be::read_from_prefix(rest).ok()?;
+            let (offset, _) = u16_be::read_from_prefix(rest).ok()?;
 
             Some(Self {
                 header,
@@ -3399,13 +3173,10 @@ pub mod protocol {
         type Command = NvReadCmd;
 
         fn deserialize(bytes: &[u8]) -> Option<Self> {
-            let mut start = 0;
-            let mut end = size_of::<ReplyHeader>();
-
-            let header = ReplyHeader::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+            let (header, _) = ReplyHeader::read_from_prefix(bytes).ok()?;
 
             // Handle the command failure.
-            if header.size.get() as usize == end {
+            if !header.is_success() {
                 return Some(Self {
                     header,
                     parameter_size: 0.into(),
@@ -3414,27 +3185,19 @@ pub mod protocol {
                 });
             }
 
-            start = end;
-            end += size_of::<u32_be>();
-            if bytes.len() < end {
-                return None;
-            }
-            let parameter_size = u32_be::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+            let mut offset = size_of::<ReplyHeader>();
+            let parameter_size = u32_be::read_from_prefix(bytes.get(offset..)?).ok()?.0;
+            offset += size_of::<u32_be>();
 
-            start = end;
-            let data = Tpm2bBuffer::deserialize(&bytes[start..])?;
-            end += data.payload_size();
+            let data = Tpm2bBuffer::deserialize(bytes.get(offset..)?)?;
+            offset += data.payload_size();
 
-            start = end;
-            end += size_of::<common::ReplyAuth>();
-            if bytes.len() < end {
-                return None;
-            }
-            let auth = common::ReplyAuth::read_from_prefix(&bytes[start..end])
+            let auth = common::ReplyAuth::read_from_prefix(bytes.get(offset..)?)
                 .ok()?
-                .0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+                .0;
+            offset += size_of::<common::ReplyAuth>();
 
-            if header.size.get() as usize != end {
+            if header.size.get() as usize != offset {
                 return None;
             }
 
@@ -3520,30 +3283,20 @@ pub mod protocol {
 
         /// Deserializes the command parameters assuming no inner wrapping key (`TPM_ALG_NULL`).
         pub fn deserialize_no_wrapping_key(bytes: &[u8]) -> Option<Self> {
-            let mut start = 0;
-            let mut end = 0;
-
             // When there is no inner wrapper for `duplicate`, `encryption_key`
             // should be an empty buffer and `symmetric_alg` should be `TPM_ALG_NULL`.
             // See Table 42, Section 13.3.2, "Trusted Platform Module Library Part 3: Commands", revision 1.38.
             let encryption_key = Tpm2bBuffer::new_zeroed();
             let symmetric_alg = TpmtSymDefObject::new(AlgIdEnum::NULL.into(), None, None);
 
-            let object_public = Tpm2bPublic::deserialize(&bytes[start..])?;
-            end += object_public.payload_size();
+            let object_public = Tpm2bPublic::deserialize(bytes)?;
+            let rest = bytes.get(object_public.payload_size()..)?;
 
-            start = end;
-            let duplicate = Tpm2bBuffer::deserialize(&bytes[start..])?;
-            end += duplicate.payload_size();
+            let duplicate = Tpm2bBuffer::deserialize(rest)?;
+            let rest = rest.get(duplicate.payload_size()..)?;
 
-            start = end;
-            let in_sym_seed = Tpm2bBuffer::deserialize(&bytes[start..])?;
-            end += in_sym_seed.payload_size();
-
-            // Handle zero paddings applied to valid payload
-            if bytes.len() < end {
-                return None;
-            }
+            let in_sym_seed = Tpm2bBuffer::deserialize(rest)?;
+            let _ = rest.get(in_sym_seed.payload_size()..)?;
 
             Some(Self {
                 header: CmdHeader::new_zeroed(),
@@ -3618,13 +3371,10 @@ pub mod protocol {
         type Command = ImportCmd;
 
         fn deserialize(bytes: &[u8]) -> Option<Self> {
-            let mut start = 0;
-            let mut end = size_of::<ReplyHeader>();
-
-            let header = ReplyHeader::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+            let (header, _) = ReplyHeader::read_from_prefix(bytes).ok()?;
 
             // Handle the command failure.
-            if header.size.get() as usize == end {
+            if !header.is_success() {
                 return Some(Self {
                     header,
                     parameter_size: 0.into(),
@@ -3633,31 +3383,23 @@ pub mod protocol {
                 });
             }
 
-            start = end;
-            end += size_of::<u32_be>();
-            if bytes.len() < end {
-                return None;
-            }
-            let parameter_size = u32_be::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
-            let expected_auth_start = end + parameter_size.get() as usize;
+            let mut offset = size_of::<ReplyHeader>();
+            let parameter_size = u32_be::read_from_prefix(bytes.get(offset..)?).ok()?.0;
+            offset += size_of::<u32_be>();
+            let expected_auth_start = offset.checked_add(parameter_size.get() as usize)?;
 
-            start = end;
-            let out_private = Tpm2bBuffer::deserialize(&bytes[start..])?;
-            end += out_private.payload_size();
+            let out_private = Tpm2bBuffer::deserialize(bytes.get(offset..)?)?;
+            offset += out_private.payload_size();
 
-            start = end;
-            if start != expected_auth_start {
+            if offset != expected_auth_start {
                 return None;
             }
-            end += size_of::<common::ReplyAuth>();
-            if bytes.len() < end {
-                return None;
-            }
-            let auth = common::ReplyAuth::read_from_prefix(&bytes[start..end])
+            let auth = common::ReplyAuth::read_from_prefix(bytes.get(offset..)?)
                 .ok()?
-                .0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+                .0;
+            offset += size_of::<common::ReplyAuth>();
 
-            if header.size.get() as usize != end {
+            if header.size.get() as usize != offset {
                 return None;
             }
 
@@ -3776,13 +3518,10 @@ pub mod protocol {
         type Command = LoadCmd;
 
         fn deserialize(bytes: &[u8]) -> Option<Self> {
-            let mut start = 0;
-            let mut end = size_of::<ReplyHeader>();
-
-            let header = ReplyHeader::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+            let (header, _) = ReplyHeader::read_from_prefix(bytes).ok()?;
 
             // Handle the command failure.
-            if header.size.get() as usize == end {
+            if !header.is_success() {
                 return Some(Self {
                     header,
                     object_handle: ReservedHandle::new_zeroed(),
@@ -3792,38 +3531,28 @@ pub mod protocol {
                 });
             }
 
-            start = end;
-            end += size_of::<ReservedHandle>();
-            if bytes.len() < end {
-                return None;
-            }
-            let object_handle = ReservedHandle::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
-
-            start = end;
-            end += size_of::<u32_be>();
-            if bytes.len() < end {
-                return None;
-            }
-            let parameter_size = u32_be::read_from_prefix(&bytes[start..end]).ok()?.0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
-            let expected_auth_start = end + parameter_size.get() as usize;
-
-            start = end;
-            let name = Tpm2bBuffer::deserialize(&bytes[start..])?;
-            end += name.payload_size();
-
-            start = end;
-            if start != expected_auth_start {
-                return None;
-            }
-            end += size_of::<common::ReplyAuth>();
-            if bytes.len() < end {
-                return None;
-            }
-            let auth = common::ReplyAuth::read_from_prefix(&bytes[start..end])
+            let mut offset = size_of::<ReplyHeader>();
+            let object_handle = ReservedHandle::read_from_prefix(bytes.get(offset..)?)
                 .ok()?
-                .0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+                .0;
+            offset += size_of::<ReservedHandle>();
 
-            if header.size.get() as usize != end {
+            let parameter_size = u32_be::read_from_prefix(bytes.get(offset..)?).ok()?.0;
+            offset += size_of::<u32_be>();
+            let expected_auth_start = offset.checked_add(parameter_size.get() as usize)?;
+
+            let name = Tpm2bBuffer::deserialize(bytes.get(offset..)?)?;
+            offset += name.payload_size();
+
+            if offset != expected_auth_start {
+                return None;
+            }
+            let auth = common::ReplyAuth::read_from_prefix(bytes.get(offset..)?)
+                .ok()?
+                .0;
+            offset += size_of::<common::ReplyAuth>();
+
+            if header.size.get() as usize != offset {
                 return None;
             }
 
@@ -4354,5 +4083,123 @@ mod tests {
         let response = response.unwrap();
         assert_eq!(response.header.response_code.get(), 0x0);
         assert_eq!(response.data.buffer[..EXPECTED_DATA.len()], EXPECTED_DATA);
+    }
+
+    // Test: Decode empty and short slices across variable-length TPM replies.
+    // Expected: Truncated headers and bodies return None without panicking.
+    #[test_with_tracing::test]
+    fn short_variable_replies_are_rejected_without_panicking() {
+        for len in 0..size_of::<ReplyHeader>() {
+            let short = vec![0u8; len];
+            assert!(NvReadReply::deserialize(&short).is_none());
+            assert!(ReadPublicReply::deserialize(&short).is_none());
+            assert!(NvReadPublicReply::deserialize(&short).is_none());
+            assert!(CreatePrimaryReply::deserialize(&short).is_none());
+            assert!(ImportReply::deserialize(&short).is_none());
+            assert!(LoadReply::deserialize(&short).is_none());
+            assert!(matches!(
+                NvReadCmd::base_validate_reply(&short, SessionTagEnum::Sessions),
+                Err(ResponseValidationError::ResponseSizeTooSmall)
+            ));
+            assert!(matches!(
+                ReadPublicCmd::base_validate_reply(&short, SessionTagEnum::NoSessions),
+                Err(ResponseValidationError::ResponseSizeTooSmall)
+            ));
+        }
+
+        // Valid NvRead success reply (empty 2B data) and every strict prefix.
+        let nv_read_ok = [
+            0x80, 0x02, 0x00, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00, 0x00, // header (21B)
+            0x00, 0x00, 0x00, 0x02, // parameter_size
+            0x00, 0x00, // empty TPM2B_MAX_NV_BUFFER
+            0x00, 0x00, 0x01, 0x00, 0x00, // ReplyAuth
+        ];
+        for len in 0..nv_read_ok.len() {
+            assert!(NvReadReply::deserialize(&nv_read_ok[..len]).is_none());
+        }
+        let (reply, succeeded) =
+            NvReadCmd::base_validate_reply(&nv_read_ok, SessionTagEnum::Sessions).unwrap();
+        assert!(succeeded);
+        assert_eq!(reply.data.size.get(), 0);
+
+        // Truncated CreatePrimary body after header must not panic.
+        let short_create = [
+            0x80, 0x02, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 1,
+        ];
+        assert!(CreatePrimaryReply::deserialize(&short_create).is_none());
+    }
+
+    // Test: Validate success and 10-byte failure replies on session commands.
+    // Expected: Legal 10-byte TPM errors validate as failed; bad headers error.
+    #[test_with_tracing::test]
+    fn session_commands_accept_header_only_tpm_failure_reply() {
+        fn check_session_cmd<C: TpmCommand>(success_len: usize) {
+            let mut success = vec![0u8; success_len];
+            success[..2].copy_from_slice(&[0x80, 0x02]);
+            success[2..6].copy_from_slice(&(success_len as u32).to_be_bytes());
+
+            let (_, succeeded) =
+                C::base_validate_reply(&success, SessionTagEnum::Sessions).unwrap();
+            assert!(succeeded);
+
+            // Truncated success reply fails with ResponseSizeTooSmall.
+            assert!(matches!(
+                C::base_validate_reply(&success[..10], SessionTagEnum::Sessions),
+                Err(ResponseValidationError::ResponseSizeTooSmall)
+            ));
+
+            // Legal 10-byte header-only TPM error response.
+            let failure = [0x80, 0x01, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x01, 0x01];
+            let (reply, succeeded) =
+                C::base_validate_reply(&failure, SessionTagEnum::Sessions).unwrap();
+            assert!(!succeeded);
+            let header = ReplyHeader::read_from_prefix(reply.as_bytes()).unwrap().0;
+            assert_eq!(header.response_code.get(), 0x101);
+            assert_eq!(header.size.get(), 10);
+
+            // Truncated failure header fails with ResponseSizeTooSmall.
+            assert!(matches!(
+                C::base_validate_reply(&failure[..9], SessionTagEnum::Sessions),
+                Err(ResponseValidationError::ResponseSizeTooSmall)
+            ));
+
+            // Failure reply with wrong session tag fails header validation.
+            let bad_tag = [0x80, 0x02, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x01, 0x01];
+            assert!(matches!(
+                C::base_validate_reply(&bad_tag, SessionTagEnum::Sessions),
+                Err(ResponseValidationError::HeaderSessionTagMismatch {
+                    command_succeeded: false,
+                    ..
+                })
+            ));
+
+            // Failure reply declaring size < 10 fails header size validation.
+            let bad_size = [0x80, 0x01, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x01, 0x01];
+            assert!(matches!(
+                C::base_validate_reply(&bad_size, SessionTagEnum::Sessions),
+                Err(ResponseValidationError::HeaderResponseSizeMismatch {
+                    size: 9,
+                    expected_size: 10,
+                    command_succeeded: false,
+                })
+            ));
+        }
+
+        check_session_cmd::<ClearControlCmd>(size_of::<ClearControlReply>());
+        check_session_cmd::<ClearCmd>(size_of::<ClearReply>());
+        check_session_cmd::<PcrAllocateCmd>(size_of::<PcrAllocateReply>());
+        check_session_cmd::<ChangeSeedCmd>(size_of::<ChangeSeedReply>());
+
+        // Variable-length replies accept legal 10-byte TPM error responses.
+        let failure = [0x80, 0x01, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x01, 0x8b];
+        let (reply, succeeded) =
+            ReadPublicCmd::base_validate_reply(&failure, SessionTagEnum::NoSessions).unwrap();
+        assert!(!succeeded);
+        assert_eq!(reply.header.response_code.get(), 0x18b);
+
+        let (reply, succeeded) =
+            NvReadCmd::base_validate_reply(&failure, SessionTagEnum::Sessions).unwrap();
+        assert!(!succeeded);
+        assert_eq!(reply.header.response_code.get(), 0x18b);
     }
 }
