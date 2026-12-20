@@ -794,3 +794,6 @@ mod tests {
         check_lock_access::<64>();
     }
 }
+
+#[cfg(test)]
+mod contract_tests;
