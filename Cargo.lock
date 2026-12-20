@@ -4140,6 +4140,7 @@ version = "0.0.0"
 dependencies = [
  "futures",
  "mesh",
+ "test_with_tracing",
  "vm_resource",
 ]
 
