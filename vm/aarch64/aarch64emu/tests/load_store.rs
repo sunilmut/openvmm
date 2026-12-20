@@ -2945,3 +2945,222 @@ async fn verify_load_gp_register_pair_sign_extend() {
         }
     }
 }
+
+// Test: Execute 64-bit and 32-bit STP with distinct register operands.
+// Expected: First operand writes to address and second to address + size.
+#[async_test]
+async fn paired_store_writes_distinct_adjacent_addresses() {
+    let intercept_state = InterceptState::default();
+
+    // 64-bit: STP X0, X2, [X1] (offset 0)
+    let mut cpu_state = CpuState::default();
+    cpu_state.update_pc(0x1000);
+    cpu_state.update_x(0, 0x1111_2222_3333_4444);
+    cpu_state.update_x(1, 0x8000);
+    cpu_state.update_x(2, 0x5555_6666_7777_8888);
+    cpu_state.update_instruction(0xa900_0820);
+
+    let mut cpu = SingleCellCpu::new(cpu_state.clone());
+    cpu.valid_gva = 0x8000;
+    let mem = cpu.mem_val.clone();
+    Emulator::new(cpu, &intercept_state).run().await.unwrap();
+    assert_eq!(*mem.lock().await, 0x5555_6666_7777_8888_1111_2222_3333_4444);
+    assert_eq!(cpu_state.pc(), 0x1004);
+
+    // 32-bit: STP W0, W2, [X1] (offset 0)
+    let mut cpu_state = CpuState::default();
+    cpu_state.update_pc(0x1000);
+    cpu_state.update_x(0, 0xaaaa_bbbb_1122_3344);
+    cpu_state.update_x(1, 0x8000);
+    cpu_state.update_x(2, 0xcccc_dddd_5566_7788);
+    cpu_state.update_instruction(0x2900_0820);
+
+    let mut cpu = SingleCellCpu::new(cpu_state.clone());
+    cpu.valid_gva = 0x8000;
+    *cpu.mem_val.lock().await = 0xdead_beef_cafe_babe_0000_0000_0000_0000;
+    let mem = cpu.mem_val.clone();
+    Emulator::new(cpu, &intercept_state).run().await.unwrap();
+    assert_eq!(*mem.lock().await, 0xdead_beef_cafe_babe_5566_7788_1122_3344);
+    assert_eq!(cpu_state.pc(), 0x1004);
+}
+
+// Test: Run syndrome-decoded loads targeting XZR for success and fault cases.
+// Expected: Physical reads execute, X0..X30 stay untouched, and faults bubble.
+#[async_test]
+async fn syndrome_zero_register_load_executes_read_and_preserves_faults() {
+    struct SyndromeTestCpu {
+        cpu_state: CpuState,
+        fail_reads: bool,
+        phys_reads: Arc<Mutex<Vec<(u64, usize)>>>,
+    }
+
+    impl Cpu for SyndromeTestCpu {
+        type Error = TestCpuError;
+
+        async fn read_instruction(
+            &mut self,
+            _gva: u64,
+            _bytes: &mut [u8],
+        ) -> Result<(), Self::Error> {
+            Err(TestCpuError::BadAddress)
+        }
+
+        async fn read_memory(&mut self, _gva: u64, _bytes: &mut [u8]) -> Result<(), Self::Error> {
+            Err(TestCpuError::BadAddress)
+        }
+
+        async fn read_physical_memory(
+            &mut self,
+            gpa: u64,
+            bytes: &mut [u8],
+            _exec: bool,
+        ) -> Result<(), Self::Error> {
+            self.phys_reads.lock().push((gpa, bytes.len()));
+            if self.fail_reads {
+                Err(TestCpuError::BadAddress)
+            } else {
+                bytes.fill(0xaa);
+                Ok(())
+            }
+        }
+
+        async fn write_memory(&mut self, _gva: u64, _bytes: &[u8]) -> Result<(), Self::Error> {
+            Err(TestCpuError::BadAddress)
+        }
+
+        async fn write_physical_memory(
+            &mut self,
+            _gpa: u64,
+            _bytes: &[u8],
+        ) -> Result<(), Self::Error> {
+            Err(TestCpuError::BadAddress)
+        }
+
+        async fn compare_and_write_memory(
+            &mut self,
+            _gva: u64,
+            _current: &[u8],
+            _new: &[u8],
+            _success: &mut bool,
+        ) -> Result<(), Self::Error> {
+            Err(TestCpuError::BadAddress)
+        }
+    }
+
+    impl AccessCpuState for SyndromeTestCpu {
+        fn commit(&mut self) {}
+        fn x(&mut self, index: u8) -> u64 {
+            self.cpu_state.x(index)
+        }
+        fn update_x(&mut self, index: u8, data: u64) {
+            self.cpu_state.update_x(index, data)
+        }
+        fn q(&self, index: u8) -> u128 {
+            self.cpu_state.q(index)
+        }
+        fn update_q(&mut self, index: u8, data: u128) {
+            self.cpu_state.update_q(index, data)
+        }
+        fn d(&self, index: u8) -> u64 {
+            self.cpu_state.q(index) as u64
+        }
+        fn update_d(&mut self, index: u8, data: u64) {
+            self.cpu_state.update_q(index, data as u128)
+        }
+        fn h(&self, index: u8) -> u32 {
+            self.d(index) as u32
+        }
+        fn update_h(&mut self, index: u8, data: u32) {
+            self.cpu_state.update_q(index, data as u128)
+        }
+        fn s(&self, index: u8) -> u16 {
+            self.h(index) as u16
+        }
+        fn update_s(&mut self, index: u8, data: u16) {
+            self.cpu_state.update_q(index, data as u128)
+        }
+        fn b(&self, index: u8) -> u8 {
+            self.s(index) as u8
+        }
+        fn update_b(&mut self, index: u8, data: u8) {
+            self.cpu_state.update_q(index, data as u128)
+        }
+        fn sp(&mut self) -> u64 {
+            self.cpu_state.sp()
+        }
+        fn update_sp(&mut self, data: u64) {
+            self.cpu_state.update_sp(data)
+        }
+        fn fp(&mut self) -> u64 {
+            self.cpu_state.x(29)
+        }
+        fn update_fp(&mut self, data: u64) {
+            self.cpu_state.update_x(29, data)
+        }
+        fn lr(&mut self) -> u64 {
+            self.cpu_state.x(30)
+        }
+        fn update_lr(&mut self, data: u64) {
+            self.cpu_state.update_x(30, data)
+        }
+        fn pc(&mut self) -> u64 {
+            self.cpu_state.pc()
+        }
+        fn update_pc(&mut self, data: u64) {
+            self.cpu_state.update_pc(data)
+        }
+        fn cpsr(&mut self) -> aarch64defs::Cpsr64 {
+            self.cpu_state.cpsr()
+        }
+    }
+
+    let syndrome = aarch64defs::EsrEl2::from(
+        aarch64defs::IssDataAbort::new()
+            .with_isv(true)
+            .with_srt(31)
+            .with_sas(3)
+            .with_sf(true),
+    )
+    .with_il(true);
+
+    let intercept = InterceptState {
+        instruction_bytes: 0xf940_003fu32.to_le_bytes(), // LDR XZR, [X1]
+        instruction_byte_count: 4,
+        gpa: Some(0x8000),
+        syndrome,
+        interruption_pending: false,
+    };
+
+    // Case 1: Succeeding XZR syndrome load executes the physical read.
+    let mut cpu_state = CpuState::default();
+    cpu_state.update_pc(0x1000);
+    cpu_state.update_x(1, 0x8000);
+    let phys_reads = Arc::new(Mutex::new(Vec::new()));
+    let cpu = SyndromeTestCpu {
+        cpu_state: cpu_state.clone(),
+        fail_reads: false,
+        phys_reads: phys_reads.clone(),
+    };
+    Emulator::new(cpu, &intercept).run().await.unwrap();
+    assert_eq!(*phys_reads.lock(), vec![(0x8000, 8)]);
+    assert_eq!(cpu_state.pc(), 0x1004);
+    assert_eq!(cpu_state.x(1), 0x8000);
+
+    // Case 2: Faulting XZR syndrome load propagates the memory fault.
+    let mut cpu_state = CpuState::default();
+    cpu_state.update_pc(0x1000);
+    cpu_state.update_x(1, 0x8000);
+    let phys_reads = Arc::new(Mutex::new(Vec::new()));
+    let cpu = SyndromeTestCpu {
+        cpu_state: cpu_state.clone(),
+        fail_reads: true,
+        phys_reads: phys_reads.clone(),
+    };
+    let err = Emulator::new(cpu, &intercept).run().await.unwrap_err();
+    assert_eq!(*phys_reads.lock(), vec![(0x8000, 8)]);
+    assert!(matches!(
+        *err,
+        aarch64emu::Error::MemoryAccess(0x8000, _, TestCpuError::BadAddress)
+    ));
+    assert_eq!(cpu_state.pc(), 0x1000);
+}

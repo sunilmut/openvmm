@@ -220,21 +220,23 @@ impl<'a, T: Cpu> Emulator<'a, T> {
             }
             .to_ne_bytes();
             self.inner.write_physical_memory(gpa, &data[..len]).await?;
-        } else if reg_index != 31 {
+        } else {
             let mut data = [0; 8];
             // tracing::info!(gpa, len = data.len(), "reading memory from syndrome decode");
             self.inner
                 .read_physical_memory(gpa, &mut data[..len], false)
                 .await?;
-            let mut data = u64::from_ne_bytes(data);
-            if sign_extend {
-                let shift = 64 - len * 8;
-                data = ((data.cast_signed() << shift) >> shift).cast_unsigned();
-                if !iss.sf() {
-                    data &= 0xffffffff;
+            if reg_index != 31 {
+                let mut data = u64::from_ne_bytes(data);
+                if sign_extend {
+                    let shift = 64 - len * 8;
+                    data = ((data.cast_signed() << shift) >> shift).cast_unsigned();
+                    if !iss.sf() {
+                        data &= 0xffffffff;
+                    }
                 }
+                self.inner.cpu.update_x(reg_index, data);
             }
-            self.inner.cpu.update_x(reg_index, data);
         }
         self.advance_pc(if syndrome.il() { 4 } else { 2 });
         Ok(true)

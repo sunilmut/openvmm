@@ -639,7 +639,7 @@ impl LoadStoreRegisterPair {
             };
             let val2 = {
                 emulate
-                    .read_memory(address + (size_bytes as u64), val)
+                    .read_memory(address.wrapping_add(size_bytes as u64), val)
                     .await?;
                 get_val(val)
             };
@@ -685,7 +685,12 @@ impl LoadStoreRegisterPair {
             value[..size_bytes].copy_from_slice(get_val(val1).as_slice());
             emulate.write_memory(address, &value[..size_bytes]).await?;
             value[..size_bytes].copy_from_slice(get_val(val2).as_slice());
-            emulate.write_memory(address, &value[..size_bytes]).await?;
+            emulate
+                .write_memory(
+                    address.wrapping_add(size_bytes as u64),
+                    &value[..size_bytes],
+                )
+                .await?;
         }
         if matches!(
             op_group,
