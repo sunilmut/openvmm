@@ -97,3 +97,147 @@ impl GuestStateEncryptionPolicy {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
+
+    const BACKING_DISK_MARKER: u64 = 0x1234_5678_9abc_def0;
+    const HIGH_BIT_FILE_ID: FileId = FileId(0x8000_0042);
+
+    const ALL_POLICIES: [GuestStateEncryptionPolicy; 7] = [
+        GuestStateEncryptionPolicy::Auto,
+        GuestStateEncryptionPolicy::None(false),
+        GuestStateEncryptionPolicy::None(true),
+        GuestStateEncryptionPolicy::GspById(false),
+        GuestStateEncryptionPolicy::GspById(true),
+        GuestStateEncryptionPolicy::GspKey(false),
+        GuestStateEncryptionPolicy::GspKey(true),
+    ];
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    enum PolicyFamily {
+        Auto,
+        None,
+        GspById,
+        GspKey,
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    enum ProvisioningMode {
+        Disk,
+        ReprovisionOnFailure,
+        ReprovisionSingle,
+    }
+
+    #[derive(MeshPayload)]
+    struct BackingDisk {
+        marker: u64,
+    }
+
+    impl ResourceId<DiskHandleKind> for BackingDisk {
+        const ID: &'static str = "vmgs-contract-disk";
+    }
+
+    fn transport<T: MeshPayload + Send + 'static>(value: T) -> T {
+        let (bytes, resources) = mesh::Message::new(value).serialize();
+        mesh::Message::serialized(&bytes, resources)
+            .parse()
+            .unwrap()
+    }
+
+    fn policy_identity(policy: GuestStateEncryptionPolicy) -> (PolicyFamily, bool) {
+        match policy {
+            GuestStateEncryptionPolicy::Auto => (PolicyFamily::Auto, false),
+            GuestStateEncryptionPolicy::None(strict) => (PolicyFamily::None, strict),
+            GuestStateEncryptionPolicy::GspById(strict) => (PolicyFamily::GspById, strict),
+            GuestStateEncryptionPolicy::GspKey(strict) => (PolicyFamily::GspKey, strict),
+        }
+    }
+
+    fn wrap_disk(mode: ProvisioningMode, disk: VmgsDisk) -> VmgsResource {
+        match mode {
+            ProvisioningMode::Disk => VmgsResource::Disk(disk),
+            ProvisioningMode::ReprovisionOnFailure => VmgsResource::ReprovisionOnFailure(disk),
+            ProvisioningMode::ReprovisionSingle => VmgsResource::ReprovisionSingle(disk),
+        }
+    }
+
+    fn unwrap_disk(resource: VmgsResource) -> (ProvisioningMode, VmgsDisk) {
+        match resource {
+            VmgsResource::Disk(disk) => (ProvisioningMode::Disk, disk),
+            VmgsResource::ReprovisionOnFailure(disk) => {
+                (ProvisioningMode::ReprovisionOnFailure, disk)
+            }
+            VmgsResource::ReprovisionSingle(disk) => (ProvisioningMode::ReprovisionSingle, disk),
+            VmgsResource::Ephemeral => panic!("disk policy became ephemeral"),
+        }
+    }
+
+    // Test: Transport all disk provisioning modes and encryption policies,
+    //       including strict and fallback choices, through mesh bytes.
+    // Expected: Formatting mode, backing disk resource ID, policy family, and
+    //           strictness all remain distinct and intact after roundtrip.
+    #[test]
+    fn provisioning_and_encryption_policies_survive_transport() {
+        let modes = [
+            ProvisioningMode::Disk,
+            ProvisioningMode::ReprovisionOnFailure,
+            ProvisioningMode::ReprovisionSingle,
+        ];
+        for policy in ALL_POLICIES {
+            let expected = policy_identity(policy);
+            for mode in modes {
+                let disk = VmgsDisk {
+                    disk: Resource::new(BackingDisk {
+                        marker: BACKING_DISK_MARKER,
+                    }),
+                    encryption_policy: policy,
+                };
+                let decoded: VmgsResource = transport(wrap_disk(mode, disk));
+                assert_eq!(policy_identity(decoded.encryption_policy()), expected);
+                assert_eq!(decoded.encryption_policy().is_strict(), expected.1);
+                let (decoded_mode, decoded_disk) = unwrap_disk(decoded);
+                assert_eq!(decoded_mode, mode);
+                assert_eq!(decoded_disk.disk.id(), BackingDisk::ID);
+                assert_eq!(policy_identity(decoded_disk.encryption_policy), expected);
+            }
+        }
+    }
+
+    // Test: Transport an ephemeral VMGS resource through mesh bytes.
+    // Expected: The decoded variant remains Ephemeral and reports a strict
+    //           no-encryption policy.
+    #[test]
+    fn ephemeral_resource_reports_strict_no_encryption_after_transport() {
+        let ephemeral: VmgsResource = transport(VmgsResource::Ephemeral);
+        assert!(matches!(ephemeral, VmgsResource::Ephemeral));
+        assert_eq!(
+            policy_identity(ephemeral.encryption_policy()),
+            (PolicyFamily::None, true)
+        );
+        assert!(ephemeral.encryption_policy().is_strict());
+    }
+
+    // Test: Transport encrypted and plain per-file handles, including future
+    //       opaque IDs and the highest current table slot.
+    // Expected: The receiver gets the complete unsigned ID and encryption
+    //           selection without truncation, defaulting, or remapping.
+    #[test]
+    fn file_handle_transport_preserves_opaque_id_and_encryption() {
+        for id in [
+            FileId::FILE_TABLE,
+            FileId::TPM_NVRAM,
+            FileId::EXTENDED_FILE_TABLE,
+            HIGH_BIT_FILE_ID,
+            FileId(u32::MAX),
+        ] {
+            for encrypted in [false, true] {
+                let handle: VmgsFileHandle = transport(VmgsFileHandle::new(id, encrypted));
+                assert_eq!(handle.file_id, id.0);
+                assert_eq!(handle.encrypted, encrypted);
+            }
+        }
+    }
+}
