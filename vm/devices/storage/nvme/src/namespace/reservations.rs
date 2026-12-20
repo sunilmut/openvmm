@@ -68,9 +68,7 @@ impl Namespace {
     ) -> Result<(), NvmeError> {
         let cdw10 = nvm::Cdw10ReservationReport::from(command.cdw10);
         let cdw11 = nvm::Cdw11ReservationReport::from(command.cdw11);
-        let numd = cdw10.numd_z().saturating_add(1) as usize;
-        let len = numd * 4;
-        let range = PrpRange::parse(&self.mem, len, command.dptr)?;
+        let max_len = (u64::from(cdw10.numd_z()) + 1) * 4;
 
         let report = pr.report().await.map_err(map_disk_error)?;
 
@@ -123,7 +121,9 @@ impl Namespace {
             }
         };
 
-        range.write(&self.mem, &data)?;
+        let transfer_len = data.len().min(max_len.try_into().unwrap_or(usize::MAX));
+        let range = PrpRange::parse(&self.mem, transfer_len, command.dptr)?;
+        range.write(&self.mem, &data[..transfer_len])?;
         Ok(())
     }
 
@@ -216,4 +216,129 @@ fn from_nvme_reservation_type(
     let reservation_type = nvm::ReservationType(nvme_type);
     nvme_common::from_nvme_reservation_type(reservation_type)
         .map_err(|err| NvmeError::new(spec::Status::INVALID_FIELD_IN_COMMAND, err))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PAGE_SIZE;
+    use disk_backend::Disk;
+    use disk_backend::pr::ReservationType;
+    use disk_prwrap::DiskWithReservations;
+    use disklayer_ram::ram_disk;
+    use guestmem::GuestMemory;
+    use pal_async::async_test;
+    use zerocopy::FromBytes;
+
+    const DATA_GPA: u64 = 0x1000;
+    const MAX_TRANSFER: usize = 64 * 1024;
+    const SENTINEL: u8 = 0xa5;
+
+    async fn setup_reserved_namespace() -> (GuestMemory, Namespace) {
+        let mem = GuestMemory::allocate(PAGE_SIZE * 4);
+        let disk = Disk::new(DiskWithReservations::new(
+            ram_disk(PAGE_SIZE as u64, false).unwrap(),
+        ))
+        .unwrap();
+        let pr = disk.pr().unwrap();
+        pr.register(None, 0x1122_3344_5566_7788, None)
+            .await
+            .unwrap();
+        pr.reserve(0x1122_3344_5566_7788, ReservationType::WriteExclusive)
+            .await
+            .unwrap();
+        let ns = Namespace::new(mem.clone(), 1, disk);
+        (mem, ns)
+    }
+
+    fn report_command(numd_z: u32, eds: bool) -> spec::Command {
+        spec::Command {
+            cdw0: spec::Cdw0::new().with_opcode(nvm::NvmOpcode::RESERVATION_REPORT.0),
+            nsid: 1,
+            dptr: [DATA_GPA, 0],
+            cdw10: nvm::Cdw10ReservationReport::new()
+                .with_numd_z(numd_z)
+                .into(),
+            cdw11: nvm::Cdw11ReservationReport::new().with_eds(eds).into(),
+            ..FromZeros::new_zeroed()
+        }
+    }
+
+    // Test: Request standard and extended reservation reports at short,
+    //       mid-structure, and full transfer lengths.
+    // Expected: Each command succeeds, writes exact prefix bytes, and leaves
+    //       subsequent guest memory untouched.
+    #[async_test]
+    async fn reservation_report_truncates_to_requested_transfer_length() {
+        let (mem, ns) = setup_reserved_namespace().await;
+
+        for (eds, header_len, controller_len) in [
+            (
+                false,
+                size_of::<nvm::ReservationReport>(),
+                size_of::<nvm::RegisteredController>(),
+            ),
+            (
+                true,
+                size_of::<nvm::ReservationReportExtended>(),
+                size_of::<nvm::RegisteredControllerExtended>(),
+            ),
+        ] {
+            let full_len = header_len + controller_len;
+            let buf_len = full_len + 16;
+
+            // Capture the full report and verify its key fields.
+            mem.fill_at(DATA_GPA, SENTINEL, buf_len).unwrap();
+            let full_cmd = report_command((full_len / 4 - 1) as u32, eds);
+            ns.nvm_command(MAX_TRANSFER, &full_cmd).await.unwrap();
+
+            let mut full_buf = vec![0u8; buf_len];
+            mem.read_at(DATA_GPA, &mut full_buf).unwrap();
+            let expected = &full_buf[..full_len];
+            assert!(full_buf[full_len..].iter().all(|&b| b == SENTINEL));
+
+            let (hdr, _) = nvm::ReservationReport::read_from_prefix(expected).unwrap();
+            assert_ne!(hdr.generation, 0);
+            assert_eq!(hdr.rtype, nvm::ReservationType::WRITE_EXCLUSIVE);
+            assert_eq!(hdr.regctl.get(), 1);
+
+            // Check lengths smaller than header, exact header, between header
+            // and controller end, and full length.
+            for req_len in [4, 12, header_len, header_len + 8, full_len] {
+                mem.fill_at(DATA_GPA, SENTINEL, buf_len).unwrap();
+                let cmd = report_command((req_len / 4 - 1) as u32, eds);
+                ns.nvm_command(MAX_TRANSFER, &cmd).await.unwrap();
+
+                let mut actual = vec![0u8; buf_len];
+                mem.read_at(DATA_GPA, &mut actual).unwrap();
+                assert_eq!(&actual[..req_len], &expected[..req_len]);
+                assert!(actual[req_len..].iter().all(|&b| b == SENTINEL));
+            }
+        }
+    }
+
+    // Test: Request reservation report with NUMD set to u32::MAX.
+    // Expected: No overflow or oversized PRP parse; full report is written.
+    #[async_test]
+    async fn reservation_report_handles_max_numd_without_overflow() {
+        let (mem, ns) = setup_reserved_namespace().await;
+        let full_len = size_of::<nvm::ReservationReport>() + size_of::<nvm::RegisteredController>();
+        let buf_len = full_len + 16;
+
+        mem.fill_at(DATA_GPA, SENTINEL, buf_len).unwrap();
+        let full_cmd = report_command((full_len / 4 - 1) as u32, false);
+        ns.nvm_command(MAX_TRANSFER, &full_cmd).await.unwrap();
+        let mut expected = vec![0u8; full_len];
+        mem.read_at(DATA_GPA, &mut expected).unwrap();
+
+        mem.fill_at(DATA_GPA, SENTINEL, buf_len).unwrap();
+        let mut max_cmd = report_command(u32::MAX, false);
+        max_cmd.dptr[1] = 0xdead_0000;
+        ns.nvm_command(MAX_TRANSFER, &max_cmd).await.unwrap();
+
+        let mut actual = vec![0u8; buf_len];
+        mem.read_at(DATA_GPA, &mut actual).unwrap();
+        assert_eq!(&actual[..full_len], expected.as_slice());
+        assert!(actual[full_len..].iter().all(|&b| b == SENTINEL));
+    }
 }
