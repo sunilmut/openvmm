@@ -46,7 +46,6 @@ fn legacy_drain_threshold_wakes_a_blocked_writer_after_wraparound() {
 // Expected: Complete packets retain their payload; a missing trailer is rejected
 //       without advancing the read cursor.
 #[test]
-#[ignore = "Confirmed product bug: packets without a published trailer are accepted and advance past available data"]
 fn known_bug_peer_packet_requires_the_trailer_before_it_can_be_consumed() {
     for start in [0, 4080] {
         for packet_len in [16, 24, 64] {

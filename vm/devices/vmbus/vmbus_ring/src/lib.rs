@@ -379,8 +379,9 @@ fn parse_packet<M: RingMem>(
 
     let mut desc = PacketDescriptor::new_zeroed();
     ring.read_aligned(ring_off as usize, desc.as_mut_bytes());
-    let len = desc.length8 as u32 * 8;
-    if desc.length8 < desc.data_offset8 || desc.data_offset8 < DESCRIPTOR_SIZE8 || avail < len {
+    let total_len = desc.length8 as u32 * 8 + size_of::<Footer>() as u32;
+    if desc.length8 < desc.data_offset8 || desc.data_offset8 < DESCRIPTOR_SIZE8 || avail < total_len
+    {
         return Err(ReadError::Corrupt(Error::InvalidDescriptorLengths));
     }
 
@@ -452,7 +453,7 @@ fn parse_packet<M: RingMem>(
         size: (desc.length8 - desc.data_offset8) as u32 * 8,
     };
     Ok((
-        len,
+        total_len,
         IncomingPacket {
             transaction_id,
             typ,
@@ -958,13 +959,11 @@ impl<M: RingMem> IncomingRing<M> {
             ptrs.cached_in = inp;
         }
         let avail = self.inner.available(inp, outp);
-        if avail < 16 {
+        if avail < (size_of::<PacketDescriptor>() + size_of::<Footer>()) as u32 {
             return Err(ReadError::Corrupt(Error::InvalidDataAvailable));
         }
-        let (len, packet) = parse_packet(&self.inner.mem, outp, avail)?;
-        ptrs.next_out = self
-            .inner
-            .add_pointer(outp, len + size_of::<Footer>() as u32);
+        let (total_len, packet) = parse_packet(&self.inner.mem, outp, avail)?;
+        ptrs.next_out = self.inner.add_pointer(outp, total_len);
 
         Ok(packet)
     }
