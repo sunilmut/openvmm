@@ -268,13 +268,9 @@ async fn ready_snapshots_reject_invalid_rss_and_receive_ownership(driver: Defaul
     .await;
 }
 
-// IGNORED: An out-of-range saved receive-buffer ID panics in RxBuffers::allocate.
-//       Production validation is intentionally not changed by this test campaign.
-//
 // Test: Restore an operational snapshot containing receive-buffer ID u32::MAX.
 // Expected: Restore returns an invalid-saved-state error instead of panicking.
 #[async_test]
-#[ignore = "product bug: out-of-range saved receive buffer panics during restore"]
 async fn out_of_range_saved_receive_buffer_returns_an_error(driver: DefaultDriver) {
     reject_ready_snapshots(driver, &[ReadyStateCorruption::OutOfRangeReceiveId]).await;
 }

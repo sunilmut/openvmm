@@ -60,8 +60,8 @@ use net_backend_resources::mac_address::MacAddress;
 use pal_async::timer::Instant;
 use pal_async::timer::PolledTimer;
 use ring::gparange::MultiPagedRangeIter;
+use rx_bufs::AllocateError;
 use rx_bufs::RxBuffers;
-use rx_bufs::SubAllocationInUse;
 use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::future::pending;
@@ -1635,7 +1635,7 @@ enum NetRestoreError {
     #[error(transparent)]
     ReceiveBuffer(#[from] BufferError),
     #[error(transparent)]
-    SuballocationMisconfigured(#[from] SubAllocationInUse),
+    SuballocationMisconfigured(#[from] AllocateError),
     #[error(transparent)]
     Open(#[from] OpenError),
     #[error("invalid rss key size")]
