@@ -675,7 +675,8 @@ impl MmioIntercept for IoApicDevice {
 
         // Allow any size read.
         let n = data.len().min(size_of_val(&v));
-        data.copy_from_slice(&v.to_ne_bytes()[..n]);
+        data[..n].copy_from_slice(&v.to_ne_bytes()[..n]);
+        data[n..].fill(0);
         IoResult::Ok
     }
 
@@ -686,7 +687,12 @@ impl MmioIntercept for IoApicDevice {
         );
 
         match Register(address & IOAPIC_DEVICE_MMIO_REGION_MASK) {
-            Register::INDEX => self.index = IndexRegister(data[0]),
+            Register::INDEX => {
+                let Some(&index) = data.first() else {
+                    return IoResult::Err(IoError::InvalidAccessSize);
+                };
+                self.index = IndexRegister(index);
+            }
             Register::DATA => {
                 // Only allow 4-byte writes.
                 let Ok(data) = data.try_into() else {
@@ -763,5 +769,81 @@ mod tests {
     fn masked_rte_emits_nothing() {
         let rte = RedirectionEntry::new().with_masked(true).with_vector(0x30);
         assert_eq!(rte.as_msi(), None);
+    }
+
+    struct NoopRouting;
+
+    impl IoApicRouting for NoopRouting {
+        fn assert(&self, _irq: u8) {}
+        fn set_route(&self, _irq: u8, _request: Option<(u64, u32)>) {}
+    }
+
+    // Test: Perform 1-, 2-, 4-, and 8-byte MMIO reads on INDEX and DATA.
+    // Expected: Reads succeed without panic; 8-byte reads zero upper bytes.
+    #[test]
+    fn mmio_read_supports_sub_dword_and_oversized_accesses() {
+        let mut device = IoApicDevice::new(24, Box::new(NoopRouting));
+        let base = IOAPIC_DEVICE_MMIO_REGION_BASE_ADDRESS;
+        let data_addr = base + Register::DATA.0;
+
+        // Select VERSION (0x0017_0011) and verify 1/2/4/8-byte DATA reads.
+        device
+            .mmio_write(base, &[IndexRegister::VERSION.0])
+            .unwrap();
+        let expected_version = u32::from(
+            IoApicVersion::new()
+                .with_version(IO_APIC_VERSION)
+                .with_max_entry(23),
+        )
+        .to_ne_bytes();
+
+        let mut buf1 = [0xffu8; 1];
+        device.mmio_read(data_addr, &mut buf1).unwrap();
+        assert_eq!(buf1, expected_version[..1]);
+
+        let mut buf2 = [0xffu8; 2];
+        device.mmio_read(data_addr, &mut buf2).unwrap();
+        assert_eq!(buf2, expected_version[..2]);
+
+        let mut buf4 = [0xffu8; 4];
+        device.mmio_read(data_addr, &mut buf4).unwrap();
+        assert_eq!(buf4, expected_version);
+
+        let mut buf8 = [0xffu8; 8];
+        device.mmio_read(data_addr, &mut buf8).unwrap();
+        assert_eq!(&buf8[..4], &expected_version);
+        assert_eq!(&buf8[4..], &[0; 4]);
+
+        // Verify 8-byte read on INDEX also zeroes upper bytes.
+        let mut idx8 = [0xffu8; 8];
+        device.mmio_read(base, &mut idx8).unwrap();
+        assert_eq!(
+            &idx8[..4],
+            &u32::from(IndexRegister::VERSION.0).to_ne_bytes()
+        );
+        assert_eq!(&idx8[4..], &[0; 4]);
+
+        // Verify an 8-byte DATA read on a register with non-zero upper bytes.
+        device
+            .mmio_write(base, &[IndexRegister::REDIRECTION_TABLE_START.0 + 1])
+            .unwrap();
+        let high_dword = 0xabcd_0000u32;
+        device
+            .mmio_write(data_addr, &high_dword.to_ne_bytes())
+            .unwrap();
+        let mut rte8 = [0xffu8; 8];
+        device.mmio_read(data_addr, &mut rte8).unwrap();
+        assert_eq!(&rte8[..4], &high_dword.to_ne_bytes());
+        assert_eq!(&rte8[4..], &[0; 4]);
+
+        // Verify empty INDEX write and non-4-byte DATA writes return errors.
+        assert!(matches!(
+            device.mmio_write(base, &[]),
+            IoResult::Err(IoError::InvalidAccessSize)
+        ));
+        assert!(matches!(
+            device.mmio_write(data_addr, &[0; 8]),
+            IoResult::Err(IoError::InvalidAccessSize)
+        ));
     }
 }
