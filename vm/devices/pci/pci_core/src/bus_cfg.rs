@@ -452,3 +452,135 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod additional_tests {
+    use super::*;
+    use chipset_device::io::IoError;
+    use chipset_device::io::deferred::DeferredRead;
+    use chipset_device::io::deferred::DeferredToken;
+    use chipset_device::io::deferred::DeferredWrite;
+    use chipset_device::io::deferred::defer_read;
+    use chipset_device::io::deferred::defer_write;
+    use chipset_device::pci::PciConfigByteEnable;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::task::Wake;
+    use std::task::Waker;
+    use test_with_tracing::test;
+    use zerocopy::IntoBytes;
+
+    #[derive(Default)]
+    struct WakeFlag(AtomicBool);
+    impl Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Default)]
+    struct DeferStub {
+        pending_read: Option<DeferredRead>,
+        pending_write: Option<DeferredWrite>,
+        reads: Vec<PciConfigAddress>,
+        writes: Vec<(PciConfigAddress, u32)>,
+    }
+
+    impl PciBusCfgAccessCallbacks for DeferStub {
+        fn read(&mut self, addr: PciConfigAddress, _: ByteEnabledDwordRead<'_>) -> IoResult {
+            self.reads.push(addr);
+            let (deferred, token) = defer_read();
+            assert!(self.pending_read.replace(deferred).is_none());
+            IoResult::Defer(token)
+        }
+
+        fn write(&mut self, addr: PciConfigAddress, value: ByteEnabledDwordWrite) -> IoResult {
+            self.writes.push((addr, value.extract()));
+            let (deferred, token) = defer_write();
+            assert!(self.pending_write.replace(deferred).is_none());
+            IoResult::Defer(token)
+        }
+    }
+
+    fn poll_read(token: &mut DeferredToken, bytes: &mut [u8]) -> Poll<Result<(), IoError>> {
+        token.poll_read(&mut Context::from_waker(Waker::noop()), bytes)
+    }
+
+    fn poll_write(token: &mut DeferredToken) -> Poll<Result<(), IoError>> {
+        token.poll_write(&mut Context::from_waker(Waker::noop()))
+    }
+
+    fn defer_both(
+        handler: &mut PciBusCfgAccessHandler,
+        address: PciConfigAddress,
+        callbacks: &mut DeferStub,
+        flag: &WakeFlag,
+    ) -> (DeferredToken, DeferredToken) {
+        let mut inline = 0;
+        let rd = ByteEnabledDwordRead::new(&mut inline, PciConfigByteEnable::HIGH_WORD);
+        let IoResult::Defer(read_token) = handler.read(address, rd, callbacks) else {
+            panic!("expected a deferred read");
+        };
+        assert!(flag.0.swap(false, Ordering::SeqCst));
+        let wr = ByteEnabledDwordWrite::with_all_bytes_enabled(0x12345678);
+        let IoResult::Defer(write_token) = handler.write(address, wr, callbacks) else {
+            panic!("expected a deferred write");
+        };
+        (read_token, write_token)
+    }
+
+    fn finish_write(
+        handler: &mut PciBusCfgAccessHandler,
+        cb: &mut DeferStub,
+        flag: &WakeFlag,
+        cx: &mut Context<'_>,
+    ) {
+        cb.pending_write.take().unwrap().complete();
+        assert!(flag.0.swap(false, Ordering::SeqCst));
+        handler.poll(cx);
+    }
+
+    fn finish_read(
+        handler: &mut PciBusCfgAccessHandler,
+        cb: &mut DeferStub,
+        flag: &WakeFlag,
+        cx: &mut Context<'_>,
+        val: u32,
+    ) {
+        cb.pending_read.take().unwrap().complete(val.as_bytes());
+        assert!(flag.0.swap(false, Ordering::SeqCst));
+        handler.poll(cx);
+    }
+
+    // Test: Poll pending read/write tokens, then complete write before read.
+    // Expected: Wakeups fire, masked bytes complete, and nothing redispatches.
+    #[test]
+    fn pending_accesses_wake_and_complete_independently_without_redispatch() {
+        let flag = Arc::new(WakeFlag::default());
+        let waker = Waker::from(flag.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut handler = PciBusCfgAccessHandler::new();
+        handler.poll(&mut cx);
+        assert!(handler.is_empty());
+        let addr = PciConfigAddress::new(1, 2, 3).unwrap();
+        let mut cb = DeferStub::default();
+        let (mut rd, mut wr) = defer_both(&mut handler, addr, &mut cb, &flag);
+        handler.poll(&mut cx);
+        let mut bytes = [0xa5; 2];
+        assert!(poll_read(&mut rd, &mut bytes).is_pending() && poll_write(&mut wr).is_pending());
+        assert_eq!(bytes, [0xa5; 2]);
+        finish_write(&mut handler, &mut cb, &flag, &mut cx);
+        assert!(matches!(poll_write(&mut wr), Poll::Ready(Ok(()))));
+        assert!(poll_read(&mut rd, &mut bytes).is_pending());
+        finish_read(&mut handler, &mut cb, &flag, &mut cx, 0x11223344);
+        assert!(handler.is_empty());
+        assert!(matches!(
+            poll_read(&mut rd, &mut bytes),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(bytes, [0x22, 0x11]);
+        assert_eq!(cb.reads, [addr]);
+        assert_eq!(cb.writes, [(addr, 0x12345678)]);
+    }
+}

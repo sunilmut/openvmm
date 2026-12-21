@@ -2017,3 +2017,53 @@ mod tests {
         assert_eq!(saved.slot_status_events, 0);
     }
 }
+
+#[cfg(test)]
+mod additional_tests {
+    use super::*;
+    use crate::spec::caps::pci_express::DevicePortType;
+    use crate::test_helpers::read_cap_u32;
+    use crate::test_helpers::write_cap_u32;
+    use test_with_tracing::test;
+
+    // Test: Deliver hotplug changes while the guest clears event latches.
+    // Expected: Transitions latch events, no-ops do not, RW1C keeps presence.
+    #[test]
+    fn hotplug_transitions_latch_events_and_guest_acknowledgement_preserves_presence() {
+        let mut cap =
+            PciExpressCapability::new(DevicePortType::RootPort, None).with_hotplug_support(3);
+        assert!(cap.slot_capabilities().hot_plug_capable());
+        assert!(!cap.hot_plug_interrupt_enabled());
+        write_cap_u32(&mut cap, 0x18, 0x20);
+        assert!(cap.hot_plug_interrupt_enabled());
+        cap.set_hotplug_state(true);
+        assert_eq!((read_cap_u32(&cap, 0x18) >> 16) & 0x0148, 0x0148);
+        assert_ne!(read_cap_u32(&cap, 0x10) & (1 << 29), 0);
+        write_cap_u32(&mut cap, 0x18, 0x01080020);
+        assert_eq!((read_cap_u32(&cap, 0x18) >> 16) & 0x0148, 0x0040);
+        cap.set_hotplug_state(true);
+        assert_eq!((read_cap_u32(&cap, 0x18) >> 16) & 0x0148, 0x0040);
+        cap.set_hotplug_state(false);
+        assert_eq!((read_cap_u32(&cap, 0x18) >> 16) & 0x0148, 0x0108);
+        assert_eq!(read_cap_u32(&cap, 0x10) & (1 << 29), 0);
+        write_cap_u32(&mut cap, 0x18, 0x01080020);
+        assert_eq!((read_cap_u32(&cap, 0x18) >> 16) & 0x0148, 0);
+        cap.set_hotplug_changed_bits();
+        assert_eq!((read_cap_u32(&cap, 0x18) >> 16) & 0x0148, 0x0108);
+        cap.reset();
+        assert_eq!((read_cap_u32(&cap, 0x18) >> 16) & 0x0148, 0);
+        assert!(!cap.hot_plug_interrupt_enabled());
+    }
+
+    // Test: Send hotplug notifications to a port without hotplug support.
+    // Expected: Slot/link status stays unchanged and interrupts stay disabled.
+    #[test]
+    fn non_hotplug_ports_ignore_hotplug_notifications() {
+        let cap = PciExpressCapability::new(DevicePortType::RootPort, None);
+        let before = (read_cap_u32(&cap, 0x18), read_cap_u32(&cap, 0x10));
+        cap.set_hotplug_state(false);
+        cap.set_hotplug_changed_bits();
+        assert_eq!((read_cap_u32(&cap, 0x18), read_cap_u32(&cap, 0x10)), before);
+        assert!(!cap.hot_plug_interrupt_enabled());
+    }
+}

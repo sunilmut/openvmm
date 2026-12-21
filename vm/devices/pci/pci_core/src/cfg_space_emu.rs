@@ -3674,3 +3674,6 @@ mod tests {
         assert_eq!(type0_emulator.captured_devfn(), 1);
     }
 }
+
+#[cfg(test)]
+mod additional_tests;

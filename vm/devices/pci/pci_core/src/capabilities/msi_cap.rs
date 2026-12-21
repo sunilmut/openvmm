@@ -591,3 +591,101 @@ mod tests {
         assert_eq!(read_cap_u32(&cap, 12), 0x5678);
     }
 }
+
+#[cfg(test)]
+mod additional_tests {
+    use super::*;
+    use crate::msi::MsiConnection;
+    use crate::test_helpers::TestPciInterruptController;
+    use crate::test_helpers::read_cap_u32;
+    use crate::test_helpers::write_cap_u32;
+    use test_with_tracing::test;
+    use vmcore::save_restore::RestoreError;
+    use vmcore::save_restore::SaveRestore;
+
+    fn check_msi_reprogramming(addr_64bit: bool) {
+        let connection = MsiConnection::new();
+        let controller = TestPciInterruptController::new();
+        connection.connect(controller.signal_msi());
+        let mut cap = MsiCapability::new(0, addr_64bit, false, &connection.target());
+        let data_offset = if addr_64bit { 12 } else { 8 };
+        write_cap_u32(&mut cap, 4, 0xfee00000);
+        write_cap_u32(&mut cap, data_offset, 0x41);
+        write_cap_u32(&mut cap, 0, 0x00010000);
+        let interrupt = cap.interrupt().unwrap();
+        interrupt.deliver();
+        assert_eq!(controller.get_next_interrupt(), Some((0xfee00000, 0x41)));
+        write_cap_u32(&mut cap, 4, 0xfee01000);
+        if addr_64bit {
+            write_cap_u32(&mut cap, 8, 1);
+        }
+        write_cap_u32(&mut cap, data_offset, 0x51);
+        let address = if addr_64bit { 0x1fee01000 } else { 0xfee01000 };
+        interrupt.deliver();
+        assert_eq!(controller.get_next_interrupt(), Some((address, 0x51)));
+        let enabled = cap.save().unwrap();
+        write_cap_u32(&mut cap, 0, 0);
+        let disabled = cap.save().unwrap();
+        cap.restore(enabled).unwrap();
+        interrupt.deliver();
+        assert_eq!(controller.get_next_interrupt(), Some((address, 0x51)));
+        cap.restore(disabled).unwrap();
+        interrupt.deliver();
+        assert_eq!(controller.get_next_interrupt(), None);
+        cap.reset();
+        assert_eq!(read_cap_u32(&cap, 4), 0);
+        assert_eq!(read_cap_u32(&cap, data_offset), 0);
+        assert_eq!((read_cap_u32(&cap, 0) >> 16) & 1, 0);
+    }
+
+    // Test: Reprogram active 32/64-bit MSI vectors and restore saved states.
+    // Expected: Delivered address/data follow active registers and checkpoint.
+    #[test]
+    fn live_reprogramming_and_restore_control_actual_msi_delivery() {
+        for addr_64bit in [false, true] {
+            check_msi_reprogramming(addr_64bit);
+        }
+    }
+
+    // Test: Restore an invalid multiple-message value over an active vector.
+    // Expected: Restore fails and the existing interrupt route still delivers.
+    #[test]
+    fn invalid_checkpoint_preserves_existing_msi_route() {
+        let connection = MsiConnection::new();
+        let controller = TestPciInterruptController::new();
+        connection.connect(controller.signal_msi());
+        let mut cap = MsiCapability::new(0, true, false, &connection.target());
+        write_cap_u32(&mut cap, 4, 0xfee02000);
+        write_cap_u32(&mut cap, 12, 0x61);
+        write_cap_u32(&mut cap, 0, 0x00010000);
+        let mut saved = cap.save().unwrap();
+        saved.multiple_message_enable = 6;
+        assert!(matches!(
+            cap.restore(saved),
+            Err(RestoreError::InvalidSavedState(_))
+        ));
+        cap.interrupt().unwrap().deliver();
+        assert_eq!(controller.get_next_interrupt(), Some((0xfee02000, 0x61)));
+        assert_eq!(controller.get_next_interrupt(), None);
+    }
+
+    // Test: Write and checkpoint a 64-bit MSI mask while writing pending bits.
+    // Expected: Mask bits restore intact and pending bits stay read-only.
+    #[test]
+    fn mask_registers_preserve_writes_and_pending_bits_are_read_only() {
+        let connection = MsiConnection::new();
+        let mut cap = MsiCapability::new(2, true, true, &connection.target());
+        assert_eq!(cap.len(), 24);
+        assert_eq!(read_cap_u32(&cap, 16), u32::MAX);
+        write_cap_u32(&mut cap, 16, 0xa5a55a5a);
+        assert_eq!(read_cap_u32(&cap, 16), 0xa5a55a5a);
+        write_cap_u32(&mut cap, 20, u32::MAX);
+        assert_eq!(read_cap_u32(&cap, 20), 0);
+        let saved = cap.save().unwrap();
+        write_cap_u32(&mut cap, 16, 0);
+        assert_eq!(read_cap_u32(&cap, 16), 0);
+        cap.restore(saved).unwrap();
+        assert_eq!(read_cap_u32(&cap, 16), 0xa5a55a5a);
+        assert_eq!(read_cap_u32(&cap, 20), 0);
+    }
+}
