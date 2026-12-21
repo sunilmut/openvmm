@@ -1133,3 +1133,6 @@ mod tests {
         assert_eq!(request.stderr, 0);
     }
 }
+
+#[cfg(test)]
+mod client_tests;
