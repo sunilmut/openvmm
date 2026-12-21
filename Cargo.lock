@@ -1902,6 +1902,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "vm_resource",
+ "vmcore",
 ]
 
 [[package]]
