@@ -488,3 +488,89 @@ mod tests {
         assert_eq!(b.as_slice(), b"hello world!");
     }
 }
+
+#[cfg(test)]
+mod extra_tests {
+    use super::pipe;
+    use futures::AsyncReadExt;
+    use futures::AsyncWriteExt;
+    use futures::FutureExt;
+    use pal_async::DefaultDriver;
+    use pal_async::async_test;
+    use pal_async::task::Spawn;
+
+    // Test: Fill message quota, block a writer, then consume a queued byte.
+    // Expected: Consumption wakes the writer and bytes stay ordered before EOF.
+    #[async_test]
+    async fn message_backpressure_wakes_blocked_writer_in_order(driver: DefaultDriver) {
+        let (mut read, mut write) = pipe();
+        for byte in 0u8..64 {
+            assert_eq!(write.write(&[byte]).now_or_never().unwrap().unwrap(), 1);
+        }
+        let (ready, started) = crate::oneshot();
+        let writer = driver.spawn("blocked-write", async move {
+            {
+                let mut pending = std::pin::pin!(write.write(&[0xa5]));
+                assert!(pending.as_mut().now_or_never().is_none());
+                ready.send(());
+                assert_eq!(pending.await.unwrap(), 1);
+            }
+            write.close().await.unwrap();
+        });
+        started.await.unwrap();
+        let mut first = [0xff];
+        assert_eq!(read.read(&mut first).await.unwrap(), 1);
+        assert_eq!(first, [0]);
+        let mut remaining = Vec::new();
+        read.read_to_end(&mut remaining).await.unwrap();
+        assert_eq!(remaining, (1u8..64).chain([0xa5]).collect::<Vec<_>>());
+        writer.await;
+    }
+
+    // Test: Exhaust the byte quota, drain the pipe, and write another payload.
+    // Expected: Full writes return WouldBlock; draining restores capacity.
+    #[async_test]
+    async fn nonblocking_byte_backpressure_recovers() {
+        let (mut reader, mut writer) = pipe();
+        let payload = vec![0x5a; 131072];
+        let written = writer.write_nonblocking(&payload).unwrap();
+        assert!(written > 0 && written < payload.len());
+        assert_eq!(
+            writer.write_nonblocking(b"tail").unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let mut received = vec![0; written];
+        reader.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, payload[..written]);
+        assert_eq!(writer.write_nonblocking(b"tail").unwrap(), 4);
+        writer.close().await.unwrap();
+        let mut remaining = Vec::new();
+        reader.read_to_end(&mut remaining).await.unwrap();
+        assert_eq!(remaining, b"tail");
+    }
+
+    // Test: Drop the reader while a writer is blocked on a full pipe.
+    // Expected: The blocked write wakes and returns BrokenPipe.
+    #[async_test]
+    async fn reader_drop_releases_blocked_writer(driver: DefaultDriver) {
+        let (reader, mut writer) = pipe();
+        writer.write_nonblocking(&vec![0x5a; 131072]).unwrap();
+        let (ready, started) = crate::oneshot();
+        let blocked = driver.spawn("reader-drop", async move {
+            let mut pending = std::pin::pin!(writer.write(b"tail"));
+            assert!(pending.as_mut().now_or_never().is_none());
+            ready.send(());
+            assert_eq!(
+                pending.await.unwrap_err().kind(),
+                std::io::ErrorKind::BrokenPipe
+            );
+        });
+        started.await.unwrap();
+        drop(reader);
+        blocked.await;
+    }
+}
+
+#[cfg(test)]
+#[path = "pipe/tests/reference_tests.rs"]
+mod reference_tests;

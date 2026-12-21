@@ -385,3 +385,37 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod extra_tests {
+    use super::Cell;
+    use super::CellUpdater;
+    use super::cell;
+    use futures::FutureExt;
+    use mesh_node::resource::SerializedMessage;
+    use pal_async::async_test;
+
+    // Test: Transfer cells and their updater, mutate locally, then drop peers.
+    // Expected: Local edits stay local, updates reach both cells, and cleanup
+    // leaves the updater usable for newly created cells.
+    #[async_test]
+    async fn serialized_cells_and_updater_preserve_update_behavior() {
+        let (updater, c) = cell(5u32);
+        let clone = c.clone();
+        c.with_mut(|value| *value = 7);
+        assert_eq!((c.get(), clone.get(), *updater.get()), (7, 5, 5));
+        let mut moved: Cell<u32> = SerializedMessage::from_message(clone)
+            .into_message()
+            .unwrap();
+        let mut updater: CellUpdater<u32> = SerializedMessage::from_message(updater)
+            .into_message()
+            .unwrap();
+        assert!(moved.wait_next().now_or_never().is_none());
+        updater.set(9).await;
+        moved.wait_next().await;
+        assert_eq!((moved.get(), c.get()), (9, 9));
+        drop((c, moved));
+        updater.set(11).await;
+        assert_eq!((*updater.get(), updater.cell().get()), (11, 11));
+    }
+}

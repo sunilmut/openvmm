@@ -585,3 +585,99 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod extra_tests {
+    use super::CancelContext;
+    use super::CancelReason;
+    use super::Deadline;
+    use super::ErrorOrCancelled;
+    use pal_async::async_test;
+    use std::time::Duration;
+    use test_with_tracing::test;
+
+    // Test: Run ok and error futures under an active cancellation context.
+    // Expected: Values and errors survive without cancelling the context.
+    #[async_test]
+    async fn operation_results_survive_cancellation_wrappers() {
+        let mut ctx = CancelContext::default();
+        assert_eq!(ctx.until_cancelled(async { 42 }).await, Ok(42));
+        let ok = ctx
+            .until_cancelled_failable(async { Ok::<_, &str>(7) })
+            .await;
+        assert_eq!(ok.unwrap(), 7);
+        let err = ctx
+            .until_cancelled_failable(async { Err::<u32, _>("operation failed") })
+            .await;
+        assert!(matches!(
+            err,
+            Err(ErrorOrCancelled::Error("operation failed"))
+        ));
+        assert!(!ctx.is_cancelled());
+    }
+
+    // Test: Drop a notifier and clone the already-cancelled child context.
+    // Expected: Pending operations and derived children report Cancelled.
+    #[async_test]
+    async fn dropped_notifier_cancels_operations_and_later_children() {
+        let (mut ctx, cancel) = CancelContext::new().with_cancel();
+        assert!(!ctx.is_cancelled());
+        drop(cancel);
+        assert!(ctx.is_cancelled());
+        assert_eq!(
+            ctx.until_cancelled(std::future::pending::<()>()).await,
+            Err(CancelReason::Cancelled)
+        );
+        let failable = ctx
+            .until_cancelled_failable(std::future::pending::<Result<(), &str>>())
+            .await;
+        assert!(matches!(
+            failable,
+            Err(ErrorOrCancelled::Cancelled(CancelReason::Cancelled))
+        ));
+        let mut clone = ctx.clone();
+        assert_eq!(clone.cancelled().await, CancelReason::Cancelled);
+        let (mut child, _cancel) = ctx.with_cancel();
+        assert_eq!(child.cancelled().await, CancelReason::Cancelled);
+    }
+
+    // Test: Add later, overflowing, and earlier child deadlines.
+    // Expected: Earliest inherited deadline wins with DeadlineExceeded.
+    #[async_test]
+    async fn child_deadlines_cannot_extend_parent_deadline() {
+        let expired = Deadline::from(std::time::UNIX_EPOCH);
+        let ctx = CancelContext::new().with_deadline(expired);
+        assert_eq!(ctx.with_deadline(Deadline::now()).deadline(), Some(expired));
+        assert_eq!(ctx.with_timeout(Duration::MAX).deadline(), Some(expired));
+        let mut earlier = CancelContext::new()
+            .with_deadline(Deadline::now())
+            .with_deadline(expired);
+        assert_eq!(earlier.deadline(), Some(expired));
+        assert_eq!(earlier.cancelled().await, CancelReason::DeadlineExceeded);
+    }
+
+    // Test: Add, compare, and subtract monotonic and wall-clock deadlines.
+    // Expected: Exact durations survive; negative differences saturate to 0.
+    #[test]
+    fn deadline_arithmetic_preserves_clock_semantics() {
+        let now = Deadline::now();
+        let later = now + Duration::from_secs(3);
+        assert!(now.instant().is_some());
+        assert_eq!(later - now, Duration::from_secs(3));
+        assert_eq!(now - later, Duration::ZERO);
+        assert_eq!(later - Duration::from_secs(3), now);
+        let delta = later
+            .system_time()
+            .duration_since(now.system_time())
+            .unwrap();
+        assert_eq!(delta, Duration::from_secs(3));
+        let wall = Deadline::from(now.system_time());
+        assert!(wall.instant().is_none() && wall == now && wall < later);
+        assert_eq!(
+            (wall + Duration::from_secs(3)) - wall,
+            Duration::from_secs(3)
+        );
+        assert_eq!(wall - (wall + Duration::from_secs(3)), Duration::ZERO);
+        assert!(wall.checked_add(Duration::MAX).is_none());
+    }
+}
