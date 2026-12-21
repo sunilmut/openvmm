@@ -2249,6 +2249,7 @@ dependencies = [
  "memory_range",
  "mesh",
  "open_enum",
+ "pal_async",
  "static_assertions",
  "thiserror 2.0.16",
  "tracelimit",

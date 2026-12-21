@@ -27,5 +27,8 @@ tracelimit.workspace = true
 tracing.workspace = true
 zerocopy.workspace = true
 
+[dev-dependencies]
+pal_async.workspace = true
+
 [lints]
 workspace = true
