@@ -10701,6 +10701,7 @@ dependencies = [
  "guestmem",
  "inspect",
  "pal_async",
+ "pal_event",
  "pci_core",
  "sparse_mmap",
  "task_control",
