@@ -82,3 +82,5 @@ async fn stop_after_negotiation_preserves_channel_state(driver: DefaultDriver) {
         ProtocolState::Ready
     ));
 }
+
+mod behavior_tests;
