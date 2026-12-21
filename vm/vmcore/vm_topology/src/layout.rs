@@ -1316,3 +1316,120 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod additional_tests {
+    use super::*;
+
+    const MIB: u64 = 1024 * 1024;
+
+    // Test: Mix unequal alignments and sizes in low-MMIO requests.
+    // Expected: Alignment outranks size, larger equal-alignment requests go
+    //       first, and the sorted report retains each exact tag and range.
+    #[test]
+    fn mixed_mmio32_priorities_have_independent_literal_placements() {
+        let [mut small, mut aligned, mut large] = [MemoryRange::EMPTY; 3];
+        let mut builder = LayoutBuilder::new();
+        builder.request("low-small", &mut small, MIB, MIB, Placement::Mmio32);
+        builder.request(
+            "low-aligned",
+            &mut aligned,
+            MIB,
+            256 * MIB,
+            Placement::Mmio32,
+        );
+        builder.request("low-large", &mut large, 4 * MIB, MIB, Placement::Mmio32);
+        let sorted = builder.allocate().unwrap();
+        assert_eq!(aligned, MemoryRange::new(0xf000_0000..0xf010_0000));
+        assert_eq!(large, MemoryRange::new(0xffc0_0000..0x1_0000_0000));
+        assert_eq!(small, MemoryRange::new(0xffb0_0000..0xffc0_0000));
+        let entries: Vec<_> = sorted.iter().map(|p| (&*p.tag, p.kind, p.range)).collect();
+        assert_eq!(
+            entries,
+            [
+                ("low-aligned", PlacedRangeKind::Mmio32, aligned),
+                ("low-small", PlacedRangeKind::Mmio32, small),
+                ("low-large", PlacedRangeKind::Mmio32, large),
+            ]
+        );
+    }
+
+    // Test: Mix unequal alignments and sizes in high-MMIO requests.
+    // Expected: Alignment outranks size above 4 GiB, larger equal-alignment
+    //       requests go first, and sorted entries preserve tags and ranges.
+    #[test]
+    fn mixed_mmio64_priorities_have_independent_literal_placements() {
+        let [mut small, mut aligned, mut large] = [MemoryRange::EMPTY; 3];
+        let mut builder = LayoutBuilder::new();
+        builder.request("high-small", &mut small, MIB, MIB, Placement::Mmio64);
+        builder.request(
+            "high-aligned",
+            &mut aligned,
+            MIB,
+            256 * MIB,
+            Placement::Mmio64,
+        );
+        builder.request("high-large", &mut large, 4 * MIB, MIB, Placement::Mmio64);
+        let sorted = builder.allocate().unwrap();
+        assert_eq!(aligned, MemoryRange::new(0x1_0000_0000..0x1_0010_0000));
+        assert_eq!(large, MemoryRange::new(0x1_0010_0000..0x1_0050_0000));
+        assert_eq!(small, MemoryRange::new(0x1_0050_0000..0x1_0060_0000));
+        let entries: Vec<_> = sorted.iter().map(|p| (&*p.tag, p.kind, p.range)).collect();
+        assert_eq!(
+            entries,
+            [
+                ("high-aligned", PlacedRangeKind::Mmio64, aligned),
+                ("high-large", PlacedRangeKind::Mmio64, large),
+                ("high-small", PlacedRangeKind::Mmio64, small),
+            ]
+        );
+    }
+
+    // Test: Exhaust fragmented low-MMIO space where total free bytes equal the
+    //       requested size but no contiguous window fits.
+    // Expected: Error reports tag, size, alignment, phase, and free bytes, and
+    //       leaves the caller's target unchanged.
+    #[test]
+    fn mmio32_fragmentation_exhaustion_reports_free_space() {
+        let sentinel = MemoryRange::new(0x10000..0x11000);
+        let mut target = sentinel;
+        let mut builder = LayoutBuilder::new();
+        builder.fixed("middle", MemoryRange::new(4096..8192));
+        builder.fixed("upper", MemoryRange::new(12288..0x1_0000_0000));
+        builder.request("fragmented", &mut target, 8192, 4096, Placement::Mmio32);
+        assert!(matches!(
+            builder.allocate(),
+            Err(AllocateError::Exhausted {
+                tag,
+                size: 8192,
+                alignment: 4096,
+                phase: AllocationPhase::Mmio32,
+                free_space: 8192,
+            }) if &*tag == "fragmented"
+        ));
+        assert_eq!(target, sentinel);
+    }
+
+    // Test: Exhaust post-MMIO space above a fixed range covering MAX_ADDRESS.
+    // Expected: Error reports PostMmio phase with zero free space and leaves
+    //       the caller's target unchanged.
+    #[test]
+    fn post_mmio_exhaustion_reports_zero_free_space() {
+        let sentinel = MemoryRange::new(0x10000..0x11000);
+        let mut target = sentinel;
+        let mut builder = LayoutBuilder::new();
+        builder.fixed("upper", MemoryRange::new(4096..MemoryRange::MAX_ADDRESS));
+        builder.request("post", &mut target, 8192, 4096, Placement::PostMmio);
+        assert!(matches!(
+            builder.allocate(),
+            Err(AllocateError::Exhausted {
+                tag,
+                size: 8192,
+                alignment: 4096,
+                phase: AllocationPhase::PostMmio,
+                free_space: 0,
+            }) if &*tag == "post"
+        ));
+        assert_eq!(target, sentinel);
+    }
+}

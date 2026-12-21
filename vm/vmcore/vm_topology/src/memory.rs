@@ -861,3 +861,171 @@ mod tests {
         MemoryLayout::new_with_numa(&[GB, 0], &[], &[], &[], None).unwrap_err();
     }
 }
+
+#[cfg(test)]
+mod additional_tests {
+    use super::*;
+
+    const MB: u64 = 1024 * 1024;
+    const GB: u64 = 1024 * MB;
+
+    fn sample_resolved_layout() -> MemoryLayout {
+        let empty = MemoryRange::new(0..0);
+        MemoryLayout::new_from_resolved_ranges(
+            vec![MemoryRangeWithNode {
+                range: MemoryRange::new(MB..2 * MB),
+                vnode: 7,
+            }],
+            vec![],
+            vec![empty, MemoryRange::new(3 * MB..4 * MB)],
+            vec![MemoryRange::new(5 * MB..6 * MB)],
+            vec![MemoryRange::new(7 * MB..8 * MB)],
+            Some(MemoryRange::new(9 * MB..10 * MB)),
+        )
+        .unwrap()
+    }
+
+    // Test: Build resolved ranges with an empty MMIO placeholder and VTL2.
+    // Expected: Stored indices, vnode, RAM totals, layout end, and VTL2 range
+    //       match the resolved specification, and high-only RAM has no low end.
+    #[test]
+    fn resolved_placeholders_preserve_indices_and_layout_bounds() {
+        let empty = MemoryRange::new(0..0);
+        let layout = sample_resolved_layout();
+        assert_eq!(layout.mmio(), &[empty, MemoryRange::new(3 * MB..4 * MB)]);
+        assert_eq!(layout.ram()[0].vnode, 7);
+        assert_eq!(layout.ram_size(), MB);
+        assert_eq!(layout.end_of_ram(), 2 * MB);
+        assert_eq!(layout.max_ram_below_4gb(), Some(2 * MB));
+        assert_eq!(layout.end_of_layout(), 8 * MB);
+        assert_eq!(layout.vtl2_range(), Some(MemoryRange::new(9 * MB..10 * MB)));
+        let high_only = MemoryLayout::new_from_ranges(
+            &[MemoryRangeWithNode {
+                range: MemoryRange::new(4 * GB..5 * GB),
+                vnode: 1,
+            }],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(high_only.max_ram_below_4gb(), None);
+    }
+
+    // Test: Probe addresses around each resolved RAM, MMIO, ECAM, PCI MMIO,
+    //       and VTL2 boundary.
+    // Expected: Half-open boundaries classify exact address classes while zero
+    //       and VTL2 addresses probe as None.
+    #[test]
+    fn resolved_ranges_probe_half_open_address_classes() {
+        let layout = sample_resolved_layout();
+        for (start, kind) in [
+            (MB, AddressType::Ram),
+            (3 * MB, AddressType::Mmio),
+            (5 * MB, AddressType::PciEcam),
+            (7 * MB, AddressType::PciMmio),
+        ] {
+            assert_eq!(layout.probe_address(start - 1), None);
+            assert_eq!(layout.probe_address(start), Some(kind));
+            assert_eq!(layout.probe_address(start + MB - 1), Some(kind));
+            assert_eq!(layout.probe_address(start + MB), None);
+        }
+        assert_eq!(layout.probe_address(0), None);
+        assert_eq!(layout.probe_address(9 * MB), None);
+    }
+
+    // Test: Compare RAM ending one page below 4 GiB with RAM ending at 4 GiB.
+    // Expected: Every byte in both half-open ranges is below 4 GiB, so both
+    //       reported ending addresses are retained.
+    // IGNORED: Confirmed pre-existing exclusive-end bug; production changes
+    //       require separate authorization.
+    #[test]
+    #[ignore = "product bug: max_ram_below_4gb excludes RAM ending exactly at 4 GiB"]
+    fn ram_ending_at_four_gib_is_still_ram_below_four_gib() {
+        for end in [4 * GB - 4096, 4 * GB] {
+            let layout = MemoryLayout::new_from_ranges(
+                &[MemoryRangeWithNode {
+                    range: MemoryRange::new(0..end),
+                    vnode: 0,
+                }],
+                &[],
+            )
+            .unwrap();
+            assert_eq!(layout.probe_address(end - 1), Some(AddressType::Ram));
+            assert_eq!(layout.probe_address(end), None);
+            assert_eq!(layout.max_ram_below_4gb(), Some(end));
+        }
+    }
+
+    // Test: Reject invalid total and per-node RAM sizes, including overflow.
+    // Expected: Error variants distinguish BadSize, EmptyNumaSizes, and
+    //       BadNumaSize before any address allocation.
+    #[test]
+    fn invalid_memory_sizes_preserve_error_categories() {
+        for size in [0, 1, 4095, 4097] {
+            let err = MemoryLayout::new(size, &[], &[], &[], None).unwrap_err();
+            assert!(matches!(err, Error::BadSize));
+        }
+        assert!(matches!(
+            MemoryLayout::new_with_numa(&[], &[], &[], &[], None),
+            Err(Error::EmptyNumaSizes)
+        ));
+        for sizes in [&[0][..], &[4097][..], &[4096, 0][..]] {
+            let err = MemoryLayout::new_with_numa(sizes, &[], &[], &[], None).unwrap_err();
+            assert!(matches!(err, Error::BadNumaSize));
+        }
+        let overflow = &[0xffff_ffff_ffff_f000, 4096];
+        assert!(matches!(
+            MemoryLayout::new_with_numa(overflow, &[], &[], &[], None),
+            Err(Error::BadSize)
+        ));
+    }
+
+    // Test: Resolve empty, zero-length, unsorted, and overlapping RAM lists.
+    // Expected: Every malformed RAM list returns BadMemoryRanges.
+    #[test]
+    fn resolved_ranges_reject_invalid_ram_lists() {
+        let ram = |start, end| MemoryRangeWithNode {
+            range: MemoryRange::new(start..end),
+            vnode: 7,
+        };
+        for ranges in [
+            vec![],
+            vec![ram(0, 0)],
+            vec![ram(8192, 12288), ram(0, 4096)],
+            vec![ram(0, 8192), ram(4096, 12288)],
+        ] {
+            assert!(matches!(
+                MemoryLayout::new_from_resolved_ranges(
+                    ranges,
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![],
+                    None
+                ),
+                Err(Error::BadMemoryRanges)
+            ));
+        }
+    }
+
+    // Test: Resolve colliding MMIO, ECAM, PCI MMIO, and VTL2 fixed ranges.
+    // Expected: Cross-class collisions return BadMemoryRanges even after an
+    //       empty MMIO placeholder.
+    #[test]
+    fn resolved_ranges_reject_cross_class_collisions() {
+        let ram = vec![MemoryRangeWithNode {
+            range: MemoryRange::new(0..4096),
+            vnode: 7,
+        }];
+        let fixed = MemoryRange::new(8192..12288);
+        for (mmio, ecam, pci, vtl2) in [
+            (vec![MemoryRange::EMPTY, fixed], vec![fixed], vec![], None),
+            (vec![], vec![fixed], vec![fixed], None),
+            (vec![fixed], vec![], vec![], Some(fixed)),
+            (vec![], vec![], vec![fixed], Some(fixed)),
+        ] {
+            let res =
+                MemoryLayout::new_from_resolved_ranges(ram.clone(), vec![], mmio, ecam, pci, vtl2);
+            assert!(matches!(res, Err(Error::BadMemoryRanges)));
+        }
+    }
+}

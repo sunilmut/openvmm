@@ -332,3 +332,36 @@ impl VpIndex {
         *self == Self::BSP
     }
 }
+
+#[cfg(all(test, guest_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    // Test: Reassign virtual NUMA nodes in a topology whose three-CPU logical
+    //       sockets reserve four APIC-ID slots.
+    // Expected: Node labels update by VP index while VP/APIC identities, BSP
+    //       selection, socket reservation, and iterator lengths stay stable.
+    #[test]
+    fn numa_reassignment_preserves_vp_and_architectural_identity() {
+        let mut builder = TopologyBuilder::new_x86();
+        builder.vps_per_socket(3);
+        let mut topology = builder.build(6).unwrap();
+        assert_eq!(topology.vp_count(), 6);
+        assert_eq!(topology.vps_per_socket(), 3);
+        assert_eq!(topology.reserved_vps_per_socket(), 4);
+        let apic_ids: Vec<_> = topology.vps_arch().map(|vp| vp.apic_id).collect();
+        assert_eq!(apic_ids, [0, 1, 2, 4, 5, 6]);
+        let nodes = [9, 8, 7, 9, 8, 7];
+        topology.set_vnodes(&nodes);
+        assert_eq!((topology.vps().len(), topology.vps_arch().len()), (6, 6));
+        for (i, vp) in topology.vps().enumerate() {
+            let idx = VpIndex::new(i as u32);
+            assert_eq!((vp.vp_index, vp.vnode), (idx, nodes[i]));
+            assert_eq!((vp.is_bsp(), vp.vp_index.is_bsp()), (i == 0, i == 0));
+            assert_eq!(topology.vp(idx).vnode, nodes[i]);
+            assert_eq!(topology.vp_arch(idx).apic_id, apic_ids[i]);
+        }
+        let after: Vec<_> = topology.vps_arch().map(|vp| vp.apic_id).collect();
+        assert_eq!(after, apic_ids);
+    }
+}

@@ -539,3 +539,156 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod additional_tests {
+    use super::*;
+
+    fn platform() -> Aarch64PlatformConfig {
+        Aarch64PlatformConfig {
+            gic_distributor_base: 0,
+            gic_version: GicVersion::V3 {
+                redistributors_base: 0,
+            },
+            gic_msi: GicMsiController::None,
+            pmu_gsiv: None,
+            virt_timer_ppi: 16,
+            gic_nr_irqs: 64,
+        }
+    }
+
+    fn builder() -> TopologyBuilder<Aarch64Topology> {
+        TopologyBuilder::new_aarch64(platform())
+    }
+
+    fn assert_gic_topology(
+        version: GicVersion,
+        msi: GicMsiController,
+        expected_gicr: [Option<u64>; 3],
+    ) {
+        let topology = TopologyBuilder::new_aarch64(Aarch64PlatformConfig {
+            gic_distributor_base: 0x2000_0000,
+            gic_version: version,
+            gic_msi: msi,
+            pmu_gsiv: Some(27),
+            virt_timer_ppi: 16,
+            gic_nr_irqs: 64,
+        })
+        .build(3)
+        .unwrap();
+        assert_eq!(topology.gic_distributor_base(), 0x2000_0000);
+        assert_eq!(topology.gic_version(), version);
+        assert_eq!(topology.gic_msi(), msi);
+        assert_eq!(topology.pmu_gsiv(), Some(27));
+        assert_eq!(topology.virt_timer_ppi(), 16);
+        assert_eq!(topology.gic_nr_irqs(), 64);
+        let gicrs: Vec<_> = topology.vps_arch().map(|vp| vp.gicr).collect();
+        assert_eq!(gicrs, expected_gicr);
+        let pmus: Vec<_> = topology.vps_arch().map(|vp| vp.pmu_gsiv).collect();
+        assert_eq!(pmus, [Some(27), Some(27), Some(27)]);
+    }
+
+    // Test: Supply out-of-range PPI INTIDs and invalid GIC IRQ counts.
+    // Expected: Invalid values are rejected with their typed error payloads.
+    #[test]
+    fn platform_validation_rejects_invalid_ppi_and_gic_irq_counts() {
+        for intid in [15, 32] {
+            let timer = Aarch64PlatformConfig {
+                virt_timer_ppi: intid,
+                ..platform()
+            };
+            let pmu = Aarch64PlatformConfig {
+                pmu_gsiv: Some(intid),
+                ..platform()
+            };
+            for config in [timer, pmu] {
+                let err = TopologyBuilder::new_aarch64(config).build(1).unwrap_err();
+                assert!(matches!(err, InvalidTopology::InvalidPpiIntid(v) if v == intid));
+            }
+        }
+        for nr in [63, 65, 993, 1024] {
+            let config = Aarch64PlatformConfig {
+                gic_nr_irqs: nr,
+                ..platform()
+            };
+            let err = TopologyBuilder::new_aarch64(config).build(1).unwrap_err();
+            assert!(matches!(err, InvalidTopology::InvalidGicNrIrqs(v) if v == nr));
+        }
+    }
+
+    // Test: Validate inclusive PPI/IRQ limits and the 255-VP GICv3 ceiling.
+    // Expected: Inclusive endpoints succeed up to 255 VPs, and 256 VPs fails
+    //       with TooManyVps.
+    #[test]
+    fn platform_validation_accepts_inclusive_limits_up_to_255_vps() {
+        for nr in [64, 992] {
+            let topology = TopologyBuilder::new_aarch64(Aarch64PlatformConfig {
+                virt_timer_ppi: 16,
+                pmu_gsiv: Some(31),
+                gic_nr_irqs: nr,
+                ..platform()
+            })
+            .build(255)
+            .unwrap();
+            assert_eq!(topology.vp_count(), 255);
+            let last_mpidr = u64::from(topology.vp_arch(VpIndex::new(254)).mpidr);
+            assert_eq!(last_mpidr, 0x8000_0f0e);
+        }
+        assert!(matches!(
+            builder().build(256),
+            Err(InvalidTopology::TooManyVps {
+                requested: 256,
+                max: 255
+            })
+        ));
+    }
+
+    // Test: Generate VP metadata for GICv2/v2m and GICv3/ITS configurations.
+    // Expected: Platform settings survive building; only GICv3 emits 128-KiB
+    //       spaced redistributors, and every VP retains the PMU PPI.
+    #[test]
+    fn gic_platform_configuration_reaches_each_vp() {
+        assert_gic_topology(
+            GicVersion::V2 {
+                cpu_interface_base: 0x3000_0000,
+            },
+            GicMsiController::V2m(GicV2mInfo {
+                frame_base: 0x4000_0000,
+                spi_base: 64,
+                spi_count: 32,
+            }),
+            [None, None, None],
+        );
+        assert_gic_topology(
+            GicVersion::V3 {
+                redistributors_base: 0x5000_0000,
+            },
+            GicMsiController::Its(GicItsInfo {
+                its_base: 0x6000_0000,
+            }),
+            [Some(0x5000_0000), Some(0x5002_0000), Some(0x5004_0000)],
+        );
+    }
+
+    // Test: Import ARM VPs with a nonzero first index or a gap.
+    // Expected: Imported identities must use consecutive indices starting at
+    //       zero, independent of the MPIDR values.
+    #[test]
+    fn imported_vps_require_consecutive_indices() {
+        for indices in [vec![1], vec![0, 2], vec![1, 0]] {
+            let vps = indices.into_iter().map(|index| Aarch64VpInfo {
+                base: VpInfo {
+                    vp_index: VpIndex::new(index),
+                    vnode: 7,
+                },
+                mpidr: MpidrEl1::from(0x8000_0010),
+                gicr: None,
+                pmu_gsiv: None,
+            });
+            assert!(matches!(
+                builder().build_with_vp_info(vps),
+                Err(InvalidTopology::InvalidVpIndices)
+            ));
+        }
+    }
+}
