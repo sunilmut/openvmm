@@ -411,4 +411,105 @@ mod tests {
         proxy.poll(&mut cx);
         assert!(!wake.0.load(Ordering::SeqCst));
     }
+
+    mod extra_tests {
+        use super::*;
+        use test_with_tracing::test;
+
+        fn assert_all_bytes(memory: &GuestMemory, expected: &[u8]) {
+            let mut all = vec![0; expected.len()];
+            memory.read_at(0, &mut all).unwrap();
+            assert_eq!(all, expected);
+        }
+
+        fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+            let mut out = err.to_string();
+            let mut cur = err.source();
+            while let Some(src) = cur {
+                out.push_str(": ");
+                out.push_str(&src.to_string());
+                cur = src.source();
+            }
+            out
+        }
+
+        fn check_last_byte_and_oob(memory: &GuestMemory, sentinel: u8) {
+            let mut last = [0];
+            memory.read_at(4095, &mut last).unwrap();
+            assert_eq!(last, [sentinel]);
+            for address in [4096, u64::MAX] {
+                for err in [
+                    memory.read_at(address, &mut last).unwrap_err(),
+                    memory.write_at(address, &[0xff]).unwrap_err(),
+                    memory.fill_at(address, 0xff, 1).unwrap_err(),
+                ] {
+                    let msg = error_chain(&err);
+                    assert!(
+                        msg.contains("no memory at address"),
+                        "unexpected oob error at {address:#x}: {msg}"
+                    );
+                }
+            }
+            assert_all_bytes(memory, &vec![sentinel; 4096]);
+        }
+
+        // Test: Access remote memory after dropping the parent service task.
+        // Expected: Reads, writes, and fills fail cleanly for both spaces.
+        #[test]
+        fn closed_service_reports_transport_errors() {
+            let (task, normal, encrypted) =
+                GuestMemoryTask::new(GuestMemory::allocate(4096), GuestMemory::allocate(4096));
+            drop(task);
+            for builder in [normal, encrypted] {
+                let memory = builder.build("disconnected-memory");
+                for err in [
+                    memory.read_at(0, &mut [0; 4]).unwrap_err(),
+                    memory.write_at(0, &[1, 2, 3, 4]).unwrap_err(),
+                    memory.fill_at(0, 0xaa, 4).unwrap_err(),
+                ] {
+                    let msg = error_chain(&err);
+                    assert!(msg.contains("closed"), "unexpected error: {msg}");
+                }
+            }
+        }
+
+        fn expected_page(sentinel: u8, fill: u8, last: u8) -> Vec<u8> {
+            let mut page = vec![sentinel; 4096];
+            page[4092..4094].fill(fill);
+            page[4095] = last;
+            page
+        }
+
+        // Test: Forward last-byte and out-of-range accesses in both spaces.
+        // Expected: Valid updates stay isolated; OOB calls fail without edits.
+        #[async_test]
+        async fn memory_boundaries_preserve_surrounding_bytes(driver: DefaultDriver) {
+            let normal_backing = GuestMemory::allocate(4096);
+            let encrypted_backing = GuestMemory::allocate(4096);
+            normal_backing.fill_at(0, 0x11, 4096).unwrap();
+            encrypted_backing.fill_at(0, 0x22, 4096).unwrap();
+            let normal_expected = expected_page(0x11, 0xcd, 0xab);
+            let encrypted_expected = expected_page(0x22, 0x77, 0xef);
+            let normal_check = normal_expected.clone();
+            run_remote(
+                &driver,
+                normal_backing.clone(),
+                encrypted_backing.clone(),
+                move |normal, encrypted| {
+                    check_last_byte_and_oob(&normal, 0x11);
+                    check_last_byte_and_oob(&encrypted, 0x22);
+                    normal.write_at(4095, &[0xab]).unwrap();
+                    normal.fill_at(4092, 0xcd, 2).unwrap();
+                    assert_all_bytes(&normal, &normal_check);
+                    assert_all_bytes(&encrypted, &vec![0x22; 4096]);
+                    encrypted.write_at(4095, &[0xef]).unwrap();
+                    encrypted.fill_at(4092, 0x77, 2).unwrap();
+                    assert_all_bytes(&normal, &normal_check);
+                },
+            )
+            .await;
+            assert_all_bytes(&normal_backing, &normal_expected);
+            assert_all_bytes(&encrypted_backing, &encrypted_expected);
+        }
+    }
 }
