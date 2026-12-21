@@ -1527,4 +1527,6 @@ mod tests {
             &["accept", "start", "stop", "start", "stop", "stop", "reset"]
         );
     }
+
+    mod behavior_tests;
 }

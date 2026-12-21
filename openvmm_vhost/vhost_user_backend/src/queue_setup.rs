@@ -275,3 +275,104 @@ mod tests {
         assert!(!q.is_started());
     }
 }
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+    use test_with_tracing::test;
+
+    fn test_mem() -> GuestMemory {
+        GuestMemory::allocate(4096)
+    }
+
+    // Test: Activate queues with real kick/call events and with no call event.
+    // Expected: Kick and call signals route to their endpoints; null is silent.
+    #[test]
+    fn activation_wires_kick_call_and_null_interrupt_endpoints() {
+        let mut q = QueueSetup::new();
+        let kick = Event::new();
+        let call = Event::new();
+        q.set_num(256);
+        q.set_addr(0x1000, 0x2000, 0x3000);
+        q.set_kick(Some(kick.clone()));
+        q.set_call(Interrupt::from_event(call.clone()));
+        q.set_base(42);
+        let (resources, raw_base) = q.try_activate(test_mem()).unwrap();
+        assert_eq!(raw_base, 42);
+        kick.signal();
+        assert!(resources.event.try_wait());
+        assert!(!kick.try_wait());
+        resources.notify.deliver();
+        assert!(call.try_wait());
+        assert!(!call.try_wait());
+
+        let mut no_call = QueueSetup::new();
+        no_call.set_num(128);
+        no_call.set_addr(0x1000, 0x2000, 0x3000);
+        no_call.set_kick(Some(Event::new()));
+        let (res, _) = no_call.try_activate(test_mem()).unwrap();
+        res.notify.deliver();
+        assert!(!res.notify.event().unwrap().try_wait());
+    }
+
+    // Test: Reset a configured queue holding saved cursors and a call event.
+    // Expected: Saved state, base, active flag, and old call event are cleared.
+    #[test]
+    fn reset_clears_saved_state_and_old_call_interrupt() {
+        let mut q = QueueSetup::new();
+        let old_call = Event::new();
+        q.set_num(256);
+        q.set_addr(0x1000, 0x2000, 0x3000);
+        q.set_kick(Some(Event::new()));
+        q.set_call(Interrupt::from_event(old_call.clone()));
+        q.set_base(10);
+        q.set_inactive_with_state(QueueState {
+            avail_index: 23,
+            used_index: 45,
+        });
+        q.set_active();
+        q.reset();
+        assert!(!q.is_active() && !q.is_started());
+        assert!(q.take_saved_state().is_none());
+        assert!(q.try_activate(test_mem()).is_none());
+        q.set_kick(Some(Event::new()));
+        assert!(q.try_activate(test_mem()).is_none());
+        q.set_addr(0, 0x100, 0x200);
+        assert!(q.try_activate(test_mem()).is_none());
+        q.set_num(64);
+        let (resources, base) = q.try_activate(test_mem()).unwrap();
+        assert_eq!(base, 0);
+        resources.notify.deliver();
+        assert!(!old_call.try_wait());
+    }
+
+    // Test: Reactivate a configured queue with distinct guest memory backings.
+    // Expected: Packed base and kick/call survive while memory swaps cleanly.
+    #[test]
+    fn reactivation_retains_endpoints_across_memory_backings() {
+        let mut q = QueueSetup::new();
+        let kick = Event::new();
+        let call = Event::new();
+        q.set_num(64);
+        q.set_addr(0x1000, 0x2000, 0x3000);
+        q.set_kick(Some(kick.clone()));
+        q.set_call(Interrupt::from_event(call.clone()));
+        q.set_base(0x8045_8023);
+        let first = test_mem();
+        first.write_plain(0, &0x1234_5678u32).unwrap();
+        let second = test_mem();
+        second.write_plain(0, &0xabcd_ef01u32).unwrap();
+        for (memory, expected) in [(first, 0x1234_5678u32), (second, 0xabcd_ef01u32)] {
+            let (resources, base) = q.try_activate(memory).unwrap();
+            assert_eq!(base, 0x8045_8023);
+            assert_eq!(
+                resources.guest_memory.read_plain::<u32>(0).unwrap(),
+                expected
+            );
+            kick.signal();
+            assert!(resources.event.try_wait());
+            resources.notify.deliver();
+            assert!(call.try_wait());
+        }
+    }
+}

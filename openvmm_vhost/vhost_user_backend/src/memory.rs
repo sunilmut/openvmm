@@ -141,3 +141,6 @@ pub fn va_to_gpa(regions: &[MemoryRegionInfo], va: u64) -> Result<u64, UnmappedV
     }
     Err(UnmappedVa { va })
 }
+
+#[cfg(test)]
+mod tests;
