@@ -313,3 +313,6 @@ mod tests {
         assert_eq!(disk.id(), disk_backend_resources::FileDiskHandle::ID);
     }
 }
+
+#[cfg(test)]
+mod tests_behavior;

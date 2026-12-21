@@ -418,4 +418,6 @@ mod tests {
             "unexpected error: {err}"
         );
     }
+
+    mod publish_behavior;
 }
