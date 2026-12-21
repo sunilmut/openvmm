@@ -2908,4 +2908,6 @@ mod tests {
 
         backend_task.await;
     }
+
+    mod behavior_tests;
 }
