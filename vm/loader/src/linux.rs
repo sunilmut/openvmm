@@ -1957,3 +1957,6 @@ mod tests {
         assert!(importer.imports.is_empty());
     }
 }
+
+#[cfg(test)]
+pub(crate) mod boot_tests;

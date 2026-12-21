@@ -527,3 +527,6 @@ where
     /// of 0 indicates the end of the list.
     fn set_imported_regions_config_page(&mut self, page_base: u64);
 }
+
+#[cfg(test)]
+mod tests;
