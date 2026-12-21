@@ -2724,3 +2724,7 @@ impl Endpoint for MockEndpointWithTxOffloads {
         pending().await
     }
 }
+
+mod buffer_tests;
+mod device_tests;
+mod tx_tests;
