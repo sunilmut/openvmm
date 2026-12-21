@@ -646,3 +646,6 @@ mod tests {
         assert!(!root.path().join("link").exists());
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod behavior_tests;
