@@ -1,0 +1,245 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Unit tests for DVD media events, tray transitions, prevention, and sense.
+
+use super::extra_helpers::check_response;
+use super::test_helpers::new_scsi_dvd;
+use crate::scsi;
+use crate::scsidvd::SimpleScsiDvd;
+use guestmem::GuestMemory;
+use pal_async::async_test;
+use scsi_buffers::OwnedRequestBuffers;
+use scsi_core::AsyncScsiDisk;
+use scsi_core::Request;
+use scsi_core::ScsiSaveRestore;
+use test_with_tracing::test;
+
+fn event_request(mask: u8, allocation: u16) -> [u8; 16] {
+    let mut cdb = [0; 16];
+    cdb[0] = 0x4a;
+    cdb[1] = 1;
+    cdb[4] = mask;
+    cdb[7..9].copy_from_slice(&allocation.to_be_bytes());
+    cdb
+}
+
+async fn media_event(dvd: &SimpleScsiDvd, event: u8, status: u8) {
+    check_response(
+        dvd,
+        event_request(0x10, 8),
+        128,
+        &[0, 6, 4, 0x7e, event, status, 0, 0],
+    )
+    .await;
+}
+
+async fn control(dvd: &SimpleScsiDvd, operation: u8, flags: u8) {
+    let mut cdb = [0; 16];
+    cdb[0] = operation;
+    cdb[4] = flags;
+    check_response(dvd, cdb, 0, &[]).await;
+}
+
+async fn check_prevent_removal_case(present: bool) {
+    let (loaded, _) = new_scsi_dvd(2048, 2048, 1024, false);
+    let dvd = if present {
+        loaded
+    } else {
+        SimpleScsiDvd::new(None)
+    };
+    dvd.clear_nexus_state();
+    control(&dvd, 0x1e, 3).await;
+    let memory = GuestMemory::allocate(4096);
+    let buffers = OwnedRequestBuffers::linear(0, 0, false);
+    let mut cdb = [0; 16];
+    cdb[0] = 0x1b;
+    cdb[4] = 2;
+    let result = dvd
+        .execute_scsi(&buffers.buffer(&memory), &Request { cdb, srb_flags: 0 })
+        .await;
+    assert_eq!(result.scsi_status, scsi::ScsiStatus::CHECK_CONDITION);
+    assert_eq!(result.srb_status, scsi::srb::SrbStatus::ERROR);
+    assert_eq!(result.tx, 0);
+    let sense = result.sense_data.unwrap();
+    let expected_key = if present {
+        scsi::SenseKey::ILLEGAL_REQUEST
+    } else {
+        scsi::SenseKey::NOT_READY
+    };
+    assert_eq!(sense.header.sense_key, expected_key);
+    assert_eq!(
+        sense.additional_sense_code,
+        scsi::AdditionalSenseCode::MEDIUM_REMOVAL_PREVENTED
+    );
+    assert_eq!(sense.additional_sense_code_qualifier, 2);
+    media_event(&dvd, 0, if present { 2 } else { 0 }).await;
+    dvd.clear_nexus_state();
+    control(&dvd, 0x1b, 2).await;
+    media_event(&dvd, if present { 3 } else { 0 }, 1).await;
+}
+
+async fn check_absent_media_op(dvd: &SimpleScsiDvd, operation: u8, qualifier: u8) {
+    let memory = GuestMemory::allocate(4096);
+    memory.write_at(0, &[0xa5; 256]).unwrap();
+    let buffers = OwnedRequestBuffers::linear(16, 128, true);
+    let mut cdb = [0; 16];
+    cdb[0] = operation;
+    if operation == 0x51 {
+        cdb[8] = 32;
+    }
+    if operation == 0xad {
+        cdb[9] = 16;
+    }
+    let result = dvd
+        .execute_scsi(&buffers.buffer(&memory), &Request { cdb, srb_flags: 0 })
+        .await;
+    assert_eq!(result.scsi_status, scsi::ScsiStatus::CHECK_CONDITION);
+    assert_eq!(result.srb_status, scsi::srb::SrbStatus::ERROR);
+    assert_eq!(result.tx, 0);
+    let sense = result.sense_data.unwrap();
+    assert_eq!(sense.header.sense_key, scsi::SenseKey::NOT_READY);
+    assert_eq!(
+        sense.additional_sense_code,
+        scsi::AdditionalSenseCode::NO_MEDIA_IN_DEVICE
+    );
+    assert_eq!(sense.additional_sense_code_qualifier, qualifier);
+    let mut actual = [0; 256];
+    memory.read_at(0, &mut actual).unwrap();
+    assert_eq!(actual, [0xa5; 256]);
+}
+
+// Test: Poll initial loaded medium, remove it externally, and poll empty DVD.
+// Expected: Removal/arrival fire once, followed by steady no-change state.
+#[async_test]
+async fn dvd_media_events_deliver_each_transition_once() {
+    let (dvd, _) = new_scsi_dvd(2048, 2048, 1024, false);
+    media_event(&dvd, 3, 1).await;
+    media_event(&dvd, 2, 2).await;
+    media_event(&dvd, 0, 2).await;
+    dvd.change_media(None);
+    media_event(&dvd, 3, 1).await;
+    media_event(&dvd, 0, 1).await;
+    let empty = SimpleScsiDvd::new(None);
+    media_event(&empty, 3, 0).await;
+    media_event(&empty, 0, 0).await;
+}
+
+// Test: Query each notification class with persistent prevention and prefixes.
+// Expected: Class IDs, flags, priority, and guarded truncation match spec.
+#[async_test]
+async fn dvd_notification_classes_report_persistent_policy_and_exact_prefixes() {
+    let (dvd, _) = new_scsi_dvd(2048, 2048, 1024, false);
+    dvd.clear_nexus_state();
+    for persistent in [false, true] {
+        control(&dvd, 0x1e, if persistent { 3 } else { 0 }).await;
+        let p = if persistent { 0x80 } else { 0 };
+        for (mask, class, status) in [
+            (2, 1, p),
+            (4, 2, 1),
+            (8, 3, p),
+            (16, 4, 2),
+            (32, 5, p),
+            (64, 6, 0),
+            (0x7e, 1, p),
+        ] {
+            let expected = [0, 6, class, 0x7e, 0, status, 0, 0];
+            for alloc in 0..=8 {
+                let slice = &expected[..usize::from(alloc)];
+                check_response(&dvd, event_request(mask, alloc), 128, slice).await;
+            }
+        }
+    }
+}
+
+// Test: Save after removal phase, consume arrival, restore, and poll again.
+// Expected: Restore replays pending arrival; clear_nexus drops later events.
+#[async_test]
+async fn dvd_checkpoint_preserves_pending_arrival_and_nexus_clear_discards_events() {
+    let (dvd, _) = new_scsi_dvd(2048, 2048, 1024, false);
+    media_event(&dvd, 3, 1).await;
+    let saved = dvd.save().unwrap().unwrap();
+    media_event(&dvd, 2, 2).await;
+    media_event(&dvd, 0, 2).await;
+    dvd.restore(&saved).unwrap();
+    media_event(&dvd, 2, 2).await;
+    media_event(&dvd, 0, 2).await;
+    dvd.change_media(None);
+    dvd.clear_nexus_state();
+    media_event(&dvd, 0, 1).await;
+}
+
+// Test: Start/stop medium, eject, close empty tray, and eject empty again.
+// Expected: Motor keeps media; eject removes once; close stays empty.
+#[async_test]
+async fn dvd_guest_eject_and_load_preserve_tray_and_media_semantics() {
+    let (dvd, _) = new_scsi_dvd(2048, 2048, 1024, false);
+    dvd.clear_nexus_state();
+    control(&dvd, 0x1b, 0).await;
+    control(&dvd, 0x1b, 1).await;
+    media_event(&dvd, 0, 2).await;
+    control(&dvd, 0x1b, 2).await;
+    media_event(&dvd, 3, 1).await;
+    media_event(&dvd, 0, 1).await;
+    control(&dvd, 0x1b, 3).await;
+    media_event(&dvd, 0, 0).await;
+    control(&dvd, 0x1b, 2).await;
+    media_event(&dvd, 0, 1).await;
+}
+
+// Test: Prevent ejection with and without media, then clear nexus and retry.
+// Expected: Lock returns MEDIUM_REMOVAL_PREVENTED; clear_nexus permits eject.
+#[async_test]
+async fn dvd_prevent_removal_blocks_ejection_until_nexus_reset() {
+    for present in [false, true] {
+        check_prevent_removal_case(present).await;
+    }
+}
+
+// Test: Request async event notification or an oversized event allocation.
+// Expected: Errors transfer nothing, preserve memory, and keep pending event.
+#[async_test]
+async fn invalid_dvd_event_requests_preserve_memory_and_pending_transition() {
+    for oversized in [false, true] {
+        let (dvd, _) = new_scsi_dvd(2048, 2048, 1024, false);
+        let memory = GuestMemory::allocate(4096);
+        memory.write_at(0, &[0xa5; 256]).unwrap();
+        let buffers = OwnedRequestBuffers::linear(16, 128, true);
+        let mut cdb = event_request(16, if oversized { 129 } else { 8 });
+        if !oversized {
+            cdb[1] = 0;
+        }
+        let result = dvd
+            .execute_scsi(&buffers.buffer(&memory), &Request { cdb, srb_flags: 0 })
+            .await;
+        assert_eq!(result.scsi_status, scsi::ScsiStatus::CHECK_CONDITION);
+        let expected_srb = if oversized {
+            scsi::srb::SrbStatus::DATA_OVERRUN
+        } else {
+            scsi::srb::SrbStatus::ERROR
+        };
+        assert_eq!((result.srb_status, result.tx), (expected_srb, 0));
+        let mut actual = [0; 256];
+        memory.read_at(0, &mut actual).unwrap();
+        assert_eq!(actual, [0xa5; 256]);
+        media_event(&dvd, 3, 1).await;
+    }
+}
+
+// Test: Poll readiness and media commands across loaded/closed/open/closed.
+// Expected: Loaded is ready; empty reports NOT READY with tray qualifier.
+#[async_test]
+async fn dvd_absent_media_reports_readiness_and_tray_specific_sense() {
+    let (loaded, _) = new_scsi_dvd(2048, 2048, 1024, false);
+    check_response(&loaded, [0; 16], 0, &[]).await;
+    let dvd = SimpleScsiDvd::new(None);
+    dvd.clear_nexus_state();
+    for (movement, qualifier) in [(None, 1), (Some(2), 2), (Some(3), 1)] {
+        if let Some(flags) = movement {
+            control(&dvd, 0x1b, flags).await;
+        }
+        for operation in [0, 0x51, 0xad] {
+            check_absent_media_op(&dvd, operation, qualifier).await;
+        }
+    }
+}
