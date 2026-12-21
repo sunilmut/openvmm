@@ -17,3 +17,6 @@ pub mod statemachine_tests;
 
 /// End-to-end tests that drive the emulator through serialized command packets.
 pub mod endtoend_tests;
+
+/// Additional tests for failures, retries, reports, and wire validation.
+pub mod failure_behavior_tests;
