@@ -1947,3 +1947,167 @@ mod test {
         assert_eq!(data, Some(expected));
     }
 }
+
+#[cfg(test)]
+mod additional_tests {
+    use super::*;
+    use pal_async::async_test;
+    use test_with_tracing::test;
+    use ucs2::Ucs2LeVec;
+    use uefi_nvram_storage::in_memory::InMemoryNvram;
+    use vmcore::save_restore::SaveRestore;
+
+    async fn set_var(
+        nvram: &mut NvramSpecServices<InMemoryNvram>,
+        name: &[u8],
+        attr: u32,
+        data: &[u8],
+    ) -> NvramResult<()> {
+        nvram
+            .uefi_set_variable(
+                Some(name),
+                Guid::default(),
+                attr,
+                data.len() as u32,
+                Some(data.to_vec()),
+            )
+            .await
+    }
+
+    async fn get_var(
+        nvram: &mut NvramSpecServices<InMemoryNvram>,
+        name: &[u8],
+    ) -> NvramResult<(u32, Option<Vec<u8>>)> {
+        let mut attr = 0;
+        let mut size = 1024;
+        let NvramResult(data, status, err) = nvram
+            .uefi_get_variable(Some(name), Guid::default(), &mut attr, &mut size, false)
+            .await;
+        NvramResult((attr, data), status, err)
+    }
+
+    async fn probe_var(
+        nvram: &mut NvramSpecServices<InMemoryNvram>,
+        name: &[u8],
+        size: &mut u32,
+        null_buf: bool,
+    ) -> (u32, NvramResult<Option<Vec<u8>>>) {
+        let mut attr = 0;
+        let res = nvram
+            .uefi_get_variable(Some(name), Guid::default(), &mut attr, size, null_buf)
+            .await;
+        (attr, res)
+    }
+
+    async fn assert_get_ok(
+        nvram: &mut NvramSpecServices<InMemoryNvram>,
+        name: &[u8],
+        exp_attr: u32,
+        exp_data: &[u8],
+    ) {
+        let NvramResult((a, d), s, e) = get_var(nvram, name).await;
+        assert_eq!(
+            (a, d, s),
+            (exp_attr, Some(exp_data.to_vec()), EfiStatus::SUCCESS)
+        );
+        assert!(e.is_none());
+    }
+
+    // Test: Probe an existing variable with a null zero-capacity data buffer.
+    // Expected: Probe returns BUFFER_TOO_SMALL with exact size/attributes.
+    #[async_test]
+    #[ignore = "Product bug: null-buffer size probe returns SUCCESS and variable data instead of BUFFER_TOO_SMALL"]
+    async fn known_bug_get_variable_null_buffer_probe_reports_required_capacity() {
+        let mut nvram = NvramSpecServices::new(InMemoryNvram::new());
+        nvram.prepare_for_boot();
+        let name = Ucs2LeVec::from("ProbeVariable");
+        let attrs: u32 = EfiVariableAttributes::DEFAULT_ATTRIBUTES.into();
+        let NvramResult((), status, _) =
+            set_var(&mut nvram, name.as_bytes(), attrs, b"firmware").await;
+        assert_eq!(status, EfiStatus::SUCCESS);
+        let mut size = 0;
+        let (ret_attr, NvramResult(data, status, err)) =
+            probe_var(&mut nvram, name.as_bytes(), &mut size, true).await;
+        assert_eq!((data, status), (None, EfiStatus::BUFFER_TOO_SMALL));
+        assert!(err.is_none());
+        assert_eq!((ret_attr, size), (attrs, 8));
+        let (ret_attr, NvramResult(data, status, err)) =
+            probe_var(&mut nvram, name.as_bytes(), &mut size, false).await;
+        assert_eq!(
+            (data, status),
+            (Some(b"firmware".to_vec()), EfiStatus::SUCCESS)
+        );
+        assert!(err.is_none());
+        assert_eq!((ret_attr, size), (attrs, 8));
+    }
+
+    // Test: Probe a variable with undersized non-null buffers then exact retry.
+    // Expected: Short probes return BUFFER_TOO_SMALL; exact retry returns data.
+    #[async_test]
+    async fn get_variable_short_buffer_probes_preserve_value_for_exact_retry() {
+        let mut nvram = NvramSpecServices::new(InMemoryNvram::new());
+        nvram.prepare_for_boot();
+        let name = Ucs2LeVec::from("RetryVariable");
+        let attrs: u32 = EfiVariableAttributes::DEFAULT_ATTRIBUTES.into();
+        let NvramResult((), status, _) =
+            set_var(&mut nvram, name.as_bytes(), attrs, b"firmware").await;
+        assert_eq!(status, EfiStatus::SUCCESS);
+        for mut size in [0, 1, 7] {
+            let (ret_attr, NvramResult(data, status, err)) =
+                probe_var(&mut nvram, name.as_bytes(), &mut size, false).await;
+            assert_eq!((data, status), (None, EfiStatus::BUFFER_TOO_SMALL));
+            assert!(err.is_none());
+            assert_eq!((ret_attr, size), (attrs, 8));
+            let (ret_attr, NvramResult(data, status, err)) =
+                probe_var(&mut nvram, name.as_bytes(), &mut size, false).await;
+            assert_eq!(
+                (data, status),
+                (Some(b"firmware".to_vec()), EfiStatus::SUCCESS)
+            );
+            assert!(err.is_none());
+            assert_eq!((ret_attr, size), (attrs, 8));
+        }
+    }
+
+    async fn saved_runtime_nvram(
+        rt_name: &[u8],
+        rt_attr: u32,
+        boot_name: &[u8],
+        boot_attr: u32,
+    ) -> NvramSpecServices<InMemoryNvram> {
+        let mut src = NvramSpecServices::new(InMemoryNvram::new());
+        src.prepare_for_boot();
+        let s1 = set_var(&mut src, rt_name, rt_attr, b"rt").await.1;
+        let s2 = set_var(&mut src, boot_name, boot_attr, b"boot").await.1;
+        assert_eq!((s1, s2), (EfiStatus::SUCCESS, EfiStatus::SUCCESS));
+        src.exit_boot_services();
+        let mut restored = NvramSpecServices::new(InMemoryNvram::new());
+        restored.restore(src.save().unwrap()).unwrap();
+        restored
+    }
+
+    // Test: Restore runtime NVRAM with peer variables, then reset for boot.
+    // Expected: Runtime visibility survives restore; reset reveals boot data.
+    #[async_test]
+    async fn runtime_visibility_survives_restore_and_reset_preserves_peer_values() {
+        let rt_name = Ucs2LeVec::from("RuntimePeer");
+        let boot_name = Ucs2LeVec::from("BootPeer");
+        let rt_attr: u32 = EfiVariableAttributes::DEFAULT_ATTRIBUTES.into();
+        let boot_attr: u32 = EfiVariableAttributes::DEFAULT_ATTRIBUTES
+            .with_runtime_access(false)
+            .into();
+        let mut restored =
+            saved_runtime_nvram(rt_name.as_bytes(), rt_attr, boot_name.as_bytes(), boot_attr).await;
+        assert_get_ok(&mut restored, rt_name.as_bytes(), rt_attr, b"rt").await;
+        let NvramResult((a, d), s, e) = get_var(&mut restored, boot_name.as_bytes()).await;
+        assert_eq!((a, d, s), (0, None, EfiStatus::NOT_FOUND));
+        assert!(matches!(e, Some(NvramError::InvalidRuntimeAccess)));
+        let NvramResult((), s, e) =
+            set_var(&mut restored, boot_name.as_bytes(), boot_attr, b"x").await;
+        assert_eq!(s, EfiStatus::INVALID_PARAMETER);
+        assert!(matches!(e, Some(NvramError::InvalidRuntimeAccess)));
+        restored.reset();
+        restored.prepare_for_boot();
+        assert_get_ok(&mut restored, boot_name.as_bytes(), boot_attr, b"boot").await;
+    }
+}

@@ -303,3 +303,60 @@ mod tests {
         service.set_time(init_time).unwrap();
     }
 }
+
+#[cfg(test)]
+mod additional_tests {
+    use super::*;
+    use local_clock::MockLocalClock;
+    use local_clock::MockLocalClockAccessor;
+    use std::time::Duration;
+    use test_with_tracing::test;
+    use vmcore::save_restore::SaveRestore;
+
+    fn make_time_service() -> (MockLocalClockAccessor, TimeServices) {
+        let clock = MockLocalClock::new();
+        let accessor = clock.accessor();
+        (accessor, TimeServices::new(Box::new(clock)))
+    }
+
+    fn leap_second_before_march() -> EFI_TIME {
+        EFI_TIME {
+            year: 2024,
+            month: 2,
+            day: 29,
+            hour: 23,
+            minute: 59,
+            second: 59,
+            timezone: EfiTimezone(-480),
+            daylight: EfiDaylight::new().with_adjust_daylight(true),
+            ..EFI_TIME::default()
+        }
+    }
+
+    // Test: Restore timezone/daylight metadata after advancing the mock clock.
+    // Expected: GetTime uses restored metadata with the current clock instant.
+    #[test]
+    fn restore_preserves_metadata_without_rewinding_clock() {
+        let (clock, mut service) = make_time_service();
+        let time = leap_second_before_march();
+        service.set_time(time).unwrap();
+        let saved = service.save().unwrap();
+        let changed = EFI_TIME {
+            timezone: EfiTimezone(60),
+            daylight: EfiDaylight::new(),
+            ..time
+        };
+        service.set_time(changed).unwrap();
+        clock.tick(Duration::from_secs(2));
+        service.restore(saved).unwrap();
+        let expected = EFI_TIME {
+            month: 3,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 1,
+            ..time
+        };
+        assert_eq!(service.get_time().unwrap(), expected);
+    }
+}
