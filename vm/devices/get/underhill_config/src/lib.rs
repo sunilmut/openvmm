@@ -412,3 +412,6 @@ impl std::fmt::Display for Vtl2SettingsErrorInfoVec {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;
