@@ -248,3 +248,37 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod additional_tests {
+    use super::*;
+    use base64::Engine;
+    use test_with_tracing::test;
+
+    // Test: Parse framed v1/v2 CPS payloads with every byte value in ciphertext
+    //       and padding beyond declared response size.
+    // Expected: Key and reference bytes survive, trailing bytes are excluded,
+    //       and owned results survive overwriting the input buffer.
+    #[test]
+    fn response_versions_preserve_complete_keys_and_owned_references() {
+        let expected_key: Vec<u8> = (0..=255).collect();
+        let ct = base64::engine::general_purpose::STANDARD.encode(&expected_key);
+        let payload = format!(
+            r#"{{"DiskEncryptionSettings":{{"encryption_info":{{"aes_info":{{"ciphertext":"{ct}"}},"key_reference":{{"key_info":{{"host":"key-host"}},"attestation_info":{{"host":"report-host"}}}}}}}}}}"#
+        );
+        let expected_ref =
+            br#"{"attestation_info":{"host":"report-host"},"key_info":{"host":"key-host"}}"#;
+        for (version, header_size) in [(1u32, 8usize), (2, 32)] {
+            let declared_size = (header_size + payload.len()) as u32;
+            let mut response = declared_size.to_le_bytes().to_vec();
+            response.extend_from_slice(&version.to_le_bytes());
+            response.resize(header_size, 0);
+            response.extend_from_slice(payload.as_bytes());
+            response.extend_from_slice(b"not part of the JSON payload");
+            let parsed = parse_response(&response).unwrap();
+            response.fill(0xa5);
+            assert_eq!(parsed.wrapped_key, expected_key);
+            assert_eq!(parsed.key_reference, expected_ref);
+        }
+    }
+}

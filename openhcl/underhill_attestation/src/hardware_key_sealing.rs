@@ -693,3 +693,57 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod additional_tests {
+    use super::*;
+    use test_with_tracing::test;
+    use zerocopy::IntoBytes;
+
+    const TDX_TEE_SVN: [u8; 16] = [
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e,
+        0x1f,
+    ];
+    const TDX_CPU_SVN: [u8; 16] = [
+        0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae,
+        0xaf,
+    ];
+    const EXPECTED_TDX_HEADER: [u8; 48] = [
+        3, 0, 0, 0, 128, 0, 0, 0, 1, 0, 0, 0, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+        0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+        0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf, 1, 0, 0, 0,
+    ];
+
+    // Test: Seal a DEK with distinct TDX TEE and CPU SVN bytes.
+    // Expected: Complete v3 header matches disk ABI and keeps both vectors.
+    #[test]
+    fn tdx_protector_header_preserves_both_svn_vectors() {
+        let plaintext = [0xab; 32];
+        // Supply local crypto keys, not a real TEE or derivation service.
+        let keys = HardwareDerivedKeys {
+            policy: tee_call::KeyDerivationPolicy {
+                svn: tee_call::KeyDerivationSvn::Tdx {
+                    tee_tcb_svn: TDX_TEE_SVN,
+                    cpu_svn: TDX_CPU_SVN,
+                },
+                mix_measurement: true,
+            },
+            aes_key: [0x21; 32],
+            hmac_key: [0x43; 32],
+        };
+        let protector = seal_key(&keys, &plaintext).unwrap();
+        assert_eq!(protector.header.as_bytes(), &EXPECTED_TDX_HEADER);
+        assert_eq!(protector.unseal_key(&keys).unwrap(), plaintext);
+        let policy = HwKeyProtector::V3(protector)
+            .key_derivation_policy()
+            .unwrap();
+        assert!(policy.mix_measurement);
+        assert!(matches!(
+            policy.svn,
+            tee_call::KeyDerivationSvn::Tdx {
+                tee_tcb_svn,
+                cpu_svn,
+            } if tee_tcb_svn == TDX_TEE_SVN && cpu_svn == TDX_CPU_SVN
+        ));
+    }
+}

@@ -1306,3 +1306,67 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod additional_tests {
+    use super::*;
+    use openhcl_attestation_protocol::igvm_attest::get::IGVM_ATTEST_REQUEST_CURRENT_VERSION;
+    use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestRequestBase;
+    use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestRequestDataExt;
+    use openhcl_attestation_protocol::igvm_attest::get::SNP_VM_REPORT_SIZE;
+    use test_with_tracing::test;
+    use zerocopy::FromBytes;
+
+    // Test: Serialize a nonzero SNP report into a v2 AK cert request.
+    // Expected: Report bytes, zero padding, header fields, and caps survive.
+    #[test]
+    fn create_request_preserves_nonzero_snp_report_bytes() {
+        let report = [0x6d; SNP_VM_REPORT_SIZE];
+        let request = create_request(
+            IGVM_ATTEST_REQUEST_CURRENT_VERSION,
+            IgvmAttestRequestType::AK_CERT_REQUEST,
+            &[],
+            &report,
+            &ReportType::Snp,
+            IgvmAttestHashType::SHA_256,
+        )
+        .unwrap();
+        let (base, remaining) = IgvmAttestRequestBase::read_from_prefix(&request).unwrap();
+        assert_eq!(&base.attestation_report[..report.len()], &report);
+        assert!(
+            base.attestation_report[report.len()..]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        assert_eq!(
+            base.header.request_type,
+            IgvmAttestRequestType::AK_CERT_REQUEST
+        );
+        assert_eq!(base.header.report_size as usize, request.len());
+        let (ext, claims) = IgvmAttestRequestDataExt::read_from_prefix(remaining).unwrap();
+        assert_eq!(u32::from(ext.capability_bitmap), 0x0f);
+        assert!(claims.is_empty());
+    }
+
+    // Test: Serialize an oversized SNP report exceeding the wire report slot.
+    // Expected: Returns InvalidAttestationReportSize with exact sizes.
+    #[test]
+    fn create_request_rejects_oversized_snp_report() {
+        let err = create_request(
+            IGVM_ATTEST_REQUEST_CURRENT_VERSION,
+            IgvmAttestRequestType::AK_CERT_REQUEST,
+            &[],
+            &[0u8; SNP_VM_REPORT_SIZE + 1],
+            &ReportType::Snp,
+            IgvmAttestHashType::SHA_256,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::InvalidAttestationReportSize {
+                report_size,
+                expected_size,
+            } if report_size == SNP_VM_REPORT_SIZE + 1 && expected_size == SNP_VM_REPORT_SIZE
+        ));
+    }
+}
