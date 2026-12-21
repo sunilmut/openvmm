@@ -1235,3 +1235,5 @@ async fn test_revoke_subchannels_before_primary(spawner: DefaultDriver) {
     }
     assert!(seen_primary, "primary rescind not observed");
 }
+
+mod control;

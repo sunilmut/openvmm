@@ -176,4 +176,62 @@ mod tests {
             assert_eq!(left.load(Ordering::Acquire), *right);
         })
     }
+
+    mod shared_interrupt_tests {
+        use super::super::*;
+        use guestmem::AccessType;
+        use guestmem::GuestMemory;
+        use parking_lot::Mutex;
+        use test_with_tracing::test;
+
+        // Test: Signal registered, unregistered, and unknown channels in RAM.
+        // Expected: Only registered channel fires; cleared flags never replay.
+        #[test]
+        fn shared_interrupt_discards_unregistered_channels() {
+            let gm = GuestMemory::allocate(4096);
+            let bitmap = ChannelBitmap::new(gm.lock_user_gpns(AccessType::Write, &[0]).unwrap());
+            let delivered = Arc::new(Mutex::new(Vec::new()));
+            for flag in [63, 64] {
+                let d = delivered.clone();
+                let irq = Interrupt::from_fn(move || d.lock().push(flag));
+                bitmap.register_channel(flag, irq);
+            }
+            bitmap.unregister_channel(63);
+            gm.write_plain(2048, &(1u64 << 63)).unwrap();
+            gm.write_plain(2056, &1u64).unwrap();
+            gm.write_plain(4088, &(1u64 << 63)).unwrap();
+            bitmap.handle_shared_interrupt();
+            assert_eq!(*delivered.lock(), [64]);
+            let mut received = [0xff; 2048];
+            gm.read_at(2048, &mut received).unwrap();
+            assert_eq!(received, [0; 2048]);
+            let d = delivered.clone();
+            bitmap.register_channel(63, Interrupt::from_fn(move || d.lock().push(63)));
+            bitmap.handle_shared_interrupt();
+            assert_eq!(*delivered.lock(), [64]);
+        }
+
+        // Test: Notify the guest twice while another event flag is pending.
+        // Expected: Each notification publishes its bit without clearing old.
+        #[test]
+        fn guest_interrupt_publishes_flag_before_delivery() {
+            let gm = GuestMemory::allocate(4096);
+            let locked = gm.lock_user_gpns(AccessType::Write, &[0]).unwrap();
+            let bitmap = Arc::new(ChannelBitmap::new(locked));
+            gm.write_plain(8, &1u64).unwrap();
+            let deliveries = Arc::new(Mutex::new(0));
+            let delivered = deliveries.clone();
+            let interrupt = ChannelBitmap::create_interrupt(
+                &Some(bitmap),
+                Interrupt::from_fn(move || {
+                    assert_eq!(gm.read_plain::<u64>(8).unwrap(), 3);
+                    *delivered.lock() += 1;
+                }),
+                65,
+            );
+            interrupt.deliver();
+            interrupt.deliver();
+            assert_eq!(*deliveries.lock(), 2);
+        }
+    }
 }
