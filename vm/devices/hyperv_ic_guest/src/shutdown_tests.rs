@@ -362,3 +362,6 @@ async fn stop_bounds_ready_negotiation_and_resume_preserves_versions(driver: Def
     stop_with_timeout(&mut task, &driver).await;
     assert!(host.recv(&mut buffer).now_or_never().is_none());
 }
+
+#[path = "shutdown_tests/protocol_tests.rs"]
+mod protocol_tests;
