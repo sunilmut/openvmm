@@ -1379,3 +1379,57 @@ pub(crate) mod user_token {
         assert!(ImpersonatingDriverSource::new("virtiofs-test".into(), file.into()).is_err());
     }
 }
+
+mod additional_tests {
+    use super::*;
+    use test_with_tracing::test;
+
+    async fn lookup_missing(harness: &mut TestHarness, head_desc: u16) {
+        let (unique, response) = harness.post_fuse_request(
+            head_desc,
+            FUSE_LOOKUP,
+            FUSE_ROOT_ID,
+            b"missing\0",
+            OUT_HEADER_SIZE,
+        );
+        assert_eq!(harness.wait_for_used().await, (head_desc, OUT_HEADER_SIZE));
+        let reply = harness.read_out_header(response);
+        assert_eq!(
+            (reply.unique, reply.len, reply.error),
+            (unique, OUT_HEADER_SIZE, -lx::ENOENT)
+        );
+    }
+
+    // Test: Stop a queue, post a request while stopped, then restore state.
+    // Expected: Pending request completes once with ENOENT and queue resumes.
+    #[async_test]
+    async fn stopped_queue_resumes_pending_request_once(driver: DefaultDriver) {
+        let mut harness = TestHarness::new(&driver);
+        harness.enable().await;
+        harness.fuse_init(0).await;
+        let state = harness.device.stop_queue(0).await.unwrap();
+        assert!(harness.device.stop_queue(0).await.is_none());
+        let (unique, resp) =
+            harness.post_fuse_request(2, FUSE_LOOKUP, FUSE_ROOT_ID, b"missing\0", OUT_HEADER_SIZE);
+        let resources = harness.resources();
+        harness
+            .device
+            .start_queue(0, resources, &VirtioDeviceFeatures::new(), Some(state))
+            .await
+            .unwrap();
+        assert!(harness.device.stop_queue(1).await.is_none());
+        assert_eq!(harness.wait_for_used().await, (2, OUT_HEADER_SIZE));
+        let reply = harness.read_out_header(resp);
+        assert_eq!(
+            (reply.unique, reply.len, reply.error),
+            (unique, OUT_HEADER_SIZE, -lx::ENOENT)
+        );
+        assert_eq!(
+            virtio::test_helpers::read_used_idx(&harness.mem, USED_ADDR),
+            harness.used_idx
+        );
+        assert_eq!(harness.used_idx, harness.avail_idx);
+        lookup_missing(&mut harness, 4).await;
+        assert_eq!(harness.used_idx, harness.avail_idx);
+    }
+}

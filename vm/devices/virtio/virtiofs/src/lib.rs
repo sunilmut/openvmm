@@ -7,6 +7,9 @@
 #![cfg_attr(windows, expect(unsafe_code))]
 
 mod aggregate;
+#[cfg(all(test, unix))]
+#[path = "tests/behavior.rs"]
+mod behavior_tests;
 mod file;
 mod inode;
 #[cfg(test)]
