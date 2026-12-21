@@ -20,3 +20,6 @@ pub mod minimal;
 mod power_button;
 pub mod slit;
 pub mod ssdt;
+
+#[cfg(test)]
+mod tests;

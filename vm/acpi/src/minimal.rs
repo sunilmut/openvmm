@@ -359,3 +359,63 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod additional_tests {
+    use super::*;
+    use crate::builder::OemInfo;
+    use alloc::vec;
+    use test_with_tracing::test;
+
+    const OEM: OemInfo = OemInfo {
+        oem_id: *b"HVLITE",
+        oem_tableid: *b"HVLITETB",
+        oem_revision: 0,
+        creator_id: *b"MSHV",
+        creator_revision: 0,
+    };
+
+    fn x86(cpus: &[Cpu], com_ports: [bool; 4]) -> BaseTables {
+        Platform {
+            cpus,
+            ram: &[Ram {
+                range: MemoryRange::new(0..0x8000_0000),
+                vnode: 0,
+            }],
+            arch: Arch::X86(X86 { com_ports }),
+        }
+        .build(&OEM)
+    }
+
+    // Test: Cross the MADT legacy APIC-ID and processor-UID boundaries.
+    // Expected: ID 254/UID 255 uses a legacy entry, while ID 255 or UID 256
+    //       uses x2APIC without truncation; FADT keeps a 64-bit DSDT pointer.
+    #[test]
+    fn apic_and_uid_boundaries_preserve_wire_identity() {
+        let mut cpus = vec![Cpu { id: 0, vnode: 0 }; 256];
+        cpus[254].id = 254;
+        cpus[255].id = 1;
+        let t = x86(&cpus, [false; 4]);
+        let tail = [
+            0, 8, 255, 254, 1, 0, 0, 0, 9, 16, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0,
+        ];
+        assert_eq!(&t.madt[t.madt.len() - 24..], &tail);
+        let t = x86(
+            &[Cpu {
+                id: 255,
+                vnode: 0x1234_5678,
+            }],
+            [false; 4],
+        );
+        let x2_madt = [9, 16, 0, 0, 255, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+        let x2_srat = [
+            2, 24, 0, 0, 0x78, 0x56, 0x34, 0x12, 255, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert_eq!(&t.madt[t.madt.len() - 16..], &x2_madt);
+        assert_eq!(&t.srat[48..72], &x2_srat);
+        let fadt = t.fadt(0x1234_5678_abcd_0000, &OEM);
+        assert_eq!(&fadt[40..44], &[0; 4]);
+        assert_eq!(&fadt[140..148], &[0, 0, 0xcd, 0xab, 0x78, 0x56, 0x34, 0x12]);
+        assert_eq!(fadt.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)), 0);
+    }
+}

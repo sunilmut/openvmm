@@ -229,3 +229,73 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod additional_tests {
+    use super::*;
+    use alloc::vec;
+    use test_with_tracing::test;
+
+    // Test: Serialize buffers across package-length and integer-width limits.
+    // Expected: Length prefixes describe every payload byte, and appending
+    //       preserves any existing prefix in the destination buffer.
+    #[test]
+    fn buffers_preserve_payload_at_encoding_boundaries() {
+        for (length, header) in [
+            (0, vec![0x11, 2, 0]),
+            (1, vec![0x11, 3, 1]),
+            (60, vec![0x11, 63, 0x0a, 60]),
+            (61, vec![0x11, 0x41, 4, 0x0a, 61]),
+            (62, vec![0x11, 0x42, 4, 0x0a, 62]),
+            (255, vec![0x11, 0x43, 0x10, 0x0a, 255]),
+            (256, vec![0x11, 0x45, 0x10, 0x0b, 0, 1]),
+        ] {
+            let payload: Vec<_> = (0..length).map(|i| (i % 251) as u8).collect();
+            let buffer = Buffer(&payload);
+            let mut expected = vec![0xaa, 0x55];
+            expected.extend_from_slice(&header);
+            expected.extend_from_slice(&payload);
+            let mut bytes = vec![0xaa, 0x55];
+            buffer.append_to_vec(&mut bytes);
+            assert_eq!(bytes, expected);
+            assert_eq!(buffer.to_bytes(), expected[2..]);
+        }
+    }
+
+    // Test: Mutate a source package after wrapping in NamedObject and append
+    //       to a non-empty destination vector.
+    // Expected: NamedObject owns its snapshot and preserves destination prefix.
+    #[test]
+    fn named_object_isolates_source_and_preserves_append_prefix() {
+        let mut package = Package(vec![0]);
+        let nobj = NamedObject::new(b"FOO", &package);
+        package.0[0] = 1;
+        let expected = [8, b'F', b'O', b'O', b'_', 0x12, 3, 1, 0];
+        assert_eq!(nobj.to_bytes(), expected);
+        let mut appended = vec![0xaa, 0x55];
+        nobj.append_to_vec(&mut appended);
+        assert_eq!(appended[..2], [0xaa, 0x55]);
+        assert_eq!(appended[2..], expected);
+    }
+
+    // Test: Encode named integers at byte, word, dword, and qword boundaries.
+    // Expected: Each value selects the minimal AML integer prefix and exact
+    //       little-endian bytes.
+    #[test]
+    fn named_integers_encode_width_boundaries() {
+        for (value, expected) in [
+            (0xff, vec![0x0a, 0xff]),
+            (0xffff, vec![0x0b, 0xff, 0xff]),
+            (0xffff_ffff, vec![0x0c, 0xff, 0xff, 0xff, 0xff]),
+            (0x1_0000_0000, vec![0x0e, 0, 0, 0, 0, 1, 0, 0, 0]),
+            (
+                u64::MAX,
+                vec![0x0e, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            ),
+        ] {
+            let bytes = NamedInteger::new(b"FOO", value).to_bytes();
+            assert_eq!(&bytes[..5], &[8, b'F', b'O', b'O', b'_']);
+            assert_eq!(&bytes[5..], expected);
+        }
+    }
+}

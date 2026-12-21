@@ -345,3 +345,153 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod additional_tests {
+    use super::*;
+    use test_with_tracing::test;
+
+    fn expected_bridge_wire(uid: u32, hdm: u64, chbcr: u64, restrictions: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0, 0, 32, 0]);
+        out.extend_from_slice(&uid.to_le_bytes());
+        out.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(&chbcr.to_le_bytes());
+        out.extend_from_slice(&[0, 0, 1, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(&[1, 0, 40, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(&hdm.to_le_bytes());
+        out.extend_from_slice(&[0, 0, 0, 32, 0, 0, 0, 0]);
+        out.extend_from_slice(&[0; 8]);
+        out.extend_from_slice(&restrictions.to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(&uid.to_le_bytes());
+        out
+    }
+
+    // Test: Serialize an empty CEDT and verify all header fields and checksum.
+    // Expected: Length is 36, revision is 2, OEM/creator fields match spec,
+    //       and the byte sum wraps to zero.
+    #[test]
+    fn empty_cedt_header_and_checksum_are_exact() {
+        let bytes = Cedt::new().to_bytes().unwrap();
+        assert_eq!(bytes.len(), 36);
+        assert_eq!(&bytes[0..4], b"CEDT");
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 36);
+        assert_eq!(bytes[8], 2);
+        assert_eq!(&bytes[10..24], b"MSFTVMCEDT01\0\0");
+        assert_eq!(
+            &bytes[24..],
+            &[1, 0, 0, 0, b'M', b'S', b'F', b'T', 0, 0, 0, 1]
+        );
+        assert_eq!(bytes.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)), 0);
+    }
+
+    // Test: Serialize two bridges with distinct UIDs, apertures, and flags.
+    // Expected: CHBS and CFMWS records match wire fixtures in order, total
+    //       length is 180, checksum is zero, and serialization is stable.
+    #[test]
+    fn multiple_bridges_preserve_complete_wire_records() {
+        let mut cedt = Cedt::new();
+        let mut expected = Vec::new();
+        for (uid, hdm, chbcr, restrictions) in [
+            (
+                0x1234_5678u32,
+                0x1_4000_0000u64,
+                0x2_1000_0000u64,
+                0x0015u16,
+            ),
+            (0x8765_4321, 0x3_8000_0000, 0x4_2000_0000, 0x000a),
+        ] {
+            cedt.add_cxl_host_bridge(
+                uid,
+                MemoryRange::new(hdm..hdm + 0x2000_0000),
+                MemoryRange::new(chbcr..chbcr + 0x10000),
+                restrictions,
+            )
+            .unwrap();
+            expected.extend_from_slice(&expected_bridge_wire(uid, hdm, chbcr, restrictions));
+        }
+        let bytes = cedt.to_bytes().unwrap();
+        assert_eq!(&bytes[36..], expected);
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 180);
+        assert_eq!(bytes.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)), 0);
+        assert_eq!(cedt.to_bytes().unwrap(), bytes);
+    }
+
+    fn invalid_bridge_cases(
+        hdm: MemoryRange,
+        chbcr: MemoryRange,
+    ) -> [(MemoryRange, MemoryRange, CedtHostBridgeError); 7] {
+        [
+            (
+                MemoryRange::EMPTY,
+                chbcr,
+                CedtHostBridgeError::EmptyHdmRange,
+            ),
+            (
+                hdm,
+                MemoryRange::EMPTY,
+                CedtHostBridgeError::EmptyChbcrRange,
+            ),
+            (
+                hdm,
+                MemoryRange::new(0x1000_0000..0x1000_f000),
+                CedtHostBridgeError::InvalidChbcrRangeLength {
+                    actual: 0xf000,
+                    expected: 0x10000,
+                },
+            ),
+            (
+                hdm,
+                MemoryRange::new(0x1000_0000..0x1001_1000),
+                CedtHostBridgeError::InvalidChbcrRangeLength {
+                    actual: 0x11000,
+                    expected: 0x10000,
+                },
+            ),
+            (
+                hdm,
+                MemoryRange::new(0x1000_1000..0x1001_1000),
+                CedtHostBridgeError::InvalidChbcrBaseAlignment {
+                    base: 0x1000_1000,
+                    alignment: 0x10000,
+                },
+            ),
+            (
+                MemoryRange::new(0x4000_1000..0x5000_1000),
+                chbcr,
+                CedtHostBridgeError::InvalidHdmBaseAlignment {
+                    base: 0x4000_1000,
+                    alignment: 0x1000_0000,
+                },
+            ),
+            (
+                MemoryRange::new(0x4000_0000..0x5000_1000),
+                chbcr,
+                CedtHostBridgeError::InvalidHdmSizeAlignment {
+                    size: 0x1000_1000,
+                    alignment: 0x1000_0000,
+                },
+            ),
+        ]
+    }
+
+    // Test: Reject empty, wrongly sized, and unaligned bridges after a valid
+    //       bridge.
+    // Expected: Each error variant matches exactly and never mutates the table.
+    #[test]
+    fn rejected_bridges_preserve_existing_table() {
+        let hdm = MemoryRange::new(0x4000_0000..0x5000_0000);
+        let chbcr = MemoryRange::new(0x1000_0000..0x1001_0000);
+        let mut cedt = Cedt::new();
+        cedt.add_cxl_host_bridge(7, hdm, chbcr, 0x15).unwrap();
+        let before = cedt.to_bytes().unwrap();
+        for (bad_hdm, bad_chbcr, error) in invalid_bridge_cases(hdm, chbcr) {
+            assert_eq!(
+                cedt.add_cxl_host_bridge(9, bad_hdm, bad_chbcr, 0x0a),
+                Err(error)
+            );
+            assert_eq!(cedt.to_bytes().unwrap(), before);
+        }
+    }
+}
