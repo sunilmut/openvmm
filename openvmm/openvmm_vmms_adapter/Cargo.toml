@@ -20,6 +20,8 @@ openvmm_ttrpc_vmservice.workspace = true
 pal.workspace = true
 pal_async.workspace = true
 parking_lot.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["std"] }
 tracing.workspace = true
 vmswitch.workspace = true
 windows-sys = { workspace = true, features = [

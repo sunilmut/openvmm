@@ -6592,6 +6592,8 @@ dependencies = [
  "pal",
  "pal_async",
  "parking_lot",
+ "serde",
+ "serde_json",
  "tempfile",
  "tracing",
  "unix_socket",

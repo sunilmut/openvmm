@@ -10,9 +10,9 @@
 // dereferences caller-supplied C pointers after explicit null/size validation.
 #![expect(unsafe_code)]
 
-use crate::config::DEFAULT_MEMORY_MB;
-use crate::config::DEFAULT_PROCESSOR_COUNT;
+use crate::config::HostLaunchParams;
 use crate::config::WorkerConfig;
+use crate::hcs_schema::MAX_HCS_JSON_BYTES;
 use crate::win32;
 use crate::worker::OpenVmmWorker;
 use crate::worker::VmState;
@@ -148,23 +148,6 @@ pub enum OpenVmmVmmsGuestPowerOp {
     Hibernate = 3,
 }
 
-/// Synthetic VMBus NIC attached to a Hyper-V VMSwitch DirectIO port.
-#[repr(C)]
-pub struct OpenVmmVmmsNicConfig {
-    /// Must equal `size_of::<OpenVmmVmmsNicConfig>() as u32`.
-    pub struct_size: u32,
-    /// Required UTF-16 NUL-terminated VMBus channel instance GUID string.
-    pub nic_id: *const u16,
-    /// Required UTF-16 NUL-terminated MAC address (`12-34-56-78-9A-BC`).
-    pub mac_address: *const u16,
-    /// Required UTF-16 NUL-terminated Hyper-V VMSwitch GUID string.
-    pub switch_id: *const u16,
-    /// Required UTF-16 NUL-terminated VMSwitch DIO port GUID string.
-    pub port_id: *const u16,
-}
-
-const MAX_NIC_COUNT: u32 = 64;
-
 /// Optional callback invoked when the guest halts on its own (e.g., guest ACPI
 /// power-off or Hyper-V IC shutdown) outside an adapter-initiated teardown.
 ///
@@ -185,26 +168,17 @@ pub struct OpenVmmVmmsCreateParams {
     pub openvmm_path: *const u16,
     /// Required UTF-16 NUL-terminated path to UEFI firmware (`MSVM.fd`).
     pub firmware_path: *const u16,
-    /// Optional UTF-16 NUL-terminated path to primary SCSI disk (`.vhd`/`.vhdx`).
-    pub disk_path: *const u16,
-    /// Optional UTF-16 NUL-terminated COM1 named pipe path (`\\.\pipe\...`).
-    pub com1_pipe_path: *const u16,
     /// Required UTF-16 NUL-terminated directory for sockets and logs.
     pub log_directory: *const u16,
-    /// Guest RAM in MiB (`0` uses adapter default).
-    pub memory_mb: u64,
-    /// Guest virtual processor count (`0` uses adapter default).
-    pub processor_count: u32,
-    /// Non-zero to enable UEFI Secure Boot enforcement.
-    pub secure_boot_enabled: u8,
+    /// Required UTF-8 Windows HCS `Schema::ComputeSystem` JSON buffer.
+    pub vm_config_json: *const u8,
+    /// Byte length of `vm_config_json` (must be `1..=MAX_HCS_JSON_BYTES`).
+    pub vm_config_json_bytes: u32,
     /// COM1 named-pipe connection mode (`0` = Auto, `1` = ServerOnly,
     /// `2` = ClientOnly).
     pub com1_pipe_mode: u8,
-    /// UEFI Secure Boot initial variable template (`0` = None,
-    /// `1` = MicrosoftWindows, `2` = MicrosoftUefiCertificateAuthority).
-    pub secure_boot_template: u8,
-    /// Reserved padding byte; must be zero.
-    pub reserved: [u8; 1],
+    /// Reserved padding bytes; must be zero.
+    pub reserved: [u8; 3],
     /// Optional Windows access token (e.g., Hyper-V's per-VM
     /// `NT VIRTUAL MACHINE\<VM-GUID>` `WpToken`) used to launch `openvmm.exe`
     /// via `CreateProcessAsUserW`. When null, inherits the caller's token.
@@ -214,12 +188,6 @@ pub struct OpenVmmVmmsCreateParams {
     pub on_guest_halt: Option<OpenVmmVmmsOnGuestHaltFn>,
     /// Opaque caller context pointer passed to `on_guest_halt`.
     pub on_guest_halt_context: *mut c_void,
-    /// Optional pointer to `nic_count` [`OpenVmmVmmsNicConfig`] entries.
-    pub nics: *const OpenVmmVmmsNicConfig,
-    /// Number of entries in `nics` (must be `0` when `nics` is null).
-    pub nic_count: u32,
-    /// Reserved; must be zero.
-    pub nic_reserved: u32,
 }
 
 /// Function table returned by [`OpenVmmVmmsGetApi`] for ABI version 1.
@@ -356,7 +324,7 @@ unsafe extern "system" fn abi_create_worker(
             set_last_thread_error("params.struct_size does not match OpenVmmVmmsCreateParams");
             return win32::HR_INVALIDARG;
         }
-        if params.reserved != [0; 1] || params.nic_reserved != 0 {
+        if params.reserved != [0; 3] {
             set_last_thread_error("params.reserved bytes must be zero");
             return win32::HR_INVALIDARG;
         }
@@ -371,92 +339,20 @@ unsafe extern "system" fn abi_create_worker(
                 return win32::HR_INVALIDARG;
             }
         };
-        let secure_boot_template = match params.secure_boot_template {
-            0 => crate::config::SecureBootTemplate::None,
-            1 => crate::config::SecureBootTemplate::MicrosoftWindows,
-            2 => crate::config::SecureBootTemplate::MicrosoftUefiCertificateAuthority,
-            _ => {
-                set_last_thread_error(
-                    "params.secure_boot_template must be 0 (None), 1 (MicrosoftWindows), or 2 (MicrosoftUefiCA)",
-                );
-                return win32::HR_INVALIDARG;
-            }
-        };
-        if params.nic_count > MAX_NIC_COUNT || (params.nic_count > 0 && params.nics.is_null()) {
-            set_last_thread_error("params.nics/nic_count invalid");
+        if params.vm_config_json.is_null()
+            || params.vm_config_json_bytes == 0
+            || (params.vm_config_json_bytes as usize) > MAX_HCS_JSON_BYTES
+        {
+            set_last_thread_error(
+                "params.vm_config_json must be non-null with byte length in 1..=4MiB",
+            );
             return win32::HR_INVALIDARG;
         }
-        let mut nics = Vec::with_capacity(params.nic_count as usize);
-        for idx in 0..(params.nic_count as usize) {
-            // SAFETY: Caller guarantees `params.nics` points to `params.nic_count`
-            // valid `OpenVmmVmmsNicConfig` elements.
-            let raw_nic = unsafe { &*params.nics.add(idx) };
-            if raw_nic.struct_size != size_of::<OpenVmmVmmsNicConfig>() as u32 {
-                set_last_thread_error(format!(
-                    "nics[{idx}].struct_size does not match OpenVmmVmmsNicConfig"
-                ));
-                return win32::HR_INVALIDARG;
-            }
-            // SAFETY: Caller guarantees each non-null string pointer is NUL-terminated UTF-16.
-            let Ok(nic_id_str) = (unsafe { read_required_wide_string(raw_nic.nic_id) }) else {
-                set_last_thread_error(format!("nics[{idx}].nic_id is missing or invalid UTF-16"));
-                return win32::HR_INVALIDARG;
-            };
-            let nic_id = match crate::config::parse_non_zero_guid(&nic_id_str) {
-                Ok(g) => g,
-                Err(err) => {
-                    set_last_thread_error(format!("nics[{idx}].nic_id: {err:#}"));
-                    return win32::HR_INVALIDARG;
-                }
-            };
-            // SAFETY: Same contract as above.
-            let Ok(mac_raw) = (unsafe { read_required_wide_string(raw_nic.mac_address) }) else {
-                set_last_thread_error(format!(
-                    "nics[{idx}].mac_address is missing or invalid UTF-16"
-                ));
-                return win32::HR_INVALIDARG;
-            };
-            let mac_address = match crate::config::normalize_mac_address(&mac_raw) {
-                Ok(m) => m,
-                Err(err) => {
-                    set_last_thread_error(format!("nics[{idx}].mac_address: {err:#}"));
-                    return win32::HR_INVALIDARG;
-                }
-            };
-            // SAFETY: Same contract as above.
-            let Ok(switch_id_str) = (unsafe { read_required_wide_string(raw_nic.switch_id) })
-            else {
-                set_last_thread_error(format!(
-                    "nics[{idx}].switch_id is missing or invalid UTF-16"
-                ));
-                return win32::HR_INVALIDARG;
-            };
-            let switch_id = match crate::config::parse_non_zero_guid(&switch_id_str) {
-                Ok(g) => g,
-                Err(err) => {
-                    set_last_thread_error(format!("nics[{idx}].switch_id: {err:#}"));
-                    return win32::HR_INVALIDARG;
-                }
-            };
-            // SAFETY: Same contract as above.
-            let Ok(port_id_str) = (unsafe { read_required_wide_string(raw_nic.port_id) }) else {
-                set_last_thread_error(format!("nics[{idx}].port_id is missing or invalid UTF-16"));
-                return win32::HR_INVALIDARG;
-            };
-            let port_id = match crate::config::parse_non_zero_guid(&port_id_str) {
-                Ok(g) => g,
-                Err(err) => {
-                    set_last_thread_error(format!("nics[{idx}].port_id: {err:#}"));
-                    return win32::HR_INVALIDARG;
-                }
-            };
-            nics.push(crate::config::NicConfig {
-                nic_id,
-                mac_address,
-                switch_id,
-                port_id,
-            });
-        }
+        // SAFETY: Caller guarantees `params.vm_config_json` points to
+        // `params.vm_config_json_bytes` readable UTF-8 bytes for this call.
+        let vm_config_json = unsafe {
+            std::slice::from_raw_parts(params.vm_config_json, params.vm_config_json_bytes as usize)
+        };
 
         // SAFETY: Caller guarantees `params.vm_id` is null or NUL-terminated UTF-16.
         let Ok(vm_id) = (unsafe { read_required_wide_string(params.vm_id) }) else {
@@ -476,17 +372,6 @@ unsafe extern "system" fn abi_create_worker(
         // SAFETY: Caller guarantees `params.log_directory` is null or NUL-terminated UTF-16.
         let Ok(log_directory) = (unsafe { read_required_wide_path(params.log_directory) }) else {
             set_last_thread_error("params.log_directory is missing or invalid");
-            return win32::HR_INVALIDARG;
-        };
-
-        // SAFETY: Caller guarantees `params.disk_path` is null or NUL-terminated UTF-16.
-        let Ok(disk_path) = (unsafe { read_optional_wide_path(params.disk_path) }) else {
-            set_last_thread_error("params.disk_path exceeds maximum length");
-            return win32::HR_INVALIDARG;
-        };
-        // SAFETY: Caller guarantees `params.com1_pipe_path` is null or NUL-terminated UTF-16.
-        let Ok(com1_pipe_path) = (unsafe { read_optional_wide_path(params.com1_pipe_path) }) else {
-            set_last_thread_error("params.com1_pipe_path exceeds maximum length");
             return win32::HR_INVALIDARG;
         };
 
@@ -521,35 +406,23 @@ unsafe extern "system" fn abi_create_worker(
             }) as crate::config::GuestHaltCallback
         });
 
-        let config = WorkerConfig {
+        let host = HostLaunchParams {
             vm_id,
             openvmm_path,
             firmware_path,
-            disk_path,
-            com1_pipe_path,
-            com1_pipe_mode,
             log_directory,
-            memory_mb: if params.memory_mb == 0 {
-                DEFAULT_MEMORY_MB
-            } else {
-                params.memory_mb
-            },
-            processor_count: if params.processor_count == 0 {
-                DEFAULT_PROCESSOR_COUNT
-            } else {
-                params.processor_count
-            },
-            secure_boot_enabled: params.secure_boot_enabled != 0,
-            secure_boot_template,
-            nics,
+            com1_pipe_mode,
             worker_process_token,
             on_guest_halt,
         };
 
-        if let Err(err) = config.validate() {
-            set_last_thread_error(format!("{err:#}"));
-            return win32::HR_INVALIDARG;
-        }
+        let config = match WorkerConfig::from_hcs_json(host, vm_config_json) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                set_last_thread_error(format!("{err:#}"));
+                return win32::HR_INVALIDARG;
+            }
+        };
 
         match OpenVmmWorker::create(config) {
             Ok(instance) => {
@@ -871,14 +744,6 @@ unsafe fn read_required_wide_path(ptr: *const u16) -> Result<PathBuf, HRESULT> {
     }
 }
 
-/// # Safety
-///
-/// Same preconditions as [`read_optional_wide_os_string`].
-unsafe fn read_optional_wide_path(ptr: *const u16) -> Result<Option<PathBuf>, HRESULT> {
-    // SAFETY: Forwarded to `read_optional_wide_os_string` under the same contract.
-    Ok(unsafe { read_optional_wide_os_string(ptr) }?.map(PathBuf::from))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -902,44 +767,29 @@ mod tests {
 
         #[cfg(target_pointer_width = "64")]
         {
-            assert_eq!(size_of::<OpenVmmVmmsNicConfig>(), 40);
-            assert_eq!(align_of::<OpenVmmVmmsNicConfig>(), 8);
-            assert_eq!(offset_of!(OpenVmmVmmsNicConfig, struct_size), 0);
-            assert_eq!(offset_of!(OpenVmmVmmsNicConfig, nic_id), 8);
-            assert_eq!(offset_of!(OpenVmmVmmsNicConfig, mac_address), 16);
-            assert_eq!(offset_of!(OpenVmmVmmsNicConfig, switch_id), 24);
-            assert_eq!(offset_of!(OpenVmmVmmsNicConfig, port_id), 32);
-
-            assert_eq!(size_of::<OpenVmmVmmsCreateParams>(), 112);
+            assert_eq!(size_of::<OpenVmmVmmsCreateParams>(), 80);
             assert_eq!(align_of::<OpenVmmVmmsCreateParams>(), 8);
             assert_eq!(offset_of!(OpenVmmVmmsCreateParams, struct_size), 0);
             assert_eq!(offset_of!(OpenVmmVmmsCreateParams, vm_id), 8);
             assert_eq!(offset_of!(OpenVmmVmmsCreateParams, openvmm_path), 16);
             assert_eq!(offset_of!(OpenVmmVmmsCreateParams, firmware_path), 24);
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, disk_path), 32);
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, com1_pipe_path), 40);
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, log_directory), 48);
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, memory_mb), 56);
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, processor_count), 64);
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, secure_boot_enabled), 68);
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, com1_pipe_mode), 69);
+            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, log_directory), 32);
+            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, vm_config_json), 40);
             assert_eq!(
-                offset_of!(OpenVmmVmmsCreateParams, secure_boot_template),
-                70
+                offset_of!(OpenVmmVmmsCreateParams, vm_config_json_bytes),
+                48
             );
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, reserved), 71);
+            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, com1_pipe_mode), 52);
+            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, reserved), 53);
             assert_eq!(
                 offset_of!(OpenVmmVmmsCreateParams, worker_process_token),
-                72
+                56
             );
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, on_guest_halt), 80);
+            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, on_guest_halt), 64);
             assert_eq!(
                 offset_of!(OpenVmmVmmsCreateParams, on_guest_halt_context),
-                88
+                72
             );
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, nics), 96);
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, nic_count), 104);
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, nic_reserved), 108);
 
             assert_eq!(size_of::<OpenVmmVmmsApiV1>(), 104);
             assert_eq!(align_of::<OpenVmmVmmsApiV1>(), 8);
@@ -1014,28 +864,28 @@ mod tests {
             let openvmm = wide(r"C:\test\openvmm.exe");
             let fw = wide(r"C:\test\MSVM.fd");
             let log_dir = wide(r"C:\test\logs");
+            let valid_json =
+                br#"{"SchemaVersion":{"Major":2,"Minor":5},"VirtualMachine":{"ComputeTopology":{"Memory":{"SizeInMB":1024},"Processor":{"Count":2}}}}"#;
 
-            // Non-zero reserved byte must be rejected.
-            let bad_reserved = OpenVmmVmmsCreateParams {
+            let base_params = OpenVmmVmmsCreateParams {
                 struct_size: size_of::<OpenVmmVmmsCreateParams>() as u32,
                 vm_id: vm_id.as_ptr(),
                 openvmm_path: openvmm.as_ptr(),
                 firmware_path: fw.as_ptr(),
-                disk_path: ptr::null(),
-                com1_pipe_path: ptr::null(),
                 log_directory: log_dir.as_ptr(),
-                memory_mb: 1024,
-                processor_count: 2,
-                secure_boot_enabled: 0,
+                vm_config_json: valid_json.as_ptr(),
+                vm_config_json_bytes: valid_json.len() as u32,
                 com1_pipe_mode: 0,
-                secure_boot_template: 0,
-                reserved: [1],
+                reserved: [0; 3],
                 worker_process_token: ptr::null_mut(),
                 on_guest_halt: None,
                 on_guest_halt_context: ptr::null_mut(),
-                nics: ptr::null(),
-                nic_count: 0,
-                nic_reserved: 0,
+            };
+
+            // Non-zero reserved byte must be rejected.
+            let bad_reserved = OpenVmmVmmsCreateParams {
+                reserved: [1, 0, 0],
+                ..base_params
             };
             assert_eq!(
                 abi_create_worker(&bad_reserved, &mut out_worker),
@@ -1053,33 +903,43 @@ mod tests {
             // Out-of-range com1_pipe_mode must be rejected.
             let bad_mode = OpenVmmVmmsCreateParams {
                 com1_pipe_mode: 3,
-                reserved: [0],
-                ..bad_reserved
+                ..base_params
             };
             assert_eq!(
                 abi_create_worker(&bad_mode, &mut out_worker),
                 win32::HR_INVALIDARG
             );
 
-            // Out-of-range secure_boot_template must be rejected.
-            let bad_sb = OpenVmmVmmsCreateParams {
-                secure_boot_template: 3,
-                reserved: [0],
-                ..bad_reserved
+            // Null or empty vm_config_json must be rejected.
+            let null_json = OpenVmmVmmsCreateParams {
+                vm_config_json: ptr::null(),
+                vm_config_json_bytes: 0,
+                ..base_params
             };
             assert_eq!(
-                abi_create_worker(&bad_sb, &mut out_worker),
+                abi_create_worker(&null_json, &mut out_worker),
                 win32::HR_INVALIDARG
             );
 
-            // Non-zero nic_count with null nics pointer must be rejected.
-            let bad_nics = OpenVmmVmmsCreateParams {
-                nic_count: 1,
-                reserved: [0],
-                ..bad_reserved
+            // Malformed JSON must fail with E_INVALIDARG and record a thread error.
+            let bad_json = b"{not valid json";
+            let bad_json_params = OpenVmmVmmsCreateParams {
+                vm_config_json: bad_json.as_ptr(),
+                vm_config_json_bytes: bad_json.len() as u32,
+                ..base_params
             };
             assert_eq!(
-                abi_create_worker(&bad_nics, &mut out_worker),
+                abi_create_worker(&bad_json_params, &mut out_worker),
+                win32::HR_INVALIDARG
+            );
+
+            // Oversized vm_config_json_bytes must be rejected before dereferencing.
+            let huge_json = OpenVmmVmmsCreateParams {
+                vm_config_json_bytes: (MAX_HCS_JSON_BYTES as u32) + 1,
+                ..base_params
+            };
+            assert_eq!(
+                abi_create_worker(&huge_json, &mut out_worker),
                 win32::HR_INVALIDARG
             );
 
@@ -1087,45 +947,29 @@ mod tests {
             let bad_id = wide(r"..\escape");
             let bad_id_params = OpenVmmVmmsCreateParams {
                 vm_id: bad_id.as_ptr(),
-                reserved: [0],
-                ..bad_reserved
+                ..base_params
             };
             assert_eq!(
                 abi_create_worker(&bad_id_params, &mut out_worker),
                 win32::HR_INVALIDARG
             );
 
-            // Non-pipe com1_pipe_path must be rejected.
-            let bad_pipe = wide(r"C:\Windows\win.ini");
+            // Non-pipe com1_pipe_path inside HCS JSON must be rejected.
+            let bad_pipe_json = br#"{"SchemaVersion":{"Major":2,"Minor":5},"VirtualMachine":{"Devices":{"ComPorts":{"0":{"NamedPipe":"C:\\Windows\\win.ini"}}}}}"#;
             let bad_pipe_params = OpenVmmVmmsCreateParams {
-                com1_pipe_path: bad_pipe.as_ptr(),
-                reserved: [0],
-                ..bad_reserved
+                vm_config_json: bad_pipe_json.as_ptr(),
+                vm_config_json_bytes: bad_pipe_json.len() as u32,
+                ..base_params
             };
             assert_eq!(
                 abi_create_worker(&bad_pipe_params, &mut out_worker),
                 win32::HR_INVALIDARG
             );
 
-            // Oversized optional disk_path must fail with E_INVALIDARG instead
-            // of being silently dropped to None.
-            let mut oversized = vec![b'a' as u16; MAX_WIDE_STRING_CHARS + 16];
-            oversized.push(0);
-            let oversized_params = OpenVmmVmmsCreateParams {
-                disk_path: oversized.as_ptr(),
-                reserved: [0],
-                ..bad_reserved
-            };
-            assert_eq!(
-                abi_create_worker(&oversized_params, &mut out_worker),
-                win32::HR_INVALIDARG
-            );
-
             // Larger-than-v1 struct_size must be rejected cleanly.
             let oversized_struct = OpenVmmVmmsCreateParams {
                 struct_size: (size_of::<OpenVmmVmmsCreateParams>() as u32) + 8,
-                reserved: [0],
-                ..bad_reserved
+                ..base_params
             };
             assert_eq!(
                 abi_create_worker(&oversized_struct, &mut out_worker),

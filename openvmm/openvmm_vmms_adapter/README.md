@@ -37,12 +37,14 @@ os.2020 repo                                  openvmm repo (this workspace)
   `struct_size`, and `reserved` bytes, marshals UTF-16 parameters, supports
   two-call surrogate-safe error queries, and wraps all FFI entry points in
   `catch_unwind`.
-- `src/config.rs` — Strongly typed configuration validation (path-traversal
-  rejection on `vm_id`, named-pipe validation, non-zero `guid::Guid` NIC fields,
-  strict MAC normalization, duplicate NIC/port rejection) and
-  `openvmm_ttrpc_vmservice::CreateVmRequest` construction (UEFI Secure Boot
-  templates, COM1/COM2 atomic pipe SDDLs, and VMBus Synthetic NICs with
-  `DioBackend`).
+- `src/hcs_schema.rs` — `serde::Deserialize` wire DTOs for the public Windows
+  HCS `Schema::ComputeSystem` JSON format (`SchemaVersion 2.x`), keeping
+  external HCS wire types cleanly isolated from internal domain/protobuf types.
+- `src/config.rs` — Translates `HcsComputeSystem` JSON + host-controlled launch
+  parameters into strongly typed domain structs (`WorkerConfig`, `ScsiDiskConfig`,
+  `NicConfig`, `SmbiosSystemConfig`), validates path/GUID/MAC/duplicate
+  invariants, maps UEFI Secure Boot template GUIDs, and builds
+  `openvmm_ttrpc_vmservice::CreateVmRequest`.
 - `src/runtime.rs` — Ref-counted shared `pal_async::DefaultPool` runtime
   (`SharedRuntimeLease` with thread-local re-entrancy detection so `FreeLibrary`
   is always safe and callbacks can never deadlock the runtime) plus bounded

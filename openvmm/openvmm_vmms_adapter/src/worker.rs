@@ -342,8 +342,17 @@ impl OpenVmmWorker {
         if let Some(sid) = &vm_sid {
             log_line(&adapter_log_path, &format!("  WorkerTokenSid={sid}"));
         }
-        if let Some(disk) = &config.disk_path {
-            log_line(&adapter_log_path, &format!("  DiskPath={}", disk.display()));
+        for disk in &config.scsi_disks {
+            log_line(
+                &adapter_log_path,
+                &format!(
+                    "  ScsiDisk[{}:{}]={} (read_only={})",
+                    disk.controller,
+                    disk.lun,
+                    disk.host_path.display(),
+                    disk.read_only
+                ),
+            );
         }
         if let Some(com1) = &config.com1_pipe_path {
             log_line(
@@ -354,9 +363,13 @@ impl OpenVmmWorker {
         log_line(
             &adapter_log_path,
             &format!(
-                "  SecureBoot={} Template={:?} NicCount={}",
+                "  MemoryMB={} VCPUs={} SecureBoot={} Template={:?} StopOnReset={} DiskCount={} NicCount={}",
+                config.memory_mb,
+                config.processor_count,
                 config.secure_boot_enabled,
                 config.secure_boot_template,
+                config.stop_on_reset,
+                config.scsi_disks.len(),
                 config.nics.len()
             ),
         );

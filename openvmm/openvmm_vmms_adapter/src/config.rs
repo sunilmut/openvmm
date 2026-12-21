@@ -1,9 +1,11 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Configuration validation and translation into `openvmm_ttrpc_vmservice`
-//! protobuf requests.
+//! Validated adapter domain configuration, translation from Windows HCS
+//! `ComputeSystem` JSON ([`crate::hcs_schema`]), and translation into
+//! `openvmm_ttrpc_vmservice::CreateVmRequest`.
 
+use crate::hcs_schema;
 use crate::win32;
 use crate::worker::VmState;
 use anyhow::Context as _;
@@ -19,12 +21,20 @@ use std::sync::Arc;
 /// Callback invoked when the guest halts outside an adapter-initiated teardown.
 pub type GuestHaltCallback = Arc<dyn Fn(VmState) + Send + Sync>;
 
-/// Default guest memory size in MiB when the caller passes `0`.
+/// Default guest memory size in MiB when omitted or `0` in HCS JSON.
 pub const DEFAULT_MEMORY_MB: u64 = 1024;
-/// Default guest virtual processor count when the caller passes `0`.
+/// Default guest virtual processor count when omitted or `0` in HCS JSON.
 pub const DEFAULT_PROCESSOR_COUNT: u32 = 4;
 
 const MAX_VM_ID_LEN: usize = 64;
+const MAX_NIC_COUNT: usize = 64;
+const MAX_SCSI_DISKS: usize = 256;
+
+// Well-known Hyper-V UEFI Secure Boot template GUIDs (`Msvm_VirtualSystemSettingData`).
+const SB_TEMPLATE_MICROSOFT_WINDOWS: Guid = guid::guid!("1734c6e8-3154-4dda-ba5f-a874cc483422");
+const SB_TEMPLATE_MICROSOFT_UEFI_CA: Guid = guid::guid!("272e7447-90a4-4563-a4b9-8e4ab00526ce");
+const SB_TEMPLATE_OPEN_SOURCE_SHIELDED_VM: Guid =
+    guid::guid!("4292ae2b-ee2c-42b5-a969-dd8f8689f6f3");
 
 /// Validates that `vm_id` is safe for use in socket, pipe, and log file names.
 ///
@@ -93,6 +103,39 @@ impl TryFrom<u32> for GuestPowerOp {
     }
 }
 
+/// Host-controlled worker launch policy and OS handles passed separately from
+/// VM configuration JSON.
+pub struct HostLaunchParams {
+    /// VM identifier string (plain GUID without braces).
+    pub vm_id: String,
+    /// Full host path to `openvmm.exe` (from HKLM root policy).
+    pub openvmm_path: PathBuf,
+    /// Full host path to UEFI firmware (`MSVM.fd`, from HKLM root policy).
+    pub firmware_path: PathBuf,
+    /// Directory where worker sockets and logs are written.
+    pub log_directory: PathBuf,
+    /// COM1 named-pipe server/client negotiation mode.
+    pub com1_pipe_mode: SerialPipeMode,
+    /// Optional per-VM Windows access token (e.g., `NT VIRTUAL MACHINE\<VM-GUID>`
+    /// from VMMS's `WpToken`) used to launch `openvmm.exe` via `CreateProcessAsUserW`.
+    pub worker_process_token: Option<OwnedHandle>,
+    /// Optional callback invoked when `WaitVM` observes a guest-initiated halt.
+    pub on_guest_halt: Option<GuestHaltCallback>,
+}
+
+/// Validated SCSI disk attachment.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ScsiDiskConfig {
+    /// SCSI controller index (`0`, `1`, ...).
+    pub controller: u32,
+    /// Logical unit number on `controller`.
+    pub lun: u32,
+    /// Full host path to `.vhd` or `.vhdx` image.
+    pub host_path: PathBuf,
+    /// Whether the disk is exposed read-only.
+    pub read_only: bool,
+}
+
 /// Synthetic VMBus NIC attached to a Hyper-V VMSwitch DirectIO port.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct NicConfig {
@@ -106,6 +149,30 @@ pub struct NicConfig {
     pub port_id: Guid,
 }
 
+/// Optional SMBIOS Type 1 (System Information) overrides from HCS `Chipset`.
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct SmbiosSystemConfig {
+    pub manufacturer: Option<String>,
+    pub product_name: Option<String>,
+    pub version: Option<String>,
+    pub serial_number: Option<String>,
+    pub sku_number: Option<String>,
+    pub family: Option<String>,
+    pub uuid: Option<Guid>,
+}
+
+impl SmbiosSystemConfig {
+    fn is_empty(&self) -> bool {
+        self.manufacturer.is_none()
+            && self.product_name.is_none()
+            && self.version.is_none()
+            && self.serial_number.is_none()
+            && self.sku_number.is_none()
+            && self.family.is_none()
+            && self.uuid.is_none()
+    }
+}
+
 /// Validated configuration for launching an OpenVMM worker and creating its VM.
 pub struct WorkerConfig {
     /// VM identifier string (plain GUID without braces).
@@ -114,8 +181,8 @@ pub struct WorkerConfig {
     pub openvmm_path: PathBuf,
     /// Full host path to UEFI firmware (`MSVM.fd`).
     pub firmware_path: PathBuf,
-    /// Optional host path to the primary SCSI disk (`.vhd` or `.vhdx`).
-    pub disk_path: Option<PathBuf>,
+    /// SCSI disk attachments (sorted deterministically by `(controller, lun)`).
+    pub scsi_disks: Vec<ScsiDiskConfig>,
     /// Optional COM1 Win32 named pipe path (`\\.\pipe\...`).
     pub com1_pipe_path: Option<PathBuf>,
     /// COM1 named-pipe server/client negotiation mode.
@@ -130,16 +197,263 @@ pub struct WorkerConfig {
     pub secure_boot_enabled: bool,
     /// UEFI Secure Boot initial variable template.
     pub secure_boot_template: SecureBootTemplate,
+    /// When `true`, guest reset halts the VM instead of rebooting.
+    pub stop_on_reset: bool,
+    /// Optional SMBIOS Type 1 identity overrides.
+    pub smbios_system: Option<SmbiosSystemConfig>,
     /// Synthetic VMBus NICs attached to Hyper-V VMSwitch DIO ports.
     pub nics: Vec<NicConfig>,
-    /// Optional per-VM Windows access token (e.g., `NT VIRTUAL MACHINE\<VM-GUID>`
-    /// from VMMS's `WpToken`) used to launch `openvmm.exe` via `CreateProcessAsUserW`.
+    /// Optional per-VM Windows access token used to launch `openvmm.exe`.
     pub worker_process_token: Option<OwnedHandle>,
     /// Optional callback invoked when `WaitVM` observes a guest-initiated halt.
     pub on_guest_halt: Option<GuestHaltCallback>,
 }
 
+fn non_empty_string(opt: Option<String>) -> Option<String> {
+    opt.filter(|s| !s.is_empty())
+}
+
+fn map_secure_boot_template(
+    template_id: Option<&str>,
+) -> anyhow::Result<(bool, SecureBootTemplate)> {
+    let Some(raw) = template_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((false, SecureBootTemplate::None));
+    };
+    let parsed = parse_guid_allow_zero(raw).context("invalid Chipset.Uefi.SecureBootTemplateId")?;
+    if parsed == Guid::ZERO {
+        return Ok((false, SecureBootTemplate::None));
+    }
+    if parsed == SB_TEMPLATE_MICROSOFT_WINDOWS {
+        Ok((true, SecureBootTemplate::MicrosoftWindows))
+    } else if parsed == SB_TEMPLATE_MICROSOFT_UEFI_CA
+        || parsed == SB_TEMPLATE_OPEN_SOURCE_SHIELDED_VM
+    {
+        Ok((true, SecureBootTemplate::MicrosoftUefiCertificateAuthority))
+    } else {
+        bail!("unsupported UEFI SecureBootTemplateId '{parsed}'");
+    }
+}
+
 impl WorkerConfig {
+    /// Builds a validated [`WorkerConfig`] by combining host-controlled launch
+    /// parameters with a UTF-8 Windows HCS `ComputeSystem` JSON document.
+    pub fn from_hcs_json(host: HostLaunchParams, hcs_json: &[u8]) -> anyhow::Result<Self> {
+        let doc = hcs_schema::parse_hcs_compute_system(hcs_json)?;
+        let vm = doc
+            .virtual_machine
+            .context("HCS ComputeSystem JSON missing VirtualMachine")?;
+
+        let memory_mb = vm
+            .compute_topology
+            .as_ref()
+            .and_then(|t| t.memory.as_ref())
+            .and_then(|m| m.size_in_mb)
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_MEMORY_MB);
+
+        let processor_count = vm
+            .compute_topology
+            .as_ref()
+            .and_then(|t| t.processor.as_ref())
+            .and_then(|p| p.count)
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_PROCESSOR_COUNT);
+
+        let (secure_boot_enabled, secure_boot_template) = map_secure_boot_template(
+            vm.chipset
+                .as_ref()
+                .and_then(|c| c.uefi.as_ref())
+                .and_then(|u| u.secure_boot_template_id.as_deref()),
+        )?;
+
+        let smbios_system = vm.chipset.as_ref().and_then(|chipset| {
+            let sys = chipset.system_information.as_ref();
+            let uuid_raw = sys
+                .and_then(|s| s.uuid.as_deref())
+                .or(chipset.bios_guid.as_deref());
+            let uuid = uuid_raw
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| parse_guid_allow_zero(s).ok())
+                .filter(|&g| g != Guid::ZERO);
+            let serial_number = non_empty_string(
+                sys.and_then(|s| s.serial_number.clone())
+                    .or_else(|| chipset.bios_serial_number.clone()),
+            );
+            let cfg = SmbiosSystemConfig {
+                manufacturer: non_empty_string(sys.and_then(|s| s.manufacturer.clone())),
+                product_name: non_empty_string(sys.and_then(|s| s.product_name.clone())),
+                version: non_empty_string(sys.and_then(|s| s.version.clone())),
+                serial_number,
+                sku_number: non_empty_string(sys.and_then(|s| s.sku_number.clone())),
+                family: non_empty_string(sys.and_then(|s| s.family.clone())),
+                uuid,
+            };
+            (!cfg.is_empty()).then_some(cfg)
+        });
+
+        let mut scsi_disks = Vec::new();
+        let mut com1_pipe_path = None;
+        let mut nics = Vec::new();
+
+        if let Some(devices) = vm.devices {
+            // 1. COM1 named pipe (HCS `Devices.ComPorts["0"].NamedPipe`).
+            if let Some(com1) = devices.com_ports.get("0") {
+                if let Some(pipe) = com1
+                    .named_pipe
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    com1_pipe_path = Some(PathBuf::from(pipe));
+                }
+            }
+
+            // 2. SCSI controllers & LUN attachments.
+            let used_numeric_controllers: HashSet<u32> = devices
+                .scsi
+                .keys()
+                .filter_map(|k| k.parse::<u32>().ok())
+                .collect();
+            let mut next_controller = 0u32;
+            for (ctrl_key, ctrl) in devices.scsi {
+                let controller = if let Ok(idx) = ctrl_key.parse::<u32>() {
+                    idx
+                } else {
+                    while used_numeric_controllers.contains(&next_controller) {
+                        next_controller = next_controller
+                            .checked_add(1)
+                            .context("too many SCSI controllers")?;
+                    }
+                    let assigned = next_controller;
+                    next_controller = next_controller
+                        .checked_add(1)
+                        .context("too many SCSI controllers")?;
+                    assigned
+                };
+
+                for (lun_key, attachment) in ctrl.attachments {
+                    let lun: u32 = lun_key.parse().with_context(|| {
+                        format!("invalid SCSI LUN key '{lun_key}' on controller '{ctrl_key}'")
+                    })?;
+                    let Some(path_str) = attachment
+                        .path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+
+                    // Skip non-VirtualDisk attachments (such as DVD/ISO drives)
+                    // which OpenVMM SCSI `DiskType` does not currently support.
+                    if let Some(ty) = attachment.attachment_type.as_deref() {
+                        if !ty.eq_ignore_ascii_case("VirtualDisk") {
+                            tracing::warn!(
+                                target: "openvmm_vmms_adapter",
+                                controller,
+                                lun,
+                                attachment_type = ty,
+                                "skipping unsupported HCS SCSI attachment type"
+                            );
+                            continue;
+                        }
+                    }
+
+                    if scsi_disks.len() >= MAX_SCSI_DISKS {
+                        bail!("SCSI disk count exceeds maximum supported ({MAX_SCSI_DISKS})");
+                    }
+                    scsi_disks.push(ScsiDiskConfig {
+                        controller,
+                        lun,
+                        host_path: PathBuf::from(path_str),
+                        read_only: attachment.read_only,
+                    });
+                }
+            }
+            scsi_disks.sort_by_key(|d| (d.controller, d.lun));
+
+            // 3. Connected Synthetic VMBus NICs (`Devices.NetworkAdapters`).
+            for (nic_key, nic) in devices.network_adapters {
+                if nic.is_connected == Some(false) {
+                    continue;
+                }
+                let Some(switch_raw) = nic
+                    .switch_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let Some(port_raw) = nic
+                    .port_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let switch_id = parse_guid_allow_zero(switch_raw)
+                    .with_context(|| format!("invalid NetworkAdapters['{nic_key}'].SwitchId"))?;
+                let port_id = parse_guid_allow_zero(port_raw)
+                    .with_context(|| format!("invalid NetworkAdapters['{nic_key}'].PortId"))?;
+                if switch_id == Guid::ZERO || port_id == Guid::ZERO {
+                    continue;
+                }
+                let Some(mac_raw) = nic
+                    .mac_address
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    bail!("NetworkAdapters['{nic_key}'] is connected but missing MacAddress");
+                };
+                let mac_address = normalize_mac_address(mac_raw)
+                    .with_context(|| format!("invalid NetworkAdapters['{nic_key}'].MacAddress"))?;
+                let nic_id_raw = nic
+                    .instance_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(nic_key.as_str());
+                let nic_id = parse_non_zero_guid(nic_id_raw)
+                    .with_context(|| format!("invalid NetworkAdapters['{nic_key}'].InstanceId"))?;
+
+                if nics.len() >= MAX_NIC_COUNT {
+                    bail!("NIC count exceeds maximum supported ({MAX_NIC_COUNT})");
+                }
+                nics.push(NicConfig {
+                    nic_id,
+                    mac_address,
+                    switch_id,
+                    port_id,
+                });
+            }
+        }
+
+        let config = Self {
+            vm_id: host.vm_id,
+            openvmm_path: host.openvmm_path,
+            firmware_path: host.firmware_path,
+            scsi_disks,
+            com1_pipe_path,
+            com1_pipe_mode: host.com1_pipe_mode,
+            log_directory: host.log_directory,
+            memory_mb,
+            processor_count,
+            secure_boot_enabled,
+            secure_boot_template,
+            stop_on_reset: vm.stop_on_reset,
+            smbios_system,
+            nics,
+            worker_process_token: host.worker_process_token,
+            on_guest_halt: host.on_guest_halt,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
     /// Validates required paths and parameters before launching a worker.
     pub fn validate(&self) -> anyhow::Result<()> {
         validate_vm_id(&self.vm_id)?;
@@ -152,8 +466,17 @@ impl WorkerConfig {
         if self.log_directory.as_os_str().is_empty() {
             bail!("log_directory must not be empty");
         }
-        if let Some(disk_path) = &self.disk_path {
-            detect_disk_type(disk_path)?;
+        let mut seen_luns = HashSet::with_capacity(self.scsi_disks.len());
+        for (idx, disk) in self.scsi_disks.iter().enumerate() {
+            detect_disk_type(&disk.host_path)
+                .with_context(|| format!("invalid scsi_disks[{idx}].host_path"))?;
+            if !seen_luns.insert((disk.controller, disk.lun)) {
+                bail!(
+                    "duplicate SCSI attachment at controller={} lun={}",
+                    disk.controller,
+                    disk.lun
+                );
+            }
         }
         if let Some(com1) = &self.com1_pipe_path {
             win32::validate_named_pipe_path(com1).context("invalid com1_pipe_path")?;
@@ -205,16 +528,17 @@ impl WorkerConfig {
         let firmware_path =
             path_to_utf8(&self.firmware_path).context("firmware_path is not valid UTF-8")?;
 
-        let mut scsi_disks = Vec::new();
-        if let Some(disk_path) = &self.disk_path {
-            let host_path = path_to_utf8(disk_path).context("disk_path is not valid UTF-8")?;
-            let disk_type = detect_disk_type(disk_path)?;
+        let mut scsi_disks = Vec::with_capacity(self.scsi_disks.len());
+        for disk in &self.scsi_disks {
+            let host_path =
+                path_to_utf8(&disk.host_path).context("scsi disk host_path is not valid UTF-8")?;
+            let disk_type = detect_disk_type(&disk.host_path)?;
             scsi_disks.push(vmservice::ScsiDisk {
-                controller: 0,
-                lun: 0,
+                controller: disk.controller,
+                lun: disk.lun,
                 host_path,
                 r#type: disk_type as i32,
-                read_only: false,
+                read_only: disk.read_only,
             });
         }
 
@@ -282,6 +606,30 @@ impl WorkerConfig {
             }
         };
 
+        let guest_power_actions =
+            self.stop_on_reset
+                .then_some(vmservice::vm_config::GuestPowerActions {
+                    reset: vmservice::vm_config::GuestPowerAction::Halt as i32,
+                    ..Default::default()
+                });
+
+        let smbios_config = self
+            .smbios_system
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .map(|sys| vmservice::SmbiosConfig {
+                bios: None,
+                system: Some(vmservice::smbios_config::System {
+                    manufacturer: sys.manufacturer.clone(),
+                    product_name: sys.product_name.clone(),
+                    version: sys.version.clone(),
+                    serial_number: sys.serial_number.clone(),
+                    sku_number: sys.sku_number.clone(),
+                    family: sys.family.clone(),
+                    uuid: sys.uuid.map(|g| g.to_string()),
+                }),
+            });
+
         Ok(vmservice::CreateVmRequest {
             config: Some(vmservice::VmConfig {
                 memory_config: Some(vmservice::MemoryConfig {
@@ -299,6 +647,8 @@ impl WorkerConfig {
                     initial_variables,
                     secure_boot_enabled: self.secure_boot_enabled,
                 })),
+                guest_power_actions,
+                smbios_config,
                 ..Default::default()
             }),
             log_id: self.vm_id.clone(),
@@ -306,44 +656,59 @@ impl WorkerConfig {
     }
 }
 
-/// Parses a canonical plain or braced GUID string
-/// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`), rejecting the all-zero GUID.
-pub fn parse_non_zero_guid(value: &str) -> anyhow::Result<Guid> {
+fn parse_guid_allow_zero(value: &str) -> anyhow::Result<Guid> {
     let trimmed = value
         .strip_prefix('{')
         .and_then(|s| s.strip_suffix('}'))
         .unwrap_or(value);
-    let parsed: Guid = trimmed
+    trimmed
         .parse()
-        .map_err(|_| anyhow::anyhow!("invalid GUID string '{value}'"))?;
+        .map_err(|_| anyhow::anyhow!("invalid GUID string '{value}'"))
+}
+
+/// Parses a canonical plain or braced GUID string
+/// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`), rejecting the all-zero GUID.
+pub fn parse_non_zero_guid(value: &str) -> anyhow::Result<Guid> {
+    let parsed = parse_guid_allow_zero(value)?;
     if parsed == Guid::ZERO {
         bail!("GUID must not be all-zero");
     }
     Ok(parsed)
 }
 
-/// Validates and normalizes a MAC address (`XX-XX-XX-XX-XX-XX` or
-/// `XX:XX:XX:XX:XX:XX`, never mixed) into canonical uppercase hyphen-separated
-/// form, rejecting all-zero and broadcast addresses.
+/// Validates and normalizes a MAC address (`XX-XX-XX-XX-XX-XX`,
+/// `XX:XX:XX:XX:XX:XX`, or 12 raw hex characters `XXXXXXXXXXXX`) into
+/// canonical uppercase hyphen-separated form, rejecting mixed separators,
+/// all-zero, and broadcast addresses.
 pub fn normalize_mac_address(value: &str) -> anyhow::Result<String> {
     let bytes = value.as_bytes();
-    if bytes.len() != 17 {
-        bail!("MAC address must be 17 characters (XX-XX-XX-XX-XX-XX)");
-    }
-    let sep = bytes[2];
-    if sep != b'-' && sep != b':' {
-        bail!("MAC address separator must be '-' or ':'");
-    }
     let mut octets = [0u8; 6];
-    for (octet_idx, slot) in octets.iter_mut().enumerate() {
-        let base = octet_idx * 3;
-        if octet_idx < 5 && bytes[base + 2] != sep {
-            bail!("MAC address mixes separators at position {}", base + 2);
+
+    if bytes.len() == 12 {
+        for (octet_idx, slot) in octets.iter_mut().enumerate() {
+            let base = octet_idx * 2;
+            let hex_pair = &value[base..base + 2];
+            *slot = u8::from_str_radix(hex_pair, 16)
+                .map_err(|_| anyhow::anyhow!("MAC address contains non-hex byte '{hex_pair}'"))?;
         }
-        let hex_pair = &value[base..base + 2];
-        *slot = u8::from_str_radix(hex_pair, 16)
-            .map_err(|_| anyhow::anyhow!("MAC address contains non-hex byte '{hex_pair}'"))?;
+    } else if bytes.len() == 17 {
+        let sep = bytes[2];
+        if sep != b'-' && sep != b':' {
+            bail!("MAC address separator must be '-' or ':'");
+        }
+        for (octet_idx, slot) in octets.iter_mut().enumerate() {
+            let base = octet_idx * 3;
+            if octet_idx < 5 && bytes[base + 2] != sep {
+                bail!("MAC address mixes separators at position {}", base + 2);
+            }
+            let hex_pair = &value[base..base + 2];
+            *slot = u8::from_str_radix(hex_pair, 16)
+                .map_err(|_| anyhow::anyhow!("MAC address contains non-hex byte '{hex_pair}'"))?;
+        }
+    } else {
+        bail!("MAC address must be 12 hex characters or 17 characters (XX-XX-XX-XX-XX-XX)");
     }
+
     if octets == [0u8; 6] || octets == [0xFFu8; 6] {
         bail!("MAC address must not be all-zero or broadcast");
     }
@@ -376,34 +741,70 @@ fn path_to_utf8(path: &Path) -> anyhow::Result<String> {
 mod tests {
     use super::*;
 
-    fn sample_config() -> WorkerConfig {
-        WorkerConfig {
+    fn sample_host() -> HostLaunchParams {
+        HostLaunchParams {
             vm_id: "921FBD7E-0437-4136-A386-B25AC2F562FF".to_owned(),
             openvmm_path: PathBuf::from(r"C:\test\openvmm.exe"),
             firmware_path: PathBuf::from(r"C:\test\MSVM.fd"),
-            disk_path: Some(PathBuf::from(r"C:\vhds\ubuntu\bionic.VHDX")),
-            com1_pipe_path: Some(PathBuf::from(r"\\.\pipe\Ubuntu-com1")),
-            com1_pipe_mode: SerialPipeMode::Auto,
             log_directory: PathBuf::from(r"C:\test\logs"),
-            memory_mb: 2048,
-            processor_count: 2,
-            secure_boot_enabled: true,
-            secure_boot_template: SecureBootTemplate::MicrosoftWindows,
-            nics: vec![NicConfig {
-                nic_id: "11111111-2222-3333-4444-555555555555"
-                    .parse()
-                    .expect("guid"),
-                mac_address: "00:15:5d:01:02:03".to_owned(),
-                switch_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-                    .parse()
-                    .expect("guid"),
-                port_id: "66666666-7777-8888-9999-aaaaaaaaaaaa"
-                    .parse()
-                    .expect("guid"),
-            }],
+            com1_pipe_mode: SerialPipeMode::Auto,
             worker_process_token: None,
             on_guest_halt: None,
         }
+    }
+
+    fn sample_hcs_json() -> &'static [u8] {
+        br#"{
+            "Owner": "VMMS",
+            "SchemaVersion": { "Major": 2, "Minor": 5 },
+            "VirtualMachine": {
+                "StopOnReset": true,
+                "ComputeTopology": {
+                    "Memory": { "SizeInMB": 2048 },
+                    "Processor": { "Count": 2 }
+                },
+                "Chipset": {
+                    "Uefi": {
+                        "SecureBootTemplateId": "1734c6e8-3154-4dda-ba5f-a874cc483422"
+                    },
+                    "SystemInformation": {
+                        "Manufacturer": "Microsoft Corporation",
+                        "ProductName": "Virtual Machine",
+                        "UUID": "921fbd7e-0437-4136-a386-b25ac2f562ff"
+                    }
+                },
+                "Devices": {
+                    "ComPorts": {
+                        "0": { "NamedPipe": "\\\\.\\pipe\\Ubuntu-com1" }
+                    },
+                    "Scsi": {
+                        "0": {
+                            "Attachments": {
+                                "0": { "Type": "VirtualDisk", "Path": "C:\\vhds\\ubuntu\\bionic.VHDX" },
+                                "1": { "Type": "VirtualDisk", "Path": "C:\\vhds\\ubuntu\\data.vhd", "ReadOnly": true },
+                                "2": { "Type": "Iso", "Path": "C:\\isos\\unattended.iso" }
+                            }
+                        }
+                    },
+                    "NetworkAdapters": {
+                        "11111111-2222-3333-4444-555555555555": {
+                            "InstanceId": "11111111-2222-3333-4444-555555555555",
+                            "MacAddress": "00155d010203",
+                            "SwitchId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                            "PortId": "66666666-7777-8888-9999-aaaaaaaaaaaa",
+                            "IsConnected": true
+                        },
+                        "disconnected": {
+                            "InstanceId": "22222222-2222-3333-4444-555555555555",
+                            "MacAddress": "00-15-5D-01-02-04",
+                            "SwitchId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                            "PortId": "77777777-7777-8888-9999-aaaaaaaaaaaa",
+                            "IsConnected": false
+                        }
+                    }
+                }
+            }
+        }"#
     }
 
     #[test]
@@ -429,8 +830,9 @@ mod tests {
     }
 
     #[test]
-    fn to_create_vm_request_maps_fields() {
-        let cfg = sample_config();
+    fn from_hcs_json_and_to_create_vm_request_maps_all_fields() {
+        let cfg = WorkerConfig::from_hcs_json(sample_host(), sample_hcs_json())
+            .expect("valid HCS JSON config");
         let req = cfg
             .to_create_vm_request(
                 r"\\.\pipe\vmms-openvmm-test-com2",
@@ -444,12 +846,40 @@ mod tests {
         assert_eq!(vm.memory_config.expect("mem").memory_mb, 2048);
         assert_eq!(vm.processor_config.expect("proc").processor_count, 2);
 
+        let power = vm.guest_power_actions.expect("guest_power_actions");
+        assert_eq!(
+            power.reset,
+            vmservice::vm_config::GuestPowerAction::Halt as i32
+        );
+
+        let smbios_sys = vm.smbios_config.expect("smbios").system.expect("system");
+        assert_eq!(
+            smbios_sys.manufacturer.as_deref(),
+            Some("Microsoft Corporation")
+        );
+        assert_eq!(smbios_sys.product_name.as_deref(), Some("Virtual Machine"));
+        assert_eq!(
+            smbios_sys.uuid.as_deref(),
+            Some("921fbd7e-0437-4136-a386-b25ac2f562ff")
+        );
+
         let devices = vm.devices_config.expect("devices");
-        assert_eq!(devices.scsi_disks.len(), 1);
+        assert_eq!(devices.scsi_disks.len(), 2);
+        assert_eq!(devices.scsi_disks[0].controller, 0);
+        assert_eq!(devices.scsi_disks[0].lun, 0);
+        assert!(!devices.scsi_disks[0].read_only);
         assert_eq!(
             devices.scsi_disks[0].r#type,
             vmservice::DiskType::ScsiDiskTypeVhdx as i32
         );
+        assert_eq!(devices.scsi_disks[1].controller, 0);
+        assert_eq!(devices.scsi_disks[1].lun, 1);
+        assert!(devices.scsi_disks[1].read_only);
+        assert_eq!(
+            devices.scsi_disks[1].r#type,
+            vmservice::DiskType::ScsiDiskTypeVhd1 as i32
+        );
+
         assert_eq!(devices.nic_config.len(), 1);
         assert_eq!(
             devices.nic_config[0].nic_id,
@@ -497,8 +927,6 @@ mod tests {
             "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
         );
 
-        // Client mode must set connect=true and omit server SDDL on COM1 while
-        // still preserving COM2's atomic server SDDL.
         let client_req = cfg
             .to_create_vm_request(
                 r"\\.\pipe\vmms-openvmm-test-com2",
@@ -522,13 +950,17 @@ mod tests {
     }
 
     #[test]
-    fn mac_guid_and_duplicate_nic_validation_rejects_malformed_inputs() {
+    fn mac_guid_secure_boot_and_duplicate_validation_rejects_malformed_inputs() {
         assert_eq!(
             normalize_mac_address("00:15:5d:aa:bb:cc").expect("colon mac"),
             "00-15-5D-AA-BB-CC"
         );
         assert_eq!(
             normalize_mac_address("00-15-5D-AA-BB-CC").expect("hyphen mac"),
+            "00-15-5D-AA-BB-CC"
+        );
+        assert_eq!(
+            normalize_mac_address("00155daabbcc").expect("raw 12-hex mac"),
             "00-15-5D-AA-BB-CC"
         );
         for bad_mac in [
@@ -547,58 +979,59 @@ mod tests {
         assert!(parse_non_zero_guid("{11111111-2222-3333-4444-555555555555}").is_ok());
         assert!(parse_non_zero_guid("00000000-0000-0000-0000-000000000000").is_err());
 
-        // Duplicate nic_id and duplicate (switch_id, port_id) must be rejected.
-        let mut dup_id = sample_config();
-        let first = dup_id.nics[0].clone();
-        dup_id.nics.push(NicConfig {
-            port_id: "77777777-7777-8888-9999-aaaaaaaaaaaa"
-                .parse()
-                .expect("guid"),
-            ..first.clone()
-        });
-        assert!(dup_id.validate().is_err());
+        let bad_sb_json = br#"{
+            "SchemaVersion": { "Major": 2, "Minor": 5 },
+            "VirtualMachine": {
+                "Chipset": { "Uefi": { "SecureBootTemplateId": "99999999-9999-9999-9999-999999999999" } }
+            }
+        }"#;
+        assert!(WorkerConfig::from_hcs_json(sample_host(), bad_sb_json).is_err());
 
-        let mut dup_port = sample_config();
-        dup_port.nics.push(NicConfig {
-            nic_id: "22222222-2222-3333-4444-555555555555"
-                .parse()
-                .expect("guid"),
-            ..first
-        });
-        assert!(dup_port.validate().is_err());
-    }
-
-    #[test]
-    fn validate_rejects_missing_required_fields() {
-        let mut cfg = sample_config();
-        cfg.memory_mb = 0;
-        assert!(cfg.validate().is_err());
-
-        let mut cfg = sample_config();
-        cfg.vm_id.clear();
-        assert!(cfg.validate().is_err());
+        let dup_port_json = br#"{
+            "SchemaVersion": { "Major": 2, "Minor": 5 },
+            "VirtualMachine": {
+                "Devices": {
+                    "NetworkAdapters": {
+                        "a": {
+                            "InstanceId": "11111111-2222-3333-4444-555555555555",
+                            "MacAddress": "00-15-5D-01-02-03",
+                            "SwitchId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                            "PortId": "66666666-7777-8888-9999-aaaaaaaaaaaa"
+                        },
+                        "b": {
+                            "InstanceId": "22222222-2222-3333-4444-555555555555",
+                            "MacAddress": "00-15-5D-01-02-04",
+                            "SwitchId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                            "PortId": "66666666-7777-8888-9999-aaaaaaaaaaaa"
+                        }
+                    }
+                }
+            }
+        }"#;
+        assert!(WorkerConfig::from_hcs_json(sample_host(), dup_port_json).is_err());
     }
 
     #[test]
     fn validate_rejects_path_traversal_vm_id_and_non_pipe_com1() {
         for bad_id in [r"..\escape", "a/b", "vm id", "id\0null", "a.b"] {
-            let mut cfg = sample_config();
-            cfg.vm_id = bad_id.to_owned();
+            let mut host = sample_host();
+            host.vm_id = bad_id.to_owned();
             assert!(
-                cfg.validate().is_err(),
+                WorkerConfig::from_hcs_json(host, sample_hcs_json()).is_err(),
                 "expected vm_id '{bad_id}' to be rejected"
             );
         }
 
         for bad_pipe in [
-            r"C:\Windows\System32\drivers\etc\hosts",
-            r"\\.\pipe\",
-            r"\\.\pipe\..\escape",
+            r"C:\\Windows\\System32\\drivers\\etc\\hosts",
+            r"\\\\.\\pipe\\",
+            r"\\\\.\\pipe\\..\\escape",
         ] {
-            let mut cfg = sample_config();
-            cfg.com1_pipe_path = Some(PathBuf::from(bad_pipe));
+            let json = format!(
+                r#"{{"SchemaVersion":{{"Major":2,"Minor":5}},"VirtualMachine":{{"Devices":{{"ComPorts":{{"0":{{"NamedPipe":"{bad_pipe}"}}}}}}}}}}"#
+            );
             assert!(
-                cfg.validate().is_err(),
+                WorkerConfig::from_hcs_json(sample_host(), json.as_bytes()).is_err(),
                 "expected com1_pipe_path '{bad_pipe}' to be rejected"
             );
         }

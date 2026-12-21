@@ -40,14 +40,6 @@ typedef enum OpenVmmVmmsSerialPipeMode {
     OpenVmmVmmsSerialPipeMode_ClientOnly = 2,
 } OpenVmmVmmsSerialPipeMode;
 
-// UEFI Secure Boot initial variable template stored in
-// `OpenVmmVmmsCreateParams.secureBootTemplate`.
-typedef enum OpenVmmVmmsSecureBootTemplate {
-    OpenVmmVmmsSecureBootTemplate_None = 0,
-    OpenVmmVmmsSecureBootTemplate_MicrosoftWindows = 1,
-    OpenVmmVmmsSecureBootTemplate_MicrosoftUefiCertificateAuthority = 2,
-} OpenVmmVmmsSecureBootTemplate;
-
 // Guest power operation invoked via the Hyper-V Shutdown Integration Component
 // (`OpenVmmVmmsApiV1.guestShutdown`).
 typedef enum OpenVmmVmmsGuestPowerOp {
@@ -55,15 +47,6 @@ typedef enum OpenVmmVmmsGuestPowerOp {
     OpenVmmVmmsGuestPowerOp_Reboot = 2,
     OpenVmmVmmsGuestPowerOp_Hibernate = 3,
 } OpenVmmVmmsGuestPowerOp;
-
-// Synthetic VMBus NIC attached to a Hyper-V VMSwitch DirectIO port.
-typedef struct OpenVmmVmmsNicConfig {
-    uint32_t structSize;
-    PCWSTR nicId;      // ChannelInstanceGuid (GUID string)
-    PCWSTR macAddress; // MAC address ("12-34-56-78-9A-BC")
-    PCWSTR switchId;   // VMSwitch GUID string
-    PCWSTR portId;     // VMSwitch DIO port GUID string (created and held by adapter for VM lifetime)
-} OpenVmmVmmsNicConfig;
 
 // Optional callback invoked when the guest halts on its own (e.g., guest ACPI
 // power-off or Hyper-V IC shutdown) outside of an adapter-initiated
@@ -82,17 +65,15 @@ typedef struct OpenVmmVmmsCreateParams {
     PCWSTR vmId;
     PCWSTR openVmmPath;
     PCWSTR firmwarePath;
-    PCWSTR diskPath;
-    PCWSTR com1PipePath;
     PCWSTR logDirectory;
-    uint64_t memoryMb;
-    uint32_t processorCount;
-    uint8_t secureBootEnabled;
+    // Required UTF-8 Windows HCS `Schema::ComputeSystem` JSON document
+    // describing the VM topology, firmware/UEFI, storage, serial ports, and
+    // network adapters. Must be non-null and <= 4 MiB.
+    const char* vmConfigJson;
+    uint32_t vmConfigJsonBytes;
     // `OpenVmmVmmsSerialPipeMode` (0 = Auto, 1 = ServerOnly, 2 = ClientOnly).
     uint8_t com1PipeMode;
-    // `OpenVmmVmmsSecureBootTemplate` (0 = None, 1 = MicrosoftWindows, 2 = MicrosoftUefiCA).
-    uint8_t secureBootTemplate;
-    uint8_t reserved[1];
+    uint8_t reserved[3];
     // Optional Windows access token (e.g., Hyper-V's per-VM
     // `NT VIRTUAL MACHINE\<VM-GUID>` WpToken) used to launch `openvmm.exe`
     // via `CreateProcessAsUserW`. When NULL, inherits the caller's token.
@@ -100,10 +81,6 @@ typedef struct OpenVmmVmmsCreateParams {
     // Optional callback fired when `WaitVM` observes a guest-initiated halt.
     OpenVmmVmmsOnGuestHaltFn onGuestHalt;
     void* onGuestHaltContext;
-    // Optional array of synthetic VMBus NICs attached to Hyper-V VMSwitch ports.
-    const OpenVmmVmmsNicConfig* nics;
-    uint32_t nicCount;
-    uint32_t nicReserved;
 } OpenVmmVmmsCreateParams;
 
 typedef struct OpenVmmVmmsApiV1 {
