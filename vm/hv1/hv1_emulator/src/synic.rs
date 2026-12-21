@@ -811,3 +811,9 @@ mod tests {
         assert_eq!(timer.due_time, None);
     }
 }
+
+#[cfg(test)]
+mod behavior_tests;
+
+#[cfg(test)]
+mod reference_tests;

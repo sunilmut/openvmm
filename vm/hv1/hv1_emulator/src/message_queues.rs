@@ -191,3 +191,82 @@ mod tests {
         assert_eq!(restored.pending_sints(), 0b100100);
     }
 }
+
+#[cfg(test)]
+mod additional_tests {
+    use super::*;
+    use hvdef::HvError;
+    use hvdef::HvMessage;
+    use hvdef::HvMessageType;
+    use zerocopy::IntoBytes;
+
+    // Test: Clear several nonempty SINT queues, then enqueue a fresh message.
+    // Expected: Pending bits and stale payloads clear; fresh message delivers.
+    #[test]
+    fn clearing_queues_prevents_stale_payload_delivery_and_allows_reuse() {
+        let queues = MessageQueues::new();
+        let stale = HvMessage::new(HvMessageType::HvMessageTypeTimerExpired, 1, b"stale");
+        for sint in [0, 7, 15] {
+            assert!(queues.enqueue_message(sint, &stale));
+            assert!(!queues.enqueue_message(sint, &stale));
+        }
+        queues.clear();
+        assert_eq!(queues.pending_sints(), 0);
+        assert_eq!(
+            queues.post_pending_messages(u16::MAX, |_, _| panic!("delivered cleared")),
+            0
+        );
+        let fresh = HvMessage::new(HvMessageType::HvMessageTypeTimerExpired, 2, b"fresh");
+        assert!(queues.enqueue_message(7, &fresh));
+        let mut delivered = Vec::new();
+        let rem = queues.post_pending_messages(u16::MAX, |sint, msg| {
+            delivered.push((sint, msg.as_bytes().to_vec()));
+            Ok(())
+        });
+        assert_eq!(rem, 0);
+        assert_eq!(delivered, [(7, fresh.as_bytes().to_vec())]);
+    }
+
+    fn assert_busy_then_succeed(queues: &MessageQueues, expected: &HvMessage) {
+        let rem = queues.post_pending_messages(1 << 5, |s, m| {
+            assert_eq!((s, m.as_bytes()), (5, expected.as_bytes()));
+            Err(HvError::ObjectInUse)
+        });
+        assert_eq!(rem, 1 << 5);
+        let mut delivered = 0;
+        let rem = queues.post_pending_messages(1 << 5, |s, m| {
+            assert_eq!((s, m.as_bytes()), (5, expected.as_bytes()));
+            delivered += 1;
+            Ok(())
+        });
+        assert_eq!((rem, delivered), (0, 1));
+    }
+
+    // Test: Fail one queued delivery terminally, succeed next, retry busy SINT.
+    // Expected: Terminal error drops only that message; busy slot retries.
+    #[test]
+    fn terminal_errors_drop_only_the_failed_message_and_busy_slots_retry() {
+        let queues = MessageQueues::new();
+        let first = HvMessage::new(HvMessageType::HvMessageTypeTimerExpired, 1, b"first");
+        let second = HvMessage::new(HvMessageType::HvMessageTypeTimerExpired, 2, b"second");
+        queues.enqueue_message(2, &first);
+        queues.enqueue_message(2, &second);
+        queues.enqueue_message(5, &first);
+        let mut attempted = Vec::new();
+        let rem = queues.post_pending_messages(1 << 2, |sint, msg| {
+            assert_eq!(sint, 2);
+            attempted.push(msg.as_bytes().to_vec());
+            if attempted.len() == 1 {
+                Err(HvError::InvalidSynicState)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(rem, 1 << 5);
+        assert_eq!(
+            attempted,
+            [first.as_bytes().to_vec(), second.as_bytes().to_vec()]
+        );
+        assert_busy_then_succeed(&queues, &first);
+    }
+}

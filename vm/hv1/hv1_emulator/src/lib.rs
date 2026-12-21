@@ -51,3 +51,6 @@ pub trait VtlProtectAccess {
     /// Unlocks an overlay page by its GPN, restoring its previous permissions.
     fn unlock_overlay_page(&mut self, gpn: u64) -> Result<(), hvdef::HvError>;
 }
+
+#[cfg(test)]
+mod test_support;
