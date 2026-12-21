@@ -765,3 +765,6 @@ mod tests {
         assert_eq!(rte.as_msi(), None);
     }
 }
+
+#[cfg(test)]
+mod behavior_tests;

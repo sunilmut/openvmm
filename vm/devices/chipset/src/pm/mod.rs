@@ -1027,3 +1027,6 @@ mod saved_state {
         }
     }
 }
+
+#[cfg(test)]
+mod behavior_tests;

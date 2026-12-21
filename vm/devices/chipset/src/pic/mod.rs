@@ -1124,3 +1124,6 @@ mod tests {
         assert_eq!(pic.pics[0].isr, 0b101000);
     }
 }
+
+#[cfg(test)]
+mod behavior_tests;
