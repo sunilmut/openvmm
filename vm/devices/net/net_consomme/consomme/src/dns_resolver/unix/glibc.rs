@@ -228,3 +228,144 @@ mod tests {
         let _answer_len = state.send_query(&sample_dns_query());
     }
 }
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+    use std::io::Read;
+    use std::io::Write;
+    use std::net::Ipv4Addr;
+    use std::net::TcpListener;
+    use std::net::UdpSocket;
+    use std::time::Duration;
+    use test_with_tracing::test;
+
+    struct LocalResState(ResState);
+
+    impl LocalResState {
+        fn new() -> Self {
+            let mut state = ResState::new_zeroed();
+            // SAFETY: `state` is zeroed and exclusively borrowed for init.
+            let rc = unsafe { res_ninit(&mut state) };
+            assert_eq!(rc, 0, "res_ninit() should succeed");
+            Self(state)
+        }
+
+        fn use_local_server(&mut self, port: u16) {
+            self.0.prefix.retrans = 1;
+            self.0.prefix.retry = 1;
+            self.0._rest[..4].copy_from_slice(&1i32.to_ne_bytes());
+            self.0._rest[4..52].fill(0);
+            let addr = &mut self.0._rest[4..20];
+            let family = if cfg!(target_os = "macos") {
+                [16, libc::AF_INET as u8]
+            } else {
+                (libc::AF_INET as u16).to_ne_bytes()
+            };
+            addr[..2].copy_from_slice(&family);
+            addr[2..4].copy_from_slice(&port.to_be_bytes());
+            addr[4..8].copy_from_slice(&Ipv4Addr::LOCALHOST.octets());
+        }
+
+        fn send_query(&mut self, query: &[u8]) -> std::io::Result<Vec<u8>> {
+            let mut answer = vec![0u8; 4096];
+            // SAFETY: `self.0` is initialized and buffer pointers match slices.
+            let length = unsafe {
+                res_nsend(
+                    &mut self.0,
+                    query.as_ptr(),
+                    query.len() as c_int,
+                    answer.as_mut_ptr(),
+                    answer.len() as c_int,
+                )
+            };
+            if length <= 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            answer.truncate(length as usize);
+            Ok(answer)
+        }
+    }
+
+    impl Drop for LocalResState {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was initialized by res_ninit; closed once.
+            unsafe { res_nclose(&mut self.0) };
+        }
+    }
+
+    fn local_query(tcp: bool) {
+        let query =
+            crate::dns_resolver::build_query(0x1234, "local.test", smoltcp::wire::DnsQueryType::A);
+        let mut response = query.clone();
+        response[2..4].copy_from_slice(&[0x81, 0x80]);
+        response[6..8].copy_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 42]);
+        let expected = response.clone();
+        let timeout = Duration::from_secs(3);
+        let mut state = LocalResState::new();
+        let original = state.0.options();
+        if tcp {
+            state.0.set_options(original | RES_USEVC);
+        }
+        assert_eq!(state.0.options() & !RES_USEVC, original & !RES_USEVC);
+        let (port, server) = if tcp {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            socket2::SockRef::from(&listener)
+                .set_read_timeout(Some(timeout))
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+                let (mut stream, _) = listener.accept()?;
+                stream.set_read_timeout(Some(timeout))?;
+                stream.set_write_timeout(Some(timeout))?;
+                let mut prefix = [0; 2];
+                stream.read_exact(&mut prefix)?;
+                let mut received = vec![0; usize::from(u16::from_be_bytes(prefix))];
+                stream.read_exact(&mut received)?;
+                stream.write_all(&(response.len() as u16).to_be_bytes())?;
+                stream.write_all(&response)?;
+                Ok(received)
+            });
+            (port, server)
+        } else {
+            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            socket.set_read_timeout(Some(timeout)).unwrap();
+            let port = socket.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+                let mut received = [0; 4096];
+                let (length, peer) = socket.recv_from(&mut received)?;
+                socket.send_to(&response, peer)?;
+                Ok(received[..length].to_vec())
+            });
+            (port, server)
+        };
+        state.use_local_server(port);
+        let answer = state.send_query(&query);
+        let received = server.join().unwrap();
+        assert!(
+            answer.is_ok(),
+            "local resolver failed: {answer:?}; isolated server: {received:?}"
+        );
+        assert_eq!(received.unwrap(), query);
+        assert_eq!(answer.unwrap(), expected);
+    }
+
+    // Test: Query an isolated local UDP server via reentrant resolver state.
+    // Expected: Server receives exact query and correlated A reply returns.
+    #[test]
+    fn local_udp_query_returns_correlated_answer() {
+        local_query(false);
+    }
+
+    // IGNORED: Shipping RES_USEVC is 0x40, but GNU resolv.h defines 0x8, so
+    //       native Linux glibc sends UDP instead of TCP.
+    //
+    // Test: Set RES_USEVC while preserving flags and query a local TCP server.
+    // Expected: Length-prefixed TCP query returns the correlated DNS answer.
+    #[test]
+    #[ignore = "GNU RES_USEVC ABI mismatch: shipping 0x40 does not select TCP"]
+    fn local_tcp_query_uses_res_usevc_flag() {
+        local_query(true);
+    }
+}

@@ -1241,4 +1241,6 @@ impl<T: Client> Access<'_, T> {
 }
 
 #[cfg(test)]
+mod protocol_behavior;
+#[cfg(test)]
 mod tests;
