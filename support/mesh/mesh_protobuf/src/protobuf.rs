@@ -1205,3 +1205,100 @@ mod tests {
         assert!(it.next().is_none());
     }
 }
+
+#[cfg(test)]
+mod extra_tests {
+    use super::DecodeError;
+    use super::DecodeState;
+    use super::EncodeState;
+    use super::MessageReader;
+    use super::MessageSizer;
+    use super::MessageWriter;
+    use super::SizeState;
+    use super::buffer;
+    use super::read_varint;
+    use super::varint_size;
+    use super::write_varint;
+    use alloc::string::ToString;
+    use alloc::vec::Vec;
+    use core::error::Error as _;
+    use test_with_tracing::test;
+
+    // Test: Size and decode varints around every 7-bit wire boundary.
+    // Expected: Encoded lengths match seven-bit groups and round-trip cleanly.
+    #[test]
+    fn varint_size_matches_seven_bit_wire_groups() {
+        assert_eq!(varint_size(0), 1);
+        for shift in [7, 14, 21, 28, 35, 42, 49, 56, 63] {
+            let boundary = 1u64 << shift;
+            for value in [boundary - 1, boundary, boundary.saturating_add(1), u64::MAX] {
+                let mut encoded = Vec::with_capacity(10);
+                buffer::write_with(&mut encoded, |mut buf| write_varint(&mut buf, value));
+                let expected = (1..=9)
+                    .find(|bytes| u128::from(value) < (1u128 << (bytes * 7)))
+                    .unwrap_or(10);
+                assert_eq!(varint_size(value), expected, "{value:#x}");
+                assert_eq!(encoded.len(), expected, "{value:#x}");
+                let mut remaining = encoded.as_slice();
+                assert_eq!(read_varint(&mut remaining).unwrap(), value);
+                assert!(remaining.is_empty());
+            }
+        }
+    }
+
+    fn encode_nested_resources() -> (Vec<u8>, Vec<u32>) {
+        let mut sstate = SizeState::new();
+        let mut sizer = MessageSizer { state: &mut sstate };
+        sizer.field(1).resource();
+        sizer.field(2).resource();
+        sizer.field(3).message(|mut sizer| {
+            for _ in 0..3 {
+                sizer.field(1).resource();
+            }
+        });
+        let size = sstate.message_sizes.remove(0);
+        let mut data = Vec::with_capacity(size.len);
+        let mut resources = Vec::with_capacity(size.num_resources as usize);
+        buffer::write_with(&mut data, |buf| {
+            let mut estate = EncodeState::new(buf, &sstate.message_sizes, &mut resources);
+            let mut writer = MessageWriter { state: &mut estate };
+            writer.field(1).resource(11u32);
+            writer.field(2).resource(22);
+            writer.field(3).message(|mut writer| {
+                for val in [33, 44, 55] {
+                    writer.field(1).resource(val);
+                }
+            });
+        });
+        (data, resources)
+    }
+
+    // Test: Encode and consume distinct resources across parent and child.
+    // Expected: Wire tags, resource order, and single-use consumption hold.
+    #[test]
+    fn nested_resources_preserve_distinct_values_and_consume_once() {
+        let (data, resources) = encode_nested_resources();
+        assert_eq!(data, [0x0f, 0x17, 0x1e, 3, 3, 0x0f, 0x0f, 0x0f]);
+        assert_eq!(resources, [11, 22, 33, 44, 55]);
+
+        let mut slots: Vec<_> = resources.into_iter().map(Some).collect();
+        let state = DecodeState::new(&mut slots);
+        let mut it = MessageReader::new(&data, &state).into_iter();
+        assert_eq!(it.next().unwrap().unwrap().1.resource().unwrap(), 11);
+        assert_eq!(it.next().unwrap().unwrap().1.resource().unwrap(), 22);
+        let child = it.next().unwrap().unwrap().1.message().unwrap();
+        assert!(it.next().is_none());
+        let child_vals: Vec<u32> = child
+            .into_iter()
+            .map(|r| r.unwrap().1.resource().unwrap())
+            .collect();
+        assert_eq!(child_vals, [33, 44, 55]);
+        for index in 0..5 {
+            let err = state.resource(index).unwrap_err();
+            assert_eq!(
+                err.source().unwrap().to_string(),
+                DecodeError::MissingResource.to_string()
+            );
+        }
+    }
+}

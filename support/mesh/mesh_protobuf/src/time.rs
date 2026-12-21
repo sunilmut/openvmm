@@ -165,3 +165,121 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod extra_tests {
+    use core::error::Error as _;
+    use test_with_tracing::test;
+
+    // Test: Convert timestamps with invalid nanos or i64::MIN seconds.
+    // Expected: Conversion returns TimestampOutOfRange without wrapping.
+    #[cfg(feature = "std")]
+    #[test]
+    fn timestamp_rejects_invalid_components() {
+        use super::Timestamp;
+        use super::TimestampOutOfRange;
+        use std::time::SystemTime;
+
+        for seconds in [-1, 0, 1] {
+            for nanos in [-1, 1_000_000_000, i32::MAX] {
+                assert!(matches!(
+                    SystemTime::try_from(Timestamp { seconds, nanos }),
+                    Err(TimestampOutOfRange)
+                ));
+            }
+        }
+        assert!(matches!(
+            SystemTime::try_from(Timestamp {
+                seconds: i64::MIN,
+                nanos: 0,
+            }),
+            Err(TimestampOutOfRange)
+        ));
+    }
+
+    // Test: Convert whole seconds before the Unix epoch in both directions.
+    // Expected: Negative seconds retain zero nanos and the exact instant.
+    #[cfg(feature = "std")]
+    #[test]
+    fn timestamp_before_epoch_whole_seconds() {
+        use super::Timestamp;
+        use core::time::Duration;
+        use std::time::SystemTime;
+
+        for seconds in [1, 2, 86_400] {
+            let instant = SystemTime::UNIX_EPOCH - Duration::from_secs(seconds);
+            let timestamp = Timestamp {
+                seconds: -(seconds as i64),
+                nanos: 0,
+            };
+            assert_eq!(Timestamp::from(instant), timestamp);
+            assert_eq!(SystemTime::try_from(timestamp).unwrap(), instant);
+        }
+    }
+
+    // Test: Decode duration nanoseconds at and beyond the one-second limit.
+    // Expected: Valid nanos decode; out-of-range nanos report DurationRange.
+    #[test]
+    fn duration_nanosecond_bounds() {
+        use alloc::string::ToString;
+        use core::time::Duration;
+
+        assert_eq!(
+            crate::decode::<Duration>(&crate::encode((1u64, 999_999_999u32))).unwrap(),
+            Duration::new(1, 999_999_999)
+        );
+        for nanos in [1_000_000_000, u32::MAX] {
+            let err = crate::decode::<Duration>(&crate::encode((1u64, nanos))).unwrap_err();
+            assert_eq!(err.source().unwrap().to_string(), "duration out of range");
+        }
+    }
+
+    // Test: Serialize timestamps across the signed 32-bit Unix-second edge.
+    // Expected: Wire decoding and SystemTime conversion never wrap at 2038.
+    #[cfg(feature = "std")]
+    #[test]
+    fn timestamp_preserves_time64_boundaries_on_the_wire() {
+        use super::Timestamp;
+        use core::time::Duration;
+        use std::time::SystemTime;
+
+        for seconds in [2_147_483_647, 2_147_483_648, 4_294_967_296] {
+            for nanos in [0, 1, 999_999_999] {
+                let expected = SystemTime::UNIX_EPOCH + Duration::new(seconds, nanos);
+                let timestamp = Timestamp {
+                    seconds: seconds as i64,
+                    nanos: nanos as i32,
+                };
+                let decoded: Timestamp = crate::decode(&crate::encode(timestamp)).unwrap();
+                assert_eq!(decoded, timestamp);
+                assert_eq!(SystemTime::try_from(decoded).unwrap(), expected);
+                assert_eq!(Timestamp::from(expected), timestamp);
+            }
+        }
+    }
+
+    // Test: Convert negative instants on both sides of whole-second edges.
+    // Expected: Borrowed seconds keep nonnegative nanos and the exact instant.
+    #[cfg(feature = "std")]
+    #[test]
+    fn timestamp_preserves_negative_fractional_second_boundaries() {
+        use super::Timestamp;
+        use core::time::Duration;
+        use std::time::SystemTime;
+
+        for (before_epoch, seconds, nanos) in [
+            (1, -1, 999_999_999),
+            (999_999_999, -1, 1),
+            (1_000_000_000, -1, 0),
+            (1_000_000_001, -2, 999_999_999),
+            (2_000_000_001, -3, 999_999_999),
+        ] {
+            let instant = SystemTime::UNIX_EPOCH - Duration::from_nanos(before_epoch);
+            let timestamp = Timestamp { seconds, nanos };
+            assert_eq!(Timestamp::from(instant), timestamp);
+            let decoded: Timestamp = crate::decode(&crate::encode(timestamp)).unwrap();
+            assert_eq!(decoded, timestamp);
+            assert_eq!(SystemTime::try_from(decoded).unwrap(), instant);
+        }
+    }
+}

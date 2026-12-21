@@ -207,3 +207,72 @@ mod tests {
         println!("{:?}", any.parse::<Other>().unwrap_err());
     }
 }
+
+#[cfg(test)]
+mod extra_tests {
+    use crate::Protobuf;
+    use crate::encode;
+    use crate::message::ProtobufAny;
+    use crate::message::ProtobufMessage;
+    use alloc::string::String;
+    use alloc::string::ToString;
+    use core::error::Error as _;
+    use test_with_tracing::test;
+
+    #[derive(Protobuf, Debug, PartialEq, Eq)]
+    #[mesh(package = "sample")]
+    struct Record {
+        #[mesh(1)]
+        value: u32,
+    }
+
+    // Test: Merge an opaque message and decode it as its wire-compatible type.
+    // Expected: New fields combine with existing fields without losing either.
+    #[test]
+    fn opaque_messages_retain_fields_when_merged() {
+        let original = ProtobufMessage::new((7u32,));
+        let additional = encode(ProtobufMessage::new((0u32, String::from("label"))));
+        let merged = crate::merge(original, &additional).unwrap();
+        assert_eq!(
+            merged.parse::<(u32, String)>().unwrap(),
+            (7, "label".into())
+        );
+    }
+
+    // Test: Encode Any to wire bytes and check its canonical URL and payload.
+    // Expected: Wire output carries type.googleapis.com/<pkg>.<Type> and body.
+    #[test]
+    fn any_wire_format_carries_canonical_url_and_payload() {
+        let any = ProtobufAny::new(Record { value: 42 });
+        let (url, payload): (String, ProtobufMessage) = crate::decode(&encode(any)).unwrap();
+        assert_eq!(url, "type.googleapis.com/sample.Record");
+        assert_eq!(payload.parse::<Record>().unwrap(), Record { value: 42 });
+    }
+
+    // Test: Parse Any with canonical, HTTPS, and mismatched type URLs.
+    // Expected: Supported URLs parse; mismatches report both type URLs.
+    #[test]
+    fn any_type_urls_are_checked_before_payload_decoding() {
+        for url in [
+            "type.googleapis.com/sample.Record",
+            "https://type.googleapis.com/sample.Record",
+        ] {
+            let bytes = encode((url, ProtobufMessage::new(Record { value: 17 })));
+            let any: ProtobufAny = crate::decode(&bytes).unwrap();
+            assert!(any.is_message::<Record>());
+            assert_eq!(any.parse::<Record>().unwrap(), Record { value: 17 });
+        }
+        for bad_url in ["type.googleapis.com/other.Record", "sample.Record"] {
+            let bytes = encode((bad_url, ProtobufMessage::new(Record { value: 17 })));
+            let any: ProtobufAny = crate::decode(&bytes).unwrap();
+            assert!(!any.is_message::<Record>());
+            let err = any.parse::<Record>().unwrap_err();
+            assert_eq!(
+                err.source().unwrap().to_string(),
+                alloc::format!(
+                    "protobuf type mismatch, expected type.googleapis.com/sample.Record, got {bad_url}"
+                )
+            );
+        }
+    }
+}

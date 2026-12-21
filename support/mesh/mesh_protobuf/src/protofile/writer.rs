@@ -648,3 +648,203 @@ mod tests {
         expected.assert_eq(&s);
     }
 }
+
+#[cfg(test)]
+mod extra_tests {
+    use super::DescriptorWriter;
+    use super::io::ErrorKind;
+    use crate::Protobuf;
+    use crate::protofile::FieldDescriptor;
+    use crate::protofile::FieldType;
+    use crate::protofile::MessageDescription;
+    use crate::protofile::MessageDescriptor;
+    use crate::protofile::OneofDescriptor;
+    use crate::protofile::TopLevelDescriptor;
+    use crate::protofile::message_description;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use core::cell::RefCell;
+    use std::io::Write;
+    use test_with_tracing::test;
+
+    #[derive(Protobuf)]
+    #[mesh(package = "sample")]
+    struct Sample {
+        #[mesh(1)]
+        value: u32,
+    }
+
+    struct BorrowedWriter<T>(RefCell<T>);
+
+    impl<T: Write> Write for &BorrowedWriter<T> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.borrow_mut().flush()
+        }
+    }
+
+    fn render_descriptor(
+        root: &TopLevelDescriptor<'_>,
+        heading: Option<&str>,
+        expected_name: &str,
+    ) -> String {
+        let description = MessageDescription::Internal(root);
+        let output = BorrowedWriter(RefCell::new(Vec::new()));
+        let mut writer = DescriptorWriter::new([&description]);
+        if let Some(heading) = heading {
+            writer.file_heading(heading);
+        }
+        writer
+            .write(|name| {
+                assert_eq!(name, expected_name);
+                Ok(&output)
+            })
+            .unwrap();
+        String::from_utf8(output.0.into_inner()).unwrap()
+    }
+
+    const DYNAMIC_EXPECTED: &[&str] = &[
+        "map<uint32, string> names = 1;",
+        "repeated Fallback fallback = 2;",
+        "bytes key = 1;",
+        "optional uint32 value = 2;",
+        "Pair pair = 3;",
+        "uint32 field1 = 1;",
+        "string field2 = 2;",
+        "repeated uint32 list = 4; // values",
+        "Nested nested = 5;",
+        "message Nested {",
+        "oneof choice {",
+        "uint32 number = 6;",
+    ];
+
+    // Test: Build a dynamic schema with maps, fallback maps, and nested types.
+    // Expected: Legal maps use map syntax; non-scalar keys emit entry structs.
+    #[test]
+    fn dynamic_descriptors_preserve_map_and_nested_shapes() {
+        let scalar = FieldType::builtin("uint32");
+        let map_pair = [scalar, FieldType::builtin("string")];
+        let fallback_pair = [FieldType::builtin("bytes"), scalar.optional()];
+        let tuple = [scalar, FieldType::builtin("string")];
+        let fields = [
+            FieldDescriptor::new("", FieldType::map(&map_pair), "names", 1),
+            FieldDescriptor::new("", FieldType::map(&fallback_pair), "fallback", 2),
+            FieldDescriptor::new("", FieldType::tuple(&tuple), "pair", 3),
+            FieldDescriptor::new("", scalar.repeated().annotate("values"), "list", 4),
+            FieldDescriptor::new("", FieldType::local("Nested"), "nested", 5),
+        ];
+        let variants = [FieldDescriptor::new("", scalar, "number", 6)];
+        let oneofs = [OneofDescriptor::new("choice", &variants)];
+        let nested = [MessageDescriptor::new("Nested", "", &[], &[], &[])];
+        let message = MessageDescriptor::new("Root", "Schema", &fields, &oneofs, &nested);
+        let root = TopLevelDescriptor::message("dynamic", &message);
+        let heading = "// Generated for compatibility tests\n";
+        let output = render_descriptor(&root, Some(heading), "dynamic.proto");
+        assert!(output.starts_with(heading));
+        for expected in DYNAMIC_EXPECTED {
+            assert!(
+                output.contains(expected),
+                "missing {expected} in:\n{output}"
+            );
+        }
+    }
+
+    const WRAPPER_TYPES: &[(&str, &str)] = &[
+        ("double", "DoubleValue"),
+        ("float", "FloatValue"),
+        ("int64", "Int64Value"),
+        ("uint64", "UInt64Value"),
+        ("int32", "Int32Value"),
+        ("uint32", "UInt32Value"),
+        ("bool", "BoolValue"),
+        ("string", "StringValue"),
+        ("bytes", "BytesValue"),
+    ];
+
+    fn render_wrapper_schema() -> String {
+        let tuples: Vec<_> = WRAPPER_TYPES
+            .iter()
+            .map(|(name, _)| [FieldType::builtin(name)])
+            .collect();
+        let fields: Vec<_> = tuples
+            .iter()
+            .enumerate()
+            .map(|(i, tuple)| {
+                FieldDescriptor::new(
+                    "",
+                    FieldType::tuple(tuple),
+                    WRAPPER_TYPES[i].0,
+                    i as u32 + 1,
+                )
+            })
+            .collect();
+        let message = MessageDescriptor::new("Wrappers", "", &fields, &[], &[]);
+        let root = TopLevelDescriptor::message("wrappers", &message);
+        render_descriptor(&root, None, "wrappers.proto")
+    }
+
+    // Test: Describe single-value tuple fields for each wrapper scalar type.
+    // Expected: Standard protobuf wrappers are used with one shared import.
+    #[test]
+    fn scalar_tuples_use_well_known_wrapper_messages() {
+        let output = render_wrapper_schema();
+        for (i, (name, wrapper)) in WRAPPER_TYPES.iter().enumerate() {
+            let expected = alloc::format!(".google.protobuf.{wrapper} {name} = {};", i + 1);
+            assert!(
+                output.contains(&expected),
+                "missing {expected} in:\n{output}"
+            );
+        }
+        assert_eq!(
+            output
+                .matches("import \"google/protobuf/wrappers.proto\";")
+                .count(),
+            1
+        );
+    }
+
+    // Test: Fail inside the output factory before opening a schema file.
+    // Expected: Descriptor writing propagates the exact IO error kind.
+    #[test]
+    fn output_factory_errors_are_propagated() {
+        let error = DescriptorWriter::new(&[message_description::<Sample>()])
+            .write::<Vec<u8>>(|_| Err(ErrorKind::PermissionDenied.into()))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    }
+
+    // Test: Write schema files into a nested directory that does not exist.
+    // Expected: Directories are created and bytes match in-memory output.
+    #[test]
+    fn schema_files_match_in_memory_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("nested").join("schemas");
+        let descriptions = [message_description::<Sample>()];
+        let writer = DescriptorWriter::new(&descriptions);
+        let paths = writer.write_to_path(&root).unwrap();
+        assert_eq!(paths, [root.join("sample.proto")]);
+        let expected = BorrowedWriter(RefCell::new(Vec::new()));
+        writer.write(|_| Ok(&expected)).unwrap();
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), expected.0.into_inner());
+    }
+
+    // Test: Attempt to write a schema under an existing regular file.
+    // Expected: Filesystem creation fails with AlreadyExists or NotADirectory.
+    #[test]
+    fn schema_file_creation_errors_are_returned() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let err = DescriptorWriter::new(&[message_description::<Sample>()])
+            .write_to_path(file.path())
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                ErrorKind::AlreadyExists | ErrorKind::NotADirectory
+            ),
+            "unexpected error kind: {err:?}"
+        );
+    }
+}

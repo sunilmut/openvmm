@@ -374,3 +374,26 @@ mod tests {
         assert!(!Arc::ptr_eq(&original, &v));
     }
 }
+
+#[cfg(test)]
+mod extra_tests {
+    use alloc::string::ToString;
+    use alloc::sync::Arc;
+    use test_with_tracing::test;
+
+    // Test: Replace an owned value in initialized storage and then take it.
+    // Expected: Replacement drops the old value and transfers the new one.
+    #[test]
+    fn replace_releases_previous_ownership() {
+        let old = Arc::new("old".to_string());
+        let new = Arc::new("new".to_string());
+        let v = old.clone();
+        inplace_some!(v);
+        v.set(new.clone());
+        assert_eq!(Arc::strong_count(&old), 1);
+        let taken = v.take().unwrap();
+        assert!(Arc::ptr_eq(&taken, &new));
+        drop(taken);
+        assert_eq!(Arc::strong_count(&new), 1);
+    }
+}
