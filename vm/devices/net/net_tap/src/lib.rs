@@ -873,6 +873,8 @@ fn parse_vnet_hdr(
 
 #[cfg(test)]
 mod tests {
+    mod boundary_tests;
+
     use super::*;
     use net_backend::TxFlags;
 
