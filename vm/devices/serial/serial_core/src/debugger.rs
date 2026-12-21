@@ -1280,3 +1280,303 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod extra_tests {
+    use super::DebuggerRelay;
+    use super::WakeList;
+    use crate::SerialIo;
+    use futures::AsyncRead;
+    use futures::AsyncReadExt;
+    use futures::AsyncWrite;
+    use inspect::InspectMut;
+    use pal_async::DefaultDriver;
+    use pal_async::async_test;
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::future::poll_fn;
+    use std::io;
+    use std::io::ErrorKind;
+    use std::io::Read as _;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::task::Waker;
+    use test_with_tracing::test;
+
+    struct State {
+        connected: bool,
+        read_error: bool,
+        dropped: bool,
+        write_limit: usize,
+        read_buf: VecDeque<u8>,
+        written: Vec<u8>,
+        read_waker: Option<Waker>,
+        write_waker: Option<Waker>,
+        wait_waker: Option<Waker>,
+    }
+
+    #[derive(Clone)]
+    struct Handle(Arc<Mutex<State>>);
+
+    #[derive(InspectMut)]
+    #[inspect(skip)]
+    struct MockIo(Arc<Mutex<State>>);
+
+    impl MockIo {
+        fn new() -> (Self, Handle) {
+            let state = Arc::new(Mutex::new(State {
+                connected: true,
+                read_error: false,
+                dropped: false,
+                write_limit: usize::MAX,
+                read_buf: VecDeque::new(),
+                written: Vec::new(),
+                read_waker: None,
+                write_waker: None,
+                wait_waker: None,
+            }));
+            (Self(state.clone()), Handle(state))
+        }
+    }
+
+    impl Drop for MockIo {
+        fn drop(&mut self) {
+            let mut wakes = WakeList::default();
+            let mut state = self.0.lock();
+            state.dropped = true;
+            wakes.take(&mut state.wait_waker);
+            drop(state);
+            wakes.wake();
+        }
+    }
+
+    impl SerialIo for MockIo {
+        fn is_connected(&self) -> bool {
+            self.0.lock().connected
+        }
+        fn poll_connect(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.0.lock().connected {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+        fn poll_disconnect(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if !self.0.lock().connected {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    impl AsyncRead for MockIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut wakes = WakeList::default();
+            let res = {
+                let mut s = self.0.lock();
+                if s.read_error {
+                    s.connected = false;
+                    wakes.take(&mut s.wait_waker);
+                    Poll::Ready(Err(ErrorKind::ConnectionReset.into()))
+                } else if !s.connected {
+                    wakes.take(&mut s.wait_waker);
+                    Poll::Ready(Ok(0))
+                } else if s.read_buf.is_empty() {
+                    s.read_waker = Some(cx.waker().clone());
+                    Poll::Pending
+                } else {
+                    let n = buf.len().min(s.read_buf.len());
+                    s.read_buf.read_exact(&mut buf[..n])?;
+                    wakes.take(&mut s.wait_waker);
+                    Poll::Ready(Ok(n))
+                }
+            };
+            wakes.wake();
+            res
+        }
+    }
+
+    impl AsyncWrite for MockIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut wakes = WakeList::default();
+            let res = {
+                let mut s = self.0.lock();
+                if s.write_limit == 0 {
+                    s.write_waker = Some(cx.waker().clone());
+                    Poll::Pending
+                } else {
+                    let n = buf.len().min(s.write_limit);
+                    s.written.extend_from_slice(&buf[..n]);
+                    wakes.take(&mut s.wait_waker);
+                    Poll::Ready(Ok(n))
+                }
+            };
+            wakes.wake();
+            res
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Handle {
+        fn inject_rx(&self, data: &[u8]) {
+            let mut wakes = WakeList::default();
+            let mut s = self.0.lock();
+            s.read_buf.extend(data);
+            wakes.take(&mut s.read_waker);
+            drop(s);
+            wakes.wake();
+        }
+
+        fn fail_reads(&self) {
+            let mut wakes = WakeList::default();
+            let mut s = self.0.lock();
+            s.read_error = true;
+            wakes.take(&mut s.read_waker);
+            drop(s);
+            wakes.wake();
+        }
+
+        fn set_write_limit(&self, limit: usize) {
+            let mut wakes = WakeList::default();
+            let mut s = self.0.lock();
+            s.write_limit = limit;
+            wakes.take(&mut s.write_waker);
+            drop(s);
+            wakes.wake();
+        }
+
+        fn written(&self) -> Vec<u8> {
+            self.0.lock().written.clone()
+        }
+
+        async fn wait_until(&self, mut pred: impl FnMut(&State) -> bool) {
+            poll_fn(|cx| {
+                let mut s = self.0.lock();
+                if pred(&s) {
+                    Poll::Ready(())
+                } else {
+                    s.wait_waker = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            })
+            .await;
+        }
+    }
+
+    fn poll_read_now(relay: &mut DebuggerRelay, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+        let mut cx = Context::from_waker(Waker::noop());
+        Pin::new(relay).poll_read(&mut cx, buf)
+    }
+
+    fn poll_write_now(relay: &mut DebuggerRelay, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let mut cx = Context::from_waker(Waker::noop());
+        Pin::new(relay).poll_write(&mut cx, buf)
+    }
+
+    async fn exchange(relay: &mut DebuggerRelay, handle: &Handle, rx: &[u8], tx: &[u8]) {
+        handle.inject_rx(rx);
+        let mut input = vec![0; rx.len()];
+        relay.read_exact(&mut input).await.unwrap();
+        assert_eq!(input, rx);
+        assert!(matches!(poll_write_now(relay, tx), Poll::Ready(Ok(n)) if n == tx.len()));
+        handle.wait_until(|s| s.written.len() == tx.len()).await;
+        assert_eq!(handle.written(), tx);
+    }
+
+    // Test: Cancel a pending device read, then deliver every byte value.
+    // Expected: Abandoned read consumes nothing; replacement reads receive
+    // the full binary payload across differently sized reads.
+    #[async_test]
+    async fn cancelled_read_preserves_binary_payload(driver: DefaultDriver) {
+        let (io, handle) = MockIo::new();
+        let mut relay = DebuggerRelay::new(driver, "cancel-read", Box::new(io));
+        let mut abandoned = [0xaa; 17];
+        {
+            let mut read = std::pin::pin!(relay.read(&mut abandoned));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(read.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(abandoned, [0xaa; 17]);
+        let data: Vec<u8> = (0..=255).collect();
+        handle.inject_rx(&data);
+        let mut delivered = [0xaa; 256];
+        relay.read_exact(&mut delivered[..17]).await.unwrap();
+        relay.read_exact(&mut delivered[17..]).await.unwrap();
+        assert_eq!(delivered.as_slice(), data);
+        assert!(poll_read_now(&mut relay, &mut [0xaa]).is_pending());
+    }
+
+    // Test: Fail backend input after a final payload is buffered.
+    // Expected: Relay disconnects while preserving buffered bytes before EOF
+    // and leaving trailing read buffer bytes untouched.
+    #[async_test]
+    async fn rx_error_preserves_buffered_bytes_before_eof(driver: DefaultDriver) {
+        let (io, handle) = MockIo::new();
+        let mut relay = DebuggerRelay::new(driver, "rx-error", Box::new(io));
+        handle.inject_rx(b"last\0\xff");
+        handle.wait_until(|s| s.read_buf.is_empty()).await;
+        handle.fail_reads();
+        poll_fn(|cx| relay.poll_disconnect(cx)).await.unwrap();
+        assert!(!relay.is_connected());
+        let mut delivered = [0xaa; 8];
+        assert!(matches!(
+            poll_read_now(&mut relay, &mut delivered),
+            Poll::Ready(Ok(6))
+        ));
+        assert_eq!(
+            (&delivered[..6], &delivered[6..]),
+            (b"last\0\xff".as_slice(), &[0xaa; 2][..])
+        );
+        assert!(matches!(
+            poll_read_now(&mut relay, &mut delivered),
+            Poll::Ready(Ok(0))
+        ));
+        assert_eq!(&delivered[..6], b"last\0\xff");
+    }
+
+    // Test: Drop one relay with queued output while a peer stays live, then
+    // start a fresh relay on the same driver.
+    // Expected: Only cancelled backend drops; peer and fresh relay keep clean
+    // independent RX/TX traffic.
+    #[async_test]
+    async fn cancellation_preserves_peer_and_fresh_relay(driver: DefaultDriver) {
+        let (io, cancelled) = MockIo::new();
+        cancelled.set_write_limit(0);
+        let mut relay = DebuggerRelay::new(driver.clone(), "cancelled", Box::new(io));
+        assert!(matches!(
+            poll_write_now(&mut relay, b"cancelled-output"),
+            Poll::Ready(Ok(16))
+        ));
+        let (io, peer) = MockIo::new();
+        let mut peer_relay = DebuggerRelay::new(driver.clone(), "peer", Box::new(io));
+        drop(relay);
+        cancelled.wait_until(|s| s.dropped).await;
+        assert!(cancelled.written().is_empty() && !peer.0.lock().dropped);
+        exchange(&mut peer_relay, &peer, b"peer-input", b"peer-output").await;
+
+        let (io, fresh) = MockIo::new();
+        let mut fresh_relay = DebuggerRelay::new(driver, "fresh", Box::new(io));
+        assert!(fresh_relay.is_connected());
+        assert!(poll_read_now(&mut fresh_relay, &mut [0; 4]).is_pending());
+        exchange(&mut fresh_relay, &fresh, b"fresh-data", b"fresh-output").await;
+        assert_eq!(peer.written(), b"peer-output");
+        assert!(cancelled.written().is_empty());
+    }
+}
