@@ -1372,3 +1372,148 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod additional_tests {
+    use super::*;
+    use chipset_device::pci::ByteEnabledDwordWrite;
+    use chipset_device::pci::PciConfigByteEnable;
+    use pci_core::capabilities::extended::PciExtendedCapability;
+    use pci_core::test_helpers::read_extended_cap_u32;
+    use pci_core::test_helpers::write_extended_cap_u32;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use vmcore::save_restore::SaveRestore;
+
+    #[derive(Inspect)]
+    struct CountingResetHandler(#[inspect(skip)] Arc<AtomicUsize>);
+
+    impl CxlResetHandler for CountingResetHandler {
+        fn initiate_cxl_reset(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Inspect)]
+    struct CountingCacheHandler(#[inspect(skip)] Arc<AtomicUsize>);
+
+    impl CxlCacheWriteBackAndInvalidateHandler for CountingCacheHandler {
+        fn initiate_cache_write_back_and_invalidate(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn dvsec_with_handlers(
+        reset: &Arc<AtomicUsize>,
+        cache: &Arc<AtomicUsize>,
+    ) -> CxlDeviceDevsecExtendedCapability {
+        CxlDeviceDevsecExtendedCapability::new(
+            Some(Arc::new(CountingResetHandler(reset.clone()))),
+            Some(Arc::new(CountingCacheHandler(cache.clone()))),
+        )
+        .with_cxl_cache(CxlDeviceDvsecCacheSizeUnit::Kib64, 1)
+    }
+
+    fn dvsec_with_two_ranges() -> CxlDeviceDevsecExtendedCapability {
+        let mut cap = CxlDeviceDevsecExtendedCapability::new(None, None);
+        for (base, size) in [(0x1_4000_0000, 0x4000_0000), (0x7_8000_0000, 0x2_8000_0000)] {
+            cap = cap
+                .with_cxl_memory(
+                    size,
+                    Some(CxlMemoryRange { base, size }),
+                    CxlDeviceDvsecMediaType::VolatileMemory,
+                    CxlDeviceDvsecMemoryClass::Memory,
+                    CxlDeviceDvsecDesiredInterleave::NoInterleave,
+                    CxlDeviceDvsecMemoryActiveTimeout::Seconds1,
+                )
+                .unwrap();
+        }
+        cap
+    }
+
+    const RESTORED_DWORDS: [(u16, u32); 9] = [
+        (0x18, 0),
+        (0x1c, 0x4000_0003),
+        (0x20, 0x1234_5678),
+        (0x24, 0x9000_0000),
+        (0x28, 2),
+        (0x2c, 0x8000_0003),
+        (0x30, 0x8765_4321),
+        (0x34, 0xa000_0000),
+        (0x14, 1),
+    ];
+
+    const RESET_DWORDS: [(u16, u32); 11] = [
+        (0x18, 0),
+        (0x1c, 0x4000_0003),
+        (0x20, 1),
+        (0x24, 0x4000_0000),
+        (0x28, 2),
+        (0x2c, 0x8000_0003),
+        (0x30, 7),
+        (0x34, 0x8000_0000),
+        (0x14, 0),
+        (0x0c, 2),
+        (0x10, 0),
+    ];
+
+    // Test: Send reset/cache requests via status and control byte lanes.
+    // Expected: Enabled lanes run own handlers, self-clear, and spare peers.
+    #[test]
+    fn control2_requests_obey_byte_lanes_and_device_ownership() {
+        let reset = Arc::new(AtomicUsize::new(0));
+        let cache = Arc::new(AtomicUsize::new(0));
+        let peer = Arc::new(AtomicUsize::new(0));
+        let mut cap = dvsec_with_handlers(&reset, &cache);
+        let peer_cap = dvsec_with_handlers(&peer, &peer);
+        let offset = CxlDeviceDvsecRegisterOffset::DVSEC_CONTROL2_STATUS2.0;
+        let cases = [
+            (0b1100, 6, 0, 0),
+            (0b0001, 4, 1, 0),
+            (0b0001, 2, 1, 1),
+            (0b0001, 6, 2, 2),
+            (0b0001, 6, 3, 3),
+        ];
+        for (lanes, req, resets, caches) in cases {
+            let be = PciConfigByteEnable::new(lanes).unwrap();
+            cap.write(offset, ByteEnabledDwordWrite::new(req, be));
+            assert_eq!(reset.load(Ordering::SeqCst), resets);
+            assert_eq!(cache.load(Ordering::SeqCst), caches);
+            assert_eq!(peer.load(Ordering::SeqCst), 0);
+            assert_eq!(read_extended_cap_u32(&cap, offset), 0);
+            assert_eq!(read_extended_cap_u32(&peer_cap, offset), 0);
+        }
+    }
+
+    // Test: Restore two high ranges after runtime base changes and lock.
+    // Expected: Restored DWORDs match; reset restores initial bases.
+    #[test]
+    fn restore_preserves_both_ranges_and_their_reset_baselines() {
+        let mut cap = dvsec_with_two_ranges();
+        let writes = [
+            (0x20, 0x1234_5678),
+            (0x24, 0x9000_0000),
+            (0x30, 0x8765_4321),
+            (0x34, 0xa000_0000),
+            (0x14, 1),
+        ];
+        for (offset, val) in writes {
+            write_extended_cap_u32(&mut cap, offset, val);
+        }
+        let saved = cap.save().unwrap();
+        let mut restored = CxlDeviceDevsecExtendedCapability::new(None, None);
+        restored.restore(saved).unwrap();
+        for (offset, exp) in RESTORED_DWORDS {
+            assert_eq!(read_extended_cap_u32(&cap, offset), exp);
+            assert_eq!(read_extended_cap_u32(&restored, offset), exp);
+        }
+        restored.reset();
+        for (offset, exp) in RESET_DWORDS {
+            assert_eq!(read_extended_cap_u32(&restored, offset), exp);
+        }
+        assert_eq!(read_extended_cap_u32(&cap, 0x20), 0x1234_5678);
+        assert_eq!(read_extended_cap_u32(&cap, 0x30), 0x8765_4321);
+        assert_eq!(read_extended_cap_u32(&cap, 0x14), 1);
+    }
+}
