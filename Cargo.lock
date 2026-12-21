@@ -2367,6 +2367,7 @@ dependencies = [
  "inspect",
  "mesh",
  "open_enum",
+ "parking_lot",
  "scsi_buffers",
  "thiserror 2.0.16",
  "tracelimit",
