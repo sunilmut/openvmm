@@ -702,4 +702,8 @@ mod tests {
         client_thread.join().unwrap();
         server_thread.join().unwrap().unwrap();
     }
+
+    #[cfg(feature = "grpc")]
+    mod grpc;
+    mod listener;
 }

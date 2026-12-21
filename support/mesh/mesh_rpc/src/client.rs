@@ -573,4 +573,7 @@ mod tests {
 
         assert_eq!(err.code, Code::DeadlineExceeded as i32);
     }
+
+    mod behavior;
+    mod reference_tests;
 }
