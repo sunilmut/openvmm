@@ -788,3 +788,6 @@ pub fn emulate_mnf_write_fast_path<T: EmulatorSupport>(
         None
     }
 }
+
+#[cfg(test)]
+mod tests;
