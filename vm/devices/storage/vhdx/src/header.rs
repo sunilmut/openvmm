@@ -567,3 +567,72 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+    use crate::AsyncFileExt;
+    use crate::tests::support::InMemoryFile;
+    use pal_async::async_test;
+    use test_with_tracing::test;
+
+    async fn write_header_slot(
+        file: &InMemoryFile,
+        offset: u64,
+        sequence_number: u64,
+        file_write_guid: Guid,
+        data_write_guid: Guid,
+    ) {
+        let mut bytes = vec![0; format::HEADER_SIZE as usize];
+        file.read_at(offset, &mut bytes).await.unwrap();
+        let mut header = Header::read_from_prefix(&bytes).unwrap().0.clone();
+        header.sequence_number = sequence_number;
+        header.file_write_guid = file_write_guid;
+        header.data_write_guid = data_write_guid;
+        header.checksum = 0;
+        bytes[..header.as_bytes().len()].copy_from_slice(header.as_bytes());
+        let checksum = format::compute_checksum(&bytes, 4);
+        bytes[4..8].copy_from_slice(&checksum.to_le_bytes());
+        file.write_at(offset, &bytes).await.unwrap();
+    }
+
+    async fn flip_last_header_byte(file: &InMemoryFile, offset: u64) {
+        let mut bytes = vec![0; format::HEADER_SIZE as usize];
+        file.read_at(offset, &mut bytes).await.unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        file.write_at(offset, &bytes).await.unwrap();
+    }
+
+    // Test: Select between valid headers near u64::MAX, then corrupt winner.
+    // Expected: Higher sequence wins with its GUIDs; checksum failure falls
+    //       back to the intact header.
+    #[async_test]
+    async fn dual_headers_preserve_unsigned_order_and_checksum_fallback_identity() {
+        let ids = [
+            guid::guid!("00112233-4455-6677-8899-aabbccddeeff"),
+            guid::guid!("ffeeddcc-bbaa-9988-7766-554433221100"),
+        ];
+        let offsets = [format::HEADER_OFFSET_1, format::HEADER_OFFSET_2];
+        for winner in 0..2 {
+            let (file, _) = InMemoryFile::create_test_vhdx(format::GB1).await;
+            let file_len = file.file_size().await.unwrap();
+            for slot in 0..2 {
+                let seq = u64::MAX - u64::from(slot != winner);
+                write_header_slot(&file, offsets[slot], seq, ids[slot], ids[1 - slot]).await;
+            }
+            let parsed = parse_headers(&file, file_len).await.unwrap();
+            assert_eq!(parsed.sequence_number, u64::MAX);
+            assert_eq!(parsed.first_header_current, winner == 0);
+            assert_eq!(parsed.file_write_guid, ids[winner]);
+            assert_eq!(parsed.data_write_guid, ids[1 - winner]);
+
+            flip_last_header_byte(&file, offsets[winner]).await;
+            let fallback = parse_headers(&file, file_len).await.unwrap();
+            assert_eq!(fallback.sequence_number, u64::MAX - 1);
+            assert_eq!(fallback.first_header_current, winner != 0);
+            assert_eq!(fallback.file_write_guid, ids[1 - winner]);
+            assert_eq!(fallback.data_write_guid, ids[winner]);
+        }
+    }
+}

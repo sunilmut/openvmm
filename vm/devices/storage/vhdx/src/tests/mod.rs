@@ -4,6 +4,8 @@
 pub mod support;
 
 #[cfg(test)]
+mod contracts;
+#[cfg(test)]
 mod crash_tests;
 #[cfg(test)]
 mod io_tests;

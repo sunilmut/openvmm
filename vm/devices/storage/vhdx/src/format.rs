@@ -789,3 +789,26 @@ mod tests {
         assert!(entry.flags.is_required());
     }
 }
+
+#[cfg(test)]
+mod extra_tests {
+    use super::compute_checksum;
+    use super::validate_checksum;
+    use test_with_tracing::test;
+
+    // Test: Compare checksum calculation with the CRC32C zero-byte vector.
+    // Expected: Known CRC matches, its own field is excluded, and edits fail.
+    #[test]
+    fn checksum_known_answer_and_corruption() {
+        let mut bytes = [0; 32];
+        assert_eq!(compute_checksum(&bytes, 4), 0x8A91_36AA);
+        bytes[4..8].copy_from_slice(&0x8A91_36AAu32.to_le_bytes());
+        assert_eq!(compute_checksum(&bytes, 4), 0x8A91_36AA);
+        assert!(validate_checksum(&bytes, 4));
+        for index in [4, 31] {
+            let mut corrupted = bytes;
+            corrupted[index] ^= 0x80;
+            assert!(!validate_checksum(&corrupted, 4), "byte {index}");
+        }
+    }
+}
