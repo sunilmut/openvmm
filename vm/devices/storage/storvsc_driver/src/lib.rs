@@ -754,6 +754,8 @@ fn parse_data<T: RingMem>(packet: &DataPacket<'_, T>) -> Result<Packet, PacketEr
 
 #[cfg(test)]
 mod tests {
+    mod behavior_tests;
+
     use crate::test_helpers::TestStorvscWorker;
     use crate::test_helpers::TestStorvspWorker;
     use guestmem::GuestMemory;
