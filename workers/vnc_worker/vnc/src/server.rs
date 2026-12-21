@@ -1430,4 +1430,6 @@ mod tests {
         assert!(matches!(result, Ok(())), "{result:?}");
         assert!(events.is_empty());
     }
+
+    mod behavior_tests;
 }

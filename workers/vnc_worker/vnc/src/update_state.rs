@@ -391,3 +391,79 @@ mod tests {
         state.commit();
     }
 }
+
+#[cfg(test)]
+mod additional_tests {
+    use super::*;
+    use crate::traits::Framebuffer;
+    use test_with_tracing::test;
+
+    struct SimpleFramebuffer {
+        pixels: Vec<u32>,
+        width: u16,
+        height: u16,
+    }
+
+    impl SimpleFramebuffer {
+        fn new(width: u16, height: u16, fill: u32) -> Self {
+            Self {
+                pixels: vec![fill; width as usize * height as usize],
+                width,
+                height,
+            }
+        }
+
+        fn set(&mut self, x: u16, y: u16, color: u32) {
+            self.pixels[y as usize * self.width as usize + x as usize] = color;
+        }
+    }
+
+    impl Framebuffer for SimpleFramebuffer {
+        fn resolution(&mut self) -> (u16, u16) {
+            (self.width, self.height)
+        }
+
+        fn read_line(&mut self, line: u16, data: &mut [u8]) {
+            let start = line as usize * self.width as usize;
+            let bytes = self.pixels[start..start + self.width as usize].as_bytes();
+            data[..bytes.len()].copy_from_slice(bytes);
+        }
+    }
+
+    // Test: Commit a device update, run idle cycles, then apply another update
+    //       and fall back to tile comparison after closing the dirty channel.
+    // Expected: Idle commits preserve the latest committed framebuffer snapshot
+    //       so later device and diff updates emit only newly changed tiles.
+    #[test]
+    #[ignore = "product bug: idle device collect_dirty omits cur_fb/prev_fb swap before commit"]
+    fn idle_device_cycles_preserve_committed_snapshot_for_later_updates() {
+        let mut fb = SimpleFramebuffer::new(32, 32, 0xAAAAAAAA);
+        let mut state = UpdateState::new();
+        state.set_resolution(32, 32);
+        let _ = state.collect_dirty(&mut fb, &mut None, true, &None);
+        state.commit();
+
+        let (tx, rx) = async_channel::bounded(4);
+        let tile = video_core::DirtyRect {
+            left: 0,
+            top: 0,
+            right: 16,
+            bottom: 16,
+        };
+        tx.try_send(Arc::new(vec![tile])).unwrap();
+        let mut dirty_recv: Option<DirtyRectReceiver> = Some(rx);
+        fb.set(5, 5, 0x12345678);
+        let _ = state.collect_dirty(&mut fb, &mut dirty_recv, false, &None);
+        state.commit();
+
+        let mut expected = vec![0xAAAAAAAA; 32 * 32];
+        expected[5 * 32 + 5] = 0x12345678;
+        for _ in 0..3 {
+            let idle = state.collect_dirty(&mut fb, &mut dirty_recv, false, &None);
+            assert_eq!(idle.source, DirtySource::Device);
+            assert!(idle.rects.is_empty());
+            state.commit();
+            assert_eq!(state.prev_fb, expected);
+        }
+    }
+}

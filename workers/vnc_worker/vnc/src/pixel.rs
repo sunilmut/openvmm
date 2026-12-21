@@ -260,3 +260,54 @@ mod tests {
         assert_eq!(out, 0x00070707u32.to_le_bytes());
     }
 }
+
+#[cfg(test)]
+mod additional_tests {
+    use super::*;
+    use test_with_tracing::test;
+
+    fn packed_16bpp_format(
+        green_max: u16,
+        red_shift: u8,
+        blue_shift: u8,
+        big_endian_flag: u8,
+    ) -> PixelConversion {
+        PixelConversion::from_format(&rfb::PixelFormat {
+            bits_per_pixel: 16,
+            depth: if green_max == 31 { 15 } else { 16 },
+            big_endian_flag,
+            true_color_flag: 1,
+            red_max: 31.into(),
+            green_max: green_max.into(),
+            blue_max: 31.into(),
+            red_shift,
+            green_shift: 5,
+            blue_shift,
+            padding: [0; 3],
+        })
+    }
+
+    // Test: Convert intermediate colors to RGB555 and BGR565 in both endian
+    //       orders across two append batches.
+    // Expected: Low bits truncate, channel order and endianness match, and
+    //       existing output bytes stay intact.
+    #[test]
+    fn intermediate_colors_quantize_exactly_in_rgb555_and_bgr565() {
+        let source = [0x00123456, 0x00abcdef, 0x00070f07];
+        let cases = [
+            (31, 10, 0, [0xca, 0x08, 0x3d, 0x57, 0x20, 0x00], 0),
+            (31, 10, 0, [0x08, 0xca, 0x57, 0x3d, 0x00, 0x20], 1),
+            (63, 0, 11, [0xa2, 0x51, 0x75, 0xee, 0x60, 0x00], 0),
+            (63, 0, 11, [0x51, 0xa2, 0xee, 0x75, 0x00, 0x60], 1),
+        ];
+        for (green_max, red_shift, blue_shift, expected, endian) in cases {
+            let conversion = packed_16bpp_format(green_max, red_shift, blue_shift, endian);
+            let mut output = vec![0xde, 0xad];
+            convert_pixels(&source[..1], &conversion, &mut output);
+            assert_eq!(&output[..], &[0xde, 0xad, expected[0], expected[1]]);
+            convert_pixels(&source[1..], &conversion, &mut output);
+            assert_eq!(&output[..2], &[0xde, 0xad]);
+            assert_eq!(&output[2..], expected);
+        }
+    }
+}
