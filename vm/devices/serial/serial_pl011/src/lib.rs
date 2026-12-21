@@ -982,6 +982,8 @@ mod save_restore {
 
 #[cfg(test)]
 mod tests {
+    mod behavior_tests;
+
     use super::*;
     use chipset_device::io::IoError;
     use chipset_device::io::IoResult;
