@@ -4355,3 +4355,6 @@ mod lock_mode_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod behavior_tests;
