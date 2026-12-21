@@ -470,6 +470,10 @@ struct ViewWrapper(framebuffer::View);
 
 #[cfg(test)]
 mod tests {
+    mod adapter_tests;
+    mod broadcast_tests;
+    mod lifecycle_tests;
+
     use super::*;
     use framebuffer::FRAMEBUFFER_SIZE;
     use futures::FutureExt;
