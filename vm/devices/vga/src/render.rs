@@ -460,3 +460,6 @@ mod tests {
         assert_eq!(screenshot(&mut view, (640, 2)), expected);
     }
 }
+
+#[cfg(test)]
+mod extra_tests;
