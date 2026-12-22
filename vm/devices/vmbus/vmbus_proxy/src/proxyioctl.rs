@@ -34,7 +34,7 @@ const fn VMBUS_PROXY_IOCTL(code: u32) -> u32 {
     )
 }
 
-pub const IOCTL_VMBUS_PROXY_SET_VM_NAME: u32 = VMBUS_PROXY_IOCTL(0x1);
+pub const IOCTL_VMBUS_PROXY_SET_MEMORY_AND_NAME: u32 = VMBUS_PROXY_IOCTL(0x1);
 pub const IOCTL_VMBUS_PROXY_SET_TOPOLOGY: u32 = VMBUS_PROXY_IOCTL(0x2);
 pub const IOCTL_VMBUS_PROXY_SET_MEMORY: u32 = VMBUS_PROXY_IOCTL(0x3);
 pub const IOCTL_VMBUS_PROXY_NEXT_ACTION: u32 = VMBUS_PROXY_IOCTL(0x4);
@@ -52,11 +52,14 @@ pub const IOCTL_VMBUS_PROXY_RESTORE_SET_INTERRUPT: u32 = VMBUS_PROXY_IOCTL(0xf);
 pub const IOCTL_VMBUS_PROXY_DETACH: u32 = VMBUS_PROXY_IOCTL(0x10);
 
 #[repr(C)]
-#[derive(Copy, Clone, zerocopy::IntoBytes)]
-pub struct VMBUS_PROXY_SET_VM_NAME_INPUT {
+#[derive(Copy, Clone, zerocopy::IntoBytes, zerocopy::Immutable)]
+pub struct VMBUS_PROXY_SET_MEMORY_AND_NAME_INPUT {
+    pub BaseAddress: u64,
+    pub Size: u64,
     pub VmId: [u8; 16],
-    pub NameLength: u16,
-    pub NameOffset: u16,
+    /// Length in bytes of the UTF-16 VM name that follows this structure.
+    pub VmNameLength: u16,
+    pub _Padding: [u8; 6],
 }
 
 #[repr(C)]

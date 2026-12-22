@@ -842,6 +842,7 @@ pub(crate) async fn run_repl(
                     VmControllerEvent::GuestHalt(reason) => {
                         tracing::info!(reason = reason.as_str(), "guest halted");
                     }
+                    VmControllerEvent::GuestReset => {}
                     VmControllerEvent::ExitRequested { code } => break code,
                 }
                 continue;
