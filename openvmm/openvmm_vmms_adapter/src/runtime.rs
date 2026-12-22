@@ -9,6 +9,7 @@ use futures::AsyncReadExt as _;
 use pal_async::DefaultDriver;
 use pal_async::DefaultPool;
 use pal_async::pipe::PolledPipe;
+use pal_async::task::Spawn as _;
 use pal_async::timer::PolledTimer;
 use parking_lot::Mutex;
 use std::cell::Cell;
@@ -17,6 +18,7 @@ use std::io::Write as _;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::SystemTime;
@@ -32,10 +34,13 @@ static ADAPTER_LOG_LOCK: Mutex<()> = Mutex::new(());
 
 thread_local! {
     /// Set to `true` on the background `DefaultPool` runtime thread so
-    /// synchronous FFI methods can detect re-entrant calls (e.g., from an
-    /// `on_guest_halt` callback) instead of deadlocking inside `block_on`.
+    /// [`quiesce`] can refuse to join the runtime from itself.
     static ON_RUNTIME_THREAD: Cell<bool> = const { Cell::new(false) };
 }
+
+/// Runtime threads whose last lease dropped on the runtime thread itself, so
+/// they could not be joined there. [`quiesce`] joins them.
+static PENDING_JOINS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 
 /// Returns `true` when called on the adapter's internal `DefaultPool` thread.
 pub(crate) fn is_on_runtime_thread() -> bool {
@@ -45,9 +50,9 @@ pub(crate) fn is_on_runtime_thread() -> bool {
 /// Ref-counted process-wide `pal_async::DefaultPool` shared by all active
 /// `OpenVmmWorker` instances.
 ///
-/// The background IOCP thread is spawned on demand when the first worker is
-/// created and joined synchronously when the final lease drops, guaranteeing
-/// zero live DLL threads before `FreeLibrary`.
+/// The background IOCP thread is spawned on demand when the first lease is
+/// acquired. When the final lease drops, the thread is joined immediately, or,
+/// if the final lease dropped on the runtime thread itself, by [`quiesce`].
 static SHARED_RUNTIME: Mutex<Option<SharedRuntime>> = Mutex::new(None);
 
 struct SharedRuntime {
@@ -101,30 +106,72 @@ impl Drop for SharedRuntimeLease {
 
         let to_join = {
             let mut guard = SHARED_RUNTIME.lock();
-            if let Some(runtime) = guard.as_mut() {
-                runtime.active_leases = runtime.active_leases.saturating_sub(1);
-                if runtime.active_leases == 0 {
-                    guard.take()
-                } else {
-                    None
-                }
-            } else {
-                None
+            let Some(runtime) = guard.as_mut() else {
+                return;
+            };
+            runtime.active_leases = runtime.active_leases.saturating_sub(1);
+            if runtime.active_leases != 0 {
+                return;
             }
-        };
-
-        if let Some(mut runtime) = to_join {
+            let mut runtime = guard.take().expect("runtime present");
             let pool_thread = runtime.pool_thread.take();
             drop(runtime);
-            // Never join the runtime thread from itself (defensive guard if a
-            // caller erroneously drops a worker inside `on_guest_halt`).
-            if let Some(handle) = pool_thread {
-                if handle.thread().id() != std::thread::current().id() {
-                    let _ = handle.join();
+            match pool_thread {
+                // The runtime thread cannot join itself; leave that to
+                // `quiesce`. Record it under the lock so `quiesce` never sees
+                // the runtime as neither active nor pending.
+                Some(handle) if handle.thread().id() == std::thread::current().id() => {
+                    PENDING_JOINS.lock().push(handle);
+                    None
                 }
+                other => other,
             }
+        };
+        if let Some(handle) = to_join {
+            let _ = handle.join();
         }
     }
+}
+
+/// Spawns `fut` on the shared runtime as a detached task that keeps the
+/// runtime alive until it finishes.
+pub(crate) fn spawn_detached(
+    name: impl Into<Arc<str>>,
+    fut: impl Future<Output = ()> + Send + 'static,
+) {
+    let lease = SharedRuntimeLease::acquire();
+    lease
+        .driver()
+        .spawn(name, async move {
+            fut.await;
+            drop(lease);
+        })
+        .detach();
+}
+
+/// Why [`quiesce`] could not finish.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) enum QuiesceError {
+    /// Called on the runtime thread.
+    OnRuntimeThread,
+    /// Workers or outstanding operations still hold the runtime.
+    Busy,
+}
+
+/// Joins every runtime thread that has shut down. Succeeds only when no
+/// runtime is active, after which the DLL has no threads of its own left.
+pub(crate) fn quiesce() -> Result<(), QuiesceError> {
+    if is_on_runtime_thread() {
+        return Err(QuiesceError::OnRuntimeThread);
+    }
+    if SHARED_RUNTIME.lock().is_some() {
+        return Err(QuiesceError::Busy);
+    }
+    let pending = std::mem::take(&mut *PENDING_JOINS.lock());
+    for handle in pending {
+        let _ = handle.join();
+    }
+    Ok(())
 }
 
 /// Connects asynchronously to a VM's COM2 diagnostic named pipe (with
@@ -255,7 +302,6 @@ pub(crate) fn log_line(path: &Path, line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pal_async::task::Spawn as _;
 
     #[test]
     fn shared_runtime_reuses_single_pool_and_cleans_up_on_last_lease() {

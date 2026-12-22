@@ -28,19 +28,14 @@ use crate::config::SerialPipeMode;
 use crate::config::WorkerConfig;
 use crate::runtime::SharedRuntimeLease;
 use crate::runtime::drain_com2_pipe_async;
-use crate::runtime::is_on_runtime_thread;
 use crate::runtime::log_line;
 use crate::win32;
 use anyhow::Context as _;
 use anyhow::bail;
 use futures::StreamExt as _;
-use futures::executor::block_on;
 use futures::future::Either;
-use mesh::error::RemoteResult;
-use mesh::rpc::FailableRpc;
-use mesh::rpc::PendingFailableRpc;
+use mesh::rpc::PendingRpc;
 use mesh::rpc::Rpc;
-use mesh::rpc::RpcError;
 use mesh::rpc::RpcSend as _;
 use mesh_rpc::Client;
 use mesh_rpc::client::ClientBuilder;
@@ -67,7 +62,12 @@ use std::task::Context;
 use std::task::Poll;
 use std::task::ready;
 use std::time::Duration;
+use windows_sys::Win32::Foundation::E_ABORT;
+use windows_sys::Win32::Foundation::ERROR_INVALID_STATE;
+use windows_sys::Win32::Foundation::ERROR_PROCESS_ABORTED;
+use windows_sys::Win32::Foundation::ERROR_TIMEOUT;
 use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::core::HRESULT;
 
 const RPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const RPC_RETRY_INTERVAL: Duration = Duration::from_millis(50);
@@ -80,13 +80,6 @@ const OP_TIMEOUT_SLACK: Duration = Duration::from_secs(5);
 const MAX_AF_UNIX_PATH_BYTES: usize = 107;
 
 static LAUNCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-fn block_on_checked<T>(fut: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
-    if is_on_runtime_thread() {
-        bail!("re-entrant synchronous adapter call from the async runtime thread is not permitted");
-    }
-    block_on(fut)
-}
 
 fn resolve_com1_connect(
     mode: SerialPipeMode,
@@ -240,7 +233,7 @@ pub type WorkerEventCallback = Arc<dyn Fn(WorkerEvent) + Send + Sync>;
 
 /// Ordered state-operation requests to the per-VM actor.
 enum WorkerRpc {
-    Op(FailableRpc<(OpId, WorkerOp), u64>),
+    Op(Rpc<(OpId, WorkerOp), Result<u64, OpError>>),
 }
 
 /// Requests that bypass the operation queue.
@@ -254,19 +247,65 @@ enum WorkerControl {
 
 /// Result of an accepted operation; resolves when the actor completes it.
 #[must_use]
-pub struct PendingOp(PendingFailableRpc<u64>);
+/// Failure of an accepted operation, with the HRESULT reported to the host.
+#[derive(Debug, Clone)]
+pub struct OpError {
+    pub hr: HRESULT,
+    pub message: String,
+}
+
+impl OpError {
+    fn new(hr: HRESULT, err: &anyhow::Error) -> Self {
+        Self {
+            hr,
+            message: format!("{err:#}"),
+        }
+    }
+}
+
+impl std::fmt::Display for OpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (0x{:08x})", self.message, self.hr as u32)
+    }
+}
+
+impl std::error::Error for OpError {}
+
+/// Marks an operation that exceeded its time budget.
+#[derive(Debug)]
+struct OpTimedOut(Duration);
+
+impl std::fmt::Display for OpTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "timed out after {}s", self.0.as_secs())
+    }
+}
+
+impl std::error::Error for OpTimedOut {}
+
+/// Maps a failed operation's error to the HRESULT reported to the host.
+fn op_failure_hr(err: &anyhow::Error) -> HRESULT {
+    if err.downcast_ref::<OpTimedOut>().is_some() {
+        win32::hr_from_win32(ERROR_TIMEOUT)
+    } else {
+        win32::hr_from_error(err)
+    }
+}
+
+pub struct PendingOp(PendingRpc<Result<u64, OpError>>);
 
 impl Future for PendingOp {
-    type Output = anyhow::Result<OpCompletion>;
+    type Output = Result<OpCompletion, OpError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let res = ready!(Pin::new(&mut self.get_mut().0).poll(cx));
         Poll::Ready(match res {
-            Ok(sequence) => Ok(OpCompletion { sequence }),
-            Err(RpcError::Call(err)) => Err(anyhow::Error::new(err)),
-            Err(RpcError::Channel(_)) => Err(anyhow::anyhow!(
-                "OpenVMM worker actor ended before completing the operation"
-            )),
+            Ok(Ok(sequence)) => Ok(OpCompletion { sequence }),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(OpError {
+                hr: E_ABORT,
+                message: "OpenVMM worker actor ended before completing the operation".to_owned(),
+            }),
         })
     }
 }
@@ -275,13 +314,14 @@ impl Future for PendingOp {
 /// on the shared `pal_async::DefaultPool` runtime.
 pub struct OpenVmmWorker {
     process_id: u32,
-    process_handle: Option<OwnedHandle>,
+    process_handle: Option<Arc<OwnedHandle>>,
+    job_handle: Option<OwnedHandle>,
     last_error: Arc<Mutex<String>>,
     // Assigning the operation ID and sending under one lock keeps IDs
     // monotonic in queue order, which lets the actor discard late cancels.
     submit: Mutex<OpSubmitter>,
     control_tx: mesh::Sender<WorkerControl>,
-    query: QueryClient,
+    query: Arc<QueryClient>,
     actor_task: Option<Task<()>>,
     event_task: Option<Task<()>>,
     // Declared last so the tasks above are released before this lease.
@@ -662,11 +702,11 @@ impl OpenVmmWorker {
     ) -> Self {
         let driver = runtime.driver();
         let last_error = Arc::new(Mutex::new(String::new()));
-        let query = QueryClient {
+        let query = Arc::new(QueryClient {
             client: build_rpc_client(&driver, &init.socket_path),
             last_error: Arc::clone(&last_error),
             adapter_log_path: init.adapter_log_path.clone(),
-        };
+        });
         let (req_tx, req_rx) = mesh::channel();
         let (control_tx, control_rx) = mesh::channel();
         let (event_tx, event_task) = match on_event {
@@ -681,6 +721,12 @@ impl OpenVmmWorker {
             }
             None => (None, None),
         };
+        // Duplicated so the host can hold the job (and so keep the worker
+        // contained) independently of the adapter.
+        let job_handle = init
+            .job
+            .as_ref()
+            .and_then(|job| win32::duplicate_handle_owned(job.as_handle()).ok());
         let vm_created = init.create_req.is_none();
         let actor = WorkerActor {
             driver: driver.clone(),
@@ -716,7 +762,8 @@ impl OpenVmmWorker {
         let actor_task = driver.spawn(format!("openvmm-worker-{name_suffix}"), actor.run());
         Self {
             process_id,
-            process_handle,
+            process_handle: process_handle.map(Arc::new),
+            job_handle,
             last_error,
             submit: Mutex::new(OpSubmitter {
                 last_op_id: 0,
@@ -727,24 +774,6 @@ impl OpenVmmWorker {
             actor_task: Some(actor_task),
             event_task,
             _runtime: runtime,
-        }
-    }
-
-    /// Temporary synchronous create used by the current C ABI: spawns the
-    /// worker and waits for [`WorkerOp::Initialize`].
-    pub fn create(config: WorkerConfig) -> anyhow::Result<Self> {
-        if is_on_runtime_thread() {
-            bail!(
-                "re-entrant synchronous adapter call from the async runtime thread is not permitted"
-            );
-        }
-        let worker = Self::spawn(config)?;
-        match block_on(worker.run(WorkerOp::Initialize)) {
-            Ok(()) => Ok(worker),
-            Err(err) => {
-                block_on(worker.destroy());
-                Err(err)
-            }
         }
     }
 
@@ -804,6 +833,22 @@ impl OpenVmmWorker {
         res
     }
 
+    /// Duplicates the worker's job object handle into the current process.
+    pub fn duplicate_job_handle(&self) -> anyhow::Result<HANDLE> {
+        let res = self
+            .job_handle
+            .as_ref()
+            .context("worker job handle is not available")
+            .and_then(|handle| {
+                win32::duplicate_handle_raw(handle.as_handle())
+                    .context("DuplicateHandle failed for worker job")
+            });
+        if let Err(err) = &res {
+            *self.last_error.lock() = format!("{err:#}");
+        }
+        res
+    }
+
     /// Queues `op` behind any earlier operations and returns its ID and a
     /// future for its result. The operation runs whether or not the future
     /// is polled.
@@ -811,13 +856,14 @@ impl OpenVmmWorker {
         let mut submit = self.submit.lock();
         submit.last_op_id += 1;
         let op_id = submit.last_op_id;
-        let pending = submit.tx.call_failable(WorkerRpc::Op, (op_id, op));
+        let pending = submit.tx.call(WorkerRpc::Op, (op_id, op));
         (op_id, PendingOp(pending))
     }
 
     /// Submits `op` and waits for it to complete.
-    pub async fn run(&self, op: WorkerOp) -> anyhow::Result<()> {
-        self.submit(op).1.await.map(drop)
+    #[cfg(test)]
+    pub async fn run(&self, op: WorkerOp) -> Result<OpCompletion, OpError> {
+        self.submit(op).1.await
     }
 
     /// Aborts operation `op_id` if it is still queued or in flight. A cancel
@@ -826,7 +872,6 @@ impl OpenVmmWorker {
     /// An aborted operation fails with a cancellation error. Abort only means
     /// the adapter stopped waiting; a command already sent to `openvmm.exe`
     /// may still take effect.
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired up by the async ABI"))]
     pub fn cancel(&self, op_id: OpId) {
         self.control_tx.send(WorkerControl::Cancel(op_id));
     }
@@ -834,19 +879,6 @@ impl OpenVmmWorker {
     /// Aborts outstanding operations, tears down the VM, and stops
     /// `openvmm.exe`. When the returned future completes, the worker has
     /// released every resource and will invoke no further event callbacks.
-    /// Synchronously destroys the worker. Temporary bridge for the current
-    /// synchronous ABI.
-    pub fn destroy_blocking(self) -> anyhow::Result<()> {
-        if is_on_runtime_thread() {
-            bail!(
-                "re-entrant synchronous adapter call from the async runtime thread is not permitted"
-            );
-        }
-        block_on(self.destroy());
-        Ok(())
-    }
-
-    /// Stops the actor, tears down the VM, and waits for every per-VM task.
     pub fn destroy(mut self) -> impl Future<Output = ()> + Send + 'static {
         let destroyed = self.control_tx.call(WorkerControl::Destroy, ());
         let actor_task = self.actor_task.take();
@@ -866,56 +898,18 @@ impl OpenVmmWorker {
 
     /// Queries the current VM state via `PropertiesVM` on a connection that
     /// never queues behind state operations.
-    pub async fn query_state_async(&self) -> anyhow::Result<VmState> {
-        self.query.record_error(
-            self.query
-                .handle_query_state(self.process_handle.as_ref())
-                .await,
-        )
+    pub fn query_state(&self) -> impl Future<Output = anyhow::Result<VmState>> + Send + 'static {
+        let query = Arc::clone(&self.query);
+        let process = self.process_handle.clone();
+        async move {
+            let res = query.handle_query_state(process.as_deref()).await;
+            query.record_error(res)
+        }
     }
 
     /// Returns a copy of the most recent error message recorded on this worker.
     pub fn last_error(&self) -> String {
         self.last_error.lock().clone()
-    }
-
-    fn block_on_op(&self, op: WorkerOp) -> anyhow::Result<()> {
-        block_on_checked(self.run(op))
-    }
-
-    /// Temporary synchronous wrapper used by the current C ABI.
-    pub fn start(&self) -> anyhow::Result<()> {
-        self.block_on_op(WorkerOp::Start)
-    }
-
-    /// Temporary synchronous wrapper used by the current C ABI.
-    pub fn pause(&self) -> anyhow::Result<()> {
-        self.block_on_op(WorkerOp::Pause)
-    }
-
-    /// Temporary synchronous wrapper used by the current C ABI.
-    pub fn resume(&self) -> anyhow::Result<()> {
-        self.block_on_op(WorkerOp::Resume)
-    }
-
-    /// Temporary synchronous wrapper used by the current C ABI.
-    pub fn shutdown(&self, force: bool) -> anyhow::Result<()> {
-        self.block_on_op(WorkerOp::Shutdown { force })
-    }
-
-    /// Temporary synchronous wrapper used by the current C ABI.
-    pub fn guest_shutdown(&self, operation: GuestPowerOp, force: bool) -> anyhow::Result<()> {
-        self.block_on_op(WorkerOp::GuestShutdown { operation, force })
-    }
-
-    /// Temporary synchronous wrapper used by the current C ABI.
-    pub fn power_off(&self) -> anyhow::Result<()> {
-        self.block_on_op(WorkerOp::PowerOff)
-    }
-
-    /// Temporary synchronous wrapper used by the current C ABI.
-    pub fn query_state(&self) -> anyhow::Result<VmState> {
-        block_on_checked(self.query_state_async())
     }
 }
 
@@ -955,7 +949,7 @@ type OpFuture = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
 struct InFlight {
     op_id: OpId,
     op: WorkerOp,
-    rpc: Rpc<(), RemoteResult<u64>>,
+    rpc: Rpc<(), Result<u64, OpError>>,
     fut: OpFuture,
 }
 
@@ -1029,13 +1023,14 @@ impl WorkerActor {
         };
 
         self.log("Destroy: tearing down worker");
-        self.abort_in_flight("worker is being destroyed");
+        self.abort_in_flight(E_ABORT, "worker is being destroyed");
         while let Ok(WorkerRpc::Op(rpc)) = self.req_rx.try_recv() {
             let ((op_id, op), rpc) = rpc.split();
-            rpc.fail(anyhow::anyhow!(
+            let err = anyhow::anyhow!(
                 "operation {op_id} ({}) aborted: worker is being destroyed",
                 op.name()
-            ));
+            );
+            rpc.complete(Err(OpError::new(E_ABORT, &err)));
         }
         self.event_tx = None;
         self.cleanup().await;
@@ -1097,7 +1092,7 @@ impl WorkerActor {
         *self.last_error.lock() = msg;
     }
 
-    fn begin_op(&mut self, rpc: FailableRpc<(OpId, WorkerOp), u64>) {
+    fn begin_op(&mut self, rpc: Rpc<(OpId, WorkerOp), Result<u64, OpError>>) {
         let ((op_id, op), rpc) = rpc.split();
         self.last_dequeued = op_id;
         let was_cancelled = self.cancelled.remove(&op_id);
@@ -1106,7 +1101,7 @@ impl WorkerActor {
         if was_cancelled {
             let err = anyhow::anyhow!("operation {op_id} ({}) was cancelled", op.name());
             self.record_error(&err);
-            rpc.fail(err);
+            rpc.complete(Err(OpError::new(E_ABORT, &err)));
             return;
         }
         self.log(&format!("Op {op_id}: {} begin", op.name()));
@@ -1121,8 +1116,13 @@ impl WorkerActor {
                 });
             }
             Err(err) => {
+                let hr = if self.process_exited {
+                    win32::hr_from_win32(ERROR_PROCESS_ABORTED)
+                } else {
+                    win32::hr_from_win32(ERROR_INVALID_STATE)
+                };
                 self.record_error(&err);
-                rpc.fail(err);
+                rpc.complete(Err(OpError::new(hr, &err)));
             }
         }
     }
@@ -1239,9 +1239,10 @@ impl WorkerActor {
             }
             Err(err) => {
                 self.on_op_failed(op);
+                let hr = op_failure_hr(&err);
                 let err = err.context(format!("operation {op_id} ({}) failed", op.name()));
                 self.record_error(&err);
-                rpc.fail(err);
+                rpc.complete(Err(OpError::new(hr, &err)));
             }
         }
     }
@@ -1255,13 +1256,13 @@ impl WorkerActor {
 
     fn cancel(&mut self, op_id: OpId) {
         if self.in_flight.as_ref().is_some_and(|f| f.op_id == op_id) {
-            self.abort_in_flight("cancelled");
+            self.abort_in_flight(E_ABORT, "cancelled");
         } else if op_id > self.last_dequeued {
             self.cancelled.insert(op_id);
         }
     }
 
-    fn abort_in_flight(&mut self, reason: &str) {
+    fn abort_in_flight(&mut self, hr: HRESULT, reason: &str) {
         if let Some(InFlight {
             op_id,
             op,
@@ -1273,7 +1274,7 @@ impl WorkerActor {
             self.on_op_failed(op);
             let err = anyhow::anyhow!("operation {op_id} ({}) aborted: {reason}", op.name());
             self.record_error(&err);
-            rpc.fail(err);
+            rpc.complete(Err(OpError::new(hr, &err)));
         }
     }
 
@@ -1326,7 +1327,10 @@ impl WorkerActor {
         self.needs_teardown = false;
         self.wait_vm = None;
         self.halt_waiters.clear();
-        self.abort_in_flight(&format!("openvmm.exe exited (exit code: {code})"));
+        self.abort_in_flight(
+            win32::hr_from_win32(ERROR_PROCESS_ABORTED),
+            &format!("openvmm.exe exited (exit code: {code})"),
+        );
         self.emit(WorkerEventKind::WorkerExited { exit_code });
     }
 
@@ -1395,7 +1399,7 @@ fn with_op_timeout(driver: &DefaultDriver, op: WorkerOp, fut: OpFuture) -> OpFut
         let sleep = std::pin::pin!(timer.sleep(timeout));
         match futures::future::select(fut, sleep).await {
             Either::Left((res, _)) => res,
-            Either::Right(_) => bail!("timed out after {}s", timeout.as_secs()),
+            Either::Right(_) => Err(OpTimedOut(timeout).into()),
         }
     })
 }
@@ -1593,6 +1597,7 @@ async fn wait_or_kill_process_async(
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
+    use futures::executor::block_on;
     use pal_async::DefaultPool;
     use std::sync::atomic::AtomicUsize;
     use std::thread::JoinHandle;
@@ -1820,6 +1825,8 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::win32::hr_from_win32;
+    use futures::executor::block_on;
     use pal_async::DefaultPool;
     use unix_socket::UnixListener;
 
@@ -1982,19 +1989,19 @@ mod tests {
         block_on(async {
             worker.run(WorkerOp::Start).await.expect("start");
             assert_eq!(
-                worker.query_state_async().await.expect("query_state_async"),
+                worker.query_state().await.expect("query_state"),
                 VmState::Running
             );
 
             worker.run(WorkerOp::Pause).await.expect("pause");
             assert_eq!(
-                worker.query_state_async().await.expect("query_state_async"),
+                worker.query_state().await.expect("query_state"),
                 VmState::Paused
             );
 
             worker.run(WorkerOp::Resume).await.expect("resume");
             assert_eq!(
-                worker.query_state_async().await.expect("query_state_async"),
+                worker.query_state().await.expect("query_state"),
                 VmState::Running
             );
 
@@ -2016,7 +2023,7 @@ mod tests {
     fn worker_drop_without_power_off_tears_down_cleanly() {
         let mut harness = test_support::MockServerHarness::start(5151, false);
         let worker = harness.worker();
-        worker.start().expect("start");
+        block_on(worker.run(WorkerOp::Start)).expect("start");
 
         // Destroy directly without calling power_off() first.
         harness.destroy_worker();
@@ -2029,17 +2036,24 @@ mod tests {
     fn post_power_off_lifecycle_operations_are_rejected_cleanly() {
         let mut harness = test_support::MockServerHarness::start(5252, true);
         let worker = harness.worker();
-        worker.power_off().expect("first power_off");
+        block_on(worker.run(WorkerOp::PowerOff)).expect("first power_off");
         // Second power_off remains cleanly idempotent.
-        worker.power_off().expect("idempotent power_off");
+        block_on(worker.run(WorkerOp::PowerOff)).expect("idempotent power_off");
         assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 1);
 
         // Operations requiring a created VM fail cleanly with recorded diagnostics.
-        assert!(worker.start().is_err());
+        let err = block_on(worker.run(WorkerOp::Start)).expect_err("start after power off");
+        assert_eq!(err.hr, hr_from_win32(ERROR_INVALID_STATE));
         assert!(worker.last_error().contains("already been torn down"));
-        assert!(worker.pause().is_err());
-        assert!(worker.resume().is_err());
-        assert!(worker.guest_shutdown(GuestPowerOp::Reboot, true).is_err());
+        assert!(block_on(worker.run(WorkerOp::Pause)).is_err());
+        assert!(block_on(worker.run(WorkerOp::Resume)).is_err());
+        assert!(
+            block_on(worker.run(WorkerOp::GuestShutdown {
+                operation: GuestPowerOp::Reboot,
+                force: true,
+            }))
+            .is_err()
+        );
 
         harness.destroy_worker();
         harness.shutdown_server();
@@ -2049,19 +2063,19 @@ mod tests {
     fn graceful_shutdown_rejection_does_not_force_teardown() {
         let mut harness = test_support::MockServerHarness::start(6262, false);
         let worker = harness.worker();
-        worker.start().expect("start");
+        block_on(worker.run(WorkerOp::Start)).expect("start");
 
         // Graceful shutdown (force=false) must fail without calling TeardownVm.
-        assert!(worker.shutdown(false).is_err());
+        assert!(block_on(worker.run(WorkerOp::Shutdown { force: false })).is_err());
         assert_eq!(harness.shutdown_calls.load(Ordering::SeqCst), 1);
         assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 0);
         assert_eq!(
-            worker.query_state().expect("still running"),
+            block_on(worker.query_state()).expect("still running"),
             VmState::Running
         );
 
         // Forced shutdown (force=true) explicitly tears down the VM.
-        worker.shutdown(true).expect("forced shutdown");
+        block_on(worker.run(WorkerOp::Shutdown { force: true })).expect("forced shutdown");
         assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 1);
 
         harness.destroy_worker();
@@ -2158,15 +2172,21 @@ mod tests {
             test_support::MockServerHarness::start_with_options(7777, true, true, None);
         let worker = harness.worker();
 
-        worker
-            .guest_shutdown(GuestPowerOp::PowerOff, true)
-            .expect("Hyper-V IC power-off");
-        worker
-            .guest_shutdown(GuestPowerOp::Reboot, true)
-            .expect("Hyper-V IC reboot");
-        worker
-            .guest_shutdown(GuestPowerOp::Hibernate, false)
-            .expect("Hyper-V IC hibernate");
+        block_on(worker.run(WorkerOp::GuestShutdown {
+            operation: GuestPowerOp::PowerOff,
+            force: true,
+        }))
+        .expect("Hyper-V IC power-off");
+        block_on(worker.run(WorkerOp::GuestShutdown {
+            operation: GuestPowerOp::Reboot,
+            force: true,
+        }))
+        .expect("Hyper-V IC reboot");
+        block_on(worker.run(WorkerOp::GuestShutdown {
+            operation: GuestPowerOp::Hibernate,
+            force: false,
+        }))
+        .expect("Hyper-V IC hibernate");
 
         assert_eq!(harness.shutdown_calls.load(Ordering::SeqCst), 3);
         assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 0);

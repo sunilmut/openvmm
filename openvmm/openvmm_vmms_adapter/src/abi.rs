@@ -10,24 +10,37 @@
 // dereferences caller-supplied C pointers after explicit null/size validation.
 #![expect(unsafe_code)]
 
+use crate::config::GuestPowerOp;
 use crate::config::HostLaunchParams;
 use crate::config::WorkerConfig;
 use crate::hcs_schema::MAX_HCS_JSON_BYTES;
+use crate::runtime;
+use crate::runtime::QuiesceError;
+use crate::runtime::spawn_detached;
 use crate::win32;
+use crate::worker::OpError;
 use crate::worker::OpenVmmWorker;
 use crate::worker::VmState;
 use crate::worker::WorkerEvent;
+use crate::worker::WorkerEventCallback;
 use crate::worker::WorkerEventKind;
+use crate::worker::WorkerOp;
+use futures::StreamExt as _;
 use std::any::Any;
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStringExt as _;
+use std::os::windows::io::FromRawHandle as _;
+use std::os::windows::io::OwnedHandle;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
+use windows_sys::Win32::Foundation::E_ABORT;
+use windows_sys::Win32::Foundation::ERROR_BUSY;
 use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::RPC_E_WRONG_THREAD;
 use windows_sys::core::HRESULT;
 
 /// Version of the `OpenVmmVmmsApiV1` ABI contract.
@@ -150,14 +163,66 @@ pub enum OpenVmmVmmsGuestPowerOp {
     Hibernate = 3,
 }
 
-/// Optional callback invoked when the guest halts on its own (e.g., guest ACPI
-/// power-off or Hyper-V IC shutdown) outside an adapter-initiated teardown.
+/// Kind of an unsolicited worker event.
+#[repr(u32)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum OpenVmmVmmsEventKind {
+    /// The guest halted on its own, outside a host-requested stop.
+    GuestHalted = 1,
+    /// The `openvmm.exe` worker process exited.
+    WorkerExited = 2,
+}
+
+/// Unsolicited worker event passed to [`OpenVmmVmmsOnEventFn`].
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OpenVmmVmmsEvent {
+    /// `size_of::<OpenVmmVmmsEvent>() as u32`.
+    pub struct_size: u32,
+    /// An [`OpenVmmVmmsEventKind`] discriminant.
+    pub kind: u32,
+    /// Position in the worker's ordering of completions and events.
+    pub sequence: u64,
+    /// Process exit code for `WorkerExited` when `has_exit_code != 0`.
+    pub exit_code: u32,
+    /// Non-zero when `exit_code` is valid.
+    pub has_exit_code: u8,
+    /// Reserved; zero.
+    pub reserved: [u8; 3],
+}
+
+/// Callback for unsolicited worker events (guest halt, worker exit).
 ///
-/// Runs on the adapter's internal async runtime thread; implementations must
-/// be thread-safe, non-blocking, and must not synchronously invoke adapter
-/// functions (including `destroy_worker`) from inside the callback.
-pub type OpenVmmVmmsOnGuestHaltFn =
-    unsafe extern "system" fn(context: *mut c_void, new_state: OpenVmmVmmsVmState);
+/// Runs on the adapter's runtime thread. `event` is valid only for the
+/// duration of the call. Implementations must be thread-safe and
+/// non-blocking, and must not call `quiesce` or unload the adapter. Never runs
+/// after the worker's `destroy_worker` completion has been invoked.
+pub type OpenVmmVmmsOnEventFn =
+    unsafe extern "system" fn(context: *mut c_void, event: *const OpenVmmVmmsEvent);
+
+/// Completion callback for an accepted asynchronous operation. Invoked exactly
+/// once per accepted call.
+///
+/// `sequence` orders the completion against other completions and events of
+/// the same worker (zero on failure). `error_message` is null on success, or a
+/// NUL-terminated UTF-16 message valid only for the duration of the call. The
+/// same threading rules as [`OpenVmmVmmsOnEventFn`] apply.
+pub type OpenVmmVmmsOnCompleteFn = unsafe extern "system" fn(
+    context: *mut c_void,
+    operation_id: u64,
+    result: HRESULT,
+    sequence: u64,
+    error_message: *const u16,
+);
+
+/// Completion callback for [`OpenVmmVmmsApiV1::query_state`]. Invoked exactly
+/// once per accepted call; `state` is valid only when `result` succeeds.
+pub type OpenVmmVmmsOnStateFn = unsafe extern "system" fn(
+    context: *mut c_void,
+    result: HRESULT,
+    state: OpenVmmVmmsVmState,
+    error_message: *const u16,
+);
 
 /// Parameters passed to [`OpenVmmVmmsApiV1::create_worker`].
 #[repr(C)]
@@ -185,52 +250,97 @@ pub struct OpenVmmVmmsCreateParams {
     /// `NT VIRTUAL MACHINE\<VM-GUID>` `WpToken`) used to launch `openvmm.exe`
     /// via `CreateProcessAsUserW`. When null, inherits the caller's token.
     pub worker_process_token: HANDLE,
-    /// Optional callback invoked when `WaitVM` observes a guest-initiated halt.
-    /// Guaranteed never to run after `destroy_worker` returns.
-    pub on_guest_halt: Option<OpenVmmVmmsOnGuestHaltFn>,
-    /// Opaque caller context pointer passed to `on_guest_halt`.
-    pub on_guest_halt_context: *mut c_void,
+    /// Optional callback for unsolicited worker events.
+    pub on_event: Option<OpenVmmVmmsOnEventFn>,
+    /// Opaque caller context pointer passed to `on_event`.
+    pub on_event_context: *mut c_void,
 }
 
 /// Function table returned by [`OpenVmmVmmsGetApi`] for ABI version 1.
+///
+/// Asynchronous functions follow one contract: a call that fails returns an
+/// error and never invokes its callback; a call that succeeds invokes its
+/// callback exactly once, on the adapter's runtime thread, possibly before the
+/// call returns to the caller.
 #[repr(C)]
 pub struct OpenVmmVmmsApiV1 {
     /// Must equal `size_of::<OpenVmmVmmsApiV1>() as u32`.
     pub struct_size: u32,
     /// Populated with [`OPENVMM_VMMS_ABI_VERSION`].
     pub abi_version: u32,
-    /// Spawns `openvmm.exe`, connects via TTRPC, and creates the VM paused.
+    /// Spawns `openvmm.exe` and returns the worker handle. Does not wait for
+    /// the VM; call `initialize` next.
     pub create_worker: unsafe extern "system" fn(
         params: *const OpenVmmVmmsCreateParams,
         worker: *mut *mut OpenVmmVmmsWorker,
     ) -> HRESULT,
-    /// Destroys a worker previously returned by `create_worker`.
-    pub destroy_worker: unsafe extern "system" fn(worker: *mut OpenVmmVmmsWorker),
+    /// Connects to `openvmm.exe` and creates the VM paused (async).
+    pub initialize: OpenVmmVmmsOpFn,
+    /// Destroys the worker (async). The handle is invalid once the call
+    /// returns. The completion runs after every other callback for this
+    /// worker, and no callback for it runs afterwards.
+    pub destroy_worker: unsafe extern "system" fn(
+        worker: *mut OpenVmmVmmsWorker,
+        on_complete: Option<OpenVmmVmmsOnCompleteFn>,
+        context: *mut c_void,
+    ) -> HRESULT,
     /// Duplicates the worker's OS process handle into the calling process.
     pub duplicate_process_handle: unsafe extern "system" fn(
         worker: *const OpenVmmVmmsWorker,
         process_handle: *mut HANDLE,
+    ) -> HRESULT,
+    /// Duplicates the worker's job object handle into the calling process.
+    /// The job kills `openvmm.exe` when its last handle closes.
+    pub duplicate_job_handle: unsafe extern "system" fn(
+        worker: *const OpenVmmVmmsWorker,
+        job_handle: *mut HANDLE,
     ) -> HRESULT,
     /// Returns the OS process identifier of the worker's `openvmm.exe` child.
     pub get_process_id: unsafe extern "system" fn(
         worker: *const OpenVmmVmmsWorker,
         process_id: *mut u32,
     ) -> HRESULT,
-    /// Transitions the initialized VM to the running state (`ResumeVM`).
-    pub start: unsafe extern "system" fn(worker: *mut OpenVmmVmmsWorker) -> HRESULT,
-    /// Pauses the running VM (`PauseVM`).
-    pub pause: unsafe extern "system" fn(worker: *mut OpenVmmVmmsWorker) -> HRESULT,
-    /// Resumes the paused VM (`ResumeVM`).
-    pub resume: unsafe extern "system" fn(worker: *mut OpenVmmVmmsWorker) -> HRESULT,
-    /// Requests cooperative shutdown (or forces power-off when `force != 0`).
-    pub shutdown: unsafe extern "system" fn(worker: *mut OpenVmmVmmsWorker, force: u8) -> HRESULT,
-    /// Tears down the guest VM (`TeardownVM`) while leaving `openvmm.exe` alive
-    /// until `destroy_worker` sends `Quit` and waits for process exit.
-    pub power_off: unsafe extern "system" fn(worker: *mut OpenVmmVmmsWorker) -> HRESULT,
-    /// Queries the live VM state (`PropertiesVM`).
+    /// Transitions the initialized VM to the running state (async).
+    pub start: OpenVmmVmmsOpFn,
+    /// Pauses the running VM (async).
+    pub pause: OpenVmmVmmsOpFn,
+    /// Resumes the paused VM (async).
+    pub resume: OpenVmmVmmsOpFn,
+    /// Requests ACPI shutdown and waits for the guest to halt, or tears the VM
+    /// down when `force != 0` (async).
+    pub shutdown: unsafe extern "system" fn(
+        worker: *mut OpenVmmVmmsWorker,
+        force: u8,
+        on_complete: Option<OpenVmmVmmsOnCompleteFn>,
+        context: *mut c_void,
+        operation_id: *mut u64,
+    ) -> HRESULT,
+    /// Invokes the Hyper-V Shutdown Integration Component for guest power-off,
+    /// reboot, or hibernate without tearing down the worker (async).
+    /// `operation` is an [`OpenVmmVmmsGuestPowerOp`] discriminant.
+    pub guest_shutdown: unsafe extern "system" fn(
+        worker: *mut OpenVmmVmmsWorker,
+        operation: u32,
+        force: u8,
+        on_complete: Option<OpenVmmVmmsOnCompleteFn>,
+        context: *mut c_void,
+        operation_id: *mut u64,
+    ) -> HRESULT,
+    /// Tears down the guest VM while leaving `openvmm.exe` alive until
+    /// `destroy_worker` (async).
+    pub power_off: OpenVmmVmmsOpFn,
+    /// Aborts a queued or in-flight operation; its completion reports
+    /// `E_ABORT`. A cancel for a completed operation has no effect. Abort only
+    /// means the adapter stopped waiting; a command already sent to
+    /// `openvmm.exe` may still take effect.
+    pub cancel:
+        unsafe extern "system" fn(worker: *mut OpenVmmVmmsWorker, operation_id: u64) -> HRESULT,
+    /// Queries the live VM state (async diagnostic; not ordered with state
+    /// operations).
     pub query_state: unsafe extern "system" fn(
         worker: *mut OpenVmmVmmsWorker,
-        state: *mut OpenVmmVmmsVmState,
+        on_state: Option<OpenVmmVmmsOnStateFn>,
+        context: *mut c_void,
     ) -> HRESULT,
     /// Copies the worker's most recent UTF-16 error message into `buffer`.
     /// Returns the number of UTF-16 code units written (excluding NUL).
@@ -239,16 +349,26 @@ pub struct OpenVmmVmmsApiV1 {
         buffer: *mut u16,
         buffer_chars: u32,
     ) -> u32,
-    /// Invokes the Hyper-V Shutdown Integration Component (`MECHANISM_HYPERV_IC`)
-    /// for cooperative guest power-off, reboot, or hibernate without tearing down
-    /// the worker. `operation` is an [`OpenVmmVmmsGuestPowerOp`] discriminant
-    /// passed as raw `u32` to avoid UB on out-of-range values across FFI.
-    pub guest_shutdown: unsafe extern "system" fn(
-        worker: *mut OpenVmmVmmsWorker,
-        operation: u32,
-        force: u8,
-    ) -> HRESULT,
+    /// Joins the adapter's runtime threads once no worker or callback is
+    /// outstanding. Returns `S_OK` when the DLL may be unloaded,
+    /// `HRESULT_FROM_WIN32(ERROR_BUSY)` while work is outstanding, and
+    /// `RPC_E_WRONG_THREAD` when called from an adapter callback.
+    pub quiesce: unsafe extern "system" fn() -> HRESULT,
+    /// Reserved for a future worker detach operation; null.
+    pub reserved_detach: *const c_void,
+    /// Reserved for a future worker attach operation; null.
+    pub reserved_attach: *const c_void,
+    /// Reserved for a future settings modify operation; null.
+    pub reserved_modify: *const c_void,
 }
+
+/// Signature shared by asynchronous operations without extra arguments.
+pub type OpenVmmVmmsOpFn = unsafe extern "system" fn(
+    worker: *mut OpenVmmVmmsWorker,
+    on_complete: Option<OpenVmmVmmsOnCompleteFn>,
+    context: *mut c_void,
+    operation_id: *mut u64,
+) -> HRESULT;
 
 /// Primary DLL entry point returning the versioned [`OpenVmmVmmsApiV1`] table.
 ///
@@ -281,17 +401,24 @@ pub unsafe extern "system" fn OpenVmmVmmsGetApi(
             struct_size: expected_size,
             abi_version: OPENVMM_VMMS_ABI_VERSION,
             create_worker: abi_create_worker,
+            initialize: abi_initialize,
             destroy_worker: abi_destroy_worker,
             duplicate_process_handle: abi_duplicate_process_handle,
+            duplicate_job_handle: abi_duplicate_job_handle,
             get_process_id: abi_get_process_id,
             start: abi_start,
             pause: abi_pause,
             resume: abi_resume,
             shutdown: abi_shutdown,
+            guest_shutdown: abi_guest_shutdown,
             power_off: abi_power_off,
+            cancel: abi_cancel,
             query_state: abi_query_state,
             get_last_error_message: abi_get_last_error_message,
-            guest_shutdown: abi_guest_shutdown,
+            quiesce: abi_quiesce,
+            reserved_detach: ptr::null(),
+            reserved_attach: ptr::null(),
+            reserved_modify: ptr::null(),
         };
         win32::HR_OK
     })
@@ -394,25 +521,9 @@ unsafe extern "system" fn abi_create_worker(
             }
         };
 
-        let on_event = params.on_guest_halt.map(|cb| {
-            let ctx_addr = params.on_guest_halt_context as usize;
-            Arc::new(move |event: WorkerEvent| {
-                if event.kind != WorkerEventKind::GuestHalted {
-                    return;
-                }
-                ffi_try_void(|| {
-                    // SAFETY: Caller guarantees `on_guest_halt` is thread-safe
-                    // and `ctx_addr` remains valid until `destroy_worker`
-                    // returns (which waits for the event forwarding task).
-                    unsafe {
-                        cb(
-                            ctx_addr as *mut c_void,
-                            OpenVmmVmmsVmState::from(VmState::Halted),
-                        );
-                    }
-                });
-            }) as crate::worker::WorkerEventCallback
-        });
+        let on_event = params
+            .on_event
+            .map(|cb| c_event_forwarder(cb, params.on_event_context));
 
         let host = HostLaunchParams {
             vm_id,
@@ -432,9 +543,9 @@ unsafe extern "system" fn abi_create_worker(
             }
         };
 
-        match OpenVmmWorker::create(config) {
+        match OpenVmmWorker::spawn(config) {
             Ok(instance) => {
-                let boxed = Box::new(instance);
+                let boxed = Box::new(AbiWorker::new(instance));
                 // SAFETY: `worker` is valid and ownership transfers to the caller,
                 // who releases it via `destroy_worker`.
                 unsafe {
@@ -450,22 +561,221 @@ unsafe extern "system" fn abi_create_worker(
     })
 }
 
+/// Adapts a C event callback to a [`WorkerEventCallback`].
+fn c_event_forwarder(callback: OpenVmmVmmsOnEventFn, context: *mut c_void) -> WorkerEventCallback {
+    let context = context as usize;
+    Arc::new(move |event: WorkerEvent| {
+        let (kind, exit_code) = match event.kind {
+            WorkerEventKind::GuestHalted => (OpenVmmVmmsEventKind::GuestHalted, None),
+            WorkerEventKind::WorkerExited { exit_code } => {
+                (OpenVmmVmmsEventKind::WorkerExited, exit_code)
+            }
+        };
+        let c_event = OpenVmmVmmsEvent {
+            struct_size: size_of::<OpenVmmVmmsEvent>() as u32,
+            kind: kind as u32,
+            sequence: event.sequence,
+            exit_code: exit_code.unwrap_or(0),
+            has_exit_code: exit_code.is_some().into(),
+            reserved: [0; 3],
+        };
+        ffi_try_void(|| {
+            // SAFETY: The caller of `create_worker` guarantees that `on_event`
+            // is thread-safe and that `context` remains valid until the
+            // `destroy_worker` completion, which runs after the event task
+            // finishes.
+            unsafe { callback(context as *mut c_void, &c_event) }
+        });
+    })
+}
+
+/// Worker state behind an [`OpenVmmVmmsWorker`] handle.
+struct AbiWorker {
+    worker: OpenVmmWorker,
+    /// Each callback-forwarding task holds a clone; `destroy_worker` waits for
+    /// all of them so its completion is the worker's last callback.
+    forwarders: mesh::Sender<()>,
+    forwarders_done: mesh::Receiver<()>,
+}
+
+impl AbiWorker {
+    fn new(worker: OpenVmmWorker) -> Self {
+        let (forwarders, forwarders_done) = mesh::channel();
+        Self {
+            worker,
+            forwarders,
+            forwarders_done,
+        }
+    }
+}
+
+/// Owns the C completion for one accepted operation. Dropping it without
+/// completing (for example if its task never runs) reports `E_ABORT`, so the
+/// callback runs exactly once.
+struct CCompletion {
+    callback: OpenVmmVmmsOnCompleteFn,
+    context: usize,
+    operation_id: u64,
+    pending: bool,
+}
+
+impl CCompletion {
+    fn new(callback: OpenVmmVmmsOnCompleteFn, context: *mut c_void, operation_id: u64) -> Self {
+        Self {
+            callback,
+            context: context as usize,
+            operation_id,
+            pending: true,
+        }
+    }
+
+    fn complete(mut self, result: Result<u64, OpError>) {
+        self.pending = false;
+        self.invoke(result);
+    }
+
+    fn invoke(&self, result: Result<u64, OpError>) {
+        let (hr, sequence, message) = match result {
+            Ok(sequence) => (win32::HR_OK, sequence, None),
+            Err(err) => (err.hr, 0, Some(to_wide_nul(&err.message))),
+        };
+        ffi_try_void(|| {
+            // SAFETY: The caller of the accepting function guarantees that
+            // `callback` is thread-safe and that `context` stays valid until
+            // the callback runs.
+            unsafe {
+                (self.callback)(
+                    self.context as *mut c_void,
+                    self.operation_id,
+                    hr,
+                    sequence,
+                    message.as_ref().map_or(ptr::null(), |m| m.as_ptr()),
+                );
+            }
+        });
+    }
+}
+
+impl Drop for CCompletion {
+    fn drop(&mut self) {
+        if self.pending {
+            self.pending = false;
+            self.invoke(Err(OpError {
+                hr: E_ABORT,
+                message: "operation abandoned before completion".to_owned(),
+            }));
+        }
+    }
+}
+
+fn to_wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// # Safety
+///
+/// `worker` must be null or a live handle returned by `abi_create_worker`.
+unsafe fn worker_ref<'a>(worker: *const OpenVmmVmmsWorker) -> Option<&'a AbiWorker> {
+    // SAFETY: Guaranteed by the caller.
+    unsafe { worker.cast::<AbiWorker>().as_ref() }
+}
+
+/// Submits `op` and forwards its result to `on_complete`.
+///
+/// # Safety
+///
+/// `worker` must be null or a live handle, and `operation_id` must be null or
+/// writable.
+unsafe fn submit_op(
+    worker: *mut OpenVmmVmmsWorker,
+    op: WorkerOp,
+    on_complete: Option<OpenVmmVmmsOnCompleteFn>,
+    context: *mut c_void,
+    operation_id: *mut u64,
+) -> HRESULT {
+    // SAFETY: Guaranteed by the caller.
+    let Some(abi) = (unsafe { worker_ref(worker) }) else {
+        return win32::HR_POINTER;
+    };
+    let Some(callback) = on_complete else {
+        return win32::HR_POINTER;
+    };
+    if operation_id.is_null() {
+        return win32::HR_POINTER;
+    }
+    let (id, pending) = abi.worker.submit(op);
+    // SAFETY: `operation_id` is non-null and writable. It is written before
+    // the forwarding task exists, so before the callback can run.
+    unsafe {
+        *operation_id = id;
+    }
+    let completion = CCompletion::new(callback, context, id);
+    let guard = abi.forwarders.clone();
+    spawn_detached(format!("openvmm-op-{id}"), async move {
+        completion.complete(pending.await.map(|c| c.sequence));
+        drop(guard);
+    });
+    win32::HR_OK
+}
+
+/// # Safety
+///
+/// `worker` must be a live handle returned by `abi_create_worker`, and
+/// `operation_id` must be writable.
+unsafe extern "system" fn abi_initialize(
+    worker: *mut OpenVmmVmmsWorker,
+    on_complete: Option<OpenVmmVmmsOnCompleteFn>,
+    context: *mut c_void,
+    operation_id: *mut u64,
+) -> HRESULT {
+    // SAFETY: Forwarded under the same contract.
+    ffi_try_hr(|| unsafe {
+        submit_op(
+            worker,
+            WorkerOp::Initialize,
+            on_complete,
+            context,
+            operation_id,
+        )
+    })
+}
+
 /// # Safety
 ///
 /// `worker` must be null or a pointer previously returned by `abi_create_worker`
-/// that has not yet been destroyed and is no longer referenced by other threads.
-unsafe extern "system" fn abi_destroy_worker(worker: *mut OpenVmmVmmsWorker) {
-    ffi_try_void(|| {
+/// that has not yet been destroyed and is no longer used by other threads.
+unsafe extern "system" fn abi_destroy_worker(
+    worker: *mut OpenVmmVmmsWorker,
+    on_complete: Option<OpenVmmVmmsOnCompleteFn>,
+    context: *mut c_void,
+) -> HRESULT {
+    ffi_try_hr(|| {
         if worker.is_null() {
-            return;
+            return win32::HR_POINTER;
         }
+        let Some(callback) = on_complete else {
+            return win32::HR_POINTER;
+        };
         // SAFETY: `worker` was returned by `abi_create_worker` via `Box::into_raw`
         // and is destroyed at most once.
-        let worker = unsafe { Box::from_raw(worker.cast::<OpenVmmWorker>()) };
-        if let Err(err) = worker.destroy_blocking() {
-            set_last_thread_error(format!("{err:#}"));
-        }
-    });
+        let abi = unsafe { Box::from_raw(worker.cast::<AbiWorker>()) };
+        let AbiWorker {
+            worker,
+            forwarders,
+            mut forwarders_done,
+        } = *abi;
+        let destroyed = worker.destroy();
+        drop(forwarders);
+        let completion = CCompletion::new(callback, context, 0);
+        spawn_detached("openvmm-destroy", async move {
+            destroyed.await;
+            // The actor has completed every operation, so each forwarding
+            // task finishes and drops its sender.
+            while forwarders_done.next().await.is_some() {}
+            completion.complete(Ok(0));
+        });
+        win32::HR_OK
+    })
 }
 
 /// # Safety
@@ -477,26 +787,56 @@ unsafe extern "system" fn abi_duplicate_process_handle(
     process_handle: *mut HANDLE,
 ) -> HRESULT {
     ffi_try_hr(|| {
-        if worker.is_null() || process_handle.is_null() {
+        // SAFETY: Guaranteed by the caller.
+        let Some(abi) = (unsafe { worker_ref(worker) }) else {
             return win32::HR_POINTER;
-        }
-        // SAFETY: `process_handle` is non-null.
-        unsafe {
-            *process_handle = ptr::null_mut();
-        }
-        // SAFETY: `worker` is a live `OpenVmmWorker` created by `abi_create_worker`.
-        let worker = unsafe { &*worker.cast::<OpenVmmWorker>() };
-        match worker.duplicate_process_handle() {
-            Ok(handle) => {
-                // SAFETY: `process_handle` is valid for writes.
-                unsafe {
-                    *process_handle = handle;
-                }
-                win32::HR_OK
-            }
-            Err(err) => win32::hr_from_error(&err),
-        }
+        };
+        // SAFETY: Guaranteed by the caller.
+        unsafe { write_handle(process_handle, abi.worker.duplicate_process_handle()) }
     })
+}
+
+/// # Safety
+///
+/// `worker` must be a live handle returned by `abi_create_worker` and
+/// `job_handle` must be a valid writable pointer.
+unsafe extern "system" fn abi_duplicate_job_handle(
+    worker: *const OpenVmmVmmsWorker,
+    job_handle: *mut HANDLE,
+) -> HRESULT {
+    ffi_try_hr(|| {
+        // SAFETY: Guaranteed by the caller.
+        let Some(abi) = (unsafe { worker_ref(worker) }) else {
+            return win32::HR_POINTER;
+        };
+        // SAFETY: Guaranteed by the caller.
+        unsafe { write_handle(job_handle, abi.worker.duplicate_job_handle()) }
+    })
+}
+
+/// # Safety
+///
+/// `out` must be null or writable.
+unsafe fn write_handle(out: *mut HANDLE, handle: anyhow::Result<HANDLE>) -> HRESULT {
+    if out.is_null() {
+        if let Ok(handle) = handle {
+            // SAFETY: `handle` was just duplicated and is owned here.
+            drop(unsafe { OwnedHandle::from_raw_handle(handle) });
+        }
+        return win32::HR_POINTER;
+    }
+    match handle {
+        Ok(handle) => {
+            // SAFETY: `out` is non-null and writable.
+            unsafe { *out = handle };
+            win32::HR_OK
+        }
+        Err(err) => {
+            // SAFETY: `out` is non-null and writable.
+            unsafe { *out = ptr::null_mut() };
+            win32::hr_from_error(&err)
+        }
+    }
 }
 
 /// # Safety
@@ -508,13 +848,95 @@ unsafe extern "system" fn abi_get_process_id(
     process_id: *mut u32,
 ) -> HRESULT {
     ffi_try_hr(|| {
-        if worker.is_null() || process_id.is_null() {
+        // SAFETY: Guaranteed by the caller.
+        let Some(abi) = (unsafe { worker_ref(worker) }) else {
+            return win32::HR_POINTER;
+        };
+        if process_id.is_null() {
             return win32::HR_POINTER;
         }
-        // SAFETY: `worker` is a live `OpenVmmWorker` and `process_id` is writable.
+        // SAFETY: `process_id` is non-null and writable.
         unsafe {
-            *process_id = (*worker.cast::<OpenVmmWorker>()).process_id();
+            *process_id = abi.worker.process_id();
         }
+        win32::HR_OK
+    })
+}
+
+macro_rules! simple_op {
+    ($name:ident, $op:expr) => {
+        /// # Safety
+        ///
+        /// `worker` must be a live handle returned by `abi_create_worker`, and
+        /// `operation_id` must be writable.
+        unsafe extern "system" fn $name(
+            worker: *mut OpenVmmVmmsWorker,
+            on_complete: Option<OpenVmmVmmsOnCompleteFn>,
+            context: *mut c_void,
+            operation_id: *mut u64,
+        ) -> HRESULT {
+            // SAFETY: Forwarded under the same contract.
+            ffi_try_hr(|| unsafe { submit_op(worker, $op, on_complete, context, operation_id) })
+        }
+    };
+}
+
+simple_op!(abi_start, WorkerOp::Start);
+simple_op!(abi_pause, WorkerOp::Pause);
+simple_op!(abi_resume, WorkerOp::Resume);
+simple_op!(abi_power_off, WorkerOp::PowerOff);
+
+/// # Safety
+///
+/// `worker` must be a live handle returned by `abi_create_worker`, and
+/// `operation_id` must be writable.
+unsafe extern "system" fn abi_shutdown(
+    worker: *mut OpenVmmVmmsWorker,
+    force: u8,
+    on_complete: Option<OpenVmmVmmsOnCompleteFn>,
+    context: *mut c_void,
+    operation_id: *mut u64,
+) -> HRESULT {
+    let op = WorkerOp::Shutdown { force: force != 0 };
+    // SAFETY: Forwarded under the same contract.
+    ffi_try_hr(|| unsafe { submit_op(worker, op, on_complete, context, operation_id) })
+}
+
+/// # Safety
+///
+/// `worker` must be a live handle returned by `abi_create_worker`, and
+/// `operation_id` must be writable.
+unsafe extern "system" fn abi_guest_shutdown(
+    worker: *mut OpenVmmVmmsWorker,
+    operation: u32,
+    force: u8,
+    on_complete: Option<OpenVmmVmmsOnCompleteFn>,
+    context: *mut c_void,
+    operation_id: *mut u64,
+) -> HRESULT {
+    ffi_try_hr(|| {
+        let Ok(operation) = GuestPowerOp::try_from(operation) else {
+            return win32::HR_INVALIDARG;
+        };
+        let op = WorkerOp::GuestShutdown {
+            operation,
+            force: force != 0,
+        };
+        // SAFETY: Forwarded under the same contract.
+        unsafe { submit_op(worker, op, on_complete, context, operation_id) }
+    })
+}
+
+/// # Safety
+///
+/// `worker` must be a live handle returned by `abi_create_worker`.
+unsafe extern "system" fn abi_cancel(worker: *mut OpenVmmVmmsWorker, operation_id: u64) -> HRESULT {
+    ffi_try_hr(|| {
+        // SAFETY: Guaranteed by the caller.
+        let Some(abi) = (unsafe { worker_ref(worker) }) else {
+            return win32::HR_POINTER;
+        };
+        abi.worker.cancel(operation_id);
         win32::HR_OK
     })
 }
@@ -522,136 +944,58 @@ unsafe extern "system" fn abi_get_process_id(
 /// # Safety
 ///
 /// `worker` must be a live handle returned by `abi_create_worker`.
-unsafe extern "system" fn abi_start(worker: *mut OpenVmmVmmsWorker) -> HRESULT {
-    ffi_try_hr(|| {
-        if worker.is_null() {
-            return win32::HR_POINTER;
-        }
-        // SAFETY: `worker` is a live `OpenVmmWorker` created by `abi_create_worker`.
-        let worker = unsafe { &*worker.cast::<OpenVmmWorker>() };
-        match worker.start() {
-            Ok(()) => win32::HR_OK,
-            Err(err) => win32::hr_from_error(&err),
-        }
-    })
-}
-
-/// # Safety
-///
-/// `worker` must be a live handle returned by `abi_create_worker`.
-unsafe extern "system" fn abi_pause(worker: *mut OpenVmmVmmsWorker) -> HRESULT {
-    ffi_try_hr(|| {
-        if worker.is_null() {
-            return win32::HR_POINTER;
-        }
-        // SAFETY: `worker` is a live `OpenVmmWorker` created by `abi_create_worker`.
-        let worker = unsafe { &*worker.cast::<OpenVmmWorker>() };
-        match worker.pause() {
-            Ok(()) => win32::HR_OK,
-            Err(err) => win32::hr_from_error(&err),
-        }
-    })
-}
-
-/// # Safety
-///
-/// `worker` must be a live handle returned by `abi_create_worker`.
-unsafe extern "system" fn abi_resume(worker: *mut OpenVmmVmmsWorker) -> HRESULT {
-    ffi_try_hr(|| {
-        if worker.is_null() {
-            return win32::HR_POINTER;
-        }
-        // SAFETY: `worker` is a live `OpenVmmWorker` created by `abi_create_worker`.
-        let worker = unsafe { &*worker.cast::<OpenVmmWorker>() };
-        match worker.resume() {
-            Ok(()) => win32::HR_OK,
-            Err(err) => win32::hr_from_error(&err),
-        }
-    })
-}
-
-/// # Safety
-///
-/// `worker` must be a live handle returned by `abi_create_worker`.
-unsafe extern "system" fn abi_shutdown(worker: *mut OpenVmmVmmsWorker, force: u8) -> HRESULT {
-    ffi_try_hr(|| {
-        if worker.is_null() {
-            return win32::HR_POINTER;
-        }
-        // SAFETY: `worker` is a live `OpenVmmWorker` created by `abi_create_worker`.
-        let worker = unsafe { &*worker.cast::<OpenVmmWorker>() };
-        match worker.shutdown(force != 0) {
-            Ok(()) => win32::HR_OK,
-            Err(err) => win32::hr_from_error(&err),
-        }
-    })
-}
-
-/// # Safety
-///
-/// `worker` must be a live handle returned by `abi_create_worker`.
-unsafe extern "system" fn abi_guest_shutdown(
-    worker: *mut OpenVmmVmmsWorker,
-    operation: u32,
-    force: u8,
-) -> HRESULT {
-    ffi_try_hr(|| {
-        if worker.is_null() {
-            return win32::HR_POINTER;
-        }
-        let Ok(op) = crate::config::GuestPowerOp::try_from(operation) else {
-            return win32::HR_INVALIDARG;
-        };
-        // SAFETY: `worker` is a live `OpenVmmWorker` created by `abi_create_worker`.
-        let worker = unsafe { &*worker.cast::<OpenVmmWorker>() };
-        match worker.guest_shutdown(op, force != 0) {
-            Ok(()) => win32::HR_OK,
-            Err(err) => win32::hr_from_error(&err),
-        }
-    })
-}
-
-/// # Safety
-///
-/// `worker` must be a live handle returned by `abi_create_worker`.
-unsafe extern "system" fn abi_power_off(worker: *mut OpenVmmVmmsWorker) -> HRESULT {
-    ffi_try_hr(|| {
-        if worker.is_null() {
-            return win32::HR_POINTER;
-        }
-        // SAFETY: `worker` is a live `OpenVmmWorker` created by `abi_create_worker`.
-        let worker = unsafe { &*worker.cast::<OpenVmmWorker>() };
-        match worker.power_off() {
-            Ok(()) => win32::HR_OK,
-            Err(err) => win32::hr_from_error(&err),
-        }
-    })
-}
-
-/// # Safety
-///
-/// `worker` must be a live handle returned by `abi_create_worker` and `state`
-/// must be a valid writable pointer.
 unsafe extern "system" fn abi_query_state(
     worker: *mut OpenVmmVmmsWorker,
-    state: *mut OpenVmmVmmsVmState,
+    on_state: Option<OpenVmmVmmsOnStateFn>,
+    context: *mut c_void,
 ) -> HRESULT {
     ffi_try_hr(|| {
-        if worker.is_null() || state.is_null() {
+        // SAFETY: Guaranteed by the caller.
+        let Some(abi) = (unsafe { worker_ref(worker) }) else {
             return win32::HR_POINTER;
-        }
-        // SAFETY: `worker` is a live `OpenVmmWorker`.
-        let worker = unsafe { &*worker.cast::<OpenVmmWorker>() };
-        match worker.query_state() {
-            Ok(vm_state) => {
-                // SAFETY: `state` is non-null and writable.
+        };
+        let Some(callback) = on_state else {
+            return win32::HR_POINTER;
+        };
+        let query = abi.worker.query_state();
+        let context = context as usize;
+        let guard = abi.forwarders.clone();
+        spawn_detached("openvmm-query-state", async move {
+            let (hr, state, message) = match query.await {
+                Ok(state) => (win32::HR_OK, OpenVmmVmmsVmState::from(state), None),
+                Err(err) => (
+                    win32::hr_from_error(&err),
+                    OpenVmmVmmsVmState::Uninitialized,
+                    Some(to_wide_nul(&format!("{err:#}"))),
+                ),
+            };
+            ffi_try_void(|| {
+                // SAFETY: The caller of `query_state` guarantees that
+                // `callback` is thread-safe and `context` stays valid until
+                // the callback runs.
                 unsafe {
-                    *state = OpenVmmVmmsVmState::from(vm_state);
+                    callback(
+                        context as *mut c_void,
+                        hr,
+                        state,
+                        message.as_ref().map_or(ptr::null(), |m| m.as_ptr()),
+                    );
                 }
-                win32::HR_OK
-            }
-            Err(err) => win32::hr_from_error(&err),
-        }
+            });
+            drop(guard);
+        });
+        win32::HR_OK
+    })
+}
+
+/// # Safety
+///
+/// Always safe to call; `unsafe` only to match the function table type.
+unsafe extern "system" fn abi_quiesce() -> HRESULT {
+    ffi_try_hr(|| match runtime::quiesce() {
+        Ok(()) => win32::HR_OK,
+        Err(QuiesceError::Busy) => win32::hr_from_win32(ERROR_BUSY),
+        Err(QuiesceError::OnRuntimeThread) => RPC_E_WRONG_THREAD,
     })
 }
 
@@ -670,8 +1014,8 @@ unsafe extern "system" fn abi_get_last_error_message(
         let msg = if worker.is_null() {
             get_last_thread_error()
         } else {
-            // SAFETY: `worker` is a live `OpenVmmWorker`.
-            unsafe { (*worker.cast::<OpenVmmWorker>()).last_error() }
+            // SAFETY: `worker` is a live handle returned by `abi_create_worker`.
+            unsafe { (*worker.cast::<AbiWorker>()).worker.last_error() }
         };
         let encoded: Vec<u16> = msg.encode_utf16().collect();
         if buffer.is_null() || buffer_chars == 0 {
@@ -760,6 +1104,9 @@ mod tests {
     use std::ffi::OsStr;
     use std::mem::MaybeUninit;
     use std::mem::offset_of;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::ERROR_INVALID_STATE;
 
     fn wide(s: &str) -> Vec<u16> {
         win32::encode_wide_nul(OsStr::new(s))
@@ -794,29 +1141,42 @@ mod tests {
                 offset_of!(OpenVmmVmmsCreateParams, worker_process_token),
                 56
             );
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, on_guest_halt), 64);
-            assert_eq!(
-                offset_of!(OpenVmmVmmsCreateParams, on_guest_halt_context),
-                72
-            );
+            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, on_event), 64);
+            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, on_event_context), 72);
 
-            assert_eq!(size_of::<OpenVmmVmmsApiV1>(), 104);
+            assert_eq!(size_of::<OpenVmmVmmsApiV1>(), 160);
             assert_eq!(align_of::<OpenVmmVmmsApiV1>(), 8);
             assert_eq!(offset_of!(OpenVmmVmmsApiV1, struct_size), 0);
             assert_eq!(offset_of!(OpenVmmVmmsApiV1, abi_version), 4);
             assert_eq!(offset_of!(OpenVmmVmmsApiV1, create_worker), 8);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, destroy_worker), 16);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, duplicate_process_handle), 24);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, get_process_id), 32);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, start), 40);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, pause), 48);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, resume), 56);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, shutdown), 64);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, power_off), 72);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, query_state), 80);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, get_last_error_message), 88);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, guest_shutdown), 96);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, initialize), 16);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, destroy_worker), 24);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, duplicate_process_handle), 32);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, duplicate_job_handle), 40);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, get_process_id), 48);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, start), 56);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, pause), 64);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, resume), 72);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, shutdown), 80);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, guest_shutdown), 88);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, power_off), 96);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, cancel), 104);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, query_state), 112);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, get_last_error_message), 120);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, quiesce), 128);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, reserved_detach), 136);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, reserved_attach), 144);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, reserved_modify), 152);
         }
+
+        assert_eq!(size_of::<OpenVmmVmmsEvent>(), 24);
+        assert_eq!(align_of::<OpenVmmVmmsEvent>(), 8);
+        assert_eq!(offset_of!(OpenVmmVmmsEvent, struct_size), 0);
+        assert_eq!(offset_of!(OpenVmmVmmsEvent, kind), 4);
+        assert_eq!(offset_of!(OpenVmmVmmsEvent, sequence), 8);
+        assert_eq!(offset_of!(OpenVmmVmmsEvent, exit_code), 16);
+        assert_eq!(offset_of!(OpenVmmVmmsEvent, has_exit_code), 20);
+        assert_eq!(offset_of!(OpenVmmVmmsEvent, reserved), 21);
     }
 
     #[test]
@@ -846,6 +1206,9 @@ mod tests {
             );
             let initialized = api.assume_init();
             assert_eq!(initialized.abi_version, OPENVMM_VMMS_ABI_VERSION);
+            assert!(initialized.reserved_detach.is_null());
+            assert!(initialized.reserved_attach.is_null());
+            assert!(initialized.reserved_modify.is_null());
             assert_eq!(
                 initialized.struct_size,
                 size_of::<OpenVmmVmmsApiV1>() as u32
@@ -887,8 +1250,8 @@ mod tests {
                 com1_pipe_mode: 0,
                 reserved: [0; 3],
                 worker_process_token: ptr::null_mut(),
-                on_guest_halt: None,
-                on_guest_halt_context: ptr::null_mut(),
+                on_event: None,
+                on_event_context: ptr::null_mut(),
             };
 
             // Non-zero reserved byte must be rejected.
@@ -987,46 +1350,200 @@ mod tests {
         }
     }
 
+    /// One completion reported through the C callback.
+    #[derive(Debug)]
+    struct Done {
+        id: u64,
+        hr: HRESULT,
+        sequence: u64,
+        message: Option<String>,
+    }
+
+    /// Collects C callbacks; its address is the callback context.
+    struct Calls {
+        done_tx: mpsc::Sender<Done>,
+        done_rx: mpsc::Receiver<Done>,
+        state_tx: mpsc::Sender<(HRESULT, OpenVmmVmmsVmState)>,
+        state_rx: mpsc::Receiver<(HRESULT, OpenVmmVmmsVmState)>,
+        event_tx: mpsc::Sender<OpenVmmVmmsEvent>,
+        event_rx: mpsc::Receiver<OpenVmmVmmsEvent>,
+    }
+
+    const WAIT: Duration = Duration::from_secs(30);
+
+    impl Calls {
+        fn new() -> Self {
+            let (done_tx, done_rx) = mpsc::channel();
+            let (state_tx, state_rx) = mpsc::channel();
+            let (event_tx, event_rx) = mpsc::channel();
+            Self {
+                done_tx,
+                done_rx,
+                state_tx,
+                state_rx,
+                event_tx,
+                event_rx,
+            }
+        }
+
+        fn ctx(&self) -> *mut c_void {
+            ptr::from_ref(self).cast_mut().cast()
+        }
+
+        fn done(&self) -> Done {
+            self.done_rx.recv_timeout(WAIT).expect("completion")
+        }
+
+        /// Runs an accepted operation and waits for its completion.
+        fn run(
+            &self,
+            f: impl FnOnce(Option<OpenVmmVmmsOnCompleteFn>, *mut c_void, *mut u64) -> HRESULT,
+        ) -> Done {
+            let mut id = 0;
+            assert_eq!(f(Some(record_done), self.ctx(), &mut id), win32::HR_OK);
+            let done = self.done();
+            assert_eq!(done.id, id);
+            done
+        }
+
+        fn state(&self, worker: *mut OpenVmmVmmsWorker) -> OpenVmmVmmsVmState {
+            // SAFETY: `worker` is live and `self` outlives the callback.
+            let hr = unsafe { abi_query_state(worker, Some(record_state), self.ctx()) };
+            assert_eq!(hr, win32::HR_OK);
+            let (hr, state) = self.state_rx.recv_timeout(WAIT).expect("state");
+            assert_eq!(hr, win32::HR_OK);
+            state
+        }
+
+        /// Destroys `worker` and waits for its final callback.
+        fn destroy(&self, worker: *mut OpenVmmVmmsWorker) {
+            // SAFETY: `worker` is live and not used afterwards.
+            let hr = unsafe { abi_destroy_worker(worker, Some(record_done), self.ctx()) };
+            assert_eq!(hr, win32::HR_OK);
+            let done = self.done();
+            assert_eq!((done.id, done.hr, done.sequence), (0, win32::HR_OK, 0));
+        }
+
+        fn assert_idle(&self) {
+            assert!(self.done_rx.try_recv().is_err());
+            assert!(self.state_rx.try_recv().is_err());
+            assert!(self.event_rx.try_recv().is_err());
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `ctx` must point to a live [`Calls`].
+    unsafe extern "system" fn record_done(
+        ctx: *mut c_void,
+        id: u64,
+        hr: HRESULT,
+        sequence: u64,
+        message: *const u16,
+    ) {
+        // SAFETY: Tests pass a live `Calls` as the context, and `message` is
+        // null or NUL-terminated for the duration of the call.
+        let (calls, message) = unsafe {
+            (
+                &*ctx.cast::<Calls>(),
+                (!message.is_null()).then(|| read_required_wide_string(message).expect("utf16")),
+            )
+        };
+        let _ = calls.done_tx.send(Done {
+            id,
+            hr,
+            sequence,
+            message,
+        });
+    }
+
+    /// # Safety
+    ///
+    /// `ctx` must point to a live [`Calls`].
+    unsafe extern "system" fn record_state(
+        ctx: *mut c_void,
+        hr: HRESULT,
+        state: OpenVmmVmmsVmState,
+        _message: *const u16,
+    ) {
+        // SAFETY: Tests pass a live `Calls` as the context.
+        let calls = unsafe { &*ctx.cast::<Calls>() };
+        let _ = calls.state_tx.send((hr, state));
+    }
+
+    /// # Safety
+    ///
+    /// `ctx` must point to a live [`Calls`].
+    unsafe extern "system" fn record_event(ctx: *mut c_void, event: *const OpenVmmVmmsEvent) {
+        // SAFETY: Tests pass a live `Calls` as the context, and `event` is
+        // valid for the duration of the call.
+        let (calls, event) = unsafe { (&*ctx.cast::<Calls>(), *event) };
+        let _ = calls.event_tx.send(event);
+    }
+
+    fn into_raw(harness: &mut MockServerHarness) -> *mut OpenVmmVmmsWorker {
+        let worker = harness.worker.take().expect("worker");
+        Box::into_raw(Box::new(AbiWorker::new(worker))).cast()
+    }
+
     #[test]
-    fn abi_null_worker_and_out_param_guards() {
+    fn abi_null_worker_and_callback_guards() {
         let mut handle: HANDLE = ptr::null_mut();
         let mut pid: u32 = 0;
-        let mut state = OpenVmmVmmsVmState::Uninitialized;
+        let mut id = 0;
+        let calls = Calls::new();
+        let cb = Some(record_done as OpenVmmVmmsOnCompleteFn);
+        let ctx = calls.ctx();
+        let null = ptr::null_mut();
 
         // SAFETY: Explicitly testing null-pointer validation across every ABI fn.
         unsafe {
-            abi_destroy_worker(ptr::null_mut());
+            assert_eq!(abi_destroy_worker(null, cb, ctx), win32::HR_POINTER);
             assert_eq!(
-                abi_duplicate_process_handle(ptr::null(), &mut handle),
+                abi_duplicate_process_handle(null, &mut handle),
                 win32::HR_POINTER
             );
-            assert_eq!(abi_get_process_id(ptr::null(), &mut pid), win32::HR_POINTER);
-            assert_eq!(abi_start(ptr::null_mut()), win32::HR_POINTER);
-            assert_eq!(abi_pause(ptr::null_mut()), win32::HR_POINTER);
-            assert_eq!(abi_resume(ptr::null_mut()), win32::HR_POINTER);
-            assert_eq!(abi_shutdown(ptr::null_mut(), 0), win32::HR_POINTER);
             assert_eq!(
-                abi_guest_shutdown(ptr::null_mut(), OpenVmmVmmsGuestPowerOp::PowerOff as u32, 0),
+                abi_duplicate_job_handle(null, &mut handle),
                 win32::HR_POINTER
             );
-            assert_eq!(abi_power_off(ptr::null_mut()), win32::HR_POINTER);
+            assert_eq!(abi_get_process_id(null, &mut pid), win32::HR_POINTER);
+            assert_eq!(abi_initialize(null, cb, ctx, &mut id), win32::HR_POINTER);
+            assert_eq!(abi_start(null, cb, ctx, &mut id), win32::HR_POINTER);
+            assert_eq!(abi_pause(null, cb, ctx, &mut id), win32::HR_POINTER);
+            assert_eq!(abi_resume(null, cb, ctx, &mut id), win32::HR_POINTER);
+            assert_eq!(abi_shutdown(null, 0, cb, ctx, &mut id), win32::HR_POINTER);
             assert_eq!(
-                abi_query_state(ptr::null_mut(), &mut state),
+                abi_guest_shutdown(
+                    null,
+                    OpenVmmVmmsGuestPowerOp::PowerOff as u32,
+                    0,
+                    cb,
+                    ctx,
+                    &mut id
+                ),
+                win32::HR_POINTER
+            );
+            assert_eq!(abi_power_off(null, cb, ctx, &mut id), win32::HR_POINTER);
+            assert_eq!(abi_cancel(null, 1), win32::HR_POINTER);
+            assert_eq!(
+                abi_query_state(null, Some(record_state), ctx),
                 win32::HR_POINTER
             );
         }
+        calls.assert_idle();
     }
 
     #[test]
     fn abi_get_last_error_message_sizing_and_surrogate_safe_truncation() {
         let mut harness = MockServerHarness::start(999, true);
-        let worker = harness.worker.take().expect("worker");
-        // "ab🦀c" encodes to 5 UTF-16 code units: ['a', 'b', high, low, 'c'].
-        worker.set_last_error_for_test("ab🦀c");
-        let raw = Box::into_raw(Box::new(worker)).cast::<OpenVmmVmmsWorker>();
+        harness.worker().set_last_error_for_test("ab🦀c");
+        let raw = into_raw(&mut harness);
+        let calls = Calls::new();
 
-        // SAFETY: `raw` is a live `OpenVmmWorker` boxed above and freed via `abi_destroy_worker`.
+        // SAFETY: `raw` is a live worker handle until `calls.destroy`.
         unsafe {
+            // "ab🦀c" encodes to 5 UTF-16 code units: ['a', 'b', high, low, 'c'].
             // Query required length without writing.
             assert_eq!(abi_get_last_error_message(raw, ptr::null_mut(), 0), 5);
 
@@ -1050,9 +1567,8 @@ mod tests {
                 String::from_utf16(&full[..written as usize]).unwrap(),
                 "ab🦀c"
             );
-
-            abi_destroy_worker(raw);
         }
+        calls.destroy(raw);
         harness.shutdown_server();
     }
 
@@ -1069,37 +1585,154 @@ mod tests {
     #[test]
     fn abi_full_lifecycle_roundtrip_against_mock_server() {
         let mut harness = MockServerHarness::start(7777, true);
-        let worker = harness.worker.take().expect("worker");
-        let raw = Box::into_raw(Box::new(worker)).cast::<OpenVmmVmmsWorker>();
+        let raw = into_raw(&mut harness);
+        let calls = Calls::new();
+        let ctx = calls.ctx();
+        let mut sequences = Vec::new();
 
-        // SAFETY: `raw` is a live `OpenVmmWorker` boxed above and released via `abi_destroy_worker`.
+        // SAFETY: `raw` is a live worker handle until `calls.destroy`, and
+        // `calls` outlives every callback.
         unsafe {
             let mut pid = 0;
             assert_eq!(abi_get_process_id(raw, &mut pid), win32::HR_OK);
             assert_eq!(pid, 7777);
 
-            assert_eq!(abi_start(raw), win32::HR_OK);
-            let mut state = OpenVmmVmmsVmState::Uninitialized;
-            assert_eq!(abi_query_state(raw, &mut state), win32::HR_OK);
-            assert_eq!(state, OpenVmmVmmsVmState::Running);
+            // The mock worker has no job object.
+            let mut job: HANDLE = ptr::null_mut();
+            assert!(abi_duplicate_job_handle(raw, &mut job) < 0);
+            assert!(job.is_null());
 
-            assert_eq!(abi_pause(raw), win32::HR_OK);
-            assert_eq!(abi_query_state(raw, &mut state), win32::HR_OK);
-            assert_eq!(state, OpenVmmVmmsVmState::Paused);
-
-            assert_eq!(abi_resume(raw), win32::HR_OK);
-            // Out-of-range GuestPowerOp values must return E_INVALIDARG cleanly without UB.
-            assert_eq!(abi_guest_shutdown(raw, 0, 0), win32::HR_INVALIDARG);
-            assert_eq!(abi_guest_shutdown(raw, 99, 1), win32::HR_INVALIDARG);
+            // Synchronous rejects never invoke the callback.
+            let mut id = 0;
+            assert_eq!(abi_start(raw, None, ctx, &mut id), win32::HR_POINTER);
             assert_eq!(
-                abi_guest_shutdown(raw, OpenVmmVmmsGuestPowerOp::Reboot as u32, 1),
+                abi_start(raw, Some(record_done), ctx, ptr::null_mut()),
+                win32::HR_POINTER
+            );
+            assert_eq!(abi_query_state(raw, None, ctx), win32::HR_POINTER);
+            for bad in [0, 99] {
+                assert_eq!(
+                    abi_guest_shutdown(raw, bad, 0, Some(record_done), ctx, &mut id),
+                    win32::HR_INVALIDARG
+                );
+            }
+            calls.assert_idle();
+
+            for (op, state) in [
+                (abi_start as OpenVmmVmmsOpFn, OpenVmmVmmsVmState::Running),
+                (abi_pause, OpenVmmVmmsVmState::Paused),
+                (abi_resume, OpenVmmVmmsVmState::Running),
+            ] {
+                let done = calls.run(|cb, ctx, id| op(raw, cb, ctx, id));
+                assert_eq!(done.hr, win32::HR_OK);
+                assert!(done.message.is_none());
+                sequences.push(done.sequence);
+                assert_eq!(calls.state(raw), state);
+            }
+
+            let done = calls.run(|cb, ctx, id| {
+                abi_guest_shutdown(raw, OpenVmmVmmsGuestPowerOp::Reboot as u32, 1, cb, ctx, id)
+            });
+            assert_eq!(done.hr, win32::HR_OK);
+            sequences.push(done.sequence);
+
+            let done = calls.run(|cb, ctx, id| abi_shutdown(raw, 0, cb, ctx, id));
+            assert_eq!(done.hr, win32::HR_OK);
+            sequences.push(done.sequence);
+
+            for _ in 0..2 {
+                let done = calls.run(|cb, ctx, id| abi_power_off(raw, cb, ctx, id));
+                assert_eq!(done.hr, win32::HR_OK);
+                sequences.push(done.sequence);
+            }
+
+            // Failures carry a message and no sequence.
+            let done = calls.run(|cb, ctx, id| abi_start(raw, cb, ctx, id));
+            assert_eq!(done.hr, win32::hr_from_win32(ERROR_INVALID_STATE));
+            assert_eq!(done.sequence, 0);
+            assert!(done.message.expect("message").contains("torn down"));
+
+            // Cancelling an unknown or completed operation is a no-op.
+            assert_eq!(abi_cancel(raw, u64::MAX), win32::HR_OK);
+        }
+        assert!(sequences.windows(2).all(|w| w[0] < w[1]), "{sequences:?}");
+
+        calls.destroy(raw);
+        calls.assert_idle();
+        harness.shutdown_server();
+    }
+
+    #[test]
+    fn abi_cancel_reports_e_abort_and_destroy_completes_last() {
+        // The guest accepts ACPI shutdown but never halts.
+        let mut harness = MockServerHarness::start_with_options(4545, true, false, None);
+        let raw = into_raw(&mut harness);
+        let calls = Calls::new();
+        let ctx = calls.ctx();
+
+        // SAFETY: `raw` is a live worker handle until `calls.destroy`, and
+        // `calls` outlives every callback.
+        unsafe {
+            let done = calls.run(|cb, ctx, id| abi_start(raw, cb, ctx, id));
+            assert_eq!(done.hr, win32::HR_OK);
+
+            let mut shutdown_id = 0;
+            let mut pause_id = 0;
+            assert_eq!(
+                abi_shutdown(raw, 0, Some(record_done), ctx, &mut shutdown_id),
                 win32::HR_OK
             );
-            assert_eq!(abi_shutdown(raw, 0), win32::HR_OK);
-            assert_eq!(abi_power_off(raw), win32::HR_OK);
+            assert_eq!(
+                abi_pause(raw, Some(record_done), ctx, &mut pause_id),
+                win32::HR_OK
+            );
+            assert!(pause_id > shutdown_id);
+            assert_eq!(abi_cancel(raw, shutdown_id), win32::HR_OK);
+            let done = calls.done();
+            assert_eq!((done.id, done.hr), (shutdown_id, E_ABORT));
+            assert!(done.message.is_some());
 
-            abi_destroy_worker(raw);
+            // The queued pause is still outstanding when destroy starts; it is
+            // aborted and its completion precedes destroy's.
+            assert_eq!(
+                abi_destroy_worker(raw, Some(record_done), ctx),
+                win32::HR_OK
+            );
+            let pause = calls.done();
+            assert_eq!(pause.id, pause_id);
+            let destroyed = calls.done();
+            assert_eq!((destroyed.id, destroyed.hr), (0, win32::HR_OK));
         }
+        calls.assert_idle();
         harness.shutdown_server();
+    }
+
+    #[test]
+    fn abi_guest_halt_is_forwarded_as_c_event() {
+        let calls = Calls::new();
+        let on_event = c_event_forwarder(record_event, calls.ctx());
+        let mut harness = MockServerHarness::start_with_options(4646, true, true, Some(on_event));
+        harness.trigger_guest_halt();
+        let event = calls.event_rx.recv_timeout(WAIT).expect("event");
+        assert_eq!(event.struct_size, size_of::<OpenVmmVmmsEvent>() as u32);
+        assert_eq!(event.kind, OpenVmmVmmsEventKind::GuestHalted as u32);
+        assert_ne!(event.sequence, 0);
+        assert_eq!(event.has_exit_code, 0);
+
+        let raw = into_raw(&mut harness);
+        calls.destroy(raw);
+        harness.shutdown_server();
+    }
+
+    #[test]
+    fn dropped_completion_reports_e_abort_once() {
+        let calls = Calls::new();
+        drop(CCompletion::new(record_done, calls.ctx(), 42));
+        let done = calls.done();
+        assert_eq!((done.id, done.hr, done.sequence), (42, E_ABORT, 0));
+        CCompletion::new(record_done, calls.ctx(), 43).complete(Ok(7));
+        let done = calls.done();
+        assert_eq!((done.id, done.hr, done.sequence), (43, win32::HR_OK, 7));
+        calls.assert_idle();
     }
 }
