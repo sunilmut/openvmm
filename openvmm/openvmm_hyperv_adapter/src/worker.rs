@@ -771,7 +771,24 @@ fn build_vm_create_request(
             if com1_connect { "client" } else { "server" }
         ));
     }
-    config.to_create_vm_request(&paths.com2_pipe_path, com1_connect)
+    let com1_sddl = if !com1_connect {
+        config
+            .com1_pipe_path
+            .as_ref()
+            .map(|_| win32::build_com1_pipe_sddl(paths.vm_sid.as_deref()))
+            .transpose()
+            .context("failed to build COM1 pipe SDDL")?
+    } else {
+        None
+    };
+    let com2_sddl = win32::build_com2_pipe_sddl(paths.vm_sid.as_deref())
+        .context("failed to build COM2 pipe SDDL")?;
+    config.to_create_vm_request(
+        &paths.com2_pipe_path,
+        Some(&com2_sddl),
+        com1_connect,
+        com1_sddl.as_deref(),
+    )
 }
 
 fn build_actor_start(

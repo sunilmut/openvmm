@@ -69,10 +69,10 @@ pub fn validate_vm_id(vm_id: &str) -> anyhow::Result<()> {
 pub enum SerialPipeMode {
     /// Match Hyper-V's `CreateSerialNamedPipe`: connect as a client when the
     /// named pipe already exists (for example, when a host agent listens on
-    /// it), otherwise create the named pipe server.
+    /// it), otherwise create the named pipe server atomically with an SDDL.
     #[default]
     Auto,
-    /// Always create the named pipe as a server (`FILE_CREATE`).
+    /// Always create the named pipe as a server (`FILE_CREATE` + atomic SDDL).
     ServerOnly,
     /// Always connect as a client to an already-existing named pipe server.
     ClientOnly,
@@ -662,16 +662,19 @@ impl WorkerConfig {
     /// `com2_pipe_path` is the pipe on which the adapter collects COM2 output;
     /// an empty string leaves COM2 unconfigured. `com1_connect` selects whether
     /// `openvmm.exe` connects to the COM1 pipe as a client (`true`) or creates
-    /// it as a server (`false`).
+    /// it as a server (`false`). The SDDL values are used only when the
+    /// corresponding pipe is created as a server.
     pub fn to_create_vm_request(
         &self,
         com2_pipe_path: &str,
+        com2_sddl: Option<&str>,
         com1_connect: bool,
+        com1_sddl: Option<&str>,
     ) -> anyhow::Result<vmservice::CreateVmRequest> {
         self.validate()?;
 
         Ok(vmservice::CreateVmRequest {
-            config: Some(self.vm_config(com2_pipe_path, com1_connect)?),
+            config: Some(self.vm_config(com2_pipe_path, com2_sddl, com1_connect, com1_sddl)?),
             log_id: self.trace.vm_id.clone(),
         })
     }
@@ -680,7 +683,9 @@ impl WorkerConfig {
     fn vm_config(
         &self,
         com2_pipe_path: &str,
+        com2_sddl: Option<&str>,
         com1_connect: bool,
+        com1_sddl: Option<&str>,
     ) -> anyhow::Result<vmservice::VmConfig> {
         let firmware_path =
             path_to_utf8(&self.firmware_path).context("firmware_path is not valid UTF-8")?;
@@ -695,7 +700,12 @@ impl WorkerConfig {
                 ..Default::default()
             }),
             devices_config: self.devices_config()?,
-            serial_config: self.serial_config(com2_pipe_path, com1_connect)?,
+            serial_config: self.serial_config(
+                com2_pipe_path,
+                com2_sddl,
+                com1_connect,
+                com1_sddl,
+            )?,
             boot_config: Some(vmservice::vm_config::BootConfig::Uefi(vmservice::Uefi {
                 firmware_path,
                 initial_variables: self.initial_variables(),
@@ -763,12 +773,10 @@ impl WorkerConfig {
     fn serial_config(
         &self,
         com2_pipe_path: &str,
+        com2_sddl: Option<&str>,
         com1_connect: bool,
+        com1_sddl: Option<&str>,
     ) -> anyhow::Result<Option<vmservice::SerialConfig>> {
-        // TODO: pass a Windows security descriptor for each pipe server that
-        // `openvmm.exe` creates, once `SerialConfig` supports one. Until then
-        // the COM1 and COM2 pipes get the default named-pipe DACL instead of
-        // access limited to `LocalSystem` and the VM's account.
         let mut ports = Vec::new();
 
         if let Some(com1) = &self.com1_pipe_path {
@@ -776,6 +784,13 @@ impl WorkerConfig {
                 port: 0,
                 socket_path: path_to_utf8(com1).context("com1_pipe_path is not valid UTF-8")?,
                 connect: com1_connect,
+                windows_security_descriptor: if com1_connect {
+                    String::new()
+                } else {
+                    com1_sddl
+                        .context("COM1 SDDL is required when creating the pipe server")?
+                        .to_owned()
+                },
             });
         }
         if !com2_pipe_path.is_empty() {
@@ -783,6 +798,9 @@ impl WorkerConfig {
                 port: 1,
                 socket_path: com2_pipe_path.to_owned(),
                 connect: false,
+                windows_security_descriptor: com2_sddl
+                    .context("COM2 SDDL is required when creating the pipe server")?
+                    .to_owned(),
             });
         }
 

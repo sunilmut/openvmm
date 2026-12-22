@@ -41,6 +41,8 @@ const ZERO_GUID: &str = "00000000-0000-0000-0000-000000000000";
 // Sample serial ports.
 const COM1_PIPE: &str = r"\\.\pipe\Ubuntu-com1";
 const COM2_PIPE: &str = r"\\.\pipe\vmms-openvmm-test-com2";
+const COM1_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GRGW;;;BA)";
+const COM2_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 
 // Sample storage.
 const DISK_VHDX: &str = r"C:\vhds\ubuntu\bionic.VHDX";
@@ -134,11 +136,23 @@ fn parse_with_host(host: HostLaunchParams) -> anyhow::Result<WorkerConfig> {
     WorkerConfig::from_hcs_json(host, &hcs_document(sample_vm()))
 }
 
+/// Builds a request with the sample host's COM1 and COM2 security descriptors.
+fn create_request(
+    config: &WorkerConfig,
+    com2_pipe_path: &str,
+    com1_connect: bool,
+) -> anyhow::Result<vmservice::CreateVmRequest> {
+    config.to_create_vm_request(
+        com2_pipe_path,
+        Some(COM2_SDDL),
+        com1_connect,
+        Some(COM1_SDDL),
+    )
+}
+
 /// Parses `vm` and translates it into the `VmConfig` that the worker receives.
 fn translate(vm: Value, com1_connect: bool) -> vmservice::VmConfig {
-    parse(vm)
-        .expect("valid VM")
-        .to_create_vm_request(COM2_PIPE, com1_connect)
+    create_request(&parse(vm).expect("valid VM"), COM2_PIPE, com1_connect)
         .expect("valid request")
         .config
         .expect("vm config")
@@ -396,10 +410,8 @@ fn missing_or_zero_topology_uses_the_defaults() {
 // are the document's values.
 #[test]
 fn request_carries_log_id_memory_and_processors() {
-    let request = parse(sample_vm())
-        .expect("sample VM parses")
-        .to_create_vm_request(COM2_PIPE, false)
-        .expect("valid request");
+    let cfg = parse(sample_vm()).expect("sample VM parses");
+    let request = create_request(&cfg, COM2_PIPE, false).expect("valid request");
     let vm = request.config.expect("vm config");
 
     assert_eq!(request.log_id, VM_ID);
@@ -753,6 +765,8 @@ fn request_carries_com1_and_com2_pipes() {
         .map(|p| (p.port, p.socket_path.as_str(), p.connect))
         .collect();
     assert_eq!(summary, [(0, COM1_PIPE, false), (1, COM2_PIPE, false)]);
+    assert_eq!(serial.ports[0].windows_security_descriptor, COM1_SDDL);
+    assert_eq!(serial.ports[1].windows_security_descriptor, COM2_SDDL);
 }
 
 // Test: A request with COM1 client mode turned on.
@@ -763,6 +777,26 @@ fn client_mode_applies_to_com1_only() {
 
     let connects: Vec<_> = serial.ports.iter().map(|p| p.connect).collect();
     assert_eq!(connects, [true, false]);
+    assert!(serial.ports[0].windows_security_descriptor.is_empty());
+    assert_eq!(serial.ports[1].windows_security_descriptor, COM2_SDDL);
+}
+
+// Test: A server request is built without one of the pipe security descriptors.
+// Expected: Request construction rejects either missing descriptor.
+#[test]
+fn pipe_server_requires_security_descriptors() {
+    let mut cfg = parse(sample_vm()).expect("sample VM parses");
+
+    assert_error_contains(
+        cfg.to_create_vm_request(COM2_PIPE, Some(COM2_SDDL), false, None),
+        "COM1 SDDL is required",
+    );
+
+    cfg.com1_pipe_path = None;
+    assert_error_contains(
+        cfg.to_create_vm_request(COM2_PIPE, None, false, None),
+        "COM2 SDDL is required",
+    );
 }
 
 // Test: A document without a `Devices` object and a request without a COM2
@@ -770,10 +804,8 @@ fn client_mode_applies_to_com1_only() {
 // Expected: The request has no devices configuration and no serial ports.
 #[test]
 fn document_without_devices_yields_no_devices_or_serial_config() {
-    let request = parse(json!({}))
-        .expect("Devices is optional")
-        .to_create_vm_request("", false)
-        .expect("valid request");
+    let cfg = parse(json!({})).expect("Devices is optional");
+    let request = create_request(&cfg, "", false).expect("valid request");
     let vm = request.config.expect("vm config");
 
     assert!(vm.devices_config.is_none());
@@ -883,10 +915,7 @@ fn non_utf8_host_paths_are_rejected() {
 
     let mut cfg = parse(sample_vm()).expect("sample VM parses");
     cfg.firmware_path = bad_path;
-    assert_error_contains(
-        cfg.to_create_vm_request(COM2_PIPE, false),
-        ERR_FIRMWARE_UTF8,
-    );
+    assert_error_contains(create_request(&cfg, COM2_PIPE, false), ERR_FIRMWARE_UTF8);
 }
 
 // Test: A parsed config whose memory size or processor count is set to zero
@@ -897,12 +926,9 @@ fn building_a_request_revalidates_the_config() {
     let mut cfg = parse(sample_vm()).expect("sample VM parses");
 
     cfg.memory_mb = 0;
-    assert_error_contains(cfg.to_create_vm_request(COM2_PIPE, false), ERR_ZERO_MEMORY);
+    assert_error_contains(create_request(&cfg, COM2_PIPE, false), ERR_ZERO_MEMORY);
 
     cfg.memory_mb = MEMORY_MB;
     cfg.processor_count = 0;
-    assert_error_contains(
-        cfg.to_create_vm_request(COM2_PIPE, false),
-        ERR_ZERO_PROCESSORS,
-    );
+    assert_error_contains(create_request(&cfg, COM2_PIPE, false), ERR_ZERO_PROCESSORS);
 }

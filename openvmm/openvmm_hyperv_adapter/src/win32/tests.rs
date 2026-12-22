@@ -621,6 +621,31 @@ fn sddl_with_a_vm_sid_grants_system_and_that_sid() {
     );
 }
 
+// Test: Building serial-pipe SDDLs with and without a VM SID.
+// Expected: Each descriptor grants only its intended principals; invalid SIDs
+// are rejected.
+#[test]
+fn serial_pipe_sddl_builders_validate_sid_and_scope_access() {
+    assert_eq!(
+        build_com1_pipe_sddl(Some(TEST_VM_SID)).expect("COM1 with VM SID"),
+        format!("D:P(A;;GA;;;SY)(A;;GA;;;{TEST_VM_SID})(A;;GRGW;;;BA)")
+    );
+    assert_eq!(
+        build_com1_pipe_sddl(None).expect("COM1 without VM SID"),
+        "D:P(A;;GA;;;SY)(A;;GRGW;;;BA)"
+    );
+    assert_eq!(
+        build_com2_pipe_sddl(Some(TEST_VM_SID)).expect("COM2 with VM SID"),
+        format!("D:P(A;;GA;;;SY)(A;;GA;;;{TEST_VM_SID})")
+    );
+    assert_eq!(
+        build_com2_pipe_sddl(None).expect("COM2 without VM SID"),
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+    );
+    assert!(build_com1_pipe_sddl(Some(INJECTING_SID)).is_err());
+    assert!(build_com2_pipe_sddl(Some("not-a-sid")).is_err());
+}
+
 // Test: Creating a protected directory for a VM SID, then reading its DACL
 // back from the file system.
 // Expected: The DACL is protected and grants access only to `LocalSystem` and

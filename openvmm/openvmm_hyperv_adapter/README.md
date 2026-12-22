@@ -165,7 +165,10 @@ callbacks have no sequence field.
   inherits `vmms.exe`'s identity. Its kill-on-close Job Object governs
   lifetime, while process mitigations and a policy disallowing child
   processes constrain execution. None of these substitutes for a per-VM
-  token's privilege separation.
+  token's privilege separation. `DETACHED_PROCESS` avoids a hidden console
+  for each worker.
+- **Serial pipes:** The adapter supplies restricted security descriptors
+  for COM1 and COM2 servers. Pipe clients use anonymous impersonation levels.
 - **VM files and IPC:** A randomly named, protected per-VM runtime directory
   holds the AF_UNIX RPC socket. The configured log directory holds the
   COM2 and worker stderr logs; protecting that parent directory
@@ -190,13 +193,6 @@ callbacks have no sequence field.
 ## Known follow-ups
 
 Each is marked with a `TODO` in the source.
-
-**Required before production use:**
-
-- Launch workers with `DETACHED_PROCESS` once the PAL process builder supports
-  it; otherwise a service host gives each worker a hidden console.
-- Supply restricted security descriptors for the COM1 and COM2 named-pipe
-  servers created by `openvmm.exe`; they currently use the default DACL.
 
 **Security and isolation hardening:**
 
