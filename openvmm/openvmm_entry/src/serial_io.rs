@@ -126,9 +126,16 @@ pub fn connect_serial(path: &Path) -> io::Result<Resource<SerialBackendHandle>> 
         use serial_socket::windows::OpenWindowsPipeSerialConfig;
 
         if path.starts_with("//./pipe") {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            // Connect anonymously so that the pipe server cannot impersonate
+            // openvmm.exe.
             let pipe = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
+                .custom_flags(
+                    windows_sys::Win32::Storage::FileSystem::SECURITY_SQOS_PRESENT
+                        | windows_sys::Win32::Storage::FileSystem::SECURITY_ANONYMOUS,
+                )
                 .open(path)?;
             return Ok(OpenWindowsPipeSerialConfig::from(pipe).into_resource());
         }
