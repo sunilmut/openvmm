@@ -1,0 +1,570 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Unit and integration-style tests for the OpenVMM worker actor.
+
+use super::*;
+use crate::win32::hr_from_win32;
+use futures::Future;
+use futures::executor::block_on;
+use pal_async::DefaultPool;
+use std::pin::Pin;
+use std::task::Context;
+use unix_socket::UnixListener;
+
+struct TtrpcHarness {
+    client: Client,
+    cancel_send: mesh::OneshotSender<()>,
+    server_task: Task<()>,
+    handler_task: Task<()>,
+    driver: DefaultDriver,
+    pool_thread: std::thread::JoinHandle<()>,
+    _tempdir: tempfile::TempDir,
+}
+
+impl TtrpcHarness {
+    fn start() -> Self {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let socket_path = tempdir.path().join("test-vmservice.sock");
+        let listener = UnixListener::bind(&socket_path).expect("bind unix socket");
+        let (pool_thread, driver) = DefaultPool::spawn_on_thread("ttrpc-test-pool");
+        let mut server = mesh_rpc::Server::new();
+        let mut service_recv = server.add_service::<vmservice::Vm>();
+        let (cancel_send, cancel_recv) = mesh::oneshot();
+        let run_driver = driver.clone();
+        let server_task = driver.spawn("mock-vmservice-server", async move {
+            let _ = server.run(&run_driver, listener, cancel_recv).await;
+        });
+        let handler_task = driver.spawn("mock-vmservice-handler", async move {
+            let mut state = vmservice::VmState::Uninitialized;
+            while let Some((_ctx, req)) = service_recv.next().await {
+                if !handle_vmservice_request(req, &mut state) {
+                    break;
+                }
+            }
+        });
+        let client = build_rpc_client(&driver, &socket_path);
+
+        Self {
+            client,
+            cancel_send,
+            server_task,
+            handler_task,
+            driver,
+            pool_thread,
+            _tempdir: tempdir,
+        }
+    }
+
+    fn shutdown(self) {
+        block_on(self.client.shutdown());
+        self.cancel_send.send(());
+        block_on(self.server_task);
+        block_on(self.handler_task);
+        drop(self.driver);
+        self.pool_thread.join().expect("join pool thread");
+    }
+}
+
+fn handle_vmservice_request(req: vmservice::Vm, state: &mut vmservice::VmState) -> bool {
+    match req {
+        vmservice::Vm::CapabilitiesVm((), resp) => {
+            resp.send(Ok(vmservice::CapabilitiesVmResponse {
+                supported_resources: vec![],
+                supported_guest_os: vec![
+                    vmservice::capabilities_vm_response::SupportedGuestOs::Linux as i32,
+                ],
+            }));
+        }
+        req @ (vmservice::Vm::CreateVm(_, _)
+        | vmservice::Vm::ResumeVm((), _)
+        | vmservice::Vm::PauseVm((), _)
+        | vmservice::Vm::PropertiesVm(_, _)
+        | vmservice::Vm::TeardownVm((), _)) => handle_vmservice_state_request(req, state),
+        vmservice::Vm::Quit((), resp) => {
+            resp.send(Ok(()));
+            return false;
+        }
+        _ => {}
+    }
+    true
+}
+
+fn handle_vmservice_state_request(req: vmservice::Vm, state: &mut vmservice::VmState) {
+    match req {
+        vmservice::Vm::CreateVm(_req, resp) => {
+            *state = vmservice::VmState::Paused;
+            resp.send(Ok(()));
+        }
+        vmservice::Vm::ResumeVm((), resp) => {
+            *state = vmservice::VmState::Running;
+            resp.send(Ok(()));
+        }
+        vmservice::Vm::PauseVm((), resp) => {
+            *state = vmservice::VmState::Paused;
+            resp.send(Ok(()));
+        }
+        vmservice::Vm::PropertiesVm(_req, resp) => {
+            resp.send(Ok(vmservice::PropertiesVmResponse {
+                state: *state as i32,
+                ..Default::default()
+            }));
+        }
+        vmservice::Vm::TeardownVm((), resp) => {
+            *state = vmservice::VmState::Uninitialized;
+            resp.send(Ok(()));
+        }
+        _ => unreachable!("only state requests are dispatched here"),
+    }
+}
+
+fn query_capabilities(client: &Client) {
+    let caps = block_on(
+        client
+            .call()
+            .timeout(Some(Duration::from_secs(5)))
+            .wait_ready(true)
+            .start(vmservice::Vm::CapabilitiesVm, ()),
+    )
+    .expect("CapabilitiesVm");
+    assert_eq!(caps.supported_guest_os.len(), 1);
+}
+
+fn create_test_vm(client: &Client) {
+    block_on(client.call().start(
+        vmservice::Vm::CreateVm,
+        vmservice::CreateVmRequest::default(),
+    ))
+    .expect("CreateVm");
+}
+
+fn resume_and_check_state(client: &Client) {
+    block_on(client.call().start(vmservice::Vm::ResumeVm, ())).expect("ResumeVm");
+    let props = block_on(client.call().start(
+        vmservice::Vm::PropertiesVm,
+        vmservice::PropertiesVmRequest { types: Vec::new() },
+    ))
+    .expect("PropertiesVm");
+    assert_eq!(props.state, vmservice::VmState::Running as i32);
+}
+
+fn pause_teardown_and_quit(client: &Client) {
+    block_on(client.call().start(vmservice::Vm::PauseVm, ())).expect("PauseVm");
+    block_on(client.call().start(vmservice::Vm::TeardownVm, ())).expect("TeardownVm");
+    block_on(client.call().start(vmservice::Vm::Quit, ())).expect("Quit");
+}
+
+// Test: The TTRPC client sends and receives VM lifecycle RPCs.
+// Expected: Capabilities, state changes, teardown, and Quit all complete.
+#[test]
+fn ttrpc_client_roundtrips_vmservice_rpcs() {
+    let harness = TtrpcHarness::start();
+    query_capabilities(&harness.client);
+    create_test_vm(&harness.client);
+    resume_and_check_state(&harness.client);
+    pause_teardown_and_quit(&harness.client);
+    harness.shutdown();
+}
+
+// Test: The worker receives an unknown VM state value.
+// Expected: The value is reported as an error instead of being treated as
+// `Uninitialized`.
+#[test]
+fn unknown_vm_state_value_is_rejected() {
+    let err = vm_state_from_rpc_value(i32::MAX).expect_err("unknown state must fail");
+
+    assert_eq!(
+        err.to_string(),
+        format!("PropertiesVM returned unknown VM state: {}", i32::MAX)
+    );
+}
+
+// Test: The client retries connection attempts while the server is starting.
+// Expected: A capability request succeeds after the delayed server binds.
+#[test]
+fn ttrpc_client_retries_until_delayed_server_binds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("delayed-vmservice.sock");
+    let (pool_thread, driver) = DefaultPool::spawn_on_thread("ttrpc-retry-test-pool");
+    let client = build_rpc_client(&driver, &sock_path);
+    let (start_send, start_recv) = std::sync::mpsc::channel();
+    let (server_cancel_send, server_cancel_recv) = mesh::oneshot();
+    let server_thread =
+        spawn_delayed_server(sock_path, driver.clone(), start_recv, server_cancel_recv);
+    let mut request = Box::pin(
+        client
+            .call()
+            .timeout(Some(Duration::from_secs(3)))
+            .wait_ready(true)
+            .start(vmservice::Vm::CapabilitiesVm, ()),
+    );
+    poll_once_pending(&mut request);
+    start_send.send(()).expect("signal delayed server start");
+    let caps = block_on(request).expect("CapabilitiesVm should succeed after retry");
+    assert!(caps.supported_guest_os.is_empty());
+    let (server_task, handler_task) = server_thread.join().expect("join server starter");
+    block_on(client.shutdown());
+    server_cancel_send.send(());
+    block_on(server_task);
+    block_on(handler_task);
+    drop(driver);
+    pool_thread.join().expect("join pool thread");
+}
+
+fn spawn_delayed_server(
+    socket_path: PathBuf,
+    driver: DefaultDriver,
+    start_recv: std::sync::mpsc::Receiver<()>,
+    cancel_recv: mesh::OneshotReceiver<()>,
+) -> std::thread::JoinHandle<(Task<()>, Task<()>)> {
+    std::thread::spawn(move || {
+        start_recv.recv().expect("wait for first client attempt");
+        let listener = UnixListener::bind(&socket_path).expect("bind delayed unix socket");
+        let mut server = mesh_rpc::Server::new();
+        let mut service_recv = server.add_service::<vmservice::Vm>();
+        let run_driver = driver.clone();
+        let server_task = driver.spawn("delayed-server", async move {
+            let _ = server.run(&run_driver, listener, cancel_recv).await;
+        });
+        let handler_task = driver.spawn("delayed-handler", async move {
+            if let Some((_ctx, vmservice::Vm::CapabilitiesVm((), resp))) = service_recv.next().await
+            {
+                resp.send(Ok(vmservice::CapabilitiesVmResponse::default()));
+            }
+        });
+        (server_task, handler_task)
+    })
+}
+
+fn poll_once_pending<F: Future>(future: &mut Pin<Box<F>>) {
+    let mut context = Context::from_waker(std::task::Waker::noop());
+    assert!(future.as_mut().poll(&mut context).is_pending());
+}
+
+// Test: The worker serializes lifecycle operations and waits for guest halt.
+// Expected: State transitions and graceful teardown complete in order.
+#[test]
+fn worker_lifecycle_and_acpi_shutdown_wait_vm() {
+    let mut harness = test_support::MockServerHarness::start(4242, true);
+    let worker = harness.worker();
+    assert_eq!(worker.process_id(), 4242);
+
+    block_on(async {
+        worker.run(WorkerOp::Start).await.expect("start");
+        assert_eq!(
+            worker.query_state().await.expect("query_state"),
+            VmState::Running
+        );
+
+        worker.run(WorkerOp::Pause).await.expect("pause");
+        assert_eq!(
+            worker.query_state().await.expect("query_state"),
+            VmState::Paused
+        );
+
+        worker.run(WorkerOp::Resume).await.expect("resume");
+        assert_eq!(
+            worker.query_state().await.expect("query_state"),
+            VmState::Running
+        );
+
+        worker
+            .run(WorkerOp::Shutdown { force: false })
+            .await
+            .expect("cooperative shutdown");
+    });
+    assert_eq!(harness.shutdown_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.wait_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 1);
+
+    harness.destroy_worker();
+    assert_eq!(harness.quit_calls.load(Ordering::SeqCst), 1);
+    harness.shutdown_server();
+}
+
+// Test: Dropping a running worker requests VM teardown and exits the process.
+// Expected: TeardownVM and Quit are each sent once.
+#[test]
+fn worker_drop_without_power_off_tears_down_cleanly() {
+    let mut harness = test_support::MockServerHarness::start(5151, false);
+    let worker = harness.worker();
+    block_on(worker.run(WorkerOp::Start)).expect("start");
+
+    // Destroy directly without calling power_off() first.
+    harness.destroy_worker();
+    assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.quit_calls.load(Ordering::SeqCst), 1);
+    harness.shutdown_server();
+}
+
+// Test: Lifecycle operations after PowerOff are rejected.
+// Expected: Each rejected operation reports ERROR_INVALID_STATE.
+#[test]
+fn post_power_off_lifecycle_operations_are_rejected_cleanly() {
+    let mut harness = test_support::MockServerHarness::start(5252, true);
+    let worker = harness.worker();
+    block_on(worker.run(WorkerOp::PowerOff)).expect("first power_off");
+    // Second power_off remains cleanly idempotent.
+    block_on(worker.run(WorkerOp::PowerOff)).expect("idempotent power_off");
+    assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 1);
+
+    // Operations requiring a created VM fail cleanly with recorded diagnostics.
+    let err = block_on(worker.run(WorkerOp::Start)).expect_err("start after power off");
+    assert_eq!(err.hr, hr_from_win32(ERROR_INVALID_STATE));
+    assert!(worker.last_error().contains("already been torn down"));
+    assert_rejected(worker, WorkerOp::Pause);
+    assert_rejected(worker, WorkerOp::Resume);
+    assert_rejected(
+        worker,
+        WorkerOp::GuestShutdown {
+            operation: GuestPowerOp::Reboot,
+            force: true,
+        },
+    );
+
+    harness.destroy_worker();
+    harness.shutdown_server();
+}
+
+fn assert_rejected(worker: &OpenVmmWorker, op: WorkerOp) {
+    let err = block_on(worker.run(op)).expect_err("operation must be rejected");
+    assert_eq!(err.hr, hr_from_win32(ERROR_INVALID_STATE));
+}
+
+// Test: Graceful shutdown after the guest has already halted.
+// Expected: The adapter skips ACPI shutdown and tears down the halted VM.
+#[test]
+fn graceful_shutdown_after_guest_halt_tears_down_without_acpi() {
+    let (tx, mut rx) = mesh::channel::<WorkerEvent>();
+    let callback: WorkerEventCallback = Arc::new(move |event| tx.send(event));
+    let harness =
+        test_support::MockServerHarness::start_with_options(6261, true, true, Some(callback));
+    let worker = harness.worker();
+    block_on(worker.run(WorkerOp::Start)).expect("start");
+
+    harness.trigger_guest_halt();
+    assert_eq!(
+        block_on(rx.next()).expect("halt event").kind,
+        WorkerEventKind::GuestHalted
+    );
+    block_on(worker.run(WorkerOp::Shutdown { force: false })).expect("shutdown");
+
+    assert_eq!(harness.shutdown_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 1);
+    harness.shutdown_server();
+}
+
+// Test: A rejected ACPI shutdown does not force VM teardown.
+// Expected: The VM remains running until an explicit forced shutdown.
+#[test]
+fn graceful_shutdown_rejection_does_not_force_teardown() {
+    let mut harness = test_support::MockServerHarness::start(6262, false);
+    let worker = harness.worker();
+    block_on(worker.run(WorkerOp::Start)).expect("start");
+
+    // Graceful shutdown (force=false) must fail without calling TeardownVm.
+    let err = block_on(worker.run(WorkerOp::Shutdown { force: false }))
+        .expect_err("unsupported graceful shutdown");
+    assert!(err.message.contains("acpi shutdown unsupported"));
+    assert_eq!(harness.shutdown_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        block_on(worker.query_state()).expect("still running"),
+        VmState::Running
+    );
+
+    // Forced shutdown (force=true) explicitly tears down the VM.
+    block_on(worker.run(WorkerOp::Shutdown { force: true })).expect("forced shutdown");
+    assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 1);
+
+    harness.destroy_worker();
+    harness.shutdown_server();
+}
+
+// Test: Cancellation aborts active and queued operations without teardown.
+// Expected: Both operations return E_ABORT, then PowerOff succeeds.
+#[test]
+fn cancel_aborts_queued_and_in_flight_ops_then_power_off_succeeds() {
+    // The guest accepts ACPI shutdown but never halts, so the graceful
+    // shutdown stays in flight until cancelled.
+    let mut harness = test_support::MockServerHarness::start_with_options(9191, true, false, None);
+    let worker = harness.worker();
+    block_on(async {
+        worker.run(WorkerOp::Start).await.expect("start");
+        let (shutdown_id, shutdown) = worker.submit(WorkerOp::Shutdown { force: false });
+        let (pause_id, pause) = worker.submit(WorkerOp::Pause);
+        assert!(pause_id > shutdown_id);
+        // Cancel only after openvmm.exe has accepted the ACPI request.
+        wait_for_shutdown_call(&harness);
+
+        worker.cancel(pause_id);
+        worker.cancel(shutdown_id);
+        assert_abort(shutdown.await);
+        assert_abort(pause.await);
+        assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 0);
+
+        let (_, power_off) = worker.submit(WorkerOp::PowerOff);
+        let first = power_off.await.expect("power off after cancel");
+        // A late cancel for a completed op is a no-op.
+        worker.cancel(shutdown_id);
+        let (_, again) = worker.submit(WorkerOp::PowerOff);
+        let second = again.await.expect("idempotent power off");
+        assert!(second.sequence > first.sequence);
+    });
+    assert_eq!(harness.shutdown_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 1);
+    harness.destroy_worker();
+    harness.shutdown_server();
+}
+
+fn wait_for_shutdown_call(harness: &test_support::MockServerHarness) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while harness.shutdown_calls.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker did not send the ACPI shutdown request"
+        );
+        std::thread::yield_now();
+    }
+}
+
+fn assert_abort(result: Result<OpCompletion, OpError>) {
+    let err = result.expect_err("operation should be aborted");
+    assert_eq!(err.hr, E_ABORT);
+}
+
+// Test: Runtime and COM2 nonces are random hexadecimal strings.
+// Expected: Two runtime nonces differ, and the socket path fits Win32 limits.
+#[test]
+fn generate_nonce_hex_produces_unique_32_hex_chars() {
+    let a = generate_nonce_hex().expect("nonce a");
+    let b = generate_nonce_hex().expect("nonce b");
+    assert_eq!(a.len(), 32);
+    assert_eq!(b.len(), 32);
+    assert!(a.bytes().all(|ch| ch.is_ascii_hexdigit()));
+    assert_ne!(a, b);
+
+    // Verify per-VM runtime socket path fits comfortably under Win32 AF_UNIX
+    // SUN_LEN (107 bytes) even for the default ProgramData directory.
+    let default_sock = PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Hyper-V\OpenVmm")
+        .join("run")
+        .join(&a)
+        .join("rpc.sock");
+    assert!(default_sock.to_str().expect("utf8").len() <= MAX_AF_UNIX_PATH_BYTES);
+}
+
+// Test: COM2 pipe paths use an independent nonce for each launch.
+// Expected: Each path has its own 32-character hexadecimal nonce.
+#[test]
+fn com2_pipe_paths_use_independent_nonces() {
+    let first = generate_com2_pipe_path().expect("first COM2 pipe path");
+    let second = generate_com2_pipe_path().expect("second COM2 pipe path");
+    let prefix = r"\\.\pipe\vmms-openvmm-";
+    let first_nonce = first
+        .strip_prefix(prefix)
+        .and_then(|path| path.strip_suffix("-com2"))
+        .expect("first path format");
+    let second_nonce = second
+        .strip_prefix(prefix)
+        .and_then(|path| path.strip_suffix("-com2"))
+        .expect("second path format");
+
+    assert_eq!(first_nonce.len(), 32);
+    assert_eq!(second_nonce.len(), 32);
+    assert!(first_nonce.bytes().all(|ch| ch.is_ascii_hexdigit()));
+    assert_ne!(first_nonce, second_nonce);
+}
+
+// Test: A guest halt is delivered to the registered callback.
+// Expected: The callback receives a GuestHalted event.
+#[test]
+fn guest_initiated_halt_fires_event_callback() {
+    let (tx, mut rx) = mesh::channel::<WorkerEvent>();
+    let cb: WorkerEventCallback = Arc::new(move |event| tx.send(event));
+
+    let harness = test_support::MockServerHarness::start_with_options(8888, true, true, Some(cb));
+    harness.trigger_guest_halt();
+    let event = block_on(rx.next()).expect("guest halt event should fire");
+    assert_eq!(event.kind, WorkerEventKind::GuestHalted);
+    harness.shutdown_server();
+}
+
+// Test: Guest halt and operation completions use one sequence.
+// Expected: Sequence numbers increase across both event types.
+#[test]
+fn guest_halt_and_op_completions_share_one_sequence() {
+    let (tx, mut rx) = mesh::channel::<WorkerEvent>();
+    let cb: WorkerEventCallback = Arc::new(move |event| tx.send(event));
+    let mut harness =
+        test_support::MockServerHarness::start_with_options(8989, true, false, Some(cb));
+    let worker = harness.worker();
+
+    let start = block_on(worker.run(WorkerOp::Start)).expect("start");
+    harness.trigger_guest_halt();
+    let halt = block_on(rx.next()).expect("halt event");
+    assert_eq!(halt.kind, WorkerEventKind::GuestHalted);
+    let pause = block_on(worker.run(WorkerOp::Pause)).expect("pause");
+    // A host stop after the guest halted completes without waiting.
+    let shutdown = block_on(worker.run(WorkerOp::Shutdown { force: false })).expect("shutdown");
+    assert!(start.sequence < halt.sequence, "{start:?} {halt:?}");
+    assert!(halt.sequence < pause.sequence, "{halt:?} {pause:?}");
+    assert!(pause.sequence < shutdown.sequence);
+
+    harness.destroy_worker();
+    // The halt is not re-reported, and nothing follows destroy.
+    assert_no_queued_events(&mut rx);
+    harness.shutdown_server();
+}
+
+fn assert_no_queued_events(rx: &mut mesh::Receiver<WorkerEvent>) {
+    if let Ok(event) = rx.try_recv() {
+        panic!("unexpected event after worker destruction: {event:?}");
+    }
+}
+
+// Test: COM1 client mode follows explicit mode and pipe availability.
+// Expected: Auto detects a missing pipe; ClientOnly always connects.
+#[test]
+fn resolve_com1_connect_respects_mode_and_auto_detection() {
+    let missing = PathBuf::from(format!(
+        r"\\.\pipe\ov-test-mode-{}",
+        generate_nonce_hex().expect("nonce")
+    ));
+    assert!(!resolve_com1_connect(SerialPipeMode::Auto, None).expect("none"));
+    assert!(!resolve_com1_connect(SerialPipeMode::Auto, Some(&missing)).expect("auto missing"));
+    assert!(
+        !resolve_com1_connect(SerialPipeMode::ServerOnly, Some(&missing)).expect("server only")
+    );
+    assert!(resolve_com1_connect(SerialPipeMode::ClientOnly, Some(&missing)).expect("client only"));
+}
+
+// Test: Hyper-V IC requests cover power-off, reboot, and hibernate.
+// Expected: All requests succeed without tearing down the VM.
+#[test]
+fn guest_shutdown_sends_hyperv_ic_power_operations_without_teardown() {
+    let mut harness = test_support::MockServerHarness::start_with_options(7777, true, true, None);
+    let worker = harness.worker();
+    block_on(worker.run(WorkerOp::Start)).expect("start");
+
+    block_on(worker.run(WorkerOp::GuestShutdown {
+        operation: GuestPowerOp::PowerOff,
+        force: true,
+    }))
+    .expect("Hyper-V IC power-off");
+    block_on(worker.run(WorkerOp::GuestShutdown {
+        operation: GuestPowerOp::Reboot,
+        force: true,
+    }))
+    .expect("Hyper-V IC reboot");
+    block_on(worker.run(WorkerOp::GuestShutdown {
+        operation: GuestPowerOp::Hibernate,
+        force: false,
+    }))
+    .expect("Hyper-V IC hibernate");
+
+    assert_eq!(harness.shutdown_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 0);
+
+    harness.destroy_worker();
+    harness.shutdown_server();
+}
