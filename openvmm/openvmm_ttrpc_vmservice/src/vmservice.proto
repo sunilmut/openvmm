@@ -91,6 +91,11 @@ service VM {
     // VM is torn down or the server shuts down.
     rpc WaitGuestReset(WaitGuestResetRequest) returns (WaitGuestResetResponse);
 
+    // WaitIcStatusChange blocks until the integration component status
+    // generation exceeds `seen_generation`, then returns a full snapshot.
+    // Lets the host keep a cached view without polling.
+    rpc WaitIcStatusChange(WaitIcStatusChangeRequest) returns (WaitIcStatusChangeResponse);
+
     // CapabilitiesVM will return what capabilities the virtstack supports. This includes
     // what guest operating systems are supported, what resources are supported, and if hot
     // add/hot remove of a resource is supported.
@@ -1473,6 +1478,17 @@ message GetKvpStatusResponse {
 
 message GetShutdownIcStatusResponse {
     bool connected = 1;
+}
+
+message WaitIcStatusChangeRequest {
+    uint64 seen_generation = 1;
+}
+
+message WaitIcStatusChangeResponse {
+    uint64 generation = 1;
+    GetHeartbeatStatusResponse heartbeat = 2;
+    bool kvp_connected = 3;
+    bool shutdown_connected = 4;
 }
 
 enum KvpPool {

@@ -416,6 +416,7 @@ impl Worker for TtrpcWorker {
                 wait_vm_response: None,
                 guest_reset_count: 0,
                 wait_guest_reset_response: None,
+                ic_status: Arc::default(),
                 lifecycle: VmLifecycle::Uninitialized,
                 snapshot_saved: false,
                 memory_backing_file: None,
@@ -573,6 +574,7 @@ impl VmService {
         if let Some(response) = self.wait_guest_reset_response.take() {
             response.send(Err(grpc_error(anyhow!("server shutting down"))));
         }
+        self.ic_status.cancel_waiter("server shutting down");
 
         // Drain any remaining RPCs.
         while self.rpc_tasks.next().await.is_some() {}
@@ -610,14 +612,20 @@ struct HeartbeatState {
 }
 
 impl HeartbeatState {
-    fn new(driver: &DefaultDriver, mut recv: mesh::Receiver<HeartbeatStatus>) -> Self {
+    fn new(
+        driver: &DefaultDriver,
+        mut recv: mesh::Receiver<HeartbeatStatus>,
+        hub: Arc<IcStatusHub>,
+    ) -> Self {
         let status = Arc::new(parking_lot::Mutex::new(HeartbeatStatus::Disconnected));
         let slot = status.clone();
         let watcher = driver.spawn("heartbeat-ic-watcher", async move {
             while let Ok(next) = recv.recv().await {
                 *slot.lock() = next;
+                hub.set_heartbeat(next);
             }
             *slot.lock() = HeartbeatStatus::Disconnected;
+            hub.set_heartbeat(HeartbeatStatus::Disconnected);
         });
         Self {
             status,
@@ -636,7 +644,11 @@ struct KvpState {
 }
 
 impl KvpState {
-    fn new(driver: &DefaultDriver, connect_send: mesh::Sender<kvp_res::KvpConnectRpc>) -> Self {
+    fn new(
+        driver: &DefaultDriver,
+        connect_send: mesh::Sender<kvp_res::KvpConnectRpc>,
+        hub: Arc<IcStatusHub>,
+    ) -> Self {
         let rpc = Arc::new(parking_lot::Mutex::new(None));
         let rpc_slot = rpc.clone();
         let watcher = driver.spawn("kvp-ic-watcher", async move {
@@ -647,11 +659,14 @@ impl KvpState {
                 {
                     Ok((sender, disconnect_recv)) => {
                         *rpc_slot.lock() = Some(sender);
+                        hub.update(|s| s.kvp_connected = true);
                         let _ = disconnect_recv.await;
                         *rpc_slot.lock() = None;
+                        hub.update(|s| s.kvp_connected = false);
                     }
                     Err(_) => {
                         *rpc_slot.lock() = None;
+                        hub.update(|s| s.kvp_connected = false);
                         break;
                     }
                 }
@@ -677,17 +692,24 @@ impl ShutdownIcState {
     /// Tracks whether the guest shutdown IC channel is negotiated and ready.
     /// `WaitReady` completes once the guest connects and returns a receiver
     /// that closes when the channel goes away (guest reboot, reset, etc.).
-    fn new(driver: &DefaultDriver, shutdown_send: mesh::Sender<ShutdownRpc>) -> Self {
+    fn new(
+        driver: &DefaultDriver,
+        shutdown_send: mesh::Sender<ShutdownRpc>,
+        hub: Arc<IcStatusHub>,
+    ) -> Self {
         let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let slot = connected.clone();
         let watcher = driver.spawn("shutdown-ic-watcher", async move {
             use std::sync::atomic::Ordering;
             while let Ok(disconnected) = shutdown_send.call(ShutdownRpc::WaitReady, ()).await {
                 slot.store(true, Ordering::Release);
+                hub.update(|s| s.shutdown_connected = true);
                 let _ = disconnected.await;
                 slot.store(false, Ordering::Release);
+                hub.update(|s| s.shutdown_connected = false);
             }
             slot.store(false, Ordering::Release);
+            hub.update(|s| s.shutdown_connected = false);
         });
         Self {
             connected,
@@ -697,6 +719,139 @@ impl ShutdownIcState {
 
     fn is_connected(&self) -> bool {
         self.connected.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+type WaitIcStatusResponder =
+    mesh::OneshotSender<Result<vmservice::WaitIcStatusChangeResponse, Status>>;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct IcStatusSnapshot {
+    heartbeat_status: i32,
+    heartbeat_app_state: i32,
+    kvp_connected: bool,
+    shutdown_connected: bool,
+}
+
+impl Default for IcStatusSnapshot {
+    fn default() -> Self {
+        let heartbeat = heartbeat_to_proto(HeartbeatStatus::Disconnected);
+        Self {
+            heartbeat_status: heartbeat.status,
+            heartbeat_app_state: heartbeat.application_state,
+            kvp_connected: false,
+            shutdown_connected: false,
+        }
+    }
+}
+
+struct IcStatusHubInner {
+    generation: u64,
+    snapshot: IcStatusSnapshot,
+    waiter: Option<WaitIcStatusResponder>,
+}
+
+impl Default for IcStatusHubInner {
+    fn default() -> Self {
+        // Start above zero so a client's first poll (`seen_generation = 0`)
+        // returns the initial snapshot immediately.
+        Self {
+            generation: 1,
+            snapshot: IcStatusSnapshot::default(),
+            waiter: None,
+        }
+    }
+}
+
+impl IcStatusHubInner {
+    fn response(&self) -> vmservice::WaitIcStatusChangeResponse {
+        vmservice::WaitIcStatusChangeResponse {
+            generation: self.generation,
+            heartbeat: Some(vmservice::GetHeartbeatStatusResponse {
+                status: self.snapshot.heartbeat_status,
+                application_state: self.snapshot.heartbeat_app_state,
+            }),
+            kvp_connected: self.snapshot.kvp_connected,
+            shutdown_connected: self.snapshot.shutdown_connected,
+        }
+    }
+}
+
+/// Generation-counted integration component status. The IC watchers update it
+/// on every change and complete the pending `WaitIcStatusChange` long-poll, so
+/// the host can serve status queries from a cache instead of an RPC.
+#[derive(Default)]
+struct IcStatusHub {
+    inner: parking_lot::Mutex<IcStatusHubInner>,
+}
+
+impl IcStatusHub {
+    fn update(&self, f: impl FnOnce(&mut IcStatusSnapshot)) {
+        let mut inner = self.inner.lock();
+        let before = inner.snapshot;
+        f(&mut inner.snapshot);
+        if inner.snapshot != before {
+            inner.generation += 1;
+            if let Some(waiter) = inner.waiter.take() {
+                waiter.send(Ok(inner.response()));
+            }
+        }
+    }
+
+    fn set_heartbeat(&self, status: HeartbeatStatus) {
+        let proto = heartbeat_to_proto(status);
+        self.update(|s| {
+            s.heartbeat_status = proto.status;
+            s.heartbeat_app_state = proto.application_state;
+        });
+    }
+
+    fn reset(&self) {
+        self.update(|s| *s = IcStatusSnapshot::default());
+    }
+
+    fn wait(&self, seen_generation: u64, response: WaitIcStatusResponder) {
+        let mut inner = self.inner.lock();
+        if inner.generation > seen_generation {
+            response.send(Ok(inner.response()));
+        } else if let Some(old) = inner.waiter.replace(response) {
+            // Only one waiter is supported; a new request supersedes any
+            // previous (e.g. abandoned) one.
+            old.send(Err(grpc_error(anyhow!("superseded"))));
+        }
+    }
+
+    fn cancel_waiter(&self, reason: &str) {
+        if let Some(waiter) = self.inner.lock().waiter.take() {
+            waiter.send(Err(grpc_error(anyhow!("{reason}"))));
+        }
+    }
+}
+
+fn heartbeat_to_proto(current: HeartbeatStatus) -> vmservice::GetHeartbeatStatusResponse {
+    use vmservice::get_heartbeat_status_response::ApplicationState as ProtoAppState;
+    use vmservice::get_heartbeat_status_response::Status as ProtoStatus;
+
+    let (status, app_state) = match current {
+        HeartbeatStatus::Disconnected => (ProtoStatus::Disconnected, ProtoAppState::Unknown),
+        HeartbeatStatus::NoContact => (ProtoStatus::NoContact, ProtoAppState::Unknown),
+        HeartbeatStatus::Ok { application_state } => {
+            let proto_app = match application_state {
+                HeartbeatApplicationState::Unknown | HeartbeatApplicationState::Stopped => {
+                    ProtoAppState::Unknown
+                }
+                HeartbeatApplicationState::Healthy => ProtoAppState::Healthy,
+                HeartbeatApplicationState::Critical => ProtoAppState::Critical,
+            };
+            (ProtoStatus::Ok, proto_app)
+        }
+        HeartbeatStatus::LostCommunication => {
+            (ProtoStatus::LostCommunication, ProtoAppState::Unknown)
+        }
+    };
+    vmservice::GetHeartbeatStatusResponse {
+        status: status as i32,
+        application_state: app_state as i32,
     }
 }
 
@@ -1070,6 +1225,8 @@ struct VmService {
     guest_reset_count: u64,
     wait_guest_reset_response:
         Option<mesh::OneshotSender<Result<vmservice::WaitGuestResetResponse, Status>>>,
+    /// Integration component status cache backing `WaitIcStatusChange`.
+    ic_status: Arc<IcStatusHub>,
     lifecycle: VmLifecycle,
     snapshot_saved: bool,
     /// The current VM's guest memory backing file, if any. SaveVM requires
@@ -1249,6 +1406,13 @@ impl VmService {
                     if let Some(old) = self.wait_guest_reset_response.replace(response) {
                         old.send(Err(grpc_error(anyhow!("superseded"))));
                     }
+                }
+            }
+            vmservice::Vm::WaitIcStatusChange(request, response) => {
+                if self.vm.is_none() {
+                    response.send(Err(grpc_error(anyhow!("VM not created yet"))));
+                } else {
+                    self.ic_status.wait(request.seen_generation, response);
                 }
             }
             vmservice::Vm::ModifyResource(request, response) => {
@@ -2047,11 +2211,13 @@ impl VmService {
             controller.run(vm_controller_recv, event_send, notify_recv),
         );
 
-        let heartbeat = heartbeat_status_recv.map(|recv| HeartbeatState::new(&self.driver, recv));
-        let kvp = kvp_connect_rpc.map(|connect_send| KvpState::new(&self.driver, connect_send));
+        let heartbeat = heartbeat_status_recv
+            .map(|recv| HeartbeatState::new(&self.driver, recv, self.ic_status.clone()));
+        let kvp = kvp_connect_rpc
+            .map(|connect_send| KvpState::new(&self.driver, connect_send, self.ic_status.clone()));
         let shutdown_ic = shutdown_rpc
             .clone()
-            .map(|send| ShutdownIcState::new(&self.driver, send));
+            .map(|send| ShutdownIcState::new(&self.driver, send, self.ic_status.clone()));
         self.vm_controller = Some(vm_controller_send);
         self.vm_controller_events = Some(event_recv);
         self.controller_task = Some(controller_task);
@@ -2097,6 +2263,10 @@ impl VmService {
         if let Some(response) = self.wait_guest_reset_response.take() {
             response.send(Err(grpc_error(anyhow!("VM torn down"))));
         }
+        // Dropping the VM cancels the IC watchers before they can report the
+        // disconnect, so clear the cached status here.
+        self.ic_status.reset();
+        self.ic_status.cancel_waiter("VM torn down");
         Ok(())
     }
 
@@ -2341,9 +2511,6 @@ impl VmService {
     }
 
     fn get_heartbeat_status(&self) -> anyhow::Result<vmservice::GetHeartbeatStatusResponse> {
-        use vmservice::get_heartbeat_status_response::ApplicationState as ProtoAppState;
-        use vmservice::get_heartbeat_status_response::Status as ProtoStatus;
-
         let vm = self
             .vm
             .as_ref()
@@ -2353,27 +2520,7 @@ impl VmService {
             .as_ref()
             .map(HeartbeatState::current)
             .unwrap_or(HeartbeatStatus::Disconnected);
-        let (status, app_state) = match current {
-            HeartbeatStatus::Disconnected => (ProtoStatus::Disconnected, ProtoAppState::Unknown),
-            HeartbeatStatus::NoContact => (ProtoStatus::NoContact, ProtoAppState::Unknown),
-            HeartbeatStatus::Ok { application_state } => {
-                let proto_app = match application_state {
-                    HeartbeatApplicationState::Unknown | HeartbeatApplicationState::Stopped => {
-                        ProtoAppState::Unknown
-                    }
-                    HeartbeatApplicationState::Healthy => ProtoAppState::Healthy,
-                    HeartbeatApplicationState::Critical => ProtoAppState::Critical,
-                };
-                (ProtoStatus::Ok, proto_app)
-            }
-            HeartbeatStatus::LostCommunication => {
-                (ProtoStatus::LostCommunication, ProtoAppState::Unknown)
-            }
-        };
-        Ok(vmservice::GetHeartbeatStatusResponse {
-            status: status as i32,
-            application_state: app_state as i32,
-        })
+        Ok(heartbeat_to_proto(current))
     }
 
     fn get_kvp_status(&self) -> anyhow::Result<vmservice::GetKvpStatusResponse> {

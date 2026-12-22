@@ -8,9 +8,8 @@
 //! `pal_async::DefaultPool` runtime ([`crate::runtime::SharedRuntimeLease`]):
 //!
 //! - Per-VM async actor task (`run_worker_actor`) serializes `mesh_rpc::Client`
-//!   TTRPC state operations (`openvmm_ttrpc_vmservice`) without holding locks
-//!   across `.await` points. State queries use a separate connection so they
-//!   never queue behind a long-running state operation.
+//!   TTRPC operations (`openvmm_ttrpc_vmservice`) without holding locks across
+//!   `.await` points.
 //! - Async COM2 and stderr capture use `pal_async::pipe::PolledPipe` and
 //!   `PolledTimer` with zero per-VM OS threads.
 //! - Async child exit waiting uses `pal_async::wait::PolledWait<OwnedHandle>`
@@ -53,6 +52,7 @@ use std::os::windows::io::OwnedHandle;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -153,6 +153,66 @@ pub struct HeartbeatInfo {
     pub app_state: HeartbeatAppState,
 }
 
+#[derive(Debug, Copy, Clone)]
+struct IcStatusSnapshot {
+    heartbeat: HeartbeatInfo,
+    kvp_connected: bool,
+    shutdown_connected: bool,
+}
+
+#[derive(Default)]
+struct IcStatusCacheInner {
+    snapshot: Option<IcStatusSnapshot>,
+    closed: bool,
+}
+
+/// Integration component status pushed by `openvmm.exe` through the
+/// `WaitIcStatusChange` long-poll. Lets the status getters answer without a
+/// blocking RPC. Empty (callers fall back to a live query) until the first
+/// snapshot arrives, and permanently once closed (VM torn down or the worker
+/// does not support the long-poll).
+#[derive(Default)]
+struct IcStatusCache {
+    inner: Mutex<IcStatusCacheInner>,
+}
+
+impl IcStatusCache {
+    fn snapshot(&self) -> Option<IcStatusSnapshot> {
+        self.inner.lock().snapshot
+    }
+
+    fn store(&self, snapshot: IcStatusSnapshot) {
+        let mut inner = self.inner.lock();
+        if !inner.closed {
+            inner.snapshot = Some(snapshot);
+        }
+    }
+
+    fn close(&self) {
+        let mut inner = self.inner.lock();
+        inner.closed = true;
+        inner.snapshot = None;
+    }
+}
+
+fn heartbeat_from_proto(resp: &vmservice::GetHeartbeatStatusResponse) -> HeartbeatInfo {
+    use vmservice::get_heartbeat_status_response::ApplicationState as ProtoApp;
+    use vmservice::get_heartbeat_status_response::Status as ProtoStatus;
+
+    let status = match ProtoStatus::from_i32(resp.status) {
+        Some(ProtoStatus::NoContact) => HeartbeatStatus::NoContact,
+        Some(ProtoStatus::Ok) => HeartbeatStatus::Ok,
+        Some(ProtoStatus::LostCommunication) => HeartbeatStatus::LostCommunication,
+        _ => HeartbeatStatus::Disconnected,
+    };
+    let app_state = match ProtoApp::from_i32(resp.application_state) {
+        Some(ProtoApp::Healthy) => HeartbeatAppState::Healthy,
+        Some(ProtoApp::Critical) => HeartbeatAppState::Critical,
+        _ => HeartbeatAppState::Unknown,
+    };
+    HeartbeatInfo { status, app_state }
+}
+
 /// Formatted guest KVP IP information matching Hyper-V `IKvpExchangePriv`.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct FormattedKvpIpInfo {
@@ -184,34 +244,6 @@ enum WorkerRequest {
         reply: mesh::OneshotSender<anyhow::Result<()>>,
     },
     PowerOff(mesh::OneshotSender<anyhow::Result<()>>),
-    GetHeartbeatStatus(mesh::OneshotSender<anyhow::Result<HeartbeatInfo>>),
-    GetKvpStatus(mesh::OneshotSender<anyhow::Result<bool>>),
-    GetShutdownIcStatus(mesh::OneshotSender<anyhow::Result<bool>>),
-    KvpEnumerate {
-        pool: KvpPool,
-        index: u32,
-        reply: mesh::OneshotSender<anyhow::Result<Option<(String, String)>>>,
-    },
-    KvpSet {
-        pool: KvpPool,
-        key: String,
-        value: String,
-        reply: mesh::OneshotSender<anyhow::Result<()>>,
-    },
-    KvpDelete {
-        pool: KvpPool,
-        key: String,
-        reply: mesh::OneshotSender<anyhow::Result<()>>,
-    },
-    KvpGetIpInfo {
-        mac_address: String,
-        reply: mesh::OneshotSender<anyhow::Result<FormattedKvpIpInfo>>,
-    },
-    KvpSetIpInfo {
-        adapter_id: String,
-        info: FormattedKvpIpInfo,
-        reply: mesh::OneshotSender<anyhow::Result<()>>,
-    },
 }
 
 /// Manages a single out-of-process `openvmm.exe` worker via an async actor task
@@ -222,6 +254,7 @@ pub struct OpenVmmWorker {
     last_error: Arc<Mutex<String>>,
     req_tx: Option<mesh::Sender<WorkerRequest>>,
     query: QueryClient,
+    ic_cache: Arc<IcStatusCache>,
     actor_task: Option<Task<()>>,
     // Declared last so `actor_task` is fully awaited and dropped before the
     // shared runtime lease releases its reference.
@@ -705,6 +738,15 @@ impl OpenVmmWorker {
                 )
             });
         let wait_vm_call = client.call().start(vmservice::Vm::WaitVm, ());
+        let ic_cache = Arc::new(IcStatusCache::default());
+        let ic_status_task = driver.spawn(
+            format!("openvmm-icstatus-{log_suffix}"),
+            watch_ic_status(
+                build_rpc_client(&driver, &socket_path),
+                Arc::clone(&ic_cache),
+                adapter_log_path.clone(),
+            ),
+        );
         let wait_vm_task = driver.spawn(
             format!("openvmm-waitvm-{log_suffix}"),
             watch_guest_halt(
@@ -719,8 +761,10 @@ impl OpenVmmWorker {
             init_guard.disarm();
         let last_error = Arc::new(Mutex::new(String::new()));
         let (req_tx, req_rx) = mesh::channel();
+        let vm_alive = Arc::new(AtomicBool::new(true));
         let query = QueryClient {
             client: build_rpc_client(&driver, &socket_path),
+            vm_alive: Arc::clone(&vm_alive),
             last_error: Arc::clone(&last_error),
             adapter_log_path: adapter_log_path.clone(),
         };
@@ -736,11 +780,14 @@ impl OpenVmmWorker {
                 _job_handle: job_handle,
                 switch_ports,
                 vm_created: true,
+                vm_alive: Arc::clone(&vm_alive),
                 vm_sid,
                 com2_task: Some(com2_task),
                 stderr_task,
                 wait_vm_task: Some(wait_vm_task),
                 guest_reset_task,
+                ic_status_task: Some(ic_status_task),
+                ic_cache: Arc::clone(&ic_cache),
                 halt_coord,
                 last_error: actor_last_error,
                 adapter_log_path,
@@ -756,6 +803,7 @@ impl OpenVmmWorker {
             last_error,
             req_tx: Some(req_tx),
             query,
+            ic_cache,
             actor_task: Some(actor_task),
             _runtime: runtime,
         })
@@ -791,13 +839,16 @@ impl OpenVmmWorker {
                 ),
             )
         });
+        let vm_alive = Arc::new(AtomicBool::new(true));
         let query = QueryClient {
             client: build_rpc_client(&driver, &socket_path),
+            vm_alive: Arc::clone(&vm_alive),
             last_error: Arc::clone(&last_error),
             adapter_log_path: adapter_log_path.clone(),
         };
         let actor_driver = driver.clone();
         let actor_last_error = Arc::clone(&last_error);
+        let ic_cache = Arc::new(IcStatusCache::default());
         let actor_task = driver.spawn(
             "openvmm-worker-test",
             run_worker_actor(WorkerActorState {
@@ -807,11 +858,14 @@ impl OpenVmmWorker {
                 _job_handle: None,
                 switch_ports: Vec::new(),
                 vm_created: true,
+                vm_alive: Arc::clone(&vm_alive),
                 vm_sid: None,
                 com2_task: None,
                 stderr_task: None,
                 wait_vm_task,
                 guest_reset_task: None,
+                ic_status_task: None,
+                ic_cache: Arc::clone(&ic_cache),
                 halt_coord,
                 last_error: actor_last_error,
                 adapter_log_path,
@@ -827,6 +881,7 @@ impl OpenVmmWorker {
             last_error,
             req_tx: Some(req_tx),
             query,
+            ic_cache,
             actor_task: Some(actor_task),
             _runtime: runtime,
         }
@@ -916,32 +971,44 @@ impl OpenVmmWorker {
 
     /// Queries the live Hyper-V Heartbeat IC status via `GetHeartbeatStatus`.
     pub async fn get_heartbeat_status_async(&self) -> anyhow::Result<HeartbeatInfo> {
-        self.send_request(WorkerRequest::GetHeartbeatStatus).await
+        self.query
+            .record_error(self.query.handle_get_heartbeat_status().await)
     }
 
     /// Synchronous FFI wrapper around [`Self::get_heartbeat_status_async`].
     pub fn get_heartbeat_status(&self) -> anyhow::Result<HeartbeatInfo> {
+        if let Some(snapshot) = self.ic_cache.snapshot() {
+            return Ok(snapshot.heartbeat);
+        }
         block_on_checked(self.get_heartbeat_status_async())
     }
 
     /// Queries whether the guest Hyper-V KVP IC is connected via `GetKvpStatus`.
     pub async fn get_kvp_status_async(&self) -> anyhow::Result<bool> {
-        self.send_request(WorkerRequest::GetKvpStatus).await
+        self.query
+            .record_error(self.query.handle_get_kvp_status().await)
     }
 
     /// Synchronous FFI wrapper around [`Self::get_kvp_status_async`].
     pub fn get_kvp_status(&self) -> anyhow::Result<bool> {
+        if let Some(snapshot) = self.ic_cache.snapshot() {
+            return Ok(snapshot.kvp_connected);
+        }
         block_on_checked(self.get_kvp_status_async())
     }
 
     /// Queries whether the guest Hyper-V Shutdown IC is connected via
     /// `GetShutdownIcStatus`.
     pub async fn get_shutdown_ic_status_async(&self) -> anyhow::Result<bool> {
-        self.send_request(WorkerRequest::GetShutdownIcStatus).await
+        self.query
+            .record_error(self.query.handle_get_shutdown_ic_status().await)
     }
 
     /// Synchronous FFI wrapper around [`Self::get_shutdown_ic_status_async`].
     pub fn get_shutdown_ic_status(&self) -> anyhow::Result<bool> {
+        if let Some(snapshot) = self.ic_cache.snapshot() {
+            return Ok(snapshot.shutdown_connected);
+        }
         block_on_checked(self.get_shutdown_ic_status_async())
     }
 
@@ -951,8 +1018,8 @@ impl OpenVmmWorker {
         pool: KvpPool,
         index: u32,
     ) -> anyhow::Result<Option<(String, String)>> {
-        self.send_request(|reply| WorkerRequest::KvpEnumerate { pool, index, reply })
-            .await
+        self.query
+            .record_error(self.query.handle_kvp_enumerate(pool, index).await)
     }
 
     /// Synchronous FFI wrapper around [`Self::kvp_enumerate_async`].
@@ -971,13 +1038,8 @@ impl OpenVmmWorker {
         key: String,
         value: String,
     ) -> anyhow::Result<()> {
-        self.send_request(|reply| WorkerRequest::KvpSet {
-            pool,
-            key,
-            value,
-            reply,
-        })
-        .await
+        self.query
+            .record_error(self.query.handle_kvp_set(pool, key, value).await)
     }
 
     /// Synchronous FFI wrapper around [`Self::kvp_set_async`].
@@ -987,8 +1049,8 @@ impl OpenVmmWorker {
 
     /// Deletes a key from a guest KVP pool.
     pub async fn kvp_delete_async(&self, pool: KvpPool, key: String) -> anyhow::Result<()> {
-        self.send_request(|reply| WorkerRequest::KvpDelete { pool, key, reply })
-            .await
+        self.query
+            .record_error(self.query.handle_kvp_delete(pool, key).await)
     }
 
     /// Synchronous FFI wrapper around [`Self::kvp_delete_async`].
@@ -1001,8 +1063,8 @@ impl OpenVmmWorker {
         &self,
         mac_address: String,
     ) -> anyhow::Result<FormattedKvpIpInfo> {
-        self.send_request(|reply| WorkerRequest::KvpGetIpInfo { mac_address, reply })
-            .await
+        self.query
+            .record_error(self.query.handle_kvp_get_ip_info(mac_address).await)
     }
 
     /// Synchronous FFI wrapper around [`Self::kvp_get_ip_info_async`].
@@ -1016,12 +1078,8 @@ impl OpenVmmWorker {
         adapter_id: String,
         info: FormattedKvpIpInfo,
     ) -> anyhow::Result<()> {
-        self.send_request(|reply| WorkerRequest::KvpSetIpInfo {
-            adapter_id,
-            info,
-            reply,
-        })
-        .await
+        self.query
+            .record_error(self.query.handle_kvp_set_ip_info(adapter_id, info).await)
     }
 
     /// Synchronous FFI wrapper around [`Self::kvp_set_ip_info_async`].
@@ -1227,6 +1285,39 @@ async fn watch_guest_reset(client: Client, on_guest_halt: GuestHaltCallback, log
     client.shutdown().await;
 }
 
+/// Keeps `cache` in sync with the worker's integration component status via
+/// the `WaitIcStatusChange` long-poll. Closes the cache and exits when the VM
+/// is torn down or the worker does not support the RPC, so getters fall back
+/// to live queries.
+async fn watch_ic_status(client: Client, cache: Arc<IcStatusCache>, log_path: PathBuf) {
+    let mut seen_generation = 0;
+    loop {
+        let res = client
+            .call()
+            .start(
+                vmservice::Vm::WaitIcStatusChange,
+                vmservice::WaitIcStatusChangeRequest { seen_generation },
+            )
+            .await;
+        match res {
+            Ok(resp) => {
+                seen_generation = resp.generation;
+                cache.store(IcStatusSnapshot {
+                    heartbeat: heartbeat_from_proto(&resp.heartbeat.unwrap_or_default()),
+                    kvp_connected: resp.kvp_connected,
+                    shutdown_connected: resp.shutdown_connected,
+                });
+            }
+            Err(status) => {
+                log_line(&log_path, &format!("IC status watcher exiting: {status:?}"));
+                cache.close();
+                break;
+            }
+        }
+    }
+    client.shutdown().await;
+}
+
 struct WorkerActorState {
     driver: DefaultDriver,
     client: Client,
@@ -1234,6 +1325,8 @@ struct WorkerActorState {
     _job_handle: Option<Job>,
     switch_ports: Vec<vmswitch::kernel::SwitchPort>,
     vm_created: bool,
+    /// Shared with [`QueryClient`]; cleared when the VM is torn down.
+    vm_alive: Arc<AtomicBool>,
     vm_sid: Option<String>,
     com2_task: Option<Task<()>>,
     stderr_task: Option<Task<()>>,
@@ -1241,6 +1334,9 @@ struct WorkerActorState {
     /// Watches for in-place guest resets and reports them via the guest-halt
     /// callback as [`VmState::GuestReset`].
     guest_reset_task: Option<Task<()>>,
+    /// Long-polls `WaitIcStatusChange` to keep `ic_cache` current.
+    ic_status_task: Option<Task<()>>,
+    ic_cache: Arc<IcStatusCache>,
     halt_coord: Arc<Mutex<WaitVmCoordination>>,
     last_error: Arc<Mutex<String>>,
     adapter_log_path: PathBuf,
@@ -1287,6 +1383,9 @@ impl WorkerActorState {
     }
 
     async fn teardown_vm(&mut self) {
+        // Status getters must stop answering from the cache once the VM is
+        // gone; they fall back to the actor, which rejects post-teardown.
+        self.ic_cache.close();
         if self.vm_created {
             let res = self
                 .client
@@ -1300,6 +1399,7 @@ impl WorkerActorState {
                 ));
             }
             self.vm_created = false;
+            self.vm_alive.store(false, Ordering::Release);
         }
         // Release kernel VMSwitch DIO port handles once the VM has torn down
         // and disconnected its NIC endpoints.
@@ -1529,11 +1629,60 @@ impl WorkerActorState {
         ));
         Ok(())
     }
+}
+
+/// Connection used for queries (VM state, IC status, KVP) that must not queue
+/// behind long-running state operations on the worker actor, matching vmwp,
+/// which serves these on threads separate from its ordered state dispatcher.
+struct QueryClient {
+    client: Client,
+    vm_alive: Arc<AtomicBool>,
+    last_error: Arc<Mutex<String>>,
+    adapter_log_path: PathBuf,
+}
+
+impl QueryClient {
+    fn ensure_vm_created(&self, op_name: &str) -> anyhow::Result<()> {
+        if !self.vm_alive.load(Ordering::Acquire) {
+            bail!("{op_name} rejected: VM has already been torn down");
+        }
+        Ok(())
+    }
+
+    /// Records failures only. Unlike the actor, a successful query never
+    /// clears the last error, so a concurrent query cannot erase the error of
+    /// a failed state operation before the host reads it.
+    fn record_error<T>(&self, res: anyhow::Result<T>) -> anyhow::Result<T> {
+        if let Err(err) = &res {
+            let msg = format!("{err:#}");
+            log_line(&self.adapter_log_path, &format!("Error: {msg}"));
+            *self.last_error.lock() = msg;
+        }
+        res
+    }
+
+    async fn handle_query_state(&self, process: Option<&OwnedHandle>) -> anyhow::Result<VmState> {
+        if let Some(process) = process {
+            if win32::try_get_exit_code(process.as_handle())?.is_some() {
+                bail!("openvmm.exe worker process has exited");
+            }
+        }
+        let props = self
+            .client
+            .call()
+            .timeout(Some(RPC_CALL_TIMEOUT))
+            .start(
+                vmservice::Vm::PropertiesVm,
+                vmservice::PropertiesVmRequest { types: Vec::new() },
+            )
+            .await
+            .map_err(|status| anyhow::anyhow!("PropertiesVM failed: {status:?}"))?;
+        let proto_state =
+            vmservice::VmState::from_i32(props.state).unwrap_or(vmservice::VmState::Uninitialized);
+        Ok(VmState::from(proto_state))
+    }
 
     async fn handle_get_heartbeat_status(&self) -> anyhow::Result<HeartbeatInfo> {
-        use vmservice::get_heartbeat_status_response::ApplicationState as ProtoApp;
-        use vmservice::get_heartbeat_status_response::Status as ProtoStatus;
-
         self.ensure_vm_created("GetHeartbeatStatus")?;
         let resp = self
             .client
@@ -1542,18 +1691,7 @@ impl WorkerActorState {
             .start(vmservice::Vm::GetHeartbeatStatus, ())
             .await
             .map_err(|status| anyhow::anyhow!("GetHeartbeatStatus failed: {status:?}"))?;
-        let status = match ProtoStatus::from_i32(resp.status) {
-            Some(ProtoStatus::NoContact) => HeartbeatStatus::NoContact,
-            Some(ProtoStatus::Ok) => HeartbeatStatus::Ok,
-            Some(ProtoStatus::LostCommunication) => HeartbeatStatus::LostCommunication,
-            _ => HeartbeatStatus::Disconnected,
-        };
-        let app_state = match ProtoApp::from_i32(resp.application_state) {
-            Some(ProtoApp::Healthy) => HeartbeatAppState::Healthy,
-            Some(ProtoApp::Critical) => HeartbeatAppState::Critical,
-            _ => HeartbeatAppState::Unknown,
-        };
-        Ok(HeartbeatInfo { status, app_state })
+        Ok(heartbeat_from_proto(&resp))
     }
 
     async fn handle_get_kvp_status(&self) -> anyhow::Result<bool> {
@@ -1817,50 +1955,6 @@ fn parse_formatted_kvp_ip_info(info: &FormattedKvpIpInfo) -> anyhow::Result<vmse
     })
 }
 
-/// Connection used for VM state queries that must not queue behind
-/// long-running state operations on the worker actor, matching vmwp, which
-/// serves these on threads separate from its ordered state dispatcher.
-struct QueryClient {
-    client: Client,
-    last_error: Arc<Mutex<String>>,
-    adapter_log_path: PathBuf,
-}
-
-impl QueryClient {
-    /// Records failures only. Unlike the actor, a successful query never
-    /// clears the last error, so a concurrent query cannot erase the error of
-    /// a failed state operation before the host reads it.
-    fn record_error<T>(&self, res: anyhow::Result<T>) -> anyhow::Result<T> {
-        if let Err(err) = &res {
-            let msg = format!("{err:#}");
-            log_line(&self.adapter_log_path, &format!("Error: {msg}"));
-            *self.last_error.lock() = msg;
-        }
-        res
-    }
-
-    async fn handle_query_state(&self, process: Option<&OwnedHandle>) -> anyhow::Result<VmState> {
-        if let Some(process) = process {
-            if win32::try_get_exit_code(process.as_handle())?.is_some() {
-                bail!("openvmm.exe worker process has exited");
-            }
-        }
-        let props = self
-            .client
-            .call()
-            .timeout(Some(RPC_CALL_TIMEOUT))
-            .start(
-                vmservice::Vm::PropertiesVm,
-                vmservice::PropertiesVmRequest { types: Vec::new() },
-            )
-            .await
-            .map_err(|status| anyhow::anyhow!("PropertiesVM failed: {status:?}"))?;
-        let proto_state =
-            vmservice::VmState::from_i32(props.state).unwrap_or(vmservice::VmState::Uninitialized);
-        Ok(VmState::from(proto_state))
-    }
-}
-
 async fn run_worker_actor(mut state: WorkerActorState) {
     while let Some(req) = state.req_rx.next().await {
         match req {
@@ -1910,47 +2004,6 @@ async fn run_worker_actor(mut state: WorkerActorState) {
                 state.log("PowerOff (TeardownVM) completed");
                 reply.send(state.record_result(Ok(())));
             }
-            WorkerRequest::GetHeartbeatStatus(reply) => {
-                let res = state.handle_get_heartbeat_status().await;
-                reply.send(state.record_result(res));
-            }
-            WorkerRequest::GetKvpStatus(reply) => {
-                let res = state.handle_get_kvp_status().await;
-                reply.send(state.record_result(res));
-            }
-            WorkerRequest::GetShutdownIcStatus(reply) => {
-                let res = state.handle_get_shutdown_ic_status().await;
-                reply.send(state.record_result(res));
-            }
-            WorkerRequest::KvpEnumerate { pool, index, reply } => {
-                let res = state.handle_kvp_enumerate(pool, index).await;
-                reply.send(state.record_result(res));
-            }
-            WorkerRequest::KvpSet {
-                pool,
-                key,
-                value,
-                reply,
-            } => {
-                let res = state.handle_kvp_set(pool, key, value).await;
-                reply.send(state.record_result(res));
-            }
-            WorkerRequest::KvpDelete { pool, key, reply } => {
-                let res = state.handle_kvp_delete(pool, key).await;
-                reply.send(state.record_result(res));
-            }
-            WorkerRequest::KvpGetIpInfo { mac_address, reply } => {
-                let res = state.handle_kvp_get_ip_info(mac_address).await;
-                reply.send(state.record_result(res));
-            }
-            WorkerRequest::KvpSetIpInfo {
-                adapter_id,
-                info,
-                reply,
-            } => {
-                let res = state.handle_kvp_set_ip_info(adapter_id, info).await;
-                reply.send(state.record_result(res));
-            }
         }
     }
 
@@ -1963,6 +2016,10 @@ async fn run_worker_actor(mut state: WorkerActorState) {
     }
     if let Some(guest_reset_task) = state.guest_reset_task.take() {
         guest_reset_task.cancel().await;
+    }
+    state.ic_cache.close();
+    if let Some(ic_status_task) = state.ic_status_task.take() {
+        ic_status_task.cancel().await;
     }
 
     let child_alive = state
@@ -1978,6 +2035,7 @@ async fn run_worker_actor(mut state: WorkerActorState) {
                 .start(vmservice::Vm::TeardownVm, ())
                 .await;
             state.vm_created = false;
+            state.vm_alive.store(false, Ordering::Release);
         }
         let _ = state
             .client
