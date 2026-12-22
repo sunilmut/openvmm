@@ -389,7 +389,7 @@ impl WorkerConfig {
                     if let Some(ty) = attachment.attachment_type.as_deref() {
                         if !ty.eq_ignore_ascii_case("VirtualDisk") {
                             tracing::warn!(
-                                target: "openvmm_vmms_adapter",
+                                target: "openvmm_hyperv_adapter",
                                 controller,
                                 lun,
                                 attachment_type = ty,

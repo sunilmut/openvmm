@@ -4,7 +4,7 @@
 //! Deserialization DTOs for the public Windows HCS `ComputeSystem` JSON schema
 //! (`SchemaVersion 2.x`).
 //!
-//! Only the subset of HCS fields consumed by `openvmm_vmms_adapter` is modeled
+//! Only the subset of HCS fields consumed by `openvmm_hyperv_adapter` is modeled
 //! here; unknown or VMMS-internal fields (such as `Owner`, `DisplayName`,
 //! `Keyboard`, `Mouse`, `VideoMonitor`, `VMBus`, or future schema additions)
 //! are ignored for forward compatibility across Windows releases.

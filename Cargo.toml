@@ -7,7 +7,7 @@ default-members = ["openvmm/openvmm"]
 members = [
   # openvmm
   "openvmm/openvmm",
-  "openvmm/openvmm_vmms_adapter",
+  "openvmm/openvmm_hyperv_adapter",
   # openvmm_vhost
   "openvmm_vhost/openvmm_vhost",
   # repo tooling
