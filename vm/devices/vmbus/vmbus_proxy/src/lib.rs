@@ -81,6 +81,287 @@ impl From<OwnedHandle> for ProxyHandle {
     }
 }
 
+/// Manages a Windows `\\.\VMBusPipe\partition\{<vm_id>}` kernel handle that
+/// binds a `\Device\VmbusProxy` handle to `hvsocket.sys` (`AF_HYPERV`) so host
+/// callers (such as PowerShell Direct) can connect natively using the VM GUID.
+pub struct VmbusPipePartition {
+    file: std::fs::File,
+    /// `\\.\HvSocket\AddressInfo\<vmbus handle>` handle. While open,
+    /// `hvsocket.sys` can resolve the VM ID for outbound host connects.
+    hvsocket_address_info: Option<std::fs::File>,
+}
+
+impl VmbusPipePartition {
+    /// Opens `\\.\VMBusPipe\partition\{<vm_id>}`, attaches `vmbus_handle`, and
+    /// enables `AF_HYPERV` Hyper-V Sockets for `vm_id`.
+    pub fn new(vm_id: Guid, vmbus_handle: BorrowedHandle<'_>) -> std::io::Result<Self> {
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
+        use windows::Win32::Storage::FileSystem::SECURITY_ANONYMOUS;
+        use windows::Win32::Storage::FileSystem::SECURITY_SQOS_PRESENT;
+
+        const IOCTL_VMBUS_PIPE_PARTITION_SETUP: u32 = 0x0022_C004;
+        const IOCTL_VMBUS_PIPE_PARTITION_POWER_ON: u32 = 0x0022_C008;
+        const VMBUS_PIPE_PARTITION_POWER_ON_ENABLE_HVSOCKET: u32 = 0x1;
+
+        #[repr(C)]
+        struct PartitionSetupInput {
+            vmbus_handle: RawHandle,
+        }
+
+        #[repr(C)]
+        struct PartitionPowerOnInput {
+            flags: u32,
+        }
+
+        let path = format!(r"\\.\VMBusPipe\partition\{{{vm_id}}}");
+        let file = std::fs::OpenOptions::new()
+            .access_mode(FILE_ALL_ACCESS.0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .custom_flags((SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS).0)
+            .open(&path)?;
+
+        let setup = PartitionSetupInput {
+            vmbus_handle: vmbus_handle.as_raw_handle(),
+        };
+        Self::ioctl_raw(
+            file.as_raw_handle(),
+            IOCTL_VMBUS_PIPE_PARTITION_SETUP,
+            Some((&raw const setup).cast()),
+            size_of::<PartitionSetupInput>() as u32,
+        )?;
+
+        let power_on = PartitionPowerOnInput {
+            flags: VMBUS_PIPE_PARTITION_POWER_ON_ENABLE_HVSOCKET,
+        };
+        Self::ioctl_raw(
+            file.as_raw_handle(),
+            IOCTL_VMBUS_PIPE_PARTITION_POWER_ON,
+            Some((&raw const power_on).cast()),
+            size_of::<PartitionPowerOnInput>() as u32,
+        )?;
+
+        // Mirror the vmwp GuestInterface IC (`ConfigureServices`): without an
+        // address-info entry and default ACLs, host connects to this VM fail
+        // with WSAEADDRNOTAVAIL or WSAEWOULDBLOCK.
+        let hvsocket_address_info = Some(Self::configure_hvsocket(vmbus_handle)?);
+
+        Ok(Self {
+            file,
+            hvsocket_address_info,
+        })
+    }
+
+    /// Opens the per-VM `hvsocketcontrol.sys` address-info handle (keyed by the
+    /// VMBus handle so the driver derives the VM ID itself) and applies the
+    /// same default bind/connect ACLs that VMMS configures for vmwp.
+    fn configure_hvsocket(vmbus_handle: BorrowedHandle<'_>) -> std::io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Foundation::HLOCAL;
+        use windows::Win32::Foundation::LocalFree;
+        use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+        use windows::Win32::Security::Authorization::SDDL_REVISION_1;
+        use windows::Win32::Security::PSECURITY_DESCRIPTOR;
+        use windows::core::PCWSTR;
+
+        // CTL_CODE(FILE_DEVICE_TRANSPORT, 0x02, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+        const IOCTL_HVSOCKET_UPDATE_PARTITION_PROPERTIES: u32 = 0x0021_C008;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+
+        #[repr(C)]
+        struct UpdatePartitionParams {
+            default_bind_sd: *mut core::ffi::c_void,
+            default_connect_sd: *mut core::ffi::c_void,
+        }
+
+        struct LocalSd(PSECURITY_DESCRIPTOR);
+        impl Drop for LocalSd {
+            fn drop(&mut self) {
+                // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(self.0.0)));
+                }
+            }
+        }
+
+        fn sd_from_sddl(sddl: &str) -> std::io::Result<LocalSd> {
+            let wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            // SAFETY: `wide` is NUL-terminated and `sd` is a valid out pointer.
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    PCWSTR(wide.as_ptr()),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    None,
+                )
+            }
+            .map_err(|e| std::io::Error::other(format!("invalid SDDL {sddl}: {e}")))?;
+            Ok(LocalSd(sd))
+        }
+
+        let path = format!(
+            r"\\.\HvSocket\AddressInfo\{:x}",
+            vmbus_handle.as_raw_handle() as usize
+        );
+        let file = std::fs::OpenOptions::new()
+            .access_mode(GENERIC_READ | GENERIC_WRITE)
+            .share_mode(0)
+            .create_new(true)
+            .write(true)
+            .open(&path)?;
+
+        // Same defaults VMMS gives vmwp: deny transient binds, allow SYSTEM,
+        // Administrators, and Hyper-V Administrators to connect. Always allow
+        // the VM's own worker SID to bind and connect.
+        let mut bind_sddl = String::from("D:P(D;;FA;;;WD)");
+        let mut connect_sddl = String::from("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;HA)");
+        if let Some(vm_sid) = current_process_vm_sid() {
+            let ace = format!("(A;;FA;;;{vm_sid})");
+            bind_sddl.push_str(&ace);
+            connect_sddl.push_str(&ace);
+        }
+
+        let bind_sd = sd_from_sddl(&bind_sddl)?;
+        let connect_sd = sd_from_sddl(&connect_sddl)?;
+        let params = UpdatePartitionParams {
+            default_bind_sd: bind_sd.0.0,
+            default_connect_sd: connect_sd.0.0,
+        };
+        Self::ioctl_raw(
+            file.as_raw_handle(),
+            IOCTL_HVSOCKET_UPDATE_PARTITION_PROPERTIES,
+            Some((&raw const params).cast()),
+            size_of::<UpdatePartitionParams>() as u32,
+        )?;
+
+        Ok(file)
+    }
+
+    /// Resets the partition's `VMBusPipe` / `AF_HYPERV` state across an
+    /// in-place VM reset. The partition must be paused first.
+    pub fn reset(&self) -> std::io::Result<()> {
+        const IOCTL_VMBUS_PIPE_PARTITION_RESET: u32 = 0x0022_C00C;
+        Self::ioctl_raw(
+            self.file.as_raw_handle(),
+            IOCTL_VMBUS_PIPE_PARTITION_RESET,
+            None,
+            0,
+        )
+    }
+
+    /// Pauses all pipes and hvsockets in the partition (on VM pause).
+    pub fn pause(&self) -> std::io::Result<()> {
+        const IOCTL_VMBUS_PIPE_PARTITION_PAUSE: u32 = 0x0022_C010;
+        Self::ioctl_raw(
+            self.file.as_raw_handle(),
+            IOCTL_VMBUS_PIPE_PARTITION_PAUSE,
+            None,
+            0,
+        )
+    }
+
+    /// Resumes all pipes and hvsockets in the partition (on VM resume).
+    pub fn resume(&self) -> std::io::Result<()> {
+        const IOCTL_VMBUS_PIPE_PARTITION_RESUME: u32 = 0x0022_C014;
+        Self::ioctl_raw(
+            self.file.as_raw_handle(),
+            IOCTL_VMBUS_PIPE_PARTITION_RESUME,
+            None,
+            0,
+        )
+    }
+
+    fn ioctl_raw(
+        handle: RawHandle,
+        code: u32,
+        in_buf: Option<*const core::ffi::c_void>,
+        in_len: u32,
+    ) -> std::io::Result<()> {
+        let mut bytes = 0u32;
+        // SAFETY: `handle` is an open `\Device\VMBusPipe` partition handle and
+        // `in_buf` (when `Some`) points to `in_len` initialized bytes for this call.
+        unsafe {
+            DeviceIoControl(
+                HANDLE(handle),
+                code,
+                in_buf,
+                in_len,
+                None,
+                0,
+                Some(&mut bytes),
+                None,
+            )
+        }
+        .map_err(std::io::Error::from)
+    }
+}
+
+/// Returns the current process token's user SID if it is a Hyper-V VM SID
+/// (`S-1-5-83-1-*`), as is the case when launched with the VMMS worker token.
+fn current_process_vm_sid() -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Foundation::HLOCAL;
+    use windows::Win32::Foundation::LocalFree;
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::GetTokenInformation;
+    use windows::Win32::Security::TOKEN_QUERY;
+    use windows::Win32::Security::TOKEN_USER;
+    use windows::Win32::Security::TokenUser;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    use windows::Win32::System::Threading::OpenProcessToken;
+    use windows::core::PWSTR;
+
+    let mut token = HANDLE::default();
+    // SAFETY: the pseudo-handle is valid and `token` is a valid out pointer.
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.ok()?;
+    let mut buf = vec![0u64; 64];
+    let mut needed = 0u32;
+    // SAFETY: `buf` is a writable, u64-aligned buffer of the given size.
+    let result = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            (buf.len() * size_of::<u64>()) as u32,
+            &mut needed,
+        )
+    };
+    // SAFETY: `token` was opened above and is not used afterward.
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    result.ok()?;
+    // SAFETY: GetTokenInformation(TokenUser) filled `buf` with a TOKEN_USER.
+    let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    let mut sid_str = PWSTR::null();
+    // SAFETY: `sid` points into `buf`, which is still alive.
+    unsafe { ConvertSidToStringSidW(sid, &mut sid_str) }.ok()?;
+    // SAFETY: `sid_str` is a NUL-terminated string allocated by the call above.
+    let s = unsafe { sid_str.to_string() }.ok();
+    // SAFETY: `sid_str` was allocated with LocalAlloc.
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(sid_str.0.cast())));
+    }
+    s.filter(|s| s.starts_with("S-1-5-83-1-"))
+}
+
+impl Drop for VmbusPipePartition {
+    fn drop(&mut self) {
+        const IOCTL_VMBUS_PIPE_PARTITION_POWER_OFF: u32 = 0x0022_C020;
+        // Remove the hvsocket address info before the partition goes away,
+        // matching vmwp's teardown order (IC before VMBus).
+        drop(self.hvsocket_address_info.take());
+        let _ = Self::ioctl_raw(
+            self.file.as_raw_handle(),
+            IOCTL_VMBUS_PIPE_PARTITION_POWER_OFF,
+            None,
+            0,
+        );
+    }
+}
+
 pub struct VmbusProxy {
     file: ManuallyDrop<OverlappedFile>,
     guest_memory: Option<GuestMemory>,
@@ -280,12 +561,42 @@ impl VmbusProxy {
         }
     }
 
-    pub async fn set_memory(&mut self, guest_memory: &GuestMemory) -> Result<()> {
+    /// Registers guest memory with the proxy driver. When `vm_identity` is
+    /// provided, the VM ID and name are registered too; kernel consumers such
+    /// as hvsocket.sys use them to associate the proxy with the partition.
+    pub async fn set_memory(
+        &mut self,
+        guest_memory: &GuestMemory,
+        vm_identity: Option<(Guid, &str)>,
+    ) -> Result<()> {
         assert!(self.guest_memory.is_none());
         let (base, len) = guest_memory.full_mapping().ok_or_else(|| {
             std::io::Error::other("vmbusproxy not supported without mapped memory")
         })?;
         self.guest_memory = Some(guest_memory.clone());
+        if let Some((vm_id, name)) = vm_identity {
+            let name: Vec<u16> = name.encode_utf16().collect();
+            let name_bytes = name.as_bytes();
+            let header = proxyioctl::VMBUS_PROXY_SET_MEMORY_AND_NAME_INPUT {
+                BaseAddress: base as usize as u64,
+                Size: len as u64,
+                VmId: vm_id.as_bytes().try_into().unwrap(),
+                VmNameLength: u16::try_from(name_bytes.len())
+                    .map_err(|_| std::io::Error::other("vm name too long"))?,
+                _Padding: [0; 6],
+            };
+            let mut buf = Vec::with_capacity(size_of_val(&header) + name_bytes.len());
+            buf.extend_from_slice(header.as_bytes());
+            buf.extend_from_slice(name_bytes);
+            // SAFETY: SET_MEMORY_AND_NAME takes a
+            // `VMBUS_PROXY_SET_MEMORY_AND_NAME_INPUT` followed by the UTF-16
+            // name it describes, and has no output. The registered mapping is
+            // kept alive by `self.guest_memory` until the driver is detached.
+            return unsafe {
+                self.ioctl(proxyioctl::IOCTL_VMBUS_PROXY_SET_MEMORY_AND_NAME, buf, ())
+                    .await
+            };
+        }
         // SAFETY: SET_MEMORY takes a `VMBUS_PROXY_SET_MEMORY_INPUT` and has no
         // output. The registered mapping is kept alive by `self.guest_memory`
         // until after the driver is detached in `drop`.

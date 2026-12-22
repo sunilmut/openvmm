@@ -6225,6 +6225,7 @@ dependencies = [
  "vm_topology",
  "vmbus_channel",
  "vmbus_core",
+ "vmbus_proxy",
  "vmbus_server",
  "vmcore",
  "vmgs",

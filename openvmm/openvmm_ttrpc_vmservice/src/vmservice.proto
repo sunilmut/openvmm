@@ -27,6 +27,10 @@ service VM {
     // has had PauseVM called on it, or to start a VM that was created with CreateVM.
     rpc ResumeVM(google.protobuf.Empty) returns (google.protobuf.Empty);
 
+    // ResetVM performs an in-place hard reset of the VM, resetting all virtual
+    // devices, memory, and firmware state while keeping the VM process alive.
+    rpc ResetVM(google.protobuf.Empty) returns (google.protobuf.Empty);
+
     // Sets a node's desired total RAM, including its fixed startup RAM.
     // Success means the target was accepted, not that the guest has converged.
     // Cancellation stops waiting but an accepted target may still take effect.
@@ -51,9 +55,46 @@ service VM {
     // and TeardownVM to release resources.
     rpc ShutdownVM(ShutdownVMRequest) returns (google.protobuf.Empty);
 
+    // GetHeartbeatStatus queries the Hyper-V Heartbeat integration component.
+    rpc GetHeartbeatStatus(google.protobuf.Empty) returns (GetHeartbeatStatusResponse);
+
+    // GetKvpStatus queries whether the guest Hyper-V KVP integration component
+    // channel is connected.
+    rpc GetKvpStatus(google.protobuf.Empty) returns (GetKvpStatusResponse);
+
+    // GetShutdownIcStatus queries whether the guest Hyper-V Shutdown
+    // integration component channel is connected and ready.
+    rpc GetShutdownIcStatus(google.protobuf.Empty) returns (GetShutdownIcStatusResponse);
+
+    // EnumerateKvp enumerates a single entry at (pool, index) from the guest KVP store.
+    rpc EnumerateKvp(EnumerateKvpRequest) returns (EnumerateKvpResponse);
+
+    // SetKvp sets a key/value entry in a guest KVP pool.
+    rpc SetKvp(SetKvpRequest) returns (google.protobuf.Empty);
+
+    // DeleteKvp removes a key from a guest KVP pool.
+    rpc DeleteKvp(DeleteKvpRequest) returns (google.protobuf.Empty);
+
+    // GetKvpIpInfo queries guest network adapter IP configuration via KVP IC.
+    rpc GetKvpIpInfo(GetKvpIpInfoRequest) returns (GetKvpIpInfoResponse);
+
+    // SetKvpIpInfo configures guest network adapter IP settings via KVP IC.
+    rpc SetKvpIpInfo(SetKvpIpInfoRequest) returns (google.protobuf.Empty);
+
     // WaitVM will block until the VM is either in a halted state or has had all of it's resources freed
     // via TeardownVM.
     rpc WaitVM(google.protobuf.Empty) returns (google.protobuf.Empty);
+
+    // WaitGuestReset blocks until the guest has been reset in place (guest
+    // reboot handled by the reset power action) more than `seen_count` times
+    // since the VM was created, then returns the current count. Fails when the
+    // VM is torn down or the server shuts down.
+    rpc WaitGuestReset(WaitGuestResetRequest) returns (WaitGuestResetResponse);
+
+    // WaitIcStatusChange blocks until the integration component status
+    // generation exceeds `seen_generation`, then returns a full snapshot.
+    // Lets the host keep a cached view without polling.
+    rpc WaitIcStatusChange(WaitIcStatusChangeRequest) returns (WaitIcStatusChangeResponse);
 
     // CapabilitiesVM will return what capabilities the virtstack supports. This includes
     // what guest operating systems are supported, what resources are supported, and if hot
@@ -129,6 +170,14 @@ message ShutdownVMRequest {
     // ACPI supports only power-off. Reboot and hibernate require Hyper-V IC
     // protocol versions 3.1 and 3.2 respectively. Unknown values are invalid.
     Operation operation = 3;
+}
+
+message WaitGuestResetRequest {
+    uint64 seen_count = 1;
+}
+
+message WaitGuestResetResponse {
+    uint64 reset_count = 1;
 }
 
 message ResizeRAMRequest {
@@ -943,6 +992,10 @@ message SerialConfig {
 
 message HVSocketConfig {
     string path = 1;
+    // Windows-only VM GUID for native kernel AF_HYPERV Hyper-V Sockets
+    // registration via `\Device\VmbusProxy` and `\\.\VMBusPipe\partition\{<id>}`.
+    // Mutually exclusive with `path`.
+    string windows_vm_id = 2;
 }
 
 // SMBIOS (DMI) identity overrides, grouped by SMBIOS structure type to mirror
@@ -1393,4 +1446,128 @@ message AddVpciDeviceRequest {
 message RemoveVpciDeviceRequest {
     // Instance ID supplied to AddVpciDevice.
     string instance_id = 1;
+}
+
+//
+// Hyper-V Integration Component (Heartbeat / KVP) messages
+//
+
+message GetHeartbeatStatusResponse {
+    enum Status {
+        STATUS_UNSPECIFIED = 0;
+        STATUS_DISCONNECTED = 1;
+        STATUS_NO_CONTACT = 2;
+        STATUS_OK = 3;
+        STATUS_LOST_COMMUNICATION = 4;
+    }
+
+    enum ApplicationState {
+        APPLICATION_STATE_UNSPECIFIED = 0;
+        APPLICATION_STATE_UNKNOWN = 1;
+        APPLICATION_STATE_HEALTHY = 2;
+        APPLICATION_STATE_CRITICAL = 3;
+    }
+
+    Status status = 1;
+    ApplicationState application_state = 2;
+}
+
+message GetKvpStatusResponse {
+    bool connected = 1;
+}
+
+message GetShutdownIcStatusResponse {
+    bool connected = 1;
+}
+
+message WaitIcStatusChangeRequest {
+    uint64 seen_generation = 1;
+}
+
+message WaitIcStatusChangeResponse {
+    uint64 generation = 1;
+    GetHeartbeatStatusResponse heartbeat = 2;
+    bool kvp_connected = 3;
+    bool shutdown_connected = 4;
+}
+
+enum KvpPool {
+    KVP_POOL_UNSPECIFIED = 0;
+    KVP_POOL_GUEST = 1;
+    KVP_POOL_EXTERNAL = 2;
+    KVP_POOL_AUTO = 3;
+    KVP_POOL_AUTO_EXTERNAL = 4;
+}
+
+message KvpItem {
+    string key = 1;
+    oneof value {
+        string string_value = 2;
+        uint32 u32_value = 3;
+        uint64 u64_value = 4;
+    }
+}
+
+message EnumerateKvpRequest {
+    KvpPool pool = 1;
+    uint32 index = 2;
+}
+
+message EnumerateKvpResponse {
+    bool found = 1;
+    KvpItem item = 2;
+}
+
+message SetKvpRequest {
+    KvpPool pool = 1;
+    KvpItem item = 2;
+}
+
+message DeleteKvpRequest {
+    KvpPool pool = 1;
+    string key = 2;
+}
+
+enum KvpAddressOrigin {
+    KVP_ADDRESS_ORIGIN_UNSPECIFIED = 0;
+    KVP_ADDRESS_ORIGIN_UNKNOWN = 1;
+    KVP_ADDRESS_ORIGIN_STATIC = 2;
+    KVP_ADDRESS_ORIGIN_OTHER = 3;
+}
+
+message KvpIpv4AddressInfo {
+    string address = 1;
+    string subnet = 2;
+    KvpAddressOrigin origin = 3;
+}
+
+message KvpIpv6AddressInfo {
+    string address = 1;
+    uint32 prefix_length = 2;
+    KvpAddressOrigin origin = 3;
+}
+
+message KvpIpInfo {
+    bool ipv4_enabled = 1;
+    bool ipv6_enabled = 2;
+    bool dhcp_enabled = 3;
+    repeated KvpIpv4AddressInfo ipv4_addresses = 4;
+    repeated KvpIpv6AddressInfo ipv6_addresses = 5;
+    repeated string ipv4_gateways = 6;
+    repeated string ipv6_gateways = 7;
+    repeated string ipv4_dns_servers = 8;
+    repeated string ipv6_dns_servers = 9;
+}
+
+message GetKvpIpInfoRequest {
+    string adapter_id = 1;
+}
+
+message GetKvpIpInfoResponse {
+    KvpIpInfo info = 1;
+}
+
+message SetKvpIpInfoRequest {
+    string adapter_id = 1;
+    KvpIpInfo info = 2;
 }

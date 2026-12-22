@@ -52,11 +52,16 @@ use chipset_resources::acpi_power_button::PowerButtonRpc;
 use futures::FutureExt;
 use futures::StreamExt;
 use guid::Guid;
+use hyperv_ic_resources::heartbeat::HeartbeatApplicationState;
+use hyperv_ic_resources::heartbeat::HeartbeatIcHandle;
+use hyperv_ic_resources::heartbeat::HeartbeatStatus;
+use hyperv_ic_resources::kvp as kvp_res;
 use hyperv_ic_resources::shutdown::ShutdownIcHandle;
 use hyperv_ic_resources::shutdown::ShutdownParams;
 use hyperv_ic_resources::shutdown::ShutdownResult;
 use hyperv_ic_resources::shutdown::ShutdownRpc;
 use hyperv_ic_resources::shutdown::ShutdownType;
+use hyperv_ic_resources::timesync::TimesyncIcHandle;
 use inspect::InspectionBuilder;
 use inspect_proto::InspectResponse2;
 use inspect_proto::InspectService;
@@ -409,6 +414,9 @@ impl Worker for TtrpcWorker {
                 vm_controller_events: None,
                 controller_task: None,
                 wait_vm_response: None,
+                guest_reset_count: 0,
+                wait_guest_reset_response: None,
+                ic_status: Arc::default(),
                 lifecycle: VmLifecycle::Uninitialized,
                 snapshot_saved: false,
                 memory_backing_file: None,
@@ -563,6 +571,10 @@ impl VmService {
         if let Some((_, response)) = self.wait_vm_response.take() {
             response.send(Err(grpc_error(anyhow!("server shutting down"))));
         }
+        if let Some(response) = self.wait_guest_reset_response.take() {
+            response.send(Err(grpc_error(anyhow!("server shutting down"))));
+        }
+        self.ic_status.cancel_waiter("server shutting down");
 
         // Drain any remaining RPCs.
         while self.rpc_tasks.next().await.is_some() {}
@@ -594,10 +606,262 @@ impl VmService {
     }
 }
 
+struct HeartbeatState {
+    status: Arc<parking_lot::Mutex<HeartbeatStatus>>,
+    _watcher: Task<()>,
+}
+
+impl HeartbeatState {
+    fn new(
+        driver: &DefaultDriver,
+        mut recv: mesh::Receiver<HeartbeatStatus>,
+        hub: Arc<IcStatusHub>,
+    ) -> Self {
+        let status = Arc::new(parking_lot::Mutex::new(HeartbeatStatus::Disconnected));
+        let slot = status.clone();
+        let watcher = driver.spawn("heartbeat-ic-watcher", async move {
+            while let Ok(next) = recv.recv().await {
+                *slot.lock() = next;
+                hub.set_heartbeat(next);
+            }
+            *slot.lock() = HeartbeatStatus::Disconnected;
+            hub.set_heartbeat(HeartbeatStatus::Disconnected);
+        });
+        Self {
+            status,
+            _watcher: watcher,
+        }
+    }
+
+    fn current(&self) -> HeartbeatStatus {
+        *self.status.lock()
+    }
+}
+
+struct KvpState {
+    rpc: Arc<parking_lot::Mutex<Option<mesh::Sender<kvp_res::KvpRpc>>>>,
+    _watcher: Task<()>,
+}
+
+impl KvpState {
+    fn new(
+        driver: &DefaultDriver,
+        connect_send: mesh::Sender<kvp_res::KvpConnectRpc>,
+        hub: Arc<IcStatusHub>,
+    ) -> Self {
+        let rpc = Arc::new(parking_lot::Mutex::new(None));
+        let rpc_slot = rpc.clone();
+        let watcher = driver.spawn("kvp-ic-watcher", async move {
+            loop {
+                match connect_send
+                    .call_failable(kvp_res::KvpConnectRpc::WaitForGuest, ())
+                    .await
+                {
+                    Ok((sender, disconnect_recv)) => {
+                        *rpc_slot.lock() = Some(sender);
+                        hub.update(|s| s.kvp_connected = true);
+                        let _ = disconnect_recv.await;
+                        *rpc_slot.lock() = None;
+                        hub.update(|s| s.kvp_connected = false);
+                    }
+                    Err(_) => {
+                        *rpc_slot.lock() = None;
+                        hub.update(|s| s.kvp_connected = false);
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            rpc,
+            _watcher: watcher,
+        }
+    }
+
+    fn sender(&self) -> Option<mesh::Sender<kvp_res::KvpRpc>> {
+        self.rpc.lock().clone()
+    }
+}
+
+struct ShutdownIcState {
+    connected: Arc<std::sync::atomic::AtomicBool>,
+    _watcher: Task<()>,
+}
+
+impl ShutdownIcState {
+    /// Tracks whether the guest shutdown IC channel is negotiated and ready.
+    /// `WaitReady` completes once the guest connects and returns a receiver
+    /// that closes when the channel goes away (guest reboot, reset, etc.).
+    fn new(
+        driver: &DefaultDriver,
+        shutdown_send: mesh::Sender<ShutdownRpc>,
+        hub: Arc<IcStatusHub>,
+    ) -> Self {
+        let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slot = connected.clone();
+        let watcher = driver.spawn("shutdown-ic-watcher", async move {
+            use std::sync::atomic::Ordering;
+            while let Ok(disconnected) = shutdown_send.call(ShutdownRpc::WaitReady, ()).await {
+                slot.store(true, Ordering::Release);
+                hub.update(|s| s.shutdown_connected = true);
+                let _ = disconnected.await;
+                slot.store(false, Ordering::Release);
+                hub.update(|s| s.shutdown_connected = false);
+            }
+            slot.store(false, Ordering::Release);
+            hub.update(|s| s.shutdown_connected = false);
+        });
+        Self {
+            connected,
+            _watcher: watcher,
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+type WaitIcStatusResponder =
+    mesh::OneshotSender<Result<vmservice::WaitIcStatusChangeResponse, Status>>;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct IcStatusSnapshot {
+    heartbeat_status: i32,
+    heartbeat_app_state: i32,
+    kvp_connected: bool,
+    shutdown_connected: bool,
+}
+
+impl Default for IcStatusSnapshot {
+    fn default() -> Self {
+        let heartbeat = heartbeat_to_proto(HeartbeatStatus::Disconnected);
+        Self {
+            heartbeat_status: heartbeat.status,
+            heartbeat_app_state: heartbeat.application_state,
+            kvp_connected: false,
+            shutdown_connected: false,
+        }
+    }
+}
+
+struct IcStatusHubInner {
+    generation: u64,
+    snapshot: IcStatusSnapshot,
+    waiter: Option<WaitIcStatusResponder>,
+}
+
+impl Default for IcStatusHubInner {
+    fn default() -> Self {
+        // Start above zero so a client's first poll (`seen_generation = 0`)
+        // returns the initial snapshot immediately.
+        Self {
+            generation: 1,
+            snapshot: IcStatusSnapshot::default(),
+            waiter: None,
+        }
+    }
+}
+
+impl IcStatusHubInner {
+    fn response(&self) -> vmservice::WaitIcStatusChangeResponse {
+        vmservice::WaitIcStatusChangeResponse {
+            generation: self.generation,
+            heartbeat: Some(vmservice::GetHeartbeatStatusResponse {
+                status: self.snapshot.heartbeat_status,
+                application_state: self.snapshot.heartbeat_app_state,
+            }),
+            kvp_connected: self.snapshot.kvp_connected,
+            shutdown_connected: self.snapshot.shutdown_connected,
+        }
+    }
+}
+
+/// Generation-counted integration component status. The IC watchers update it
+/// on every change and complete the pending `WaitIcStatusChange` long-poll, so
+/// the host can serve status queries from a cache instead of an RPC.
+#[derive(Default)]
+struct IcStatusHub {
+    inner: parking_lot::Mutex<IcStatusHubInner>,
+}
+
+impl IcStatusHub {
+    fn update(&self, f: impl FnOnce(&mut IcStatusSnapshot)) {
+        let mut inner = self.inner.lock();
+        let before = inner.snapshot;
+        f(&mut inner.snapshot);
+        if inner.snapshot != before {
+            inner.generation += 1;
+            if let Some(waiter) = inner.waiter.take() {
+                waiter.send(Ok(inner.response()));
+            }
+        }
+    }
+
+    fn set_heartbeat(&self, status: HeartbeatStatus) {
+        let proto = heartbeat_to_proto(status);
+        self.update(|s| {
+            s.heartbeat_status = proto.status;
+            s.heartbeat_app_state = proto.application_state;
+        });
+    }
+
+    fn reset(&self) {
+        self.update(|s| *s = IcStatusSnapshot::default());
+    }
+
+    fn wait(&self, seen_generation: u64, response: WaitIcStatusResponder) {
+        let mut inner = self.inner.lock();
+        if inner.generation > seen_generation {
+            response.send(Ok(inner.response()));
+        } else if let Some(old) = inner.waiter.replace(response) {
+            // Only one waiter is supported; a new request supersedes any
+            // previous (e.g. abandoned) one.
+            old.send(Err(grpc_error(anyhow!("superseded"))));
+        }
+    }
+
+    fn cancel_waiter(&self, reason: &str) {
+        if let Some(waiter) = self.inner.lock().waiter.take() {
+            waiter.send(Err(grpc_error(anyhow!("{reason}"))));
+        }
+    }
+}
+
+fn heartbeat_to_proto(current: HeartbeatStatus) -> vmservice::GetHeartbeatStatusResponse {
+    use vmservice::get_heartbeat_status_response::ApplicationState as ProtoAppState;
+    use vmservice::get_heartbeat_status_response::Status as ProtoStatus;
+
+    let (status, app_state) = match current {
+        HeartbeatStatus::Disconnected => (ProtoStatus::Disconnected, ProtoAppState::Unknown),
+        HeartbeatStatus::NoContact => (ProtoStatus::NoContact, ProtoAppState::Unknown),
+        HeartbeatStatus::Ok { application_state } => {
+            let proto_app = match application_state {
+                HeartbeatApplicationState::Unknown | HeartbeatApplicationState::Stopped => {
+                    ProtoAppState::Unknown
+                }
+                HeartbeatApplicationState::Healthy => ProtoAppState::Healthy,
+                HeartbeatApplicationState::Critical => ProtoAppState::Critical,
+            };
+            (ProtoStatus::Ok, proto_app)
+        }
+        HeartbeatStatus::LostCommunication => {
+            (ProtoStatus::LostCommunication, ProtoAppState::Unknown)
+        }
+    };
+    vmservice::GetHeartbeatStatusResponse {
+        status: status as i32,
+        application_state: app_state as i32,
+    }
+}
+
 struct Vm {
     worker_rpc: mesh::Sender<VmRpc>,
     pcie_removals: parking_lot::Mutex<std::collections::HashMap<Guid, PcieRemoval>>,
     shutdown_rpc: Option<mesh::Sender<ShutdownRpc>>,
+    shutdown_ic: Option<ShutdownIcState>,
+    heartbeat: Option<HeartbeatState>,
+    kvp: Option<KvpState>,
     acpi_power_button_rpc: Option<mesh::Sender<PowerButtonRpc>>,
     scsi_rpc: Option<mesh::Sender<ScsiControllerRequest>>,
     consomme_rpc: std::collections::HashMap<Guid, mesh::Sender<ConsommeRequest>>,
@@ -957,6 +1221,12 @@ struct VmService {
     vm_controller_events: Option<mesh::Receiver<VmControllerEvent>>,
     controller_task: Option<Task<()>>,
     wait_vm_response: Option<(mesh::CancelContext, mesh::OneshotSender<Result<(), Status>>)>,
+    /// Number of in-place guest-initiated resets since the VM was created.
+    guest_reset_count: u64,
+    wait_guest_reset_response:
+        Option<mesh::OneshotSender<Result<vmservice::WaitGuestResetResponse, Status>>>,
+    /// Integration component status cache backing `WaitIcStatusChange`.
+    ic_status: Arc<IcStatusHub>,
     lifecycle: VmLifecycle,
     snapshot_saved: bool,
     /// The current VM's guest memory backing file, if any. SaveVM requires
@@ -1023,6 +1293,9 @@ impl VmService {
                 if let Some((_, wait_response)) = self.wait_vm_response.take() {
                     wait_response.send(Err(grpc_error(anyhow!("VM quit"))));
                 }
+                if let Some(wait_response) = self.wait_guest_reset_response.take() {
+                    wait_response.send(Err(grpc_error(anyhow!("VM quit"))));
+                }
                 response.send(Ok(()));
                 return HandleAction::Quit;
             }
@@ -1038,6 +1311,9 @@ impl VmService {
             }
             vmservice::Vm::ResumeVm((), response) => {
                 response.send(map_grpc(self.resume_vm().await));
+            }
+            vmservice::Vm::ResetVm((), response) => {
+                response.send(map_grpc(self.reset_vm().await));
             }
             vmservice::Vm::SaveVm(request, response) => {
                 // Stop waiting if the client cancels or its deadline expires.
@@ -1077,6 +1353,35 @@ impl VmService {
                 let r = self.shutdown_vm(ctx, request);
                 self.start_rpc(response, r);
             }
+            vmservice::Vm::GetHeartbeatStatus((), response) => {
+                response.send(map_grpc(self.get_heartbeat_status()));
+            }
+            vmservice::Vm::GetKvpStatus((), response) => {
+                response.send(map_grpc(self.get_kvp_status()));
+            }
+            vmservice::Vm::GetShutdownIcStatus((), response) => {
+                response.send(map_grpc(self.get_shutdown_ic_status()));
+            }
+            vmservice::Vm::EnumerateKvp(request, response) => {
+                let r = self.enumerate_kvp(ctx, request);
+                self.start_rpc(response, r);
+            }
+            vmservice::Vm::SetKvp(request, response) => {
+                let r = self.set_kvp(ctx, request);
+                self.start_rpc(response, r);
+            }
+            vmservice::Vm::DeleteKvp(request, response) => {
+                let r = self.delete_kvp(ctx, request);
+                self.start_rpc(response, r);
+            }
+            vmservice::Vm::GetKvpIpInfo(request, response) => {
+                let r = self.get_kvp_ip_info(ctx, request);
+                self.start_rpc(response, r);
+            }
+            vmservice::Vm::SetKvpIpInfo(request, response) => {
+                let r = self.set_kvp_ip_info(ctx, request);
+                self.start_rpc(response, r);
+            }
             vmservice::Vm::WaitVm((), response) => {
                 if self.vm.is_none() {
                     response.send(Err(grpc_error(anyhow!("VM not created yet"))));
@@ -1086,6 +1391,28 @@ impl VmService {
                     response.send(Ok(()));
                 } else {
                     self.wait_vm_response = Some((ctx.clone(), response));
+                }
+            }
+            vmservice::Vm::WaitGuestReset(request, response) => {
+                if self.vm.is_none() {
+                    response.send(Err(grpc_error(anyhow!("VM not created yet"))));
+                } else if self.guest_reset_count > request.seen_count {
+                    response.send(Ok(vmservice::WaitGuestResetResponse {
+                        reset_count: self.guest_reset_count,
+                    }));
+                } else {
+                    // Only one waiter is supported; a new request supersedes
+                    // any previous (e.g. abandoned) one.
+                    if let Some(old) = self.wait_guest_reset_response.replace(response) {
+                        old.send(Err(grpc_error(anyhow!("superseded"))));
+                    }
+                }
+            }
+            vmservice::Vm::WaitIcStatusChange(request, response) => {
+                if self.vm.is_none() {
+                    response.send(Err(grpc_error(anyhow!("VM not created yet"))));
+                } else {
+                    self.ic_status.wait(request.seen_generation, response);
                 }
             }
             vmservice::Vm::ModifyResource(request, response) => {
@@ -1623,15 +1950,36 @@ impl VmService {
 
         let guest_power_actions = guest_power_actions_from_proto(req_config.guest_power_actions)?;
 
-        let shutdown_rpc = if config.hypervisor.with_hv && config.vmbus.is_some() {
-            let (send, recv) = mesh::channel();
-            config
-                .vmbus_devices
-                .push((DeviceVtl::Vtl0, ShutdownIcHandle { recv }.into_resource()));
-            Some(send)
-        } else {
-            None
-        };
+        let (shutdown_rpc, heartbeat_status_recv, kvp_connect_rpc) =
+            if config.hypervisor.with_hv && config.vmbus.is_some() {
+                let (shutdown_send, shutdown_recv) = mesh::channel();
+                config.vmbus_devices.push((
+                    DeviceVtl::Vtl0,
+                    ShutdownIcHandle {
+                        recv: shutdown_recv,
+                    }
+                    .into_resource(),
+                ));
+                let (heartbeat_send, heartbeat_recv) = mesh::channel();
+                config.vmbus_devices.push((
+                    DeviceVtl::Vtl0,
+                    HeartbeatIcHandle {
+                        status: heartbeat_send,
+                    }
+                    .into_resource(),
+                ));
+                let (kvp_send, kvp_recv) = mesh::channel();
+                config.vmbus_devices.push((
+                    DeviceVtl::Vtl0,
+                    kvp_res::KvpIcHandle { recv: kvp_recv }.into_resource(),
+                ));
+                config
+                    .vmbus_devices
+                    .push((DeviceVtl::Vtl0, TimesyncIcHandle.into_resource()));
+                (Some(shutdown_send), Some(heartbeat_recv), Some(kvp_send))
+            } else {
+                (None, None, None)
+            };
 
         let mut scsi_rpc = None;
         let mut consomme_rpc = std::collections::HashMap::new();
@@ -1746,12 +2094,37 @@ impl VmService {
                 .vmbus
                 .as_mut()
                 .context("HVSocket requires VMBus to be enabled")?;
-            crate::cleanup_socket(hvsocket_config.path.as_ref());
-            let listener = UnixListener::bind(&hvsocket_config.path).with_context(|| {
-                format!("failed to bind hvsocket path: {}", hvsocket_config.path)
-            })?;
-            vmbus.vsock_listener = Some(listener);
-            vmbus.vsock_path = Some(hvsocket_config.path);
+            if !hvsocket_config.windows_vm_id.is_empty() {
+                #[cfg(windows)]
+                {
+                    anyhow::ensure!(
+                        hvsocket_config.path.is_empty(),
+                        anyhow!(Code::InvalidArgument)
+                            .context("HVSocket path and windows_vm_id are mutually exclusive")
+                    );
+                    let vm_id: Guid = hvsocket_config.windows_vm_id.parse().map_err(|_| {
+                        anyhow!(Code::InvalidArgument)
+                            .context("invalid HVSocket windows_vm_id GUID")
+                    })?;
+                    vmbus.vmbusproxy_handle = Some(
+                        vmbus_proxy::ProxyHandle::new()
+                            .context("failed to open \\Device\\VmbusProxy for Windows AF_HYPERV")?,
+                    );
+                    vmbus.windows_hvsock_vm_id = Some(vm_id);
+                }
+                #[cfg(not(windows))]
+                {
+                    return Err(anyhow!(Code::InvalidArgument)
+                        .context("HVSocket windows_vm_id is only supported on Windows"));
+                }
+            } else {
+                crate::cleanup_socket(hvsocket_config.path.as_ref());
+                let listener = UnixListener::bind(&hvsocket_config.path).with_context(|| {
+                    format!("failed to bind hvsocket path: {}", hvsocket_config.path)
+                })?;
+                vmbus.vsock_listener = Some(listener);
+                vmbus.vsock_path = Some(hvsocket_config.path);
+            }
         }
 
         let (send, recv) = mesh::channel();
@@ -1838,11 +2211,21 @@ impl VmService {
             controller.run(vm_controller_recv, event_send, notify_recv),
         );
 
+        let heartbeat = heartbeat_status_recv
+            .map(|recv| HeartbeatState::new(&self.driver, recv, self.ic_status.clone()));
+        let kvp = kvp_connect_rpc
+            .map(|connect_send| KvpState::new(&self.driver, connect_send, self.ic_status.clone()));
+        let shutdown_ic = shutdown_rpc
+            .clone()
+            .map(|send| ShutdownIcState::new(&self.driver, send, self.ic_status.clone()));
         self.vm_controller = Some(vm_controller_send);
         self.vm_controller_events = Some(event_recv);
         self.controller_task = Some(controller_task);
         self.vm = Some(Arc::new(Vm {
             shutdown_rpc,
+            shutdown_ic,
+            heartbeat,
+            kvp,
             acpi_power_button_rpc,
             scsi_rpc,
             consomme_rpc,
@@ -1876,6 +2259,14 @@ impl VmService {
         if let Some((_, response)) = self.wait_vm_response.take() {
             response.send(Err(grpc_error(anyhow!("VM torn down"))));
         }
+        self.guest_reset_count = 0;
+        if let Some(response) = self.wait_guest_reset_response.take() {
+            response.send(Err(grpc_error(anyhow!("VM torn down"))));
+        }
+        // Dropping the VM cancels the IC watchers before they can report the
+        // disconnect, so clear the cached status here.
+        self.ic_status.reset();
+        self.ic_status.cancel_waiter("VM torn down");
         Ok(())
     }
 
@@ -2101,6 +2492,212 @@ impl VmService {
         Ok(())
     }
 
+    async fn reset_vm(&mut self) -> anyhow::Result<()> {
+        if self.snapshot_saved {
+            return Err(anyhow!(Code::FailedPrecondition).context("cannot reset a VM after SaveVM"));
+        }
+        let vm = self
+            .vm
+            .clone()
+            .ok_or_else(|| anyhow!(Code::FailedPrecondition).context("VM not created yet"))?;
+        vm.worker_rpc
+            .call_failable(VmRpc::Reset, ())
+            .await
+            .context("reset failed")?;
+        if matches!(self.lifecycle, VmLifecycle::Halted(_)) {
+            self.lifecycle = VmLifecycle::Paused;
+        }
+        Ok(())
+    }
+
+    fn get_heartbeat_status(&self) -> anyhow::Result<vmservice::GetHeartbeatStatusResponse> {
+        let vm = self
+            .vm
+            .as_ref()
+            .ok_or_else(|| anyhow!(Code::FailedPrecondition).context("VM not created yet"))?;
+        let current = vm
+            .heartbeat
+            .as_ref()
+            .map(HeartbeatState::current)
+            .unwrap_or(HeartbeatStatus::Disconnected);
+        Ok(heartbeat_to_proto(current))
+    }
+
+    fn get_kvp_status(&self) -> anyhow::Result<vmservice::GetKvpStatusResponse> {
+        let vm = self
+            .vm
+            .as_ref()
+            .ok_or_else(|| anyhow!(Code::FailedPrecondition).context("VM not created yet"))?;
+        let connected = vm.kvp.as_ref().and_then(KvpState::sender).is_some();
+        Ok(vmservice::GetKvpStatusResponse { connected })
+    }
+
+    fn get_shutdown_ic_status(&self) -> anyhow::Result<vmservice::GetShutdownIcStatusResponse> {
+        let vm = self
+            .vm
+            .as_ref()
+            .ok_or_else(|| anyhow!(Code::FailedPrecondition).context("VM not created yet"))?;
+        let connected = vm
+            .shutdown_ic
+            .as_ref()
+            .is_some_and(ShutdownIcState::is_connected);
+        Ok(vmservice::GetShutdownIcStatusResponse { connected })
+    }
+
+    fn kvp_sender(&self) -> anyhow::Result<mesh::Sender<kvp_res::KvpRpc>> {
+        let vm = self
+            .vm
+            .as_ref()
+            .ok_or_else(|| anyhow!(Code::FailedPrecondition).context("VM not created yet"))?;
+        let kvp = vm.kvp.as_ref().ok_or_else(|| {
+            anyhow!(Code::FailedPrecondition)
+                .context("Hyper-V KVP IC requires Hyper-V enlightenments and VMBus")
+        })?;
+        kvp.sender().ok_or_else(|| {
+            anyhow!(Code::FailedPrecondition).context("guest KVP IC is not connected")
+        })
+    }
+
+    fn enumerate_kvp(
+        &self,
+        mut ctx: mesh::CancelContext,
+        request: vmservice::EnumerateKvpRequest,
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<vmservice::EnumerateKvpResponse>> + use<>>
+    {
+        let pool = parse_kvp_pool(request.pool)?;
+        let send = self.kvp_sender()?;
+        Ok(async move {
+            let item = ctx
+                .until_cancelled(send.call_failable(
+                    kvp_res::KvpRpc::Enumerate,
+                    kvp_res::EnumerateParams {
+                        pool,
+                        index: request.index,
+                    },
+                ))
+                .await
+                .context("KVP enumerate cancelled or timed out")?
+                .context("KVP enumerate failed")?;
+            Ok(match item {
+                Some(kv) => vmservice::EnumerateKvpResponse {
+                    found: true,
+                    item: Some(kvp_item_to_proto(kv)),
+                },
+                None => vmservice::EnumerateKvpResponse {
+                    found: false,
+                    item: None,
+                },
+            })
+        })
+    }
+
+    fn set_kvp(
+        &self,
+        mut ctx: mesh::CancelContext,
+        request: vmservice::SetKvpRequest,
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + use<>> {
+        let pool = parse_kvp_pool(request.pool)?;
+        let item = request
+            .item
+            .ok_or_else(|| anyhow!(Code::InvalidArgument).context("missing KVP item"))?;
+        let kv = kvp_item_from_proto(item)?;
+        let send = self.kvp_sender()?;
+        Ok(async move {
+            ctx.until_cancelled(send.call_failable(
+                kvp_res::KvpRpc::Set,
+                kvp_res::SetParams {
+                    pool,
+                    key: kv.key,
+                    value: kv.value,
+                },
+            ))
+            .await
+            .context("KVP set cancelled or timed out")?
+            .context("KVP set failed")?;
+            Ok(())
+        })
+    }
+
+    fn delete_kvp(
+        &self,
+        mut ctx: mesh::CancelContext,
+        request: vmservice::DeleteKvpRequest,
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + use<>> {
+        let pool = parse_kvp_pool(request.pool)?;
+        if request.key.is_empty() {
+            return Err(anyhow!(Code::InvalidArgument).context("KVP key must not be empty"));
+        }
+        let send = self.kvp_sender()?;
+        Ok(async move {
+            ctx.until_cancelled(send.call_failable(
+                kvp_res::KvpRpc::Delete,
+                kvp_res::DeleteParams {
+                    pool,
+                    key: request.key,
+                },
+            ))
+            .await
+            .context("KVP delete cancelled or timed out")?
+            .context("KVP delete failed")?;
+            Ok(())
+        })
+    }
+
+    fn get_kvp_ip_info(
+        &self,
+        mut ctx: mesh::CancelContext,
+        request: vmservice::GetKvpIpInfoRequest,
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<vmservice::GetKvpIpInfoResponse>> + use<>>
+    {
+        if request.adapter_id.is_empty() {
+            return Err(anyhow!(Code::InvalidArgument).context("KVP adapter_id must not be empty"));
+        }
+        let send = self.kvp_sender()?;
+        Ok(async move {
+            let info = ctx
+                .until_cancelled(send.call_failable(
+                    kvp_res::KvpRpc::GetIpInfo,
+                    kvp_res::GetIpInfoParams {
+                        adapter_id: request.adapter_id,
+                    },
+                ))
+                .await
+                .context("KVP get IP info cancelled or timed out")?
+                .context("KVP get IP info failed")?;
+            Ok(vmservice::GetKvpIpInfoResponse {
+                info: Some(kvp_ip_info_to_proto(info)),
+            })
+        })
+    }
+
+    fn set_kvp_ip_info(
+        &self,
+        mut ctx: mesh::CancelContext,
+        request: vmservice::SetKvpIpInfoRequest,
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + use<>> {
+        if request.adapter_id.is_empty() {
+            return Err(anyhow!(Code::InvalidArgument).context("KVP adapter_id must not be empty"));
+        }
+        let proto_info = request
+            .info
+            .ok_or_else(|| anyhow!(Code::InvalidArgument).context("missing KVP IP info"))?;
+        let info = kvp_ip_info_from_proto(proto_info)?;
+        let send = self.kvp_sender()?;
+        Ok(async move {
+            ctx.until_cancelled(send.call_failable(
+                kvp_res::KvpRpc::SetIpInfo,
+                kvp_res::SetIpInfoParams {
+                    adapter_id: request.adapter_id,
+                    info,
+                },
+            ))
+            .await
+            .context("KVP set IP info cancelled or timed out")?
+            .context("KVP set IP info failed")?;
+            Ok(())
+        })
+    }
+
     async fn save_vm(
         &mut self,
         request: vmservice::SaveVmRequest,
@@ -2171,6 +2768,15 @@ impl VmService {
                     response.send(Ok(()));
                 }
             }
+            VmControllerEvent::GuestReset => {
+                self.guest_reset_count += 1;
+                tracing::info!(count = self.guest_reset_count, "guest reset in place");
+                if let Some(response) = self.wait_guest_reset_response.take() {
+                    response.send(Ok(vmservice::WaitGuestResetResponse {
+                        reset_count: self.guest_reset_count,
+                    }));
+                }
+            }
             VmControllerEvent::ExitRequested { code } => {
                 tracing::info!(code, "exiting on guest power event");
                 return Some(code);
@@ -2188,6 +2794,9 @@ impl VmService {
                         grpc_error(anyhow!("VM worker stopped"))
                     };
                     response.send(Err(status));
+                }
+                if let Some(response) = self.wait_guest_reset_response.take() {
+                    response.send(Err(grpc_error(anyhow!("VM worker stopped"))));
                 }
                 // Clear VM state since the worker is gone. The controller
                 // task will be awaited during final cleanup.
@@ -3902,6 +4511,166 @@ fn build_vhost_user_device(
     anyhow::bail!("vhost-user is only supported on unix hosts")
 }
 
+fn parse_kvp_pool(raw: i32) -> anyhow::Result<kvp_res::KvpPool> {
+    match vmservice::KvpPool::from_i32(raw) {
+        Some(vmservice::KvpPool::Guest) => Ok(kvp_res::KvpPool::Guest),
+        Some(vmservice::KvpPool::External) => Ok(kvp_res::KvpPool::External),
+        Some(vmservice::KvpPool::Auto) => Ok(kvp_res::KvpPool::Auto),
+        Some(vmservice::KvpPool::AutoExternal) => Ok(kvp_res::KvpPool::AutoExternal),
+        _ => Err(anyhow!(Code::InvalidArgument).context(format!("invalid KVP pool {raw}"))),
+    }
+}
+
+fn kvp_item_to_proto(kv: kvp_res::KeyValue) -> vmservice::KvpItem {
+    let value = match kv.value {
+        kvp_res::Value::String(s) => vmservice::kvp_item::Value::StringValue(s),
+        kvp_res::Value::U32(v) => vmservice::kvp_item::Value::U32Value(v),
+        kvp_res::Value::U64(v) => vmservice::kvp_item::Value::U64Value(v),
+    };
+    vmservice::KvpItem {
+        key: kv.key,
+        value: Some(value),
+    }
+}
+
+fn kvp_item_from_proto(item: vmservice::KvpItem) -> anyhow::Result<kvp_res::KeyValue> {
+    if item.key.is_empty() {
+        return Err(anyhow!(Code::InvalidArgument).context("KVP key must not be empty"));
+    }
+    let value = match item.value {
+        Some(vmservice::kvp_item::Value::StringValue(s)) => kvp_res::Value::String(s),
+        Some(vmservice::kvp_item::Value::U32Value(v)) => kvp_res::Value::U32(v),
+        Some(vmservice::kvp_item::Value::U64Value(v)) => kvp_res::Value::U64(v),
+        None => return Err(anyhow!(Code::InvalidArgument).context("KVP value is required")),
+    };
+    Ok(kvp_res::KeyValue {
+        key: item.key,
+        value,
+    })
+}
+
+fn kvp_origin_to_proto(origin: kvp_res::AddressOrigin) -> i32 {
+    match origin {
+        kvp_res::AddressOrigin::Unknown => vmservice::KvpAddressOrigin::Unknown as i32,
+        kvp_res::AddressOrigin::Static => vmservice::KvpAddressOrigin::Static as i32,
+        kvp_res::AddressOrigin::Other => vmservice::KvpAddressOrigin::Other as i32,
+    }
+}
+
+fn kvp_origin_from_proto(raw: i32) -> kvp_res::AddressOrigin {
+    match vmservice::KvpAddressOrigin::from_i32(raw) {
+        Some(vmservice::KvpAddressOrigin::Static) => kvp_res::AddressOrigin::Static,
+        Some(vmservice::KvpAddressOrigin::Other) => kvp_res::AddressOrigin::Other,
+        _ => kvp_res::AddressOrigin::Unknown,
+    }
+}
+
+fn kvp_ip_info_to_proto(info: kvp_res::IpInfo) -> vmservice::KvpIpInfo {
+    vmservice::KvpIpInfo {
+        ipv4_enabled: info.ipv4,
+        ipv6_enabled: info.ipv6,
+        dhcp_enabled: info.dhcp_enabled,
+        ipv4_addresses: info
+            .ipv4_addresses
+            .into_iter()
+            .map(|a| vmservice::KvpIpv4AddressInfo {
+                address: a.address.to_string(),
+                subnet: a.subnet.to_string(),
+                origin: kvp_origin_to_proto(a.origin),
+            })
+            .collect(),
+        ipv6_addresses: info
+            .ipv6_addresses
+            .into_iter()
+            .map(|a| vmservice::KvpIpv6AddressInfo {
+                address: a.address.to_string(),
+                prefix_length: a.subnet,
+                origin: kvp_origin_to_proto(a.origin),
+            })
+            .collect(),
+        ipv4_gateways: info
+            .ipv4_gateways
+            .into_iter()
+            .map(|ip| ip.to_string())
+            .collect(),
+        ipv6_gateways: info
+            .ipv6_gateways
+            .into_iter()
+            .map(|ip| ip.to_string())
+            .collect(),
+        ipv4_dns_servers: info
+            .ipv4_dns_servers
+            .into_iter()
+            .map(|ip| ip.to_string())
+            .collect(),
+        ipv6_dns_servers: info
+            .ipv6_dns_servers
+            .into_iter()
+            .map(|ip| ip.to_string())
+            .collect(),
+    }
+}
+
+fn kvp_ip_info_from_proto(info: vmservice::KvpIpInfo) -> anyhow::Result<kvp_res::IpInfo> {
+    let parse_v4 = |s: &str| -> anyhow::Result<std::net::Ipv4Addr> {
+        s.parse().map_err(|_| {
+            anyhow!(Code::InvalidArgument).context(format!("invalid IPv4 address '{s}'"))
+        })
+    };
+    let parse_v6 = |s: &str| -> anyhow::Result<std::net::Ipv6Addr> {
+        s.parse().map_err(|_| {
+            anyhow!(Code::InvalidArgument).context(format!("invalid IPv6 address '{s}'"))
+        })
+    };
+    Ok(kvp_res::IpInfo {
+        ipv4: info.ipv4_enabled,
+        ipv6: info.ipv6_enabled,
+        dhcp_enabled: info.dhcp_enabled,
+        ipv4_addresses: info
+            .ipv4_addresses
+            .into_iter()
+            .map(|a| {
+                Ok(kvp_res::Ipv4AddressInfo {
+                    address: parse_v4(&a.address)?,
+                    subnet: parse_v4(&a.subnet)?,
+                    origin: kvp_origin_from_proto(a.origin),
+                })
+            })
+            .collect::<anyhow::Result<_>>()?,
+        ipv6_addresses: info
+            .ipv6_addresses
+            .into_iter()
+            .map(|a| {
+                Ok(kvp_res::Ipv6AddressInfo {
+                    address: parse_v6(&a.address)?,
+                    subnet: a.prefix_length,
+                    origin: kvp_origin_from_proto(a.origin),
+                })
+            })
+            .collect::<anyhow::Result<_>>()?,
+        ipv4_gateways: info
+            .ipv4_gateways
+            .iter()
+            .map(|s| parse_v4(s))
+            .collect::<anyhow::Result<_>>()?,
+        ipv6_gateways: info
+            .ipv6_gateways
+            .iter()
+            .map(|s| parse_v6(s))
+            .collect::<anyhow::Result<_>>()?,
+        ipv4_dns_servers: info
+            .ipv4_dns_servers
+            .iter()
+            .map(|s| parse_v4(s))
+            .collect::<anyhow::Result<_>>()?,
+        ipv6_dns_servers: info
+            .ipv6_dns_servers
+            .iter()
+            .map(|s| parse_v6(s))
+            .collect::<anyhow::Result<_>>()?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4659,6 +5428,9 @@ mod tests {
                 worker_rpc,
                 pcie_removals: Default::default(),
                 shutdown_rpc,
+                shutdown_ic: None,
+                heartbeat: None,
+                kvp: None,
                 acpi_power_button_rpc: None,
                 scsi_rpc: None,
                 consomme_rpc: Default::default(),
@@ -4668,6 +5440,8 @@ mod tests {
             vm_controller_events: None,
             controller_task: None,
             wait_vm_response: None,
+            guest_reset_count: 0,
+            wait_guest_reset_response: None,
             lifecycle: VmLifecycle::Running,
             snapshot_saved: false,
             memory_backing_file: None,
@@ -6093,6 +6867,8 @@ mod tests {
                     vm_controller_events: Some(event_recv),
                     controller_task: None,
                     wait_vm_response: None,
+                    guest_reset_count: 0,
+                    wait_guest_reset_response: None,
                     lifecycle: VmLifecycle::Running,
                     snapshot_saved: false,
                     memory_backing_file: None,
