@@ -8,8 +8,9 @@
 //! `pal_async::DefaultPool` runtime ([`crate::runtime::SharedRuntimeLease`]):
 //!
 //! - Per-VM async actor task (`run_worker_actor`) serializes `mesh_rpc::Client`
-//!   TTRPC operations (`openvmm_ttrpc_vmservice`) without holding locks across
-//!   `.await` points.
+//!   TTRPC state operations (`openvmm_ttrpc_vmservice`) without holding locks
+//!   across `.await` points. State queries use a separate connection so they
+//!   never queue behind a long-running state operation.
 //! - Async COM2 and stderr capture use `pal_async::pipe::PolledPipe` and
 //!   `PolledTimer` with zero per-VM OS threads.
 //! - Async child exit waiting uses `pal_async::wait::PolledWait<OwnedHandle>`
@@ -138,7 +139,6 @@ enum WorkerRequest {
         reply: mesh::OneshotSender<anyhow::Result<()>>,
     },
     PowerOff(mesh::OneshotSender<anyhow::Result<()>>),
-    QueryState(mesh::OneshotSender<anyhow::Result<VmState>>),
 }
 
 /// Manages a single out-of-process `openvmm.exe` worker via an async actor task
@@ -148,6 +148,7 @@ pub struct OpenVmmWorker {
     process_handle: Option<OwnedHandle>,
     last_error: Arc<Mutex<String>>,
     req_tx: Option<mesh::Sender<WorkerRequest>>,
+    query: QueryClient,
     actor_task: Option<Task<()>>,
     // Declared last so `actor_task` is fully awaited and dropped before the
     // shared runtime lease releases its reference.
@@ -594,6 +595,11 @@ impl OpenVmmWorker {
             init_guard.disarm();
         let last_error = Arc::new(Mutex::new(String::new()));
         let (req_tx, req_rx) = mesh::channel();
+        let query = QueryClient {
+            client: build_rpc_client(&driver, &socket_path),
+            last_error: Arc::clone(&last_error),
+            adapter_log_path: adapter_log_path.clone(),
+        };
 
         let actor_driver = driver.clone();
         let actor_last_error = Arc::clone(&last_error);
@@ -623,6 +629,7 @@ impl OpenVmmWorker {
             process_handle: Some(process_handle),
             last_error,
             req_tx: Some(req_tx),
+            query,
             actor_task: Some(actor_task),
             _runtime: runtime,
         })
@@ -658,6 +665,11 @@ impl OpenVmmWorker {
                 ),
             )
         });
+        let query = QueryClient {
+            client: build_rpc_client(&driver, &socket_path),
+            last_error: Arc::clone(&last_error),
+            adapter_log_path: adapter_log_path.clone(),
+        };
         let actor_driver = driver.clone();
         let actor_last_error = Arc::clone(&last_error);
         let actor_task = driver.spawn(
@@ -686,6 +698,7 @@ impl OpenVmmWorker {
             process_handle: None,
             last_error,
             req_tx: Some(req_tx),
+            query,
             actor_task: Some(actor_task),
             _runtime: runtime,
         }
@@ -798,7 +811,11 @@ impl OpenVmmWorker {
 
     /// Queries the current VM state via `PropertiesVM`.
     pub async fn query_state_async(&self) -> anyhow::Result<VmState> {
-        self.send_request(WorkerRequest::QueryState).await
+        self.query.record_error(
+            self.query
+                .handle_query_state(self.process_handle.as_ref())
+                .await,
+        )
     }
 
     /// Synchronous FFI wrapper around [`Self::query_state_async`].
@@ -1099,10 +1116,33 @@ impl WorkerActorState {
                 anyhow::anyhow!("Hyper-V IC ShutdownVM({operation:?}) failed: {status:?}")
             })
     }
+}
 
-    async fn handle_query_state(&mut self) -> anyhow::Result<VmState> {
-        if let Some(wait) = self.process_wait.as_ref() {
-            if win32::try_get_exit_code(wait.get().as_handle())?.is_some() {
+/// Connection used for VM state queries that must not queue behind
+/// long-running state operations on the worker actor, matching vmwp, which
+/// serves these on threads separate from its ordered state dispatcher.
+struct QueryClient {
+    client: Client,
+    last_error: Arc<Mutex<String>>,
+    adapter_log_path: PathBuf,
+}
+
+impl QueryClient {
+    /// Records failures only. Unlike the actor, a successful query never
+    /// clears the last error, so a concurrent query cannot erase the error of
+    /// a failed state operation before the host reads it.
+    fn record_error<T>(&self, res: anyhow::Result<T>) -> anyhow::Result<T> {
+        if let Err(err) = &res {
+            let msg = format!("{err:#}");
+            log_line(&self.adapter_log_path, &format!("Error: {msg}"));
+            *self.last_error.lock() = msg;
+        }
+        res
+    }
+
+    async fn handle_query_state(&self, process: Option<&OwnedHandle>) -> anyhow::Result<VmState> {
+        if let Some(process) = process {
+            if win32::try_get_exit_code(process.as_handle())?.is_some() {
                 bail!("openvmm.exe worker process has exited");
             }
         }
@@ -1158,10 +1198,6 @@ async fn run_worker_actor(mut state: WorkerActorState) {
                 state.teardown_vm().await;
                 state.log("PowerOff (TeardownVM) completed");
                 reply.send(state.record_result(Ok(())));
-            }
-            WorkerRequest::QueryState(reply) => {
-                let res = state.handle_query_state().await;
-                reply.send(state.record_result(res));
             }
         }
     }
