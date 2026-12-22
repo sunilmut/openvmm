@@ -103,6 +103,44 @@ impl TryFrom<u32> for GuestPowerOp {
     }
 }
 
+/// KVP pool selector matching Hyper-V `IC_KVP_EXCHANGE_POOL`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum KvpPool {
+    /// Host-to-guest external pool (`ICKvpExchangePoolExternal = 0`).
+    External,
+    /// Guest-to-host pool (`ICKvpExchangePoolGuest = 1`).
+    Guest,
+    /// Guest intrinsic/auto pool (`ICKvpExchangePoolAuto = 2`).
+    Auto,
+    /// Host intrinsic/auto-external pool (`ICKvpExchangePoolAutoExternal = 3`).
+    AutoExternal,
+}
+
+impl TryFrom<u32> for KvpPool {
+    type Error = anyhow::Error;
+
+    fn try_from(raw: u32) -> Result<Self, Self::Error> {
+        match raw {
+            0 => Ok(Self::External),
+            1 => Ok(Self::Guest),
+            2 => Ok(Self::Auto),
+            3 => Ok(Self::AutoExternal),
+            other => bail!("invalid KvpPool value {other} (expected 0..=3)"),
+        }
+    }
+}
+
+impl From<KvpPool> for vmservice::KvpPool {
+    fn from(pool: KvpPool) -> Self {
+        match pool {
+            KvpPool::External => Self::External,
+            KvpPool::Guest => Self::Guest,
+            KvpPool::Auto => Self::Auto,
+            KvpPool::AutoExternal => Self::AutoExternal,
+        }
+    }
+}
+
 /// Host-controlled worker launch policy and OS handles passed separately from
 /// VM configuration JSON.
 pub struct HostLaunchParams {
@@ -121,6 +159,9 @@ pub struct HostLaunchParams {
     pub worker_process_token: Option<OwnedHandle>,
     /// Optional callback invoked when `WaitVM` observes a guest-initiated halt.
     pub on_guest_halt: Option<GuestHaltCallback>,
+    /// Optional directory containing a previously saved OpenVMM snapshot to
+    /// restore (`RestoreVM`) instead of cold-creating via `CreateVM`.
+    pub restore_from_dir: Option<PathBuf>,
 }
 
 /// Validated SCSI disk attachment.
@@ -207,6 +248,8 @@ pub struct WorkerConfig {
     pub worker_process_token: Option<OwnedHandle>,
     /// Optional callback invoked when `WaitVM` observes a guest-initiated halt.
     pub on_guest_halt: Option<GuestHaltCallback>,
+    /// Optional snapshot directory to restore from via `RestoreVM`.
+    pub restore_from_dir: Option<PathBuf>,
 }
 
 fn non_empty_string(opt: Option<String>) -> Option<String> {
@@ -449,6 +492,7 @@ impl WorkerConfig {
             nics,
             worker_process_token: host.worker_process_token,
             on_guest_halt: host.on_guest_halt,
+            restore_from_dir: host.restore_from_dir,
         };
         config.validate()?;
         Ok(config)
@@ -515,18 +559,23 @@ impl WorkerConfig {
         Ok(())
     }
 
-    /// Translates this configuration into an `openvmm_ttrpc_vmservice::CreateVmRequest`.
-    pub fn to_create_vm_request(
+    /// Builds the core `vmservice::VmConfig` shared by `CreateVM` and `RestoreVM`.
+    pub fn to_vm_config(
         &self,
         com2_pipe_path: &str,
         com2_sddl: Option<&str>,
         com1_connect: bool,
         com1_sddl: Option<&str>,
-    ) -> anyhow::Result<vmservice::CreateVmRequest> {
+        memory_backing_file: Option<&Path>,
+    ) -> anyhow::Result<vmservice::VmConfig> {
         self.validate()?;
 
         let firmware_path =
             path_to_utf8(&self.firmware_path).context("firmware_path is not valid UTF-8")?;
+
+        let backing_file_path = memory_backing_file
+            .map(|p| path_to_utf8(p).context("memory_backing_file is not valid UTF-8"))
+            .transpose()?;
 
         let mut scsi_disks = Vec::with_capacity(self.scsi_disks.len());
         for disk in &self.scsi_disks {
@@ -630,28 +679,83 @@ impl WorkerConfig {
                 }),
             });
 
-        Ok(vmservice::CreateVmRequest {
-            config: Some(vmservice::VmConfig {
-                memory_config: Some(vmservice::MemoryConfig {
-                    memory_mb: self.memory_mb,
-                    ..Default::default()
-                }),
-                processor_config: Some(vmservice::ProcessorConfig {
-                    processor_count: self.processor_count,
-                    ..Default::default()
-                }),
-                devices_config,
-                serial_config,
-                boot_config: Some(vmservice::vm_config::BootConfig::Uefi(vmservice::Uefi {
-                    firmware_path,
-                    initial_variables,
-                    secure_boot_enabled: self.secure_boot_enabled,
-                })),
-                guest_power_actions,
-                smbios_config,
+        // When `vm_id` is a valid non-zero Windows VM GUID, bind native kernel
+        // `AF_HYPERV` (`\Device\VmbusProxy` + `\\.\VMBusPipe\partition\{<id>}`)
+        // so Windows host tools (PowerShell Direct, HvSocket) connect natively.
+        let hvsocket_config =
+            parse_non_zero_guid(&self.vm_id)
+                .ok()
+                .map(|guid| vmservice::HvSocketConfig {
+                    path: String::new(),
+                    windows_vm_id: guid.to_string(),
+                });
+
+        Ok(vmservice::VmConfig {
+            memory_config: Some(vmservice::MemoryConfig {
+                memory_mb: self.memory_mb,
+                backing_file_path,
                 ..Default::default()
             }),
+            processor_config: Some(vmservice::ProcessorConfig {
+                processor_count: self.processor_count,
+                ..Default::default()
+            }),
+            devices_config,
+            serial_config,
+            boot_config: Some(vmservice::vm_config::BootConfig::Uefi(vmservice::Uefi {
+                firmware_path,
+                initial_variables,
+                secure_boot_enabled: self.secure_boot_enabled,
+            })),
+            hvsocket_config,
+            guest_power_actions,
+            smbios_config,
+            ..Default::default()
+        })
+    }
+
+    /// Translates this configuration into an `openvmm_ttrpc_vmservice::CreateVmRequest`.
+    pub fn to_create_vm_request(
+        &self,
+        com2_pipe_path: &str,
+        com2_sddl: Option<&str>,
+        com1_connect: bool,
+        com1_sddl: Option<&str>,
+        memory_backing_file: Option<&Path>,
+    ) -> anyhow::Result<vmservice::CreateVmRequest> {
+        let vm_config = self.to_vm_config(
+            com2_pipe_path,
+            com2_sddl,
+            com1_connect,
+            com1_sddl,
+            memory_backing_file,
+        )?;
+        Ok(vmservice::CreateVmRequest {
+            config: Some(vm_config),
             log_id: self.vm_id.clone(),
+        })
+    }
+
+    /// Translates this configuration into an `openvmm_ttrpc_vmservice::RestoreVmRequest`
+    /// (paused until `start`/`resume` is called, matching `CreateVM` semantics).
+    pub fn to_restore_vm_request(
+        &self,
+        source_dir: &Path,
+        com2_pipe_path: &str,
+        com2_sddl: Option<&str>,
+        com1_connect: bool,
+        com1_sddl: Option<&str>,
+    ) -> anyhow::Result<vmservice::RestoreVmRequest> {
+        let source_dir = path_to_utf8(source_dir).context("restore_from_dir is not valid UTF-8")?;
+        // RestoreVM forbids `MemoryConfig.backing_file_path`.
+        let vm_config =
+            self.to_vm_config(com2_pipe_path, com2_sddl, com1_connect, com1_sddl, None)?;
+        Ok(vmservice::RestoreVmRequest {
+            source_dir,
+            config: Some(vm_config),
+            expected_snapshot_id: None,
+            resume: false,
+            kind: vmservice::RestoreKind::SameVm as i32,
         })
     }
 }
@@ -750,6 +854,7 @@ mod tests {
             com1_pipe_mode: SerialPipeMode::Auto,
             worker_process_token: None,
             on_guest_halt: None,
+            restore_from_dir: None,
         }
     }
 
@@ -839,11 +944,24 @@ mod tests {
                 Some("D:P(A;;GA;;;SY)(A;;GA;;;BA)"),
                 false,
                 Some("D:P(A;;GA;;;SY)(A;;GRGW;;;BA)"),
+                Some(Path::new(r"C:\test\logs\run\nonce\ram.bin")),
             )
             .expect("valid request");
         assert_eq!(req.log_id, cfg.vm_id);
         let vm = req.config.expect("vm config");
-        assert_eq!(vm.memory_config.expect("mem").memory_mb, 2048);
+        let mem = vm.memory_config.expect("mem");
+        assert_eq!(mem.memory_mb, 2048);
+        assert_eq!(
+            mem.backing_file_path.as_deref(),
+            Some(r"C:\test\logs\run\nonce\ram.bin")
+        );
+        assert_eq!(
+            vm.hvsocket_config
+                .as_ref()
+                .expect("hvsocket_config")
+                .windows_vm_id,
+            "921fbd7e-0437-4136-a386-b25ac2f562ff"
+        );
         assert_eq!(vm.processor_config.expect("proc").processor_count, 2);
 
         let power = vm.guest_power_actions.expect("guest_power_actions");
@@ -933,6 +1051,7 @@ mod tests {
                 Some("D:P(A;;GA;;;SY)(A;;GA;;;BA)"),
                 true,
                 Some("D:P(A;;GA;;;SY)(A;;GRGW;;;BA)"),
+                None,
             )
             .expect("valid client-mode request");
         let client_ports = client_req

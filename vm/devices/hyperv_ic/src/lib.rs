@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 mod common;
+pub mod heartbeat;
 pub mod kvp;
 pub mod resolver;
 pub mod shutdown;

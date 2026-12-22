@@ -11,9 +11,13 @@
 #![expect(unsafe_code)]
 
 use crate::config::HostLaunchParams;
+use crate::config::KvpPool;
 use crate::config::WorkerConfig;
 use crate::hcs_schema::MAX_HCS_JSON_BYTES;
 use crate::win32;
+use crate::worker::FormattedKvpIpInfo;
+use crate::worker::HeartbeatAppState;
+use crate::worker::HeartbeatStatus;
 use crate::worker::OpenVmmWorker;
 use crate::worker::VmState;
 use std::any::Any;
@@ -123,6 +127,9 @@ pub enum OpenVmmVmmsVmState {
     Running = 2,
     /// VM is halted.
     Halted = 3,
+    /// Guest-halt callback only: the guest rebooted and the VM was reset in
+    /// place and is running again. Never returned by `queryState`.
+    GuestReset = 4,
 }
 
 impl From<VmState> for OpenVmmVmmsVmState {
@@ -132,6 +139,7 @@ impl From<VmState> for OpenVmmVmmsVmState {
             VmState::Paused => Self::Paused,
             VmState::Running => Self::Running,
             VmState::Halted => Self::Halted,
+            VmState::GuestReset => Self::GuestReset,
         }
     }
 }
@@ -146,6 +154,77 @@ pub enum OpenVmmVmmsGuestPowerOp {
     Reboot = 2,
     /// Cooperative guest hibernate via Hyper-V Shutdown IC.
     Hibernate = 3,
+}
+
+/// Operational status reported by the Hyper-V Heartbeat IC.
+#[repr(u32)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum OpenVmmVmmsHeartbeatStatus {
+    /// VMBus channel is disconnected or not yet negotiated.
+    Disconnected = 0,
+    /// Negotiated, awaiting initial guest heartbeat reply.
+    NoContact = 1,
+    /// Guest is actively responding to heartbeats.
+    Ok = 2,
+    /// Guest stopped responding after previously succeeding.
+    LostCommunication = 3,
+}
+
+impl From<HeartbeatStatus> for OpenVmmVmmsHeartbeatStatus {
+    fn from(s: HeartbeatStatus) -> Self {
+        match s {
+            HeartbeatStatus::Disconnected => Self::Disconnected,
+            HeartbeatStatus::NoContact => Self::NoContact,
+            HeartbeatStatus::Ok => Self::Ok,
+            HeartbeatStatus::LostCommunication => Self::LostCommunication,
+        }
+    }
+}
+
+/// Guest application health state reported by Heartbeat IC v3.1+.
+#[repr(u32)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum OpenVmmVmmsHeartbeatAppState {
+    /// Application health unknown or protocol < v3.1.
+    Unknown = 0,
+    /// Guest applications healthy.
+    Healthy = 1,
+    /// Guest reported critical application health failure.
+    Critical = 2,
+}
+
+impl From<HeartbeatAppState> for OpenVmmVmmsHeartbeatAppState {
+    fn from(s: HeartbeatAppState) -> Self {
+        match s {
+            HeartbeatAppState::Unknown => Self::Unknown,
+            HeartbeatAppState::Healthy => Self::Healthy,
+            HeartbeatAppState::Critical => Self::Critical,
+        }
+    }
+}
+
+/// Fixed-size inline UTF-16 guest IP configuration structure matching
+/// `OpenVmmVmmsKvpIpInfo` in `include/openvmm_vmms_abi.h`.
+#[repr(C)]
+pub struct OpenVmmVmmsKvpIpInfo {
+    /// Must equal `size_of::<OpenVmmVmmsKvpIpInfo>() as u32`.
+    pub struct_size: u32,
+    /// Address family bitmap (`0=None, 1=IPv4, 2=IPv6, 3=IPv4v6`).
+    pub address_family: u8,
+    /// Non-zero when DHCP is enabled.
+    pub dhcp_enabled: u8,
+    /// Number of valid entries in `origins` (`0..=128`).
+    pub origin_count: u16,
+    /// Flattened IPv4 + IPv6 address origins (`0=Unknown, 1=Other, 2=Static`).
+    pub origins: [u16; 128],
+    /// Semicolon-delimited NUL-terminated UTF-16 IP addresses.
+    pub ip_addresses: [u16; 1024],
+    /// Semicolon-delimited NUL-terminated UTF-16 subnets / prefix lengths.
+    pub subnets: [u16; 1024],
+    /// Semicolon-delimited NUL-terminated UTF-16 default gateways.
+    pub gateways: [u16; 512],
+    /// Semicolon-delimited NUL-terminated UTF-16 DNS servers.
+    pub dns_servers: [u16; 1024],
 }
 
 /// Optional callback invoked when the guest halts on its own (e.g., guest ACPI
@@ -188,6 +267,10 @@ pub struct OpenVmmVmmsCreateParams {
     pub on_guest_halt: Option<OpenVmmVmmsOnGuestHaltFn>,
     /// Opaque caller context pointer passed to `on_guest_halt`.
     pub on_guest_halt_context: *mut c_void,
+    /// Optional UTF-16 NUL-terminated directory containing a saved OpenVMM
+    /// snapshot (`manifest.json`, `state.bin`, `memory.bin`). When non-null,
+    /// `create_worker` restores the VM paused via `RestoreVM`.
+    pub restore_directory: *const u16,
 }
 
 /// Function table returned by [`OpenVmmVmmsGetApi`] for ABI version 1.
@@ -246,6 +329,62 @@ pub struct OpenVmmVmmsApiV1 {
         operation: u32,
         force: u8,
     ) -> HRESULT,
+    /// Performs an in-place hard reset (`ResetVM`) of the VM.
+    pub reset: unsafe extern "system" fn(worker: *mut OpenVmmVmmsWorker) -> HRESULT,
+    /// Captures guest memory and device state to `destination_directory`
+    /// (`SaveVM`) and tears down the VM so the snapshot is persisted cleanly.
+    pub save: unsafe extern "system" fn(
+        worker: *mut OpenVmmVmmsWorker,
+        destination_directory: *const u16,
+    ) -> HRESULT,
+    /// Queries the live Hyper-V Heartbeat Integration Component status.
+    pub get_heartbeat_status: unsafe extern "system" fn(
+        worker: *mut OpenVmmVmmsWorker,
+        status: *mut OpenVmmVmmsHeartbeatStatus,
+        app_state: *mut OpenVmmVmmsHeartbeatAppState,
+    ) -> HRESULT,
+    /// Queries whether the guest Hyper-V KVP Integration Component is connected.
+    pub get_kvp_status:
+        unsafe extern "system" fn(worker: *mut OpenVmmVmmsWorker, connected: *mut u8) -> HRESULT,
+    /// Enumerates a single guest KVP entry at `(pool, index)`.
+    pub kvp_enumerate: unsafe extern "system" fn(
+        worker: *mut OpenVmmVmmsWorker,
+        pool: u32,
+        index: u32,
+        key_buffer: *mut u16,
+        key_buffer_chars: u32,
+        value_buffer: *mut u16,
+        value_buffer_chars: u32,
+    ) -> HRESULT,
+    /// Sets a string key/value pair in a guest KVP pool.
+    pub kvp_set: unsafe extern "system" fn(
+        worker: *mut OpenVmmVmmsWorker,
+        pool: u32,
+        key: *const u16,
+        value: *const u16,
+    ) -> HRESULT,
+    /// Deletes a key from a guest KVP pool.
+    pub kvp_delete: unsafe extern "system" fn(
+        worker: *mut OpenVmmVmmsWorker,
+        pool: u32,
+        key: *const u16,
+    ) -> HRESULT,
+    /// Queries guest network adapter IP configuration via KVP IC v5.
+    pub kvp_get_ip_info: unsafe extern "system" fn(
+        worker: *mut OpenVmmVmmsWorker,
+        mac_address: *const u16,
+        out_info: *mut OpenVmmVmmsKvpIpInfo,
+    ) -> HRESULT,
+    /// Configures guest network adapter IP settings via KVP IC v5.
+    pub kvp_set_ip_info: unsafe extern "system" fn(
+        worker: *mut OpenVmmVmmsWorker,
+        adapter_id: *const u16,
+        info: *const OpenVmmVmmsKvpIpInfo,
+    ) -> HRESULT,
+    /// Queries whether the guest Hyper-V Shutdown Integration Component is
+    /// connected (channel open and version negotiated).
+    pub get_shutdown_ic_status:
+        unsafe extern "system" fn(worker: *mut OpenVmmVmmsWorker, connected: *mut u8) -> HRESULT,
 }
 
 /// Primary DLL entry point returning the versioned [`OpenVmmVmmsApiV1`] table.
@@ -290,6 +429,16 @@ pub unsafe extern "system" fn OpenVmmVmmsGetApi(
             query_state: abi_query_state,
             get_last_error_message: abi_get_last_error_message,
             guest_shutdown: abi_guest_shutdown,
+            reset: abi_reset,
+            save: abi_save,
+            get_heartbeat_status: abi_get_heartbeat_status,
+            get_kvp_status: abi_get_kvp_status,
+            kvp_enumerate: abi_kvp_enumerate,
+            kvp_set: abi_kvp_set,
+            kvp_delete: abi_kvp_delete,
+            kvp_get_ip_info: abi_kvp_get_ip_info,
+            kvp_set_ip_info: abi_kvp_set_ip_info,
+            get_shutdown_ic_status: abi_get_shutdown_ic_status,
         };
         win32::HR_OK
     })
@@ -406,6 +555,15 @@ unsafe extern "system" fn abi_create_worker(
             }) as crate::config::GuestHaltCallback
         });
 
+        // SAFETY: Caller guarantees `params.restore_directory` is null or NUL-terminated UTF-16.
+        let Ok(restore_from_dir) =
+            (unsafe { read_optional_wide_os_string(params.restore_directory) })
+                .map(|opt| opt.map(PathBuf::from))
+        else {
+            set_last_thread_error("params.restore_directory is invalid UTF-16");
+            return win32::HR_INVALIDARG;
+        };
+
         let host = HostLaunchParams {
             vm_id,
             openvmm_path,
@@ -414,6 +572,7 @@ unsafe extern "system" fn abi_create_worker(
             com1_pipe_mode,
             worker_process_token,
             on_guest_halt,
+            restore_from_dir,
         };
 
         let config = match WorkerConfig::from_hcs_json(host, vm_config_json) {
@@ -605,6 +764,343 @@ unsafe extern "system" fn abi_guest_shutdown(
 /// # Safety
 ///
 /// `worker` must be a live handle returned by `abi_create_worker`.
+unsafe extern "system" fn abi_reset(worker: *mut OpenVmmVmmsWorker) -> HRESULT {
+    ffi_try_hr(|| {
+        if worker.is_null() {
+            return win32::HR_POINTER;
+        }
+        // SAFETY: `worker` is a live `OpenVmmWorker` created by `abi_create_worker`.
+        let worker = unsafe { &*worker.cast::<OpenVmmWorker>() };
+        match worker.reset() {
+            Ok(()) => win32::HR_OK,
+            Err(err) => win32::hr_from_error(&err),
+        }
+    })
+}
+
+/// # Safety
+///
+/// `worker` must be a live handle returned by `abi_create_worker` and
+/// `destination_directory` must be a NUL-terminated UTF-16 path string.
+unsafe extern "system" fn abi_save(
+    worker: *mut OpenVmmVmmsWorker,
+    destination_directory: *const u16,
+) -> HRESULT {
+    ffi_try_hr(|| {
+        if worker.is_null() || destination_directory.is_null() {
+            return win32::HR_POINTER;
+        }
+        // SAFETY: Caller guarantees `destination_directory` is NUL-terminated UTF-16.
+        let Ok(dest) = (unsafe { read_required_wide_path(destination_directory) }) else {
+            return win32::HR_INVALIDARG;
+        };
+        // SAFETY: `worker` is a live `OpenVmmWorker` created by `abi_create_worker`.
+        let worker = unsafe { &*worker.cast::<OpenVmmWorker>() };
+        match worker.save(dest) {
+            Ok(()) => win32::HR_OK,
+            Err(err) => win32::hr_from_error(&err),
+        }
+    })
+}
+
+/// # Safety
+///
+/// `worker` must be a live handle returned by `abi_create_worker`; `status` and
+/// `app_state` must be valid writable pointers.
+unsafe extern "system" fn abi_get_heartbeat_status(
+    worker: *mut OpenVmmVmmsWorker,
+    status: *mut OpenVmmVmmsHeartbeatStatus,
+    app_state: *mut OpenVmmVmmsHeartbeatAppState,
+) -> HRESULT {
+    ffi_try_hr(|| {
+        if worker.is_null() || status.is_null() || app_state.is_null() {
+            return win32::HR_POINTER;
+        }
+        // SAFETY: `worker` is a live `OpenVmmWorker`.
+        let worker = unsafe { &*worker.cast::<OpenVmmWorker>() };
+        match worker.get_heartbeat_status() {
+            Ok(info) => {
+                // SAFETY: `status` and `app_state` are non-null and writable.
+                unsafe {
+                    *status = OpenVmmVmmsHeartbeatStatus::from(info.status);
+                    *app_state = OpenVmmVmmsHeartbeatAppState::from(info.app_state);
+                }
+                win32::HR_OK
+            }
+            Err(err) => win32::hr_from_error(&err),
+        }
+    })
+}
+
+/// # Safety
+///
+/// `worker` must be a live handle returned by `abi_create_worker` and
+/// `connected` must be a valid writable pointer.
+unsafe extern "system" fn abi_get_kvp_status(
+    worker: *mut OpenVmmVmmsWorker,
+    connected: *mut u8,
+) -> HRESULT {
+    ffi_try_hr(|| {
+        if worker.is_null() || connected.is_null() {
+            return win32::HR_POINTER;
+        }
+        // SAFETY: `worker` is a live `OpenVmmWorker`.
+        let worker = unsafe { &*worker.cast::<OpenVmmWorker>() };
+        match worker.get_kvp_status() {
+            Ok(is_connected) => {
+                // SAFETY: `connected` is non-null and writable.
+                unsafe {
+                    *connected = u8::from(is_connected);
+                }
+                win32::HR_OK
+            }
+            Err(err) => win32::hr_from_error(&err),
+        }
+    })
+}
+
+/// # Safety
+///
+/// `worker` must be a live handle returned by `abi_create_worker` and
+/// `connected` must be a valid writable pointer.
+unsafe extern "system" fn abi_get_shutdown_ic_status(
+    worker: *mut OpenVmmVmmsWorker,
+    connected: *mut u8,
+) -> HRESULT {
+    ffi_try_hr(|| {
+        if worker.is_null() || connected.is_null() {
+            return win32::HR_POINTER;
+        }
+        // SAFETY: `worker` is a live `OpenVmmWorker`.
+        let worker = unsafe { &*worker.cast::<OpenVmmWorker>() };
+        match worker.get_shutdown_ic_status() {
+            Ok(is_connected) => {
+                // SAFETY: `connected` is non-null and writable.
+                unsafe {
+                    *connected = u8::from(is_connected);
+                }
+                win32::HR_OK
+            }
+            Err(err) => win32::hr_from_error(&err),
+        }
+    })
+}
+
+/// # Safety
+///
+/// `worker` must be live; `key_buffer` and `value_buffer` must be writable for
+/// `key_buffer_chars` and `value_buffer_chars` UTF-16 code units respectively.
+unsafe extern "system" fn abi_kvp_enumerate(
+    worker: *mut OpenVmmVmmsWorker,
+    pool: u32,
+    index: u32,
+    key_buffer: *mut u16,
+    key_buffer_chars: u32,
+    value_buffer: *mut u16,
+    value_buffer_chars: u32,
+) -> HRESULT {
+    ffi_try_hr(|| {
+        if worker.is_null() || key_buffer.is_null() || value_buffer.is_null() {
+            return win32::HR_POINTER;
+        }
+        if key_buffer_chars == 0 || value_buffer_chars == 0 {
+            return win32::HR_INVALIDARG;
+        }
+        let Ok(pool) = KvpPool::try_from(pool) else {
+            return win32::HR_INVALIDARG;
+        };
+        // SAFETY: `worker` is a live `OpenVmmWorker`.
+        let worker = unsafe { &*worker.cast::<OpenVmmWorker>() };
+        match worker.kvp_enumerate(pool, index) {
+            Ok(Some((key, value))) => {
+                // SAFETY: Caller guarantees both output buffers are writable for their lengths.
+                let key_slice = unsafe {
+                    std::slice::from_raw_parts_mut(key_buffer, key_buffer_chars as usize)
+                };
+                // SAFETY: Caller guarantees `value_buffer` is writable for `value_buffer_chars`.
+                let val_slice = unsafe {
+                    std::slice::from_raw_parts_mut(value_buffer, value_buffer_chars as usize)
+                };
+                if !write_utf16_nul(key_slice, &key) || !write_utf16_nul(val_slice, &value) {
+                    return win32::hr_from_win32(122); // ERROR_INSUFFICIENT_BUFFER
+                }
+                win32::HR_OK
+            }
+            Ok(None) => win32::hr_from_win32(259), // ERROR_NO_MORE_ITEMS
+            Err(err) => win32::hr_from_error(&err),
+        }
+    })
+}
+
+/// # Safety
+///
+/// `worker` must be live; `key` and `value` must be NUL-terminated UTF-16 strings.
+unsafe extern "system" fn abi_kvp_set(
+    worker: *mut OpenVmmVmmsWorker,
+    pool: u32,
+    key: *const u16,
+    value: *const u16,
+) -> HRESULT {
+    ffi_try_hr(|| {
+        if worker.is_null() || key.is_null() || value.is_null() {
+            return win32::HR_POINTER;
+        }
+        let Ok(pool) = KvpPool::try_from(pool) else {
+            return win32::HR_INVALIDARG;
+        };
+        // SAFETY: Caller guarantees `key` and `value` are NUL-terminated UTF-16.
+        let Ok(key) = (unsafe { read_required_wide_string(key) }) else {
+            return win32::HR_INVALIDARG;
+        };
+        // SAFETY: Caller guarantees `value` is a NUL-terminated UTF-16 string.
+        let value = unsafe { read_optional_wide_os_string(value) };
+        let Ok(value) = value.and_then(|opt| match opt {
+            Some(s) => s.into_string().map_err(|_| win32::HR_INVALIDARG),
+            None => Ok(String::new()),
+        }) else {
+            return win32::HR_INVALIDARG;
+        };
+        // SAFETY: `worker` is a live `OpenVmmWorker`.
+        let worker = unsafe { &*worker.cast::<OpenVmmWorker>() };
+        match worker.kvp_set(pool, key, value) {
+            Ok(()) => win32::HR_OK,
+            Err(err) => win32::hr_from_error(&err),
+        }
+    })
+}
+
+/// # Safety
+///
+/// `worker` must be live; `key` must be a NUL-terminated UTF-16 string.
+unsafe extern "system" fn abi_kvp_delete(
+    worker: *mut OpenVmmVmmsWorker,
+    pool: u32,
+    key: *const u16,
+) -> HRESULT {
+    ffi_try_hr(|| {
+        if worker.is_null() || key.is_null() {
+            return win32::HR_POINTER;
+        }
+        let Ok(pool) = KvpPool::try_from(pool) else {
+            return win32::HR_INVALIDARG;
+        };
+        // SAFETY: Caller guarantees `key` is NUL-terminated UTF-16.
+        let Ok(key) = (unsafe { read_required_wide_string(key) }) else {
+            return win32::HR_INVALIDARG;
+        };
+        // SAFETY: `worker` is a live `OpenVmmWorker`.
+        let worker = unsafe { &*worker.cast::<OpenVmmWorker>() };
+        match worker.kvp_delete(pool, key) {
+            Ok(()) => win32::HR_OK,
+            Err(err) => win32::hr_from_error(&err),
+        }
+    })
+}
+
+/// # Safety
+///
+/// `worker` must be live, `mac_address` must be NUL-terminated UTF-16, and
+/// `out_info` must point to a writable [`OpenVmmVmmsKvpIpInfo`] with valid
+/// `struct_size`.
+unsafe extern "system" fn abi_kvp_get_ip_info(
+    worker: *mut OpenVmmVmmsWorker,
+    mac_address: *const u16,
+    out_info: *mut OpenVmmVmmsKvpIpInfo,
+) -> HRESULT {
+    ffi_try_hr(|| {
+        if worker.is_null() || mac_address.is_null() || out_info.is_null() {
+            return win32::HR_POINTER;
+        }
+        // SAFETY: `out_info` is non-null; validate `struct_size` before writing.
+        let out = unsafe { &mut *out_info };
+        let expected_size = size_of::<OpenVmmVmmsKvpIpInfo>() as u32;
+        if out.struct_size != expected_size {
+            return win32::HR_INVALIDARG;
+        }
+        // SAFETY: Caller guarantees `mac_address` is NUL-terminated UTF-16.
+        let Ok(mac) = (unsafe { read_required_wide_string(mac_address) }) else {
+            return win32::HR_INVALIDARG;
+        };
+        // SAFETY: `worker` is a live `OpenVmmWorker`.
+        let worker = unsafe { &*worker.cast::<OpenVmmWorker>() };
+        match worker.kvp_get_ip_info(mac) {
+            Ok(info) => {
+                out.address_family = info.address_family;
+                out.dhcp_enabled = u8::from(info.dhcp_enabled);
+                let count = info.origins.len().min(out.origins.len());
+                out.origin_count = count as u16;
+                out.origins.fill(0);
+                out.origins[..count].copy_from_slice(&info.origins[..count]);
+                if !write_utf16_nul(&mut out.ip_addresses, &info.ip_addresses)
+                    || !write_utf16_nul(&mut out.subnets, &info.subnets)
+                    || !write_utf16_nul(&mut out.gateways, &info.gateways)
+                    || !write_utf16_nul(&mut out.dns_servers, &info.dns_servers)
+                {
+                    return win32::hr_from_win32(122); // ERROR_INSUFFICIENT_BUFFER
+                }
+                win32::HR_OK
+            }
+            Err(err) => win32::hr_from_error(&err),
+        }
+    })
+}
+
+/// # Safety
+///
+/// `worker` must be live, `adapter_id` must be NUL-terminated UTF-16, and
+/// `info` must point to a readable [`OpenVmmVmmsKvpIpInfo`] with valid
+/// `struct_size`.
+unsafe extern "system" fn abi_kvp_set_ip_info(
+    worker: *mut OpenVmmVmmsWorker,
+    adapter_id: *const u16,
+    info: *const OpenVmmVmmsKvpIpInfo,
+) -> HRESULT {
+    ffi_try_hr(|| {
+        if worker.is_null() || adapter_id.is_null() || info.is_null() {
+            return win32::HR_POINTER;
+        }
+        // SAFETY: `info` is non-null; validate `struct_size`.
+        let info = unsafe { &*info };
+        if info.struct_size != size_of::<OpenVmmVmmsKvpIpInfo>() as u32 {
+            return win32::HR_INVALIDARG;
+        }
+        // SAFETY: Caller guarantees `adapter_id` is NUL-terminated UTF-16.
+        let Ok(adapter_id) = (unsafe { read_required_wide_string(adapter_id) }) else {
+            return win32::HR_INVALIDARG;
+        };
+        let Ok(ip_addresses) = read_fixed_wide_string(&info.ip_addresses) else {
+            return win32::HR_INVALIDARG;
+        };
+        let Ok(subnets) = read_fixed_wide_string(&info.subnets) else {
+            return win32::HR_INVALIDARG;
+        };
+        let Ok(gateways) = read_fixed_wide_string(&info.gateways) else {
+            return win32::HR_INVALIDARG;
+        };
+        let Ok(dns_servers) = read_fixed_wide_string(&info.dns_servers) else {
+            return win32::HR_INVALIDARG;
+        };
+        let formatted = FormattedKvpIpInfo {
+            address_family: info.address_family,
+            dhcp_enabled: info.dhcp_enabled != 0,
+            origins: Vec::new(),
+            ip_addresses,
+            subnets,
+            gateways,
+            dns_servers,
+        };
+        // SAFETY: `worker` is a live `OpenVmmWorker`.
+        let worker = unsafe { &*worker.cast::<OpenVmmWorker>() };
+        match worker.kvp_set_ip_info(adapter_id, formatted) {
+            Ok(()) => win32::HR_OK,
+            Err(err) => win32::hr_from_error(&err),
+        }
+    })
+}
+
+/// # Safety
+///
+/// `worker` must be a live handle returned by `abi_create_worker`.
 unsafe extern "system" fn abi_power_off(worker: *mut OpenVmmVmmsWorker) -> HRESULT {
     ffi_try_hr(|| {
         if worker.is_null() {
@@ -733,6 +1229,24 @@ unsafe fn read_required_wide_string(ptr: *const u16) -> Result<String, HRESULT> 
     }
 }
 
+/// Encodes `s` into `dest` as a NUL-terminated UTF-16 string. Returns `false`
+/// if `dest` is too small to fit the string plus its NUL terminator.
+fn write_utf16_nul(dest: &mut [u16], s: &str) -> bool {
+    let encoded: Vec<u16> = s.encode_utf16().collect();
+    if encoded.len() + 1 > dest.len() {
+        return false;
+    }
+    dest[..encoded.len()].copy_from_slice(&encoded);
+    dest[encoded.len()] = 0;
+    true
+}
+
+/// Reads a NUL-terminated UTF-16 string from a fixed-size inline array.
+fn read_fixed_wide_string(buf: &[u16]) -> Result<String, HRESULT> {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16(&buf[..len]).map_err(|_| win32::HR_INVALIDARG)
+}
+
 /// # Safety
 ///
 /// Same preconditions as [`read_optional_wide_os_string`].
@@ -767,7 +1281,7 @@ mod tests {
 
         #[cfg(target_pointer_width = "64")]
         {
-            assert_eq!(size_of::<OpenVmmVmmsCreateParams>(), 80);
+            assert_eq!(size_of::<OpenVmmVmmsCreateParams>(), 88);
             assert_eq!(align_of::<OpenVmmVmmsCreateParams>(), 8);
             assert_eq!(offset_of!(OpenVmmVmmsCreateParams, struct_size), 0);
             assert_eq!(offset_of!(OpenVmmVmmsCreateParams, vm_id), 8);
@@ -790,8 +1304,9 @@ mod tests {
                 offset_of!(OpenVmmVmmsCreateParams, on_guest_halt_context),
                 72
             );
+            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, restore_directory), 80);
 
-            assert_eq!(size_of::<OpenVmmVmmsApiV1>(), 104);
+            assert_eq!(size_of::<OpenVmmVmmsApiV1>(), 184);
             assert_eq!(align_of::<OpenVmmVmmsApiV1>(), 8);
             assert_eq!(offset_of!(OpenVmmVmmsApiV1, struct_size), 0);
             assert_eq!(offset_of!(OpenVmmVmmsApiV1, abi_version), 4);
@@ -807,6 +1322,16 @@ mod tests {
             assert_eq!(offset_of!(OpenVmmVmmsApiV1, query_state), 80);
             assert_eq!(offset_of!(OpenVmmVmmsApiV1, get_last_error_message), 88);
             assert_eq!(offset_of!(OpenVmmVmmsApiV1, guest_shutdown), 96);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, reset), 104);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, save), 112);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, get_heartbeat_status), 120);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, get_kvp_status), 128);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, kvp_enumerate), 136);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, kvp_set), 144);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, kvp_delete), 152);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, kvp_get_ip_info), 160);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, kvp_set_ip_info), 168);
+            assert_eq!(offset_of!(OpenVmmVmmsApiV1, get_shutdown_ic_status), 176);
         }
     }
 
@@ -880,6 +1405,7 @@ mod tests {
                 worker_process_token: ptr::null_mut(),
                 on_guest_halt: None,
                 on_guest_halt_context: ptr::null_mut(),
+                restore_directory: ptr::null(),
             };
 
             // Non-zero reserved byte must be rejected.
