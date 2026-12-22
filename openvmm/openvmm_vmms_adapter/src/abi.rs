@@ -16,6 +16,8 @@ use crate::hcs_schema::MAX_HCS_JSON_BYTES;
 use crate::win32;
 use crate::worker::OpenVmmWorker;
 use crate::worker::VmState;
+use crate::worker::WorkerEvent;
+use crate::worker::WorkerEventKind;
 use std::any::Any;
 use std::cell::RefCell;
 use std::ffi::OsString;
@@ -392,18 +394,24 @@ unsafe extern "system" fn abi_create_worker(
             }
         };
 
-        let on_guest_halt = params.on_guest_halt.map(|cb| {
+        let on_event = params.on_guest_halt.map(|cb| {
             let ctx_addr = params.on_guest_halt_context as usize;
-            Arc::new(move |state: VmState| {
+            Arc::new(move |event: WorkerEvent| {
+                if event.kind != WorkerEventKind::GuestHalted {
+                    return;
+                }
                 ffi_try_void(|| {
                     // SAFETY: Caller guarantees `on_guest_halt` is thread-safe
                     // and `ctx_addr` remains valid until `destroy_worker`
-                    // returns (which cancels and joins `wait_vm_task` first).
+                    // returns (which waits for the event forwarding task).
                     unsafe {
-                        cb(ctx_addr as *mut c_void, OpenVmmVmmsVmState::from(state));
+                        cb(
+                            ctx_addr as *mut c_void,
+                            OpenVmmVmmsVmState::from(VmState::Halted),
+                        );
                     }
                 });
-            }) as crate::config::GuestHaltCallback
+            }) as crate::worker::WorkerEventCallback
         });
 
         let host = HostLaunchParams {
@@ -413,7 +421,7 @@ unsafe extern "system" fn abi_create_worker(
             log_directory,
             com1_pipe_mode,
             worker_process_token,
-            on_guest_halt,
+            on_event,
         };
 
         let config = match WorkerConfig::from_hcs_json(host, vm_config_json) {
@@ -453,8 +461,9 @@ unsafe extern "system" fn abi_destroy_worker(worker: *mut OpenVmmVmmsWorker) {
         }
         // SAFETY: `worker` was returned by `abi_create_worker` via `Box::into_raw`
         // and is destroyed at most once.
-        unsafe {
-            drop(Box::from_raw(worker.cast::<OpenVmmWorker>()));
+        let worker = unsafe { Box::from_raw(worker.cast::<OpenVmmWorker>()) };
+        if let Err(err) = worker.destroy_blocking() {
+            set_last_thread_error(format!("{err:#}"));
         }
     });
 }

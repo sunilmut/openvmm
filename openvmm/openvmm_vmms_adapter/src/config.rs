@@ -7,7 +7,7 @@
 
 use crate::hcs_schema;
 use crate::win32;
-use crate::worker::VmState;
+use crate::worker::WorkerEventCallback;
 use anyhow::Context as _;
 use anyhow::bail;
 use guid::Guid;
@@ -16,10 +16,6 @@ use std::collections::HashSet;
 use std::os::windows::io::OwnedHandle;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
-
-/// Callback invoked when the guest halts outside an adapter-initiated teardown.
-pub type GuestHaltCallback = Arc<dyn Fn(VmState) + Send + Sync>;
 
 /// Default guest memory size in MiB when omitted or `0` in HCS JSON.
 pub const DEFAULT_MEMORY_MB: u64 = 1024;
@@ -119,8 +115,8 @@ pub struct HostLaunchParams {
     /// Optional per-VM Windows access token (e.g., `NT VIRTUAL MACHINE\<VM-GUID>`
     /// from VMMS's `WpToken`) used to launch `openvmm.exe` via `CreateProcessAsUserW`.
     pub worker_process_token: Option<OwnedHandle>,
-    /// Optional callback invoked when `WaitVM` observes a guest-initiated halt.
-    pub on_guest_halt: Option<GuestHaltCallback>,
+    /// Optional callback for unsolicited worker events (guest halt, worker exit).
+    pub on_event: Option<WorkerEventCallback>,
 }
 
 /// Validated SCSI disk attachment.
@@ -205,8 +201,8 @@ pub struct WorkerConfig {
     pub nics: Vec<NicConfig>,
     /// Optional per-VM Windows access token used to launch `openvmm.exe`.
     pub worker_process_token: Option<OwnedHandle>,
-    /// Optional callback invoked when `WaitVM` observes a guest-initiated halt.
-    pub on_guest_halt: Option<GuestHaltCallback>,
+    /// Optional callback for unsolicited worker events (guest halt, worker exit).
+    pub on_event: Option<WorkerEventCallback>,
 }
 
 fn non_empty_string(opt: Option<String>) -> Option<String> {
@@ -448,7 +444,7 @@ impl WorkerConfig {
             smbios_system,
             nics,
             worker_process_token: host.worker_process_token,
-            on_guest_halt: host.on_guest_halt,
+            on_event: host.on_event,
         };
         config.validate()?;
         Ok(config)
@@ -749,7 +745,7 @@ mod tests {
             log_directory: PathBuf::from(r"C:\test\logs"),
             com1_pipe_mode: SerialPipeMode::Auto,
             worker_process_token: None,
-            on_guest_halt: None,
+            on_event: None,
         }
     }
 
