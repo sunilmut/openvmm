@@ -54,7 +54,54 @@ typedef enum OpenVmmVmmsEventKind {
     OpenVmmVmmsEventKind_GuestHalted = 1,
     // The `openvmm.exe` worker process exited.
     OpenVmmVmmsEventKind_WorkerExited = 2,
+    // The guest rebooted; the VM was reset in place and keeps running.
+    OpenVmmVmmsEventKind_GuestReset = 3,
 } OpenVmmVmmsEventKind;
+
+// Operational status reported by the Hyper-V Heartbeat IC.
+typedef enum OpenVmmVmmsHeartbeatStatus {
+    // VMBus channel is disconnected or not yet negotiated.
+    OpenVmmVmmsHeartbeatStatus_Disconnected = 0,
+    // Negotiated, awaiting the initial guest heartbeat reply.
+    OpenVmmVmmsHeartbeatStatus_NoContact = 1,
+    // Guest is actively responding to heartbeats.
+    OpenVmmVmmsHeartbeatStatus_Ok = 2,
+    // Guest stopped responding after previously succeeding.
+    OpenVmmVmmsHeartbeatStatus_LostCommunication = 3,
+} OpenVmmVmmsHeartbeatStatus;
+
+// Guest application health state reported by Heartbeat IC v3.1+.
+typedef enum OpenVmmVmmsHeartbeatAppState {
+    OpenVmmVmmsHeartbeatAppState_Unknown = 0,
+    OpenVmmVmmsHeartbeatAppState_Healthy = 1,
+    OpenVmmVmmsHeartbeatAppState_Critical = 2,
+} OpenVmmVmmsHeartbeatAppState;
+
+// KVP pool selector matching Hyper-V `IC_KVP_EXCHANGE_POOL`.
+typedef enum OpenVmmVmmsKvpPool {
+    OpenVmmVmmsKvpPool_External = 0,
+    OpenVmmVmmsKvpPool_Guest = 1,
+    OpenVmmVmmsKvpPool_Auto = 2,
+    OpenVmmVmmsKvpPool_AutoExternal = 3,
+} OpenVmmVmmsKvpPool;
+
+// Guest network adapter IP configuration (KVP IC v5), using inline
+// NUL-terminated UTF-16 strings with semicolon-delimited lists.
+typedef struct OpenVmmVmmsKvpIpInfo {
+    uint32_t structSize;
+    // Address family bitmap (0 = None, 1 = IPv4, 2 = IPv6, 3 = IPv4v6).
+    uint8_t addressFamily;
+    uint8_t dhcpEnabled;
+    // Number of valid entries in `origins` (0..128).
+    uint16_t originCount;
+    // Flattened IPv4 + IPv6 address origins (0 = Unknown, 1 = Other,
+    // 2 = Static).
+    uint16_t origins[128];
+    WCHAR ipAddresses[1024];
+    WCHAR subnets[1024];
+    WCHAR gateways[512];
+    WCHAR dnsServers[1024];
+} OpenVmmVmmsKvpIpInfo;
 
 typedef struct OpenVmmVmmsEvent {
     uint32_t structSize;
@@ -96,6 +143,31 @@ typedef void(WINAPI* OpenVmmVmmsOnStateFn)(
     OpenVmmVmmsVmState state,
     PCWSTR errorMessage);
 
+// Completion of an asynchronous call that returns only a result; invoked
+// exactly once. `errorMessage` is NULL on success.
+typedef void(WINAPI* OpenVmmVmmsOnResultFn)(
+    void* context,
+    HRESULT result,
+    PCWSTR errorMessage);
+
+// Completion of `kvpEnumerate`; invoked exactly once. `key` and `value` are
+// non-NULL only when `result` succeeds. Past the last entry, `result` is
+// HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS).
+typedef void(WINAPI* OpenVmmVmmsOnKvpItemFn)(
+    void* context,
+    HRESULT result,
+    PCWSTR key,
+    PCWSTR value,
+    PCWSTR errorMessage);
+
+// Completion of `kvpGetIpInfo`; invoked exactly once. `info` is non-NULL
+// only when `result` succeeds.
+typedef void(WINAPI* OpenVmmVmmsOnKvpIpInfoFn)(
+    void* context,
+    HRESULT result,
+    const OpenVmmVmmsKvpIpInfo* info,
+    PCWSTR errorMessage);
+
 typedef struct OpenVmmVmmsCreateParams {
     uint32_t structSize;
     PCWSTR vmId;
@@ -117,6 +189,9 @@ typedef struct OpenVmmVmmsCreateParams {
     // Optional callback for unsolicited worker events.
     OpenVmmVmmsOnEventFn onEvent;
     void* onEventContext;
+    // Optional directory containing a saved OpenVMM snapshot. When non-NULL,
+    // `initialize` restores the VM paused instead of creating it.
+    PCWSTR restoreDirectory;
 } OpenVmmVmmsCreateParams;
 
 // Asynchronous operation without extra arguments. On success writes the
@@ -226,6 +301,68 @@ typedef struct OpenVmmVmmsApiV1 {
     const void* reservedDetach;
     const void* reservedAttach;
     const void* reservedModify;
+
+    // Hard-resets the VM in place.
+    OpenVmmVmmsOpFn reset;
+
+    // Saves guest memory and device state into `destinationDirectory`, then
+    // tears the VM down. The snapshot replaces any existing directory only
+    // once fully written.
+    HRESULT(WINAPI* save)(
+        OpenVmmVmmsWorker* worker,
+        PCWSTR destinationDirectory,
+        OpenVmmVmmsOnCompleteFn onComplete,
+        void* context,
+        uint64_t* operationId);
+
+    // Synchronous IC status getters answered from the last status reported
+    // by the VM (no RPC). Before the first report they read as disconnected.
+    // They fail with HRESULT_FROM_WIN32(ERROR_INVALID_STATE) when the VM is
+    // not running.
+    HRESULT(WINAPI* getHeartbeatStatus)(
+        const OpenVmmVmmsWorker* worker,
+        OpenVmmVmmsHeartbeatStatus* status,
+        OpenVmmVmmsHeartbeatAppState* appState);
+    HRESULT(WINAPI* getKvpStatus)(
+        const OpenVmmVmmsWorker* worker,
+        uint8_t* connected);
+    HRESULT(WINAPI* getShutdownIcStatus)(
+        const OpenVmmVmmsWorker* worker,
+        uint8_t* connected);
+
+    // Asynchronous KVP calls (not ordered with state operations). `pool` is
+    // an `OpenVmmVmmsKvpPool`.
+    HRESULT(WINAPI* kvpEnumerate)(
+        OpenVmmVmmsWorker* worker,
+        uint32_t pool,
+        uint32_t index,
+        OpenVmmVmmsOnKvpItemFn onItem,
+        void* context);
+    HRESULT(WINAPI* kvpSet)(
+        OpenVmmVmmsWorker* worker,
+        uint32_t pool,
+        PCWSTR key,
+        PCWSTR value,
+        OpenVmmVmmsOnResultFn onResult,
+        void* context);
+    HRESULT(WINAPI* kvpDelete)(
+        OpenVmmVmmsWorker* worker,
+        uint32_t pool,
+        PCWSTR key,
+        OpenVmmVmmsOnResultFn onResult,
+        void* context);
+    HRESULT(WINAPI* kvpGetIpInfo)(
+        OpenVmmVmmsWorker* worker,
+        PCWSTR macAddress,
+        OpenVmmVmmsOnKvpIpInfoFn onInfo,
+        void* context);
+    // `info` is read before the call returns.
+    HRESULT(WINAPI* kvpSetIpInfo)(
+        OpenVmmVmmsWorker* worker,
+        PCWSTR adapterId,
+        const OpenVmmVmmsKvpIpInfo* info,
+        OpenVmmVmmsOnResultFn onResult,
+        void* context);
 } OpenVmmVmmsApiV1;
 
 typedef HRESULT(WINAPI* OpenVmmVmmsGetApiFn)(
