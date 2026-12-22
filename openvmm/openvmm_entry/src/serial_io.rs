@@ -64,21 +64,52 @@ pub fn file_serial(path: &Path, append: bool) -> anyhow::Result<Resource<SerialB
 }
 
 pub fn bind_serial(path: &Path) -> io::Result<Resource<SerialBackendHandle>> {
+    bind_serial_with_sddl(path, None)
+}
+
+/// Binds a serial listener at `path`, applying `windows_sddl` atomically at
+/// pipe-creation time on Windows named pipes (`FILE_CREATE`) when provided.
+///
+/// When `windows_sddl` is `None` or empty (or on non-Windows targets), behaves
+/// identically to [`bind_serial`].
+pub fn bind_serial_with_sddl(
+    path: &Path,
+    windows_sddl: Option<&str>,
+) -> io::Result<Resource<SerialBackendHandle>> {
     #[cfg(windows)]
     {
         use serial_socket::windows::OpenWindowsPipeSerialConfig;
 
         if path.starts_with("//./pipe") {
-            let pipe = pal::windows::pipe::new_named_pipe(
-                path,
-                windows_sys::Win32::Foundation::GENERIC_READ
-                    | windows_sys::Win32::Foundation::GENERIC_WRITE,
-                pal::windows::pipe::Disposition::Create,
-                pal::windows::pipe::PipeMode::Byte,
-            )?;
+            let access = windows_sys::Win32::Foundation::GENERIC_READ
+                | windows_sys::Win32::Foundation::GENERIC_WRITE;
+            let pipe = if let Some(sddl) = windows_sddl.filter(|s| !s.is_empty()) {
+                let descriptor: pal::windows::security::LocalSecurityDescriptor =
+                    sddl.parse().map_err(|err| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("invalid Windows serial pipe SDDL: {err}"),
+                        )
+                    })?;
+                pal::windows::pipe::new_named_pipe_with_security(
+                    path,
+                    access,
+                    pal::windows::pipe::PipeMode::Byte,
+                    &descriptor,
+                )?
+            } else {
+                pal::windows::pipe::new_named_pipe(
+                    path,
+                    access,
+                    pal::windows::pipe::Disposition::Create,
+                    pal::windows::pipe::PipeMode::Byte,
+                )?
+            };
             return Ok(OpenWindowsPipeSerialConfig::from(pipe).into_resource());
         }
     }
+    #[cfg(not(windows))]
+    let _ = windows_sddl;
 
     cleanup_socket(path);
     Ok(OpenSocketSerialConfig::from(UnixListener::bind(path)?).into_resource())
@@ -110,4 +141,34 @@ pub fn bind_tcp_serial(addr: &SocketAddr) -> anyhow::Result<Resource<SerialBacke
     let listener = std::net::TcpListener::bind(addr)
         .with_context(|| format!("failed to bind tcp address {addr}"))?;
     Ok(OpenSocketSerialConfig::from(listener).into_resource())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::bind_serial_with_sddl;
+    use std::io;
+    use std::path::Path;
+
+    #[test]
+    fn bind_serial_with_sddl_applies_descriptor() {
+        let path = format!("//./pipe/openvmm-serial-sddl-test-{}", std::process::id());
+        // An empty protected DACL denies every account, including SYSTEM.
+        let _server = bind_serial_with_sddl(Path::new(&path), Some("D:P")).unwrap();
+        let err = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn bind_serial_with_sddl_rejects_invalid_descriptor() {
+        let path = format!(
+            "//./pipe/openvmm-serial-bad-sddl-test-{}",
+            std::process::id()
+        );
+        let err = bind_serial_with_sddl(Path::new(&path), Some("not an sddl")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
 }
