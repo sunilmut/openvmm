@@ -1,10 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Versioned C ABI exported by `openvmm_vmms_adapter.dll`.
+//! Versioned C ABI exported by `openvmm_hyperv_adapter.dll`.
 //!
 //! Layout and calling conventions in this module must stay binary-compatible
-//! with `include/openvmm_vmms_abi.h` (and `OpenVmmVmmsAbi.h` in `os.2020`).
+//! with `include/openvmm_hyperv_abi.h` (and `OpenVmmHyperVAbi.h` in `os.2020`).
 
 // UNSAFETY: Exports `#[unsafe(no_mangle)] extern "system"` FFI entry points and
 // dereferences caller-supplied C pointers after explicit null/size validation.
@@ -43,8 +43,8 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::RPC_E_WRONG_THREAD;
 use windows_sys::core::HRESULT;
 
-/// Version of the `OpenVmmVmmsApiV1` ABI contract.
-pub const OPENVMM_VMMS_ABI_VERSION: u32 = 1;
+/// Version of the `OpenVmmHyperVApiV1` ABI contract.
+pub const OPENVMM_HYPERV_ABI_VERSION: u32 = 1;
 
 /// Maximum UTF-16 code units scanned when reading a caller-supplied string.
 const MAX_WIDE_STRING_CHARS: usize = 32_768;
@@ -87,7 +87,7 @@ where
         Ok(hr) => hr,
         Err(payload) => {
             let msg = panic_payload_to_string(payload);
-            tracing::error!(target: "openvmm_vmms_adapter", "{msg}");
+            tracing::error!(target: "openvmm_hyperv_adapter", "{msg}");
             set_last_thread_error(msg);
             win32::HR_UNEXPECTED
         }
@@ -100,7 +100,7 @@ where
 {
     if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(f)) {
         let msg = panic_payload_to_string(payload);
-        tracing::error!(target: "openvmm_vmms_adapter", "{msg}");
+        tracing::error!(target: "openvmm_hyperv_adapter", "{msg}");
         set_last_thread_error(msg);
     }
 }
@@ -113,7 +113,7 @@ where
         Ok(v) => v,
         Err(payload) => {
             let msg = panic_payload_to_string(payload);
-            tracing::error!(target: "openvmm_vmms_adapter", "{msg}");
+            tracing::error!(target: "openvmm_hyperv_adapter", "{msg}");
             set_last_thread_error(msg);
             0
         }
@@ -122,14 +122,14 @@ where
 
 /// Opaque handle representing a Rust `OpenVmmWorker` instance across FFI.
 #[repr(C)]
-pub struct OpenVmmVmmsWorker {
+pub struct OpenVmmHyperVWorker {
     _private: [u8; 0],
 }
 
 /// VM state values returned across the C ABI.
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub enum OpenVmmVmmsVmState {
+pub enum OpenVmmHyperVVmState {
     /// VM has not yet been created or has been torn down.
     Uninitialized = 0,
     /// VM is paused.
@@ -140,7 +140,7 @@ pub enum OpenVmmVmmsVmState {
     Halted = 3,
 }
 
-impl From<VmState> for OpenVmmVmmsVmState {
+impl From<VmState> for OpenVmmHyperVVmState {
     fn from(state: VmState) -> Self {
         match state {
             VmState::Uninitialized => Self::Uninitialized,
@@ -151,10 +151,10 @@ impl From<VmState> for OpenVmmVmmsVmState {
     }
 }
 
-/// Guest power operation invoked via [`OpenVmmVmmsApiV1::guest_shutdown`].
+/// Guest power operation invoked via [`OpenVmmHyperVApiV1::guest_shutdown`].
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub enum OpenVmmVmmsGuestPowerOp {
+pub enum OpenVmmHyperVGuestPowerOp {
     /// Cooperative guest power-off via Hyper-V Shutdown IC.
     PowerOff = 1,
     /// Cooperative guest reboot via Hyper-V Shutdown IC.
@@ -166,20 +166,20 @@ pub enum OpenVmmVmmsGuestPowerOp {
 /// Kind of an unsolicited worker event.
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub enum OpenVmmVmmsEventKind {
+pub enum OpenVmmHyperVEventKind {
     /// The guest halted on its own, outside a host-requested stop.
     GuestHalted = 1,
     /// The `openvmm.exe` worker process exited.
     WorkerExited = 2,
 }
 
-/// Unsolicited worker event passed to [`OpenVmmVmmsOnEventFn`].
+/// Unsolicited worker event passed to [`OpenVmmHyperVOnEventFn`].
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-pub struct OpenVmmVmmsEvent {
-    /// `size_of::<OpenVmmVmmsEvent>() as u32`.
+pub struct OpenVmmHyperVEvent {
+    /// `size_of::<OpenVmmHyperVEvent>() as u32`.
     pub struct_size: u32,
-    /// An [`OpenVmmVmmsEventKind`] discriminant.
+    /// An [`OpenVmmHyperVEventKind`] discriminant.
     pub kind: u32,
     /// Position in the worker's ordering of completions and events.
     pub sequence: u64,
@@ -197,8 +197,8 @@ pub struct OpenVmmVmmsEvent {
 /// duration of the call. Implementations must be thread-safe and
 /// non-blocking, and must not call `quiesce` or unload the adapter. Never runs
 /// after the worker's `destroy_worker` completion has been invoked.
-pub type OpenVmmVmmsOnEventFn =
-    unsafe extern "system" fn(context: *mut c_void, event: *const OpenVmmVmmsEvent);
+pub type OpenVmmHyperVOnEventFn =
+    unsafe extern "system" fn(context: *mut c_void, event: *const OpenVmmHyperVEvent);
 
 /// Completion callback for an accepted asynchronous operation. Invoked exactly
 /// once per accepted call.
@@ -206,8 +206,8 @@ pub type OpenVmmVmmsOnEventFn =
 /// `sequence` orders the completion against other completions and events of
 /// the same worker (zero on failure). `error_message` is null on success, or a
 /// NUL-terminated UTF-16 message valid only for the duration of the call. The
-/// same threading rules as [`OpenVmmVmmsOnEventFn`] apply.
-pub type OpenVmmVmmsOnCompleteFn = unsafe extern "system" fn(
+/// same threading rules as [`OpenVmmHyperVOnEventFn`] apply.
+pub type OpenVmmHyperVOnCompleteFn = unsafe extern "system" fn(
     context: *mut c_void,
     operation_id: u64,
     result: HRESULT,
@@ -215,19 +215,19 @@ pub type OpenVmmVmmsOnCompleteFn = unsafe extern "system" fn(
     error_message: *const u16,
 );
 
-/// Completion callback for [`OpenVmmVmmsApiV1::query_state`]. Invoked exactly
+/// Completion callback for [`OpenVmmHyperVApiV1::query_state`]. Invoked exactly
 /// once per accepted call; `state` is valid only when `result` succeeds.
-pub type OpenVmmVmmsOnStateFn = unsafe extern "system" fn(
+pub type OpenVmmHyperVOnStateFn = unsafe extern "system" fn(
     context: *mut c_void,
     result: HRESULT,
-    state: OpenVmmVmmsVmState,
+    state: OpenVmmHyperVVmState,
     error_message: *const u16,
 );
 
-/// Parameters passed to [`OpenVmmVmmsApiV1::create_worker`].
+/// Parameters passed to [`OpenVmmHyperVApiV1::create_worker`].
 #[repr(C)]
-pub struct OpenVmmVmmsCreateParams {
-    /// Must equal `size_of::<OpenVmmVmmsCreateParams>() as u32`.
+pub struct OpenVmmHyperVCreateParams {
+    /// Must equal `size_of::<OpenVmmHyperVCreateParams>() as u32`.
     pub struct_size: u32,
     /// Required UTF-16 NUL-terminated VM GUID string (without braces).
     pub vm_id: *const u16,
@@ -251,101 +251,101 @@ pub struct OpenVmmVmmsCreateParams {
     /// via `CreateProcessAsUserW`. When null, inherits the caller's token.
     pub worker_process_token: HANDLE,
     /// Optional callback for unsolicited worker events.
-    pub on_event: Option<OpenVmmVmmsOnEventFn>,
+    pub on_event: Option<OpenVmmHyperVOnEventFn>,
     /// Opaque caller context pointer passed to `on_event`.
     pub on_event_context: *mut c_void,
 }
 
-/// Function table returned by [`OpenVmmVmmsGetApi`] for ABI version 1.
+/// Function table returned by [`OpenVmmHyperVGetApi`] for ABI version 1.
 ///
 /// Asynchronous functions follow one contract: a call that fails returns an
 /// error and never invokes its callback; a call that succeeds invokes its
 /// callback exactly once, on the adapter's runtime thread, possibly before the
 /// call returns to the caller.
 #[repr(C)]
-pub struct OpenVmmVmmsApiV1 {
-    /// Must equal `size_of::<OpenVmmVmmsApiV1>() as u32`.
+pub struct OpenVmmHyperVApiV1 {
+    /// Must equal `size_of::<OpenVmmHyperVApiV1>() as u32`.
     pub struct_size: u32,
-    /// Populated with [`OPENVMM_VMMS_ABI_VERSION`].
+    /// Populated with [`OPENVMM_HYPERV_ABI_VERSION`].
     pub abi_version: u32,
     /// Spawns `openvmm.exe` and returns the worker handle. Does not wait for
     /// the VM; call `initialize` next.
     pub create_worker: unsafe extern "system" fn(
-        params: *const OpenVmmVmmsCreateParams,
-        worker: *mut *mut OpenVmmVmmsWorker,
+        params: *const OpenVmmHyperVCreateParams,
+        worker: *mut *mut OpenVmmHyperVWorker,
     ) -> HRESULT,
     /// Connects to `openvmm.exe` and creates the VM paused (async).
-    pub initialize: OpenVmmVmmsOpFn,
+    pub initialize: OpenVmmHyperVOpFn,
     /// Destroys the worker (async). The handle is invalid once the call
     /// returns. The completion runs after every other callback for this
     /// worker, and no callback for it runs afterwards.
     pub destroy_worker: unsafe extern "system" fn(
-        worker: *mut OpenVmmVmmsWorker,
-        on_complete: Option<OpenVmmVmmsOnCompleteFn>,
+        worker: *mut OpenVmmHyperVWorker,
+        on_complete: Option<OpenVmmHyperVOnCompleteFn>,
         context: *mut c_void,
     ) -> HRESULT,
     /// Duplicates the worker's OS process handle into the calling process.
     pub duplicate_process_handle: unsafe extern "system" fn(
-        worker: *const OpenVmmVmmsWorker,
+        worker: *const OpenVmmHyperVWorker,
         process_handle: *mut HANDLE,
     ) -> HRESULT,
     /// Duplicates the worker's job object handle into the calling process.
     /// The job kills `openvmm.exe` when its last handle closes.
     pub duplicate_job_handle: unsafe extern "system" fn(
-        worker: *const OpenVmmVmmsWorker,
+        worker: *const OpenVmmHyperVWorker,
         job_handle: *mut HANDLE,
     ) -> HRESULT,
     /// Returns the OS process identifier of the worker's `openvmm.exe` child.
     pub get_process_id: unsafe extern "system" fn(
-        worker: *const OpenVmmVmmsWorker,
+        worker: *const OpenVmmHyperVWorker,
         process_id: *mut u32,
     ) -> HRESULT,
     /// Transitions the initialized VM to the running state (async).
-    pub start: OpenVmmVmmsOpFn,
+    pub start: OpenVmmHyperVOpFn,
     /// Pauses the running VM (async).
-    pub pause: OpenVmmVmmsOpFn,
+    pub pause: OpenVmmHyperVOpFn,
     /// Resumes the paused VM (async).
-    pub resume: OpenVmmVmmsOpFn,
+    pub resume: OpenVmmHyperVOpFn,
     /// Requests ACPI shutdown and waits for the guest to halt, or tears the VM
     /// down when `force != 0` (async).
     pub shutdown: unsafe extern "system" fn(
-        worker: *mut OpenVmmVmmsWorker,
+        worker: *mut OpenVmmHyperVWorker,
         force: u8,
-        on_complete: Option<OpenVmmVmmsOnCompleteFn>,
+        on_complete: Option<OpenVmmHyperVOnCompleteFn>,
         context: *mut c_void,
         operation_id: *mut u64,
     ) -> HRESULT,
     /// Invokes the Hyper-V Shutdown Integration Component for guest power-off,
     /// reboot, or hibernate without tearing down the worker (async).
-    /// `operation` is an [`OpenVmmVmmsGuestPowerOp`] discriminant.
+    /// `operation` is an [`OpenVmmHyperVGuestPowerOp`] discriminant.
     pub guest_shutdown: unsafe extern "system" fn(
-        worker: *mut OpenVmmVmmsWorker,
+        worker: *mut OpenVmmHyperVWorker,
         operation: u32,
         force: u8,
-        on_complete: Option<OpenVmmVmmsOnCompleteFn>,
+        on_complete: Option<OpenVmmHyperVOnCompleteFn>,
         context: *mut c_void,
         operation_id: *mut u64,
     ) -> HRESULT,
     /// Tears down the guest VM while leaving `openvmm.exe` alive until
     /// `destroy_worker` (async).
-    pub power_off: OpenVmmVmmsOpFn,
+    pub power_off: OpenVmmHyperVOpFn,
     /// Aborts a queued or in-flight operation; its completion reports
     /// `E_ABORT`. A cancel for a completed operation has no effect. Abort only
     /// means the adapter stopped waiting; a command already sent to
     /// `openvmm.exe` may still take effect.
     pub cancel:
-        unsafe extern "system" fn(worker: *mut OpenVmmVmmsWorker, operation_id: u64) -> HRESULT,
+        unsafe extern "system" fn(worker: *mut OpenVmmHyperVWorker, operation_id: u64) -> HRESULT,
     /// Queries the live VM state (async diagnostic; not ordered with state
     /// operations).
     pub query_state: unsafe extern "system" fn(
-        worker: *mut OpenVmmVmmsWorker,
-        on_state: Option<OpenVmmVmmsOnStateFn>,
+        worker: *mut OpenVmmHyperVWorker,
+        on_state: Option<OpenVmmHyperVOnStateFn>,
         context: *mut c_void,
     ) -> HRESULT,
     /// Copies the worker's most recent UTF-16 error message into `buffer`.
     /// Returns the number of UTF-16 code units written (excluding NUL).
     pub get_last_error_message: unsafe extern "system" fn(
-        worker: *const OpenVmmVmmsWorker,
+        worker: *const OpenVmmHyperVWorker,
         buffer: *mut u16,
         buffer_chars: u32,
     ) -> u32,
@@ -363,43 +363,43 @@ pub struct OpenVmmVmmsApiV1 {
 }
 
 /// Signature shared by asynchronous operations without extra arguments.
-pub type OpenVmmVmmsOpFn = unsafe extern "system" fn(
-    worker: *mut OpenVmmVmmsWorker,
-    on_complete: Option<OpenVmmVmmsOnCompleteFn>,
+pub type OpenVmmHyperVOpFn = unsafe extern "system" fn(
+    worker: *mut OpenVmmHyperVWorker,
+    on_complete: Option<OpenVmmHyperVOnCompleteFn>,
     context: *mut c_void,
     operation_id: *mut u64,
 ) -> HRESULT;
 
-/// Primary DLL entry point returning the versioned [`OpenVmmVmmsApiV1`] table.
+/// Primary DLL entry point returning the versioned [`OpenVmmHyperVApiV1`] table.
 ///
 /// # Safety
 ///
-/// `api` must be a valid, writable pointer to an [`OpenVmmVmmsApiV1`] struct
-/// with `api.struct_size >= size_of::<OpenVmmVmmsApiV1>() as u32`.
+/// `api` must be a valid, writable pointer to an [`OpenVmmHyperVApiV1`] struct
+/// with `api.struct_size >= size_of::<OpenVmmHyperVApiV1>() as u32`.
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn OpenVmmVmmsGetApi(
+pub unsafe extern "system" fn OpenVmmHyperVGetApi(
     requested_abi_version: u32,
-    api: *mut OpenVmmVmmsApiV1,
+    api: *mut OpenVmmHyperVApiV1,
 ) -> HRESULT {
     ffi_try_hr(|| {
         if api.is_null() {
             return win32::HR_POINTER;
         }
-        if requested_abi_version != OPENVMM_VMMS_ABI_VERSION {
+        if requested_abi_version != OPENVMM_HYPERV_ABI_VERSION {
             return win32::HR_NOINTERFACE;
         }
 
         // SAFETY: `api` was checked for null above and the caller guarantees it
-        // points to a valid `OpenVmmVmmsApiV1`.
+        // points to a valid `OpenVmmHyperVApiV1`.
         let out = unsafe { &mut *api };
-        let expected_size = size_of::<OpenVmmVmmsApiV1>() as u32;
+        let expected_size = size_of::<OpenVmmHyperVApiV1>() as u32;
         if out.struct_size < expected_size {
             return win32::HR_INVALIDARG;
         }
 
-        *out = OpenVmmVmmsApiV1 {
+        *out = OpenVmmHyperVApiV1 {
             struct_size: expected_size,
-            abi_version: OPENVMM_VMMS_ABI_VERSION,
+            abi_version: OPENVMM_HYPERV_ABI_VERSION,
             create_worker: abi_create_worker,
             initialize: abi_initialize,
             destroy_worker: abi_destroy_worker,
@@ -426,11 +426,11 @@ pub unsafe extern "system" fn OpenVmmVmmsGetApi(
 
 /// # Safety
 ///
-/// `params` must point to a valid [`OpenVmmVmmsCreateParams`] whose non-null
+/// `params` must point to a valid [`OpenVmmHyperVCreateParams`] whose non-null
 /// string pointers are NUL-terminated UTF-16, and `worker` must be writable.
 unsafe extern "system" fn abi_create_worker(
-    params: *const OpenVmmVmmsCreateParams,
-    worker: *mut *mut OpenVmmVmmsWorker,
+    params: *const OpenVmmHyperVCreateParams,
+    worker: *mut *mut OpenVmmHyperVWorker,
 ) -> HRESULT {
     ffi_try_hr(|| {
         clear_last_thread_error();
@@ -449,8 +449,8 @@ unsafe extern "system" fn abi_create_worker(
 
         // SAFETY: `params` is non-null and validated via exact `struct_size`.
         let params = unsafe { &*params };
-        if params.struct_size != size_of::<OpenVmmVmmsCreateParams>() as u32 {
-            set_last_thread_error("params.struct_size does not match OpenVmmVmmsCreateParams");
+        if params.struct_size != size_of::<OpenVmmHyperVCreateParams>() as u32 {
+            set_last_thread_error("params.struct_size does not match OpenVmmHyperVCreateParams");
             return win32::HR_INVALIDARG;
         }
         if params.reserved != [0; 3] {
@@ -549,7 +549,7 @@ unsafe extern "system" fn abi_create_worker(
                 // SAFETY: `worker` is valid and ownership transfers to the caller,
                 // who releases it via `destroy_worker`.
                 unsafe {
-                    *worker = Box::into_raw(boxed).cast::<OpenVmmVmmsWorker>();
+                    *worker = Box::into_raw(boxed).cast::<OpenVmmHyperVWorker>();
                 }
                 win32::HR_OK
             }
@@ -562,17 +562,20 @@ unsafe extern "system" fn abi_create_worker(
 }
 
 /// Adapts a C event callback to a [`WorkerEventCallback`].
-fn c_event_forwarder(callback: OpenVmmVmmsOnEventFn, context: *mut c_void) -> WorkerEventCallback {
+fn c_event_forwarder(
+    callback: OpenVmmHyperVOnEventFn,
+    context: *mut c_void,
+) -> WorkerEventCallback {
     let context = context as usize;
     Arc::new(move |event: WorkerEvent| {
         let (kind, exit_code) = match event.kind {
-            WorkerEventKind::GuestHalted => (OpenVmmVmmsEventKind::GuestHalted, None),
+            WorkerEventKind::GuestHalted => (OpenVmmHyperVEventKind::GuestHalted, None),
             WorkerEventKind::WorkerExited { exit_code } => {
-                (OpenVmmVmmsEventKind::WorkerExited, exit_code)
+                (OpenVmmHyperVEventKind::WorkerExited, exit_code)
             }
         };
-        let c_event = OpenVmmVmmsEvent {
-            struct_size: size_of::<OpenVmmVmmsEvent>() as u32,
+        let c_event = OpenVmmHyperVEvent {
+            struct_size: size_of::<OpenVmmHyperVEvent>() as u32,
             kind: kind as u32,
             sequence: event.sequence,
             exit_code: exit_code.unwrap_or(0),
@@ -589,7 +592,7 @@ fn c_event_forwarder(callback: OpenVmmVmmsOnEventFn, context: *mut c_void) -> Wo
     })
 }
 
-/// Worker state behind an [`OpenVmmVmmsWorker`] handle.
+/// Worker state behind an [`OpenVmmHyperVWorker`] handle.
 struct AbiWorker {
     worker: OpenVmmWorker,
     /// Each callback-forwarding task holds a clone; `destroy_worker` waits for
@@ -613,14 +616,14 @@ impl AbiWorker {
 /// completing (for example if its task never runs) reports `E_ABORT`, so the
 /// callback runs exactly once.
 struct CCompletion {
-    callback: OpenVmmVmmsOnCompleteFn,
+    callback: OpenVmmHyperVOnCompleteFn,
     context: usize,
     operation_id: u64,
     pending: bool,
 }
 
 impl CCompletion {
-    fn new(callback: OpenVmmVmmsOnCompleteFn, context: *mut c_void, operation_id: u64) -> Self {
+    fn new(callback: OpenVmmHyperVOnCompleteFn, context: *mut c_void, operation_id: u64) -> Self {
         Self {
             callback,
             context: context as usize,
@@ -675,7 +678,7 @@ fn to_wide_nul(s: &str) -> Vec<u16> {
 /// # Safety
 ///
 /// `worker` must be null or a live handle returned by `abi_create_worker`.
-unsafe fn worker_ref<'a>(worker: *const OpenVmmVmmsWorker) -> Option<&'a AbiWorker> {
+unsafe fn worker_ref<'a>(worker: *const OpenVmmHyperVWorker) -> Option<&'a AbiWorker> {
     // SAFETY: Guaranteed by the caller.
     unsafe { worker.cast::<AbiWorker>().as_ref() }
 }
@@ -687,9 +690,9 @@ unsafe fn worker_ref<'a>(worker: *const OpenVmmVmmsWorker) -> Option<&'a AbiWork
 /// `worker` must be null or a live handle, and `operation_id` must be null or
 /// writable.
 unsafe fn submit_op(
-    worker: *mut OpenVmmVmmsWorker,
+    worker: *mut OpenVmmHyperVWorker,
     op: WorkerOp,
-    on_complete: Option<OpenVmmVmmsOnCompleteFn>,
+    on_complete: Option<OpenVmmHyperVOnCompleteFn>,
     context: *mut c_void,
     operation_id: *mut u64,
 ) -> HRESULT {
@@ -723,8 +726,8 @@ unsafe fn submit_op(
 /// `worker` must be a live handle returned by `abi_create_worker`, and
 /// `operation_id` must be writable.
 unsafe extern "system" fn abi_initialize(
-    worker: *mut OpenVmmVmmsWorker,
-    on_complete: Option<OpenVmmVmmsOnCompleteFn>,
+    worker: *mut OpenVmmHyperVWorker,
+    on_complete: Option<OpenVmmHyperVOnCompleteFn>,
     context: *mut c_void,
     operation_id: *mut u64,
 ) -> HRESULT {
@@ -745,8 +748,8 @@ unsafe extern "system" fn abi_initialize(
 /// `worker` must be null or a pointer previously returned by `abi_create_worker`
 /// that has not yet been destroyed and is no longer used by other threads.
 unsafe extern "system" fn abi_destroy_worker(
-    worker: *mut OpenVmmVmmsWorker,
-    on_complete: Option<OpenVmmVmmsOnCompleteFn>,
+    worker: *mut OpenVmmHyperVWorker,
+    on_complete: Option<OpenVmmHyperVOnCompleteFn>,
     context: *mut c_void,
 ) -> HRESULT {
     ffi_try_hr(|| {
@@ -783,7 +786,7 @@ unsafe extern "system" fn abi_destroy_worker(
 /// `worker` must be a live handle returned by `abi_create_worker` and
 /// `process_handle` must be a valid writable pointer.
 unsafe extern "system" fn abi_duplicate_process_handle(
-    worker: *const OpenVmmVmmsWorker,
+    worker: *const OpenVmmHyperVWorker,
     process_handle: *mut HANDLE,
 ) -> HRESULT {
     ffi_try_hr(|| {
@@ -801,7 +804,7 @@ unsafe extern "system" fn abi_duplicate_process_handle(
 /// `worker` must be a live handle returned by `abi_create_worker` and
 /// `job_handle` must be a valid writable pointer.
 unsafe extern "system" fn abi_duplicate_job_handle(
-    worker: *const OpenVmmVmmsWorker,
+    worker: *const OpenVmmHyperVWorker,
     job_handle: *mut HANDLE,
 ) -> HRESULT {
     ffi_try_hr(|| {
@@ -844,7 +847,7 @@ unsafe fn write_handle(out: *mut HANDLE, handle: anyhow::Result<HANDLE>) -> HRES
 /// `worker` must be a live handle returned by `abi_create_worker` and
 /// `process_id` must be a valid writable pointer.
 unsafe extern "system" fn abi_get_process_id(
-    worker: *const OpenVmmVmmsWorker,
+    worker: *const OpenVmmHyperVWorker,
     process_id: *mut u32,
 ) -> HRESULT {
     ffi_try_hr(|| {
@@ -870,8 +873,8 @@ macro_rules! simple_op {
         /// `worker` must be a live handle returned by `abi_create_worker`, and
         /// `operation_id` must be writable.
         unsafe extern "system" fn $name(
-            worker: *mut OpenVmmVmmsWorker,
-            on_complete: Option<OpenVmmVmmsOnCompleteFn>,
+            worker: *mut OpenVmmHyperVWorker,
+            on_complete: Option<OpenVmmHyperVOnCompleteFn>,
             context: *mut c_void,
             operation_id: *mut u64,
         ) -> HRESULT {
@@ -891,9 +894,9 @@ simple_op!(abi_power_off, WorkerOp::PowerOff);
 /// `worker` must be a live handle returned by `abi_create_worker`, and
 /// `operation_id` must be writable.
 unsafe extern "system" fn abi_shutdown(
-    worker: *mut OpenVmmVmmsWorker,
+    worker: *mut OpenVmmHyperVWorker,
     force: u8,
-    on_complete: Option<OpenVmmVmmsOnCompleteFn>,
+    on_complete: Option<OpenVmmHyperVOnCompleteFn>,
     context: *mut c_void,
     operation_id: *mut u64,
 ) -> HRESULT {
@@ -907,10 +910,10 @@ unsafe extern "system" fn abi_shutdown(
 /// `worker` must be a live handle returned by `abi_create_worker`, and
 /// `operation_id` must be writable.
 unsafe extern "system" fn abi_guest_shutdown(
-    worker: *mut OpenVmmVmmsWorker,
+    worker: *mut OpenVmmHyperVWorker,
     operation: u32,
     force: u8,
-    on_complete: Option<OpenVmmVmmsOnCompleteFn>,
+    on_complete: Option<OpenVmmHyperVOnCompleteFn>,
     context: *mut c_void,
     operation_id: *mut u64,
 ) -> HRESULT {
@@ -930,7 +933,10 @@ unsafe extern "system" fn abi_guest_shutdown(
 /// # Safety
 ///
 /// `worker` must be a live handle returned by `abi_create_worker`.
-unsafe extern "system" fn abi_cancel(worker: *mut OpenVmmVmmsWorker, operation_id: u64) -> HRESULT {
+unsafe extern "system" fn abi_cancel(
+    worker: *mut OpenVmmHyperVWorker,
+    operation_id: u64,
+) -> HRESULT {
     ffi_try_hr(|| {
         // SAFETY: Guaranteed by the caller.
         let Some(abi) = (unsafe { worker_ref(worker) }) else {
@@ -945,8 +951,8 @@ unsafe extern "system" fn abi_cancel(worker: *mut OpenVmmVmmsWorker, operation_i
 ///
 /// `worker` must be a live handle returned by `abi_create_worker`.
 unsafe extern "system" fn abi_query_state(
-    worker: *mut OpenVmmVmmsWorker,
-    on_state: Option<OpenVmmVmmsOnStateFn>,
+    worker: *mut OpenVmmHyperVWorker,
+    on_state: Option<OpenVmmHyperVOnStateFn>,
     context: *mut c_void,
 ) -> HRESULT {
     ffi_try_hr(|| {
@@ -962,10 +968,10 @@ unsafe extern "system" fn abi_query_state(
         let guard = abi.forwarders.clone();
         spawn_detached("openvmm-query-state", async move {
             let (hr, state, message) = match query.await {
-                Ok(state) => (win32::HR_OK, OpenVmmVmmsVmState::from(state), None),
+                Ok(state) => (win32::HR_OK, OpenVmmHyperVVmState::from(state), None),
                 Err(err) => (
                     win32::hr_from_error(&err),
-                    OpenVmmVmmsVmState::Uninitialized,
+                    OpenVmmHyperVVmState::Uninitialized,
                     Some(to_wide_nul(&format!("{err:#}"))),
                 ),
             };
@@ -1006,7 +1012,7 @@ unsafe extern "system" fn abi_quiesce() -> HRESULT {
 /// and `buffer_chars > 0`, `buffer` must be writable for `buffer_chars` UTF-16
 /// code units.
 unsafe extern "system" fn abi_get_last_error_message(
-    worker: *const OpenVmmVmmsWorker,
+    worker: *const OpenVmmHyperVWorker,
     buffer: *mut u16,
     buffer_chars: u32,
 ) -> u32 {
@@ -1114,111 +1120,111 @@ mod tests {
 
     #[test]
     fn abi_layout_matches_c_header_contract() {
-        // Verify ABI binary layout invariants against `include/openvmm_vmms_abi.h`
+        // Verify ABI binary layout invariants against `include/openvmm_hyperv_abi.h`
         // for 64-bit Windows (x64 & arm64).
-        assert_eq!(size_of::<OpenVmmVmmsVmState>(), 4);
-        assert_eq!(align_of::<OpenVmmVmmsVmState>(), 4);
-        assert_eq!(size_of::<OpenVmmVmmsGuestPowerOp>(), 4);
-        assert_eq!(align_of::<OpenVmmVmmsGuestPowerOp>(), 4);
+        assert_eq!(size_of::<OpenVmmHyperVVmState>(), 4);
+        assert_eq!(align_of::<OpenVmmHyperVVmState>(), 4);
+        assert_eq!(size_of::<OpenVmmHyperVGuestPowerOp>(), 4);
+        assert_eq!(align_of::<OpenVmmHyperVGuestPowerOp>(), 4);
 
         #[cfg(target_pointer_width = "64")]
         {
-            assert_eq!(size_of::<OpenVmmVmmsCreateParams>(), 80);
-            assert_eq!(align_of::<OpenVmmVmmsCreateParams>(), 8);
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, struct_size), 0);
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, vm_id), 8);
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, openvmm_path), 16);
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, firmware_path), 24);
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, log_directory), 32);
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, vm_config_json), 40);
+            assert_eq!(size_of::<OpenVmmHyperVCreateParams>(), 80);
+            assert_eq!(align_of::<OpenVmmHyperVCreateParams>(), 8);
+            assert_eq!(offset_of!(OpenVmmHyperVCreateParams, struct_size), 0);
+            assert_eq!(offset_of!(OpenVmmHyperVCreateParams, vm_id), 8);
+            assert_eq!(offset_of!(OpenVmmHyperVCreateParams, openvmm_path), 16);
+            assert_eq!(offset_of!(OpenVmmHyperVCreateParams, firmware_path), 24);
+            assert_eq!(offset_of!(OpenVmmHyperVCreateParams, log_directory), 32);
+            assert_eq!(offset_of!(OpenVmmHyperVCreateParams, vm_config_json), 40);
             assert_eq!(
-                offset_of!(OpenVmmVmmsCreateParams, vm_config_json_bytes),
+                offset_of!(OpenVmmHyperVCreateParams, vm_config_json_bytes),
                 48
             );
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, com1_pipe_mode), 52);
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, reserved), 53);
+            assert_eq!(offset_of!(OpenVmmHyperVCreateParams, com1_pipe_mode), 52);
+            assert_eq!(offset_of!(OpenVmmHyperVCreateParams, reserved), 53);
             assert_eq!(
-                offset_of!(OpenVmmVmmsCreateParams, worker_process_token),
+                offset_of!(OpenVmmHyperVCreateParams, worker_process_token),
                 56
             );
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, on_event), 64);
-            assert_eq!(offset_of!(OpenVmmVmmsCreateParams, on_event_context), 72);
+            assert_eq!(offset_of!(OpenVmmHyperVCreateParams, on_event), 64);
+            assert_eq!(offset_of!(OpenVmmHyperVCreateParams, on_event_context), 72);
 
-            assert_eq!(size_of::<OpenVmmVmmsApiV1>(), 160);
-            assert_eq!(align_of::<OpenVmmVmmsApiV1>(), 8);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, struct_size), 0);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, abi_version), 4);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, create_worker), 8);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, initialize), 16);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, destroy_worker), 24);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, duplicate_process_handle), 32);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, duplicate_job_handle), 40);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, get_process_id), 48);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, start), 56);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, pause), 64);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, resume), 72);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, shutdown), 80);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, guest_shutdown), 88);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, power_off), 96);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, cancel), 104);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, query_state), 112);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, get_last_error_message), 120);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, quiesce), 128);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, reserved_detach), 136);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, reserved_attach), 144);
-            assert_eq!(offset_of!(OpenVmmVmmsApiV1, reserved_modify), 152);
+            assert_eq!(size_of::<OpenVmmHyperVApiV1>(), 160);
+            assert_eq!(align_of::<OpenVmmHyperVApiV1>(), 8);
+            assert_eq!(offset_of!(OpenVmmHyperVApiV1, struct_size), 0);
+            assert_eq!(offset_of!(OpenVmmHyperVApiV1, abi_version), 4);
+            assert_eq!(offset_of!(OpenVmmHyperVApiV1, create_worker), 8);
+            assert_eq!(offset_of!(OpenVmmHyperVApiV1, initialize), 16);
+            assert_eq!(offset_of!(OpenVmmHyperVApiV1, destroy_worker), 24);
+            assert_eq!(offset_of!(OpenVmmHyperVApiV1, duplicate_process_handle), 32);
+            assert_eq!(offset_of!(OpenVmmHyperVApiV1, duplicate_job_handle), 40);
+            assert_eq!(offset_of!(OpenVmmHyperVApiV1, get_process_id), 48);
+            assert_eq!(offset_of!(OpenVmmHyperVApiV1, start), 56);
+            assert_eq!(offset_of!(OpenVmmHyperVApiV1, pause), 64);
+            assert_eq!(offset_of!(OpenVmmHyperVApiV1, resume), 72);
+            assert_eq!(offset_of!(OpenVmmHyperVApiV1, shutdown), 80);
+            assert_eq!(offset_of!(OpenVmmHyperVApiV1, guest_shutdown), 88);
+            assert_eq!(offset_of!(OpenVmmHyperVApiV1, power_off), 96);
+            assert_eq!(offset_of!(OpenVmmHyperVApiV1, cancel), 104);
+            assert_eq!(offset_of!(OpenVmmHyperVApiV1, query_state), 112);
+            assert_eq!(offset_of!(OpenVmmHyperVApiV1, get_last_error_message), 120);
+            assert_eq!(offset_of!(OpenVmmHyperVApiV1, quiesce), 128);
+            assert_eq!(offset_of!(OpenVmmHyperVApiV1, reserved_detach), 136);
+            assert_eq!(offset_of!(OpenVmmHyperVApiV1, reserved_attach), 144);
+            assert_eq!(offset_of!(OpenVmmHyperVApiV1, reserved_modify), 152);
         }
 
-        assert_eq!(size_of::<OpenVmmVmmsEvent>(), 24);
-        assert_eq!(align_of::<OpenVmmVmmsEvent>(), 8);
-        assert_eq!(offset_of!(OpenVmmVmmsEvent, struct_size), 0);
-        assert_eq!(offset_of!(OpenVmmVmmsEvent, kind), 4);
-        assert_eq!(offset_of!(OpenVmmVmmsEvent, sequence), 8);
-        assert_eq!(offset_of!(OpenVmmVmmsEvent, exit_code), 16);
-        assert_eq!(offset_of!(OpenVmmVmmsEvent, has_exit_code), 20);
-        assert_eq!(offset_of!(OpenVmmVmmsEvent, reserved), 21);
+        assert_eq!(size_of::<OpenVmmHyperVEvent>(), 24);
+        assert_eq!(align_of::<OpenVmmHyperVEvent>(), 8);
+        assert_eq!(offset_of!(OpenVmmHyperVEvent, struct_size), 0);
+        assert_eq!(offset_of!(OpenVmmHyperVEvent, kind), 4);
+        assert_eq!(offset_of!(OpenVmmHyperVEvent, sequence), 8);
+        assert_eq!(offset_of!(OpenVmmHyperVEvent, exit_code), 16);
+        assert_eq!(offset_of!(OpenVmmHyperVEvent, has_exit_code), 20);
+        assert_eq!(offset_of!(OpenVmmHyperVEvent, reserved), 21);
     }
 
     #[test]
     fn get_api_validates_version_and_struct_size() {
         // SAFETY: Passing null explicitly to verify E_POINTER validation.
-        let null_hr = unsafe { OpenVmmVmmsGetApi(OPENVMM_VMMS_ABI_VERSION, ptr::null_mut()) };
+        let null_hr = unsafe { OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, ptr::null_mut()) };
         assert_eq!(null_hr, win32::HR_POINTER);
 
-        let mut api = MaybeUninit::<OpenVmmVmmsApiV1>::zeroed();
-        // SAFETY: Writing `struct_size` on a stack-allocated `OpenVmmVmmsApiV1`.
+        let mut api = MaybeUninit::<OpenVmmHyperVApiV1>::zeroed();
+        // SAFETY: Writing `struct_size` on a stack-allocated `OpenVmmHyperVApiV1`.
         unsafe {
             (*api.as_mut_ptr()).struct_size = 4;
             assert_eq!(
-                OpenVmmVmmsGetApi(OPENVMM_VMMS_ABI_VERSION, api.as_mut_ptr()),
+                OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, api.as_mut_ptr()),
                 win32::HR_INVALIDARG
             );
 
-            (*api.as_mut_ptr()).struct_size = size_of::<OpenVmmVmmsApiV1>() as u32;
+            (*api.as_mut_ptr()).struct_size = size_of::<OpenVmmHyperVApiV1>() as u32;
             assert_eq!(
-                OpenVmmVmmsGetApi(99, api.as_mut_ptr()),
+                OpenVmmHyperVGetApi(99, api.as_mut_ptr()),
                 win32::HR_NOINTERFACE
             );
 
             assert_eq!(
-                OpenVmmVmmsGetApi(OPENVMM_VMMS_ABI_VERSION, api.as_mut_ptr()),
+                OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, api.as_mut_ptr()),
                 win32::HR_OK
             );
             let initialized = api.assume_init();
-            assert_eq!(initialized.abi_version, OPENVMM_VMMS_ABI_VERSION);
+            assert_eq!(initialized.abi_version, OPENVMM_HYPERV_ABI_VERSION);
             assert!(initialized.reserved_detach.is_null());
             assert!(initialized.reserved_attach.is_null());
             assert!(initialized.reserved_modify.is_null());
             assert_eq!(
                 initialized.struct_size,
-                size_of::<OpenVmmVmmsApiV1>() as u32
+                size_of::<OpenVmmHyperVApiV1>() as u32
             );
         }
     }
 
     #[test]
     fn abi_create_worker_validates_inputs_and_records_thread_error() {
-        let mut out_worker: *mut OpenVmmVmmsWorker = ptr::null_mut();
+        let mut out_worker: *mut OpenVmmHyperVWorker = ptr::null_mut();
 
         // SAFETY: Deliberately passing invalid/null parameters to verify FFI guards.
         unsafe {
@@ -1239,8 +1245,8 @@ mod tests {
             let valid_json =
                 br#"{"SchemaVersion":{"Major":2,"Minor":5},"VirtualMachine":{"ComputeTopology":{"Memory":{"SizeInMB":1024},"Processor":{"Count":2}}}}"#;
 
-            let base_params = OpenVmmVmmsCreateParams {
-                struct_size: size_of::<OpenVmmVmmsCreateParams>() as u32,
+            let base_params = OpenVmmHyperVCreateParams {
+                struct_size: size_of::<OpenVmmHyperVCreateParams>() as u32,
                 vm_id: vm_id.as_ptr(),
                 openvmm_path: openvmm.as_ptr(),
                 firmware_path: fw.as_ptr(),
@@ -1255,7 +1261,7 @@ mod tests {
             };
 
             // Non-zero reserved byte must be rejected.
-            let bad_reserved = OpenVmmVmmsCreateParams {
+            let bad_reserved = OpenVmmHyperVCreateParams {
                 reserved: [1, 0, 0],
                 ..base_params
             };
@@ -1273,7 +1279,7 @@ mod tests {
             assert!(msg.contains("reserved"));
 
             // Out-of-range com1_pipe_mode must be rejected.
-            let bad_mode = OpenVmmVmmsCreateParams {
+            let bad_mode = OpenVmmHyperVCreateParams {
                 com1_pipe_mode: 3,
                 ..base_params
             };
@@ -1283,7 +1289,7 @@ mod tests {
             );
 
             // Null or empty vm_config_json must be rejected.
-            let null_json = OpenVmmVmmsCreateParams {
+            let null_json = OpenVmmHyperVCreateParams {
                 vm_config_json: ptr::null(),
                 vm_config_json_bytes: 0,
                 ..base_params
@@ -1295,7 +1301,7 @@ mod tests {
 
             // Malformed JSON must fail with E_INVALIDARG and record a thread error.
             let bad_json = b"{not valid json";
-            let bad_json_params = OpenVmmVmmsCreateParams {
+            let bad_json_params = OpenVmmHyperVCreateParams {
                 vm_config_json: bad_json.as_ptr(),
                 vm_config_json_bytes: bad_json.len() as u32,
                 ..base_params
@@ -1306,7 +1312,7 @@ mod tests {
             );
 
             // Oversized vm_config_json_bytes must be rejected before dereferencing.
-            let huge_json = OpenVmmVmmsCreateParams {
+            let huge_json = OpenVmmHyperVCreateParams {
                 vm_config_json_bytes: (MAX_HCS_JSON_BYTES as u32) + 1,
                 ..base_params
             };
@@ -1317,7 +1323,7 @@ mod tests {
 
             // Path-traversal vm_id must be rejected.
             let bad_id = wide(r"..\escape");
-            let bad_id_params = OpenVmmVmmsCreateParams {
+            let bad_id_params = OpenVmmHyperVCreateParams {
                 vm_id: bad_id.as_ptr(),
                 ..base_params
             };
@@ -1328,7 +1334,7 @@ mod tests {
 
             // Non-pipe com1_pipe_path inside HCS JSON must be rejected.
             let bad_pipe_json = br#"{"SchemaVersion":{"Major":2,"Minor":5},"VirtualMachine":{"Devices":{"ComPorts":{"0":{"NamedPipe":"C:\\Windows\\win.ini"}}}}}"#;
-            let bad_pipe_params = OpenVmmVmmsCreateParams {
+            let bad_pipe_params = OpenVmmHyperVCreateParams {
                 vm_config_json: bad_pipe_json.as_ptr(),
                 vm_config_json_bytes: bad_pipe_json.len() as u32,
                 ..base_params
@@ -1339,8 +1345,8 @@ mod tests {
             );
 
             // Larger-than-v1 struct_size must be rejected cleanly.
-            let oversized_struct = OpenVmmVmmsCreateParams {
-                struct_size: (size_of::<OpenVmmVmmsCreateParams>() as u32) + 8,
+            let oversized_struct = OpenVmmHyperVCreateParams {
+                struct_size: (size_of::<OpenVmmHyperVCreateParams>() as u32) + 8,
                 ..base_params
             };
             assert_eq!(
@@ -1363,10 +1369,10 @@ mod tests {
     struct Calls {
         done_tx: mpsc::Sender<Done>,
         done_rx: mpsc::Receiver<Done>,
-        state_tx: mpsc::Sender<(HRESULT, OpenVmmVmmsVmState)>,
-        state_rx: mpsc::Receiver<(HRESULT, OpenVmmVmmsVmState)>,
-        event_tx: mpsc::Sender<OpenVmmVmmsEvent>,
-        event_rx: mpsc::Receiver<OpenVmmVmmsEvent>,
+        state_tx: mpsc::Sender<(HRESULT, OpenVmmHyperVVmState)>,
+        state_rx: mpsc::Receiver<(HRESULT, OpenVmmHyperVVmState)>,
+        event_tx: mpsc::Sender<OpenVmmHyperVEvent>,
+        event_rx: mpsc::Receiver<OpenVmmHyperVEvent>,
     }
 
     const WAIT: Duration = Duration::from_secs(30);
@@ -1397,7 +1403,7 @@ mod tests {
         /// Runs an accepted operation and waits for its completion.
         fn run(
             &self,
-            f: impl FnOnce(Option<OpenVmmVmmsOnCompleteFn>, *mut c_void, *mut u64) -> HRESULT,
+            f: impl FnOnce(Option<OpenVmmHyperVOnCompleteFn>, *mut c_void, *mut u64) -> HRESULT,
         ) -> Done {
             let mut id = 0;
             assert_eq!(f(Some(record_done), self.ctx(), &mut id), win32::HR_OK);
@@ -1406,7 +1412,7 @@ mod tests {
             done
         }
 
-        fn state(&self, worker: *mut OpenVmmVmmsWorker) -> OpenVmmVmmsVmState {
+        fn state(&self, worker: *mut OpenVmmHyperVWorker) -> OpenVmmHyperVVmState {
             // SAFETY: `worker` is live and `self` outlives the callback.
             let hr = unsafe { abi_query_state(worker, Some(record_state), self.ctx()) };
             assert_eq!(hr, win32::HR_OK);
@@ -1416,7 +1422,7 @@ mod tests {
         }
 
         /// Destroys `worker` and waits for its final callback.
-        fn destroy(&self, worker: *mut OpenVmmVmmsWorker) {
+        fn destroy(&self, worker: *mut OpenVmmHyperVWorker) {
             // SAFETY: `worker` is live and not used afterwards.
             let hr = unsafe { abi_destroy_worker(worker, Some(record_done), self.ctx()) };
             assert_eq!(hr, win32::HR_OK);
@@ -1463,7 +1469,7 @@ mod tests {
     unsafe extern "system" fn record_state(
         ctx: *mut c_void,
         hr: HRESULT,
-        state: OpenVmmVmmsVmState,
+        state: OpenVmmHyperVVmState,
         _message: *const u16,
     ) {
         // SAFETY: Tests pass a live `Calls` as the context.
@@ -1474,14 +1480,14 @@ mod tests {
     /// # Safety
     ///
     /// `ctx` must point to a live [`Calls`].
-    unsafe extern "system" fn record_event(ctx: *mut c_void, event: *const OpenVmmVmmsEvent) {
+    unsafe extern "system" fn record_event(ctx: *mut c_void, event: *const OpenVmmHyperVEvent) {
         // SAFETY: Tests pass a live `Calls` as the context, and `event` is
         // valid for the duration of the call.
         let (calls, event) = unsafe { (&*ctx.cast::<Calls>(), *event) };
         let _ = calls.event_tx.send(event);
     }
 
-    fn into_raw(harness: &mut MockServerHarness) -> *mut OpenVmmVmmsWorker {
+    fn into_raw(harness: &mut MockServerHarness) -> *mut OpenVmmHyperVWorker {
         let worker = harness.worker.take().expect("worker");
         Box::into_raw(Box::new(AbiWorker::new(worker))).cast()
     }
@@ -1492,7 +1498,7 @@ mod tests {
         let mut pid: u32 = 0;
         let mut id = 0;
         let calls = Calls::new();
-        let cb = Some(record_done as OpenVmmVmmsOnCompleteFn);
+        let cb = Some(record_done as OpenVmmHyperVOnCompleteFn);
         let ctx = calls.ctx();
         let null = ptr::null_mut();
 
@@ -1516,7 +1522,7 @@ mod tests {
             assert_eq!(
                 abi_guest_shutdown(
                     null,
-                    OpenVmmVmmsGuestPowerOp::PowerOff as u32,
+                    OpenVmmHyperVGuestPowerOp::PowerOff as u32,
                     0,
                     cb,
                     ctx,
@@ -1619,9 +1625,12 @@ mod tests {
             calls.assert_idle();
 
             for (op, state) in [
-                (abi_start as OpenVmmVmmsOpFn, OpenVmmVmmsVmState::Running),
-                (abi_pause, OpenVmmVmmsVmState::Paused),
-                (abi_resume, OpenVmmVmmsVmState::Running),
+                (
+                    abi_start as OpenVmmHyperVOpFn,
+                    OpenVmmHyperVVmState::Running,
+                ),
+                (abi_pause, OpenVmmHyperVVmState::Paused),
+                (abi_resume, OpenVmmHyperVVmState::Running),
             ] {
                 let done = calls.run(|cb, ctx, id| op(raw, cb, ctx, id));
                 assert_eq!(done.hr, win32::HR_OK);
@@ -1631,7 +1640,14 @@ mod tests {
             }
 
             let done = calls.run(|cb, ctx, id| {
-                abi_guest_shutdown(raw, OpenVmmVmmsGuestPowerOp::Reboot as u32, 1, cb, ctx, id)
+                abi_guest_shutdown(
+                    raw,
+                    OpenVmmHyperVGuestPowerOp::Reboot as u32,
+                    1,
+                    cb,
+                    ctx,
+                    id,
+                )
             });
             assert_eq!(done.hr, win32::HR_OK);
             sequences.push(done.sequence);
@@ -1714,8 +1730,8 @@ mod tests {
         let mut harness = MockServerHarness::start_with_options(4646, true, true, Some(on_event));
         harness.trigger_guest_halt();
         let event = calls.event_rx.recv_timeout(WAIT).expect("event");
-        assert_eq!(event.struct_size, size_of::<OpenVmmVmmsEvent>() as u32);
-        assert_eq!(event.kind, OpenVmmVmmsEventKind::GuestHalted as u32);
+        assert_eq!(event.struct_size, size_of::<OpenVmmHyperVEvent>() as u32);
+        assert_eq!(event.kind, OpenVmmHyperVEventKind::GuestHalted as u32);
         assert_ne!(event.sequence, 0);
         assert_eq!(event.has_exit_code, 0);
 

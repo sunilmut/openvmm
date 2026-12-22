@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 //! Shared async runtime lease (`pal_async::DefaultPool`) and bounded pipe/log
-//! sinks for `openvmm_vmms_adapter`.
+//! sinks for `openvmm_hyperv_adapter`.
 
 use crate::win32;
 use futures::AsyncReadExt as _;
@@ -72,12 +72,12 @@ impl SharedRuntimeLease {
             let pool = DefaultPool::new();
             let driver = pool.driver();
             let pool_thread = std::thread::Builder::new()
-                .name("openvmm-vmms-adapter".to_owned())
+                .name("openvmm-hyperv-adapter".to_owned())
                 .spawn(move || {
                     ON_RUNTIME_THREAD.with(|flag| flag.set(true));
                     pool.run();
                 })
-                .expect("failed to spawn openvmm-vmms-adapter runtime thread");
+                .expect("failed to spawn openvmm-hyperv-adapter runtime thread");
             SharedRuntime {
                 driver,
                 pool_thread: Some(pool_thread),
@@ -210,7 +210,7 @@ pub(crate) async fn drain_com2_pipe_async(
     let Some(pipe) = pipe else {
         if let Some(err) = last_err {
             tracing::warn!(
-                target: "openvmm_vmms_adapter",
+                target: "openvmm_hyperv_adapter",
                 pipe = %pipe_path,
                 error = %err,
                 "failed to attach async COM2 pipe reader"
@@ -253,7 +253,7 @@ pub(crate) async fn drain_polled_pipe_to_file_bounded(
                     if !truncated_logged {
                         truncated_logged = true;
                         tracing::warn!(
-                            target: "openvmm_vmms_adapter",
+                            target: "openvmm_hyperv_adapter",
                             stream = stream_name,
                             path = %log_path.display(),
                             max_bytes,
@@ -275,7 +275,7 @@ pub(crate) async fn drain_polled_pipe_to_file_bounded(
 /// Appends a timestamped diagnostic line to the per-VM adapter log file,
 /// rotating on [`MAX_ADAPTER_LOG_BYTES`] and rejecting reparse points.
 pub(crate) fn log_line(path: &Path, line: &str) {
-    tracing::info!(target: "openvmm_vmms_adapter", "{line}");
+    tracing::info!(target: "openvmm_hyperv_adapter", "{line}");
     let _guard = ADAPTER_LOG_LOCK.lock();
     if win32::reject_reparse_point(path).is_err() {
         return;

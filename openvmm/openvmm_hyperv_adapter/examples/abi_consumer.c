@@ -1,10 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-// Small C consumer smoke test for the public VMMS adapter ABI. Flowey builds
+// Small C consumer smoke test for the public Hyper-V adapter ABI. Flowey builds
 // this against the adapter DLL import library and runs it beside the DLL.
 
-#include "openvmm_vmms_abi.h"
+#include "openvmm_hyperv_abi.h"
 
 #include <stdio.h>
 #include <wchar.h>
@@ -18,24 +18,24 @@
     } while (0)
 
 int main(void) {
-    OpenVmmVmmsApiV1 api = {0};
-    OpenVmmVmmsCreateParams params = {0};
-    OpenVmmVmmsWorker* worker = NULL;
+    OpenVmmHyperVApiV1 api = {0};
+    OpenVmmHyperVCreateParams params = {0};
+    OpenVmmHyperVWorker* worker = NULL;
     WCHAR error[128];
     uint32_t errorChars;
 
-    CHECK(OpenVmmVmmsGetApi(OPENVMM_VMMS_ABI_VERSION_1, NULL) == E_POINTER);
+    CHECK(OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION_1, NULL) == E_POINTER);
 
     api.structSize = (uint32_t)sizeof(api);
-    CHECK(OpenVmmVmmsGetApi(OPENVMM_VMMS_ABI_VERSION_1 + 1, &api) == E_NOINTERFACE);
+    CHECK(OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION_1 + 1, &api) == E_NOINTERFACE);
 
     api.structSize = (uint32_t)(sizeof(api) - sizeof(void*));
-    CHECK(OpenVmmVmmsGetApi(OPENVMM_VMMS_ABI_VERSION_1, &api) == E_INVALIDARG);
+    CHECK(OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION_1, &api) == E_INVALIDARG);
 
     api.structSize = (uint32_t)sizeof(api);
-    CHECK(OpenVmmVmmsGetApi(OPENVMM_VMMS_ABI_VERSION_1, &api) == S_OK);
+    CHECK(OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION_1, &api) == S_OK);
     CHECK(api.structSize == sizeof(api));
-    CHECK(api.abiVersion == OPENVMM_VMMS_ABI_VERSION_1);
+    CHECK(api.abiVersion == OPENVMM_HYPERV_ABI_VERSION_1);
     CHECK(api.createWorker != NULL);
     CHECK(api.initialize != NULL);
     CHECK(api.destroyWorker != NULL);
@@ -59,10 +59,10 @@ int main(void) {
     params.structSize = (uint32_t)sizeof(params);
     params.vmConfigJson = "{}";
     params.vmConfigJsonBytes = 1;
-    params.com1PipeMode = (uint8_t)OpenVmmVmmsSerialPipeMode_Auto;
+    params.com1PipeMode = (uint8_t)OpenVmmHyperVSerialPipeMode_Auto;
     CHECK(api.createWorker(&params, NULL) == E_POINTER);
 
-    worker = (OpenVmmVmmsWorker*)(uintptr_t)1;
+    worker = (OpenVmmHyperVWorker*)(uintptr_t)1;
     CHECK(api.createWorker(&params, &worker) == E_INVALIDARG);
     CHECK(worker == NULL);
 

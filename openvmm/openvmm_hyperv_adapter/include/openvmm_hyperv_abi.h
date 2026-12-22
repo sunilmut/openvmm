@@ -2,63 +2,63 @@
 // Licensed under the MIT License.
 
 // Canonical C/C++ header for the versioned C ABI exported by
-// `openvmm_vmms_adapter.dll` (`openvmm/openvmm_vmms_adapter/src/abi.rs`).
+// `openvmm_hyperv_adapter.dll` (`openvmm/openvmm_hyperv_adapter/src/abi.rs`).
 //
 // Consumers (such as `vmmsopenvmm.lib` in `os.2020`) load the DLL dynamically
-// via `LoadLibraryExW` and resolve `OpenVmmVmmsGetApi`.
+// via `LoadLibraryExW` and resolve `OpenVmmHyperVGetApi`.
 
 #pragma once
 
 #include <stdint.h>
 #include <windows.h>
 
-#define OPENVMM_VMMS_ABI_VERSION_1 1u
-#define OPENVMM_VMMS_GET_API_EXPORT_NAME "OpenVmmVmmsGetApi"
+#define OPENVMM_HYPERV_ABI_VERSION_1 1u
+#define OPENVMM_HYPERV_GET_API_EXPORT_NAME "OpenVmmHyperVGetApi"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-typedef struct OpenVmmVmmsWorker OpenVmmVmmsWorker;
+typedef struct OpenVmmHyperVWorker OpenVmmHyperVWorker;
 
-typedef enum OpenVmmVmmsVmState {
-    OpenVmmVmmsVmState_Uninitialized = 0,
-    OpenVmmVmmsVmState_Paused = 1,
-    OpenVmmVmmsVmState_Running = 2,
-    OpenVmmVmmsVmState_Halted = 3,
-} OpenVmmVmmsVmState;
+typedef enum OpenVmmHyperVVmState {
+    OpenVmmHyperVVmState_Uninitialized = 0,
+    OpenVmmHyperVVmState_Paused = 1,
+    OpenVmmHyperVVmState_Running = 2,
+    OpenVmmHyperVVmState_Halted = 3,
+} OpenVmmHyperVVmState;
 
-// COM1 named-pipe connection mode stored in `OpenVmmVmmsCreateParams.com1PipeMode`.
-typedef enum OpenVmmVmmsSerialPipeMode {
+// COM1 named-pipe connection mode stored in `OpenVmmHyperVCreateParams.com1PipeMode`.
+typedef enum OpenVmmHyperVSerialPipeMode {
     // Match Hyper-V semantics: connect as a named-pipe client when the pipe
     // already exists (e.g., Azure HostAgent RDNPC `SerialPort_Listen`);
     // otherwise create the pipe server atomically with an explicit SDDL.
-    OpenVmmVmmsSerialPipeMode_Auto = 0,
+    OpenVmmHyperVSerialPipeMode_Auto = 0,
     // Always create the named pipe as a server (`FILE_CREATE` + atomic SDDL).
-    OpenVmmVmmsSerialPipeMode_ServerOnly = 1,
+    OpenVmmHyperVSerialPipeMode_ServerOnly = 1,
     // Always connect as a client to an already-created named pipe server.
-    OpenVmmVmmsSerialPipeMode_ClientOnly = 2,
-} OpenVmmVmmsSerialPipeMode;
+    OpenVmmHyperVSerialPipeMode_ClientOnly = 2,
+} OpenVmmHyperVSerialPipeMode;
 
 // Guest power operation invoked via the Hyper-V Shutdown Integration Component
-// (`OpenVmmVmmsApiV1.guestShutdown`).
-typedef enum OpenVmmVmmsGuestPowerOp {
-    OpenVmmVmmsGuestPowerOp_PowerOff = 1,
-    OpenVmmVmmsGuestPowerOp_Reboot = 2,
-    OpenVmmVmmsGuestPowerOp_Hibernate = 3,
-} OpenVmmVmmsGuestPowerOp;
+// (`OpenVmmHyperVApiV1.guestShutdown`).
+typedef enum OpenVmmHyperVGuestPowerOp {
+    OpenVmmHyperVGuestPowerOp_PowerOff = 1,
+    OpenVmmHyperVGuestPowerOp_Reboot = 2,
+    OpenVmmHyperVGuestPowerOp_Hibernate = 3,
+} OpenVmmHyperVGuestPowerOp;
 
-// Kind of an unsolicited worker event (`OpenVmmVmmsEvent.kind`).
-typedef enum OpenVmmVmmsEventKind {
+// Kind of an unsolicited worker event (`OpenVmmHyperVEvent.kind`).
+typedef enum OpenVmmHyperVEventKind {
     // The guest halted on its own, outside a host-requested stop.
-    OpenVmmVmmsEventKind_GuestHalted = 1,
+    OpenVmmHyperVEventKind_GuestHalted = 1,
     // The `openvmm.exe` worker process exited.
-    OpenVmmVmmsEventKind_WorkerExited = 2,
-} OpenVmmVmmsEventKind;
+    OpenVmmHyperVEventKind_WorkerExited = 2,
+} OpenVmmHyperVEventKind;
 
-typedef struct OpenVmmVmmsEvent {
+typedef struct OpenVmmHyperVEvent {
     uint32_t structSize;
-    // `OpenVmmVmmsEventKind`.
+    // `OpenVmmHyperVEventKind`.
     uint32_t kind;
     // Position in the worker's ordering of completions and events.
     uint64_t sequence;
@@ -66,7 +66,7 @@ typedef struct OpenVmmVmmsEvent {
     uint32_t exitCode;
     uint8_t hasExitCode;
     uint8_t reserved[3];
-} OpenVmmVmmsEvent;
+} OpenVmmHyperVEvent;
 
 // Callbacks run on the adapter's runtime thread. Implementations must be
 // thread-safe and non-blocking, and must not call `quiesce` or unload the
@@ -74,14 +74,14 @@ typedef struct OpenVmmVmmsEvent {
 
 // Unsolicited worker events. Never runs after the worker's `destroyWorker`
 // completion has been invoked.
-typedef void(WINAPI* OpenVmmVmmsOnEventFn)(
+typedef void(WINAPI* OpenVmmHyperVOnEventFn)(
     void* context,
-    const OpenVmmVmmsEvent* event);
+    const OpenVmmHyperVEvent* event);
 
 // Completion of an accepted asynchronous operation; invoked exactly once.
 // `sequence` orders the completion against other completions and events of
 // the same worker (0 on failure). `errorMessage` is NULL on success.
-typedef void(WINAPI* OpenVmmVmmsOnCompleteFn)(
+typedef void(WINAPI* OpenVmmHyperVOnCompleteFn)(
     void* context,
     uint64_t operationId,
     HRESULT result,
@@ -90,13 +90,13 @@ typedef void(WINAPI* OpenVmmVmmsOnCompleteFn)(
 
 // Completion of `queryState`; invoked exactly once. `state` is valid only
 // when `result` succeeds.
-typedef void(WINAPI* OpenVmmVmmsOnStateFn)(
+typedef void(WINAPI* OpenVmmHyperVOnStateFn)(
     void* context,
     HRESULT result,
-    OpenVmmVmmsVmState state,
+    OpenVmmHyperVVmState state,
     PCWSTR errorMessage);
 
-typedef struct OpenVmmVmmsCreateParams {
+typedef struct OpenVmmHyperVCreateParams {
     uint32_t structSize;
     PCWSTR vmId;
     PCWSTR openVmmPath;
@@ -107,7 +107,7 @@ typedef struct OpenVmmVmmsCreateParams {
     // network adapters. Must be non-null and <= 4 MiB.
     const char* vmConfigJson;
     uint32_t vmConfigJsonBytes;
-    // `OpenVmmVmmsSerialPipeMode` (0 = Auto, 1 = ServerOnly, 2 = ClientOnly).
+    // `OpenVmmHyperVSerialPipeMode` (0 = Auto, 1 = ServerOnly, 2 = ClientOnly).
     uint8_t com1PipeMode;
     uint8_t reserved[3];
     // Optional Windows access token (e.g., Hyper-V's per-VM
@@ -115,15 +115,15 @@ typedef struct OpenVmmVmmsCreateParams {
     // via `CreateProcessAsUserW`. When NULL, inherits the caller's token.
     HANDLE workerProcessToken;
     // Optional callback for unsolicited worker events.
-    OpenVmmVmmsOnEventFn onEvent;
+    OpenVmmHyperVOnEventFn onEvent;
     void* onEventContext;
-} OpenVmmVmmsCreateParams;
+} OpenVmmHyperVCreateParams;
 
 // Asynchronous operation without extra arguments. On success writes the
 // operation ID (usable with `cancel`) before the completion can run.
-typedef HRESULT(WINAPI* OpenVmmVmmsOpFn)(
-    OpenVmmVmmsWorker* worker,
-    OpenVmmVmmsOnCompleteFn onComplete,
+typedef HRESULT(WINAPI* OpenVmmHyperVOpFn)(
+    OpenVmmHyperVWorker* worker,
+    OpenVmmHyperVOnCompleteFn onComplete,
     void* context,
     uint64_t* operationId);
 
@@ -132,79 +132,79 @@ typedef HRESULT(WINAPI* OpenVmmVmmsOpFn)(
 // callback exactly once, possibly before the call returns. Operations on a
 // worker run in submission order; callbacks for different operations may be
 // invoked in any order, so order by `sequence`.
-typedef struct OpenVmmVmmsApiV1 {
+typedef struct OpenVmmHyperVApiV1 {
     uint32_t structSize;
     uint32_t abiVersion;
 
     // Spawns `openvmm.exe` and returns the worker. Does not wait for the VM;
     // call `initialize` next.
     HRESULT(WINAPI* createWorker)(
-        const OpenVmmVmmsCreateParams* params,
-        OpenVmmVmmsWorker** worker);
+        const OpenVmmHyperVCreateParams* params,
+        OpenVmmHyperVWorker** worker);
 
     // Connects to `openvmm.exe` and creates the VM paused.
-    OpenVmmVmmsOpFn initialize;
+    OpenVmmHyperVOpFn initialize;
 
     // Destroys the worker. The handle is invalid once the call returns. The
     // completion (operation ID 0) runs after every other callback for this
     // worker, and no callback for it runs afterwards.
     HRESULT(WINAPI* destroyWorker)(
-        OpenVmmVmmsWorker* worker,
-        OpenVmmVmmsOnCompleteFn onComplete,
+        OpenVmmHyperVWorker* worker,
+        OpenVmmHyperVOnCompleteFn onComplete,
         void* context);
 
     HRESULT(WINAPI* duplicateProcessHandle)(
-        const OpenVmmVmmsWorker* worker,
+        const OpenVmmHyperVWorker* worker,
         HANDLE* processHandle);
 
     // The job kills `openvmm.exe` when its last handle closes.
     HRESULT(WINAPI* duplicateJobHandle)(
-        const OpenVmmVmmsWorker* worker,
+        const OpenVmmHyperVWorker* worker,
         HANDLE* jobHandle);
 
     HRESULT(WINAPI* getProcessId)(
-        const OpenVmmVmmsWorker* worker,
+        const OpenVmmHyperVWorker* worker,
         uint32_t* processId);
 
-    OpenVmmVmmsOpFn start;
-    OpenVmmVmmsOpFn pause;
-    OpenVmmVmmsOpFn resume;
+    OpenVmmHyperVOpFn start;
+    OpenVmmHyperVOpFn pause;
+    OpenVmmHyperVOpFn resume;
 
     // Requests ACPI shutdown and waits for the guest to halt, or tears the VM
     // down when `force != 0`.
     HRESULT(WINAPI* shutdown)(
-        OpenVmmVmmsWorker* worker,
+        OpenVmmHyperVWorker* worker,
         uint8_t force,
-        OpenVmmVmmsOnCompleteFn onComplete,
+        OpenVmmHyperVOnCompleteFn onComplete,
         void* context,
         uint64_t* operationId);
 
     // Invokes the Hyper-V Shutdown Integration Component (`MECHANISM_HYPERV_IC`)
     // for guest power-off, reboot, or hibernate without tearing down the
-    // worker. `operation` is an `OpenVmmVmmsGuestPowerOp`. Completes once the
+    // worker. `operation` is an `OpenVmmHyperVGuestPowerOp`. Completes once the
     // guest IC acknowledges the request.
     HRESULT(WINAPI* guestShutdown)(
-        OpenVmmVmmsWorker* worker,
+        OpenVmmHyperVWorker* worker,
         uint32_t operation,
         uint8_t force,
-        OpenVmmVmmsOnCompleteFn onComplete,
+        OpenVmmHyperVOnCompleteFn onComplete,
         void* context,
         uint64_t* operationId);
 
     // Tears down the guest VM; `openvmm.exe` stays alive until `destroyWorker`.
-    OpenVmmVmmsOpFn powerOff;
+    OpenVmmHyperVOpFn powerOff;
 
     // Aborts a queued or in-flight operation; its completion reports
     // `E_ABORT`. No effect on completed operations. A command already sent to
     // `openvmm.exe` may still take effect.
     HRESULT(WINAPI* cancel)(
-        OpenVmmVmmsWorker* worker,
+        OpenVmmHyperVWorker* worker,
         uint64_t operationId);
 
     // Queries the live VM state (diagnostic; not ordered with operations).
     HRESULT(WINAPI* queryState)(
-        OpenVmmVmmsWorker* worker,
-        OpenVmmVmmsOnStateFn onState,
+        OpenVmmHyperVWorker* worker,
+        OpenVmmHyperVOnStateFn onState,
         void* context);
 
     // Copies the last diagnostic UTF-16 error message for `worker` (or the
@@ -212,7 +212,7 @@ typedef struct OpenVmmVmmsApiV1 {
     // Passing `buffer == NULL` or `bufferChars == 0` returns the required
     // length in UTF-16 code units excluding the terminator.
     uint32_t(WINAPI* getLastErrorMessage)(
-        const OpenVmmVmmsWorker* worker,
+        const OpenVmmHyperVWorker* worker,
         PWSTR buffer,
         uint32_t bufferChars);
 
@@ -226,15 +226,15 @@ typedef struct OpenVmmVmmsApiV1 {
     const void* reservedDetach;
     const void* reservedAttach;
     const void* reservedModify;
-} OpenVmmVmmsApiV1;
+} OpenVmmHyperVApiV1;
 
-typedef HRESULT(WINAPI* OpenVmmVmmsGetApiFn)(
+typedef HRESULT(WINAPI* OpenVmmHyperVGetApiFn)(
     uint32_t requestedAbiVersion,
-    OpenVmmVmmsApiV1* api);
+    OpenVmmHyperVApiV1* api);
 
-HRESULT WINAPI OpenVmmVmmsGetApi(
+HRESULT WINAPI OpenVmmHyperVGetApi(
     uint32_t requestedAbiVersion,
-    OpenVmmVmmsApiV1* api);
+    OpenVmmHyperVApiV1* api);
 
 #ifdef __cplusplus
 }

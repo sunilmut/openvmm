@@ -2,7 +2,7 @@
 # Licensed under the MIT License.
 
 [package]
-name = "openvmm_vmms_adapter"
+name = "openvmm_hyperv_adapter"
 edition.workspace = true
 rust-version.workspace = true
 
