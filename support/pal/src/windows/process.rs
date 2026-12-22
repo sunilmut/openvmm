@@ -24,6 +24,7 @@ use windows_sys::Win32::System::Console::STD_OUTPUT_HANDLE;
 use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
 use windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT;
 use windows_sys::Win32::System::Threading::CreateProcessAsUserW;
+use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
 use windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList;
 use windows_sys::Win32::System::Threading::EXTENDED_STARTUPINFO_PRESENT;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -774,6 +775,18 @@ impl<'a> Builder<'a> {
         self
     }
 
+    /// Starts the new process without a console (`DETACHED_PROCESS`).
+    ///
+    /// Without this flag, a child of a process that has no console, such as a
+    /// service, gets a new console and its own `conhost.exe`.
+    pub fn detached_process(&mut self, detached: bool) -> &mut Self {
+        self.creation_flags &= !DETACHED_PROCESS;
+        if detached {
+            self.creation_flags |= DETACHED_PROCESS;
+        }
+        self
+    }
+
     pub fn handle(&mut self, handle: &'a impl AsHandle) -> &mut Self {
         self.handles.push(handle.as_handle());
         self
@@ -1189,5 +1202,44 @@ mod tests {
         drop(job);
         process.wait();
         assert_eq!(process.exit_code(), 0);
+    }
+
+    #[test]
+    fn detached_process_has_no_console() {
+        let mut builder = Builder::from_args(
+            std::env::current_exe().unwrap(),
+            [
+                "--exact",
+                "--ignored",
+                "windows::process::tests::helper_verify_no_console",
+            ],
+        );
+        builder
+            .detached_process(true)
+            .stdin(Stdio::Null)
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null);
+        let child = builder.spawn().unwrap();
+        child.wait();
+        assert_eq!(child.exit_code(), 42);
+    }
+
+    #[test]
+    #[ignore]
+    fn helper_verify_no_console() {
+        let mut process_ids = [0u32; 4];
+        // SAFETY: the buffer is valid for the length passed.
+        let attached = unsafe {
+            windows_sys::Win32::System::Console::GetConsoleProcessList(
+                process_ids.as_mut_ptr(),
+                process_ids.len() as u32,
+            )
+        };
+        // A process without a console gets 0. A hidden console with no window
+        // still counts, so `GetConsoleWindow` is not a reliable check.
+        if attached == 0 {
+            // Distinguish running the helper from libtest finding no matching test.
+            std::process::exit(42);
+        }
     }
 }
