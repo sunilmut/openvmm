@@ -433,13 +433,11 @@ pub fn build_com2_pipe_sddl(vm_sid: Option<&str>) -> io::Result<String> {
     }
 }
 
-/// A spawned worker child process, its owning Job Object (`KILL_ON_JOB_CLOSE`),
-/// and the parent read end of its redirected stderr pipe.
+/// A spawned worker child process and its owning Job Object (`KILL_ON_JOB_CLOSE`).
 pub struct SpawnedProcess {
     pub process_handle: OwnedHandle,
     pub process_id: u32,
     pub job_handle: Job,
-    pub stderr_read: io::PipeReader,
 }
 
 fn worker_mitigation_policy() -> MitigationPolicy {
@@ -550,7 +548,8 @@ fn quote_windows_arg(arg: &OsStr) -> String {
 
 /// Spawns `exe_path` with `args` inside a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
 /// Job Object using `pal::windows::process::Builder`, inheriting only `NUL`
-/// (stdin/stdout) and a freshly created stderr pipe, with `DETACHED_PROCESS`,
+/// (stdin/stdout) and `stderr` (typically an append-mode log file, so no
+/// parent-side reader has to stay alive), with `DETACHED_PROCESS`,
 /// [`ChildProcessPolicy::Disallow`], and defense-in-depth process mitigations.
 ///
 /// When `worker_token` is `Some`, duplicates it to a Primary token and launches
@@ -561,9 +560,8 @@ pub fn spawn_worker_process(
     args: &[&OsStr],
     current_dir: &Path,
     worker_token: Option<BorrowedHandle<'_>>,
+    stderr: BorrowedHandle<'_>,
 ) -> io::Result<SpawnedProcess> {
-    let (stderr_read, stderr_write) = io::pipe()?;
-
     let job = Job::new()?;
     job.set_terminate_on_close()?;
 
@@ -588,7 +586,7 @@ pub fn spawn_worker_process(
         .detached_process(true)
         .stdin(Stdio::Null)
         .stdout(Stdio::Null)
-        .stderr(Stdio::Handle(stderr_write.as_handle()))
+        .stderr(Stdio::Handle(stderr))
         .job(job.as_handle())
         .mitigation_policy(worker_mitigation_policy())
         .child_process_policy(ChildProcessPolicy::Disallow);
@@ -599,16 +597,23 @@ pub fn spawn_worker_process(
     let process = builder.spawn()?;
     let process_id = process.id();
 
-    // Drop parent write end of stderr pipe immediately so `stderr_read` observes
-    // EOF as soon as the child exits.
-    drop(stderr_write);
-
     Ok(SpawnedProcess {
         process_handle: process.into(),
         process_id,
         job_handle: job,
-        stderr_read,
     })
+}
+
+/// Creates (truncating) the per-launch `openvmm.exe` stderr log file after
+/// rejecting reparse points. The returned handle is inherited as the child's
+/// stderr; the parent closes its copy right after spawning.
+pub fn create_worker_stderr_log(path: &Path) -> io::Result<std::fs::File> {
+    reject_reparse_point(path)?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
 }
 
 /// Returns `Ok(None)` if `process` is still running (`STILL_ACTIVE`), or
@@ -753,29 +758,23 @@ mod tests {
 
         // Verify spawn_worker_process launches in a Job Object via
         // `pal::windows::process::Builder` under DETACHED_PROCESS + mitigations
-        // + ChildProcessPolicy::Disallow and streams stderr over our pipe.
+        // + ChildProcessPolicy::Disallow and writes stderr to the inherited log file.
         let self_exe = std::env::current_exe().expect("current_exe");
+        let stderr_log_path = dir.path().join("worker-stderr.log");
+        let stderr_log = create_worker_stderr_log(&stderr_log_path).expect("create stderr log");
         let spawned = spawn_worker_process(
             &self_exe,
             &[OsStr::new("--invalid-option-for-stderr-test")],
             &isolated,
             None,
+            stderr_log.as_handle(),
         )
         .expect("spawn child test binary");
+        drop(stderr_log);
         assert!(spawned.process_id != 0);
 
-        let mut stderr_output = String::new();
-        let mut reader = spawned.stderr_read;
-        reader
-            .read_to_string(&mut stderr_output)
-            .expect("read stderr pipe");
-        assert!(
-            stderr_output.contains("invalid-option-for-stderr-test"),
-            "unexpected stderr: {stderr_output:?}"
-        );
-
         let mut exit_code = None;
-        for _ in 0..50 {
+        for _ in 0..500 {
             if let Some(code) =
                 try_get_exit_code(spawned.process_handle.as_handle()).expect("get exit code")
             {
@@ -787,6 +786,16 @@ mod tests {
         assert!(
             matches!(exit_code, Some(code) if code != 0 && code < 0x8000_0000),
             "expected clean non-crash exit code, got {exit_code:?}"
+        );
+
+        let mut stderr_output = String::new();
+        std::fs::File::open(&stderr_log_path)
+            .expect("open stderr log")
+            .read_to_string(&mut stderr_output)
+            .expect("read stderr log");
+        assert!(
+            stderr_output.contains("invalid-option-for-stderr-test"),
+            "unexpected stderr: {stderr_output:?}"
         );
     }
 }

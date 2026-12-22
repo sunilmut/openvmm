@@ -11,8 +11,9 @@
 //!   TTRPC state operations (`openvmm_ttrpc_vmservice`) without holding locks
 //!   across `.await` points. State queries use a separate connection so they
 //!   never queue behind a long-running state operation.
-//! - Async COM2 and stderr capture use `pal_async::pipe::PolledPipe` and
-//!   `PolledTimer` with zero per-VM OS threads.
+//! - Async COM2 capture uses `pal_async::pipe::PolledPipe` and `PolledTimer`
+//!   with zero per-VM OS threads; `openvmm.exe` stderr goes straight to an
+//!   inherited log file handle.
 //! - Async child exit waiting uses `pal_async::wait::PolledWait<OwnedHandle>`
 //!   and `PolledTimer` with zero sleep-polling loops.
 //! - The shared `DefaultPool` thread shuts down and joins cleanly when the
@@ -22,10 +23,8 @@ use crate::config::GuestHaltCallback;
 use crate::config::GuestPowerOp;
 use crate::config::SerialPipeMode;
 use crate::config::WorkerConfig;
-use crate::runtime::MAX_WORKER_STDERR_LOG_BYTES;
 use crate::runtime::SharedRuntimeLease;
 use crate::runtime::drain_com2_pipe_async;
-use crate::runtime::drain_polled_pipe_to_file_bounded;
 use crate::runtime::is_on_runtime_thread;
 use crate::runtime::log_line;
 use crate::win32;
@@ -40,7 +39,6 @@ use mesh_rpc::client::UnixDialier;
 use openvmm_ttrpc_vmservice as vmservice;
 use pal::windows::job::Job;
 use pal_async::DefaultDriver;
-use pal_async::pipe::PolledPipe;
 use pal_async::task::Spawn as _;
 use pal_async::task::Task;
 use pal_async::timer::PolledTimer;
@@ -193,7 +191,6 @@ impl Drop for RuntimeDirGuard {
 struct ChildInitGuard {
     process_wait: Option<PolledWait<OwnedHandle>>,
     job_handle: Option<Job>,
-    stderr_task: Option<Task<()>>,
     switch_ports: Vec<vmswitch::kernel::SwitchPort>,
     dir_guard: Option<RuntimeDirGuard>,
 }
@@ -204,7 +201,6 @@ impl ChildInitGuard {
     ) -> (
         Option<PolledWait<OwnedHandle>>,
         Option<Job>,
-        Option<Task<()>>,
         Vec<vmswitch::kernel::SwitchPort>,
         PathBuf,
         PathBuf,
@@ -217,7 +213,6 @@ impl ChildInitGuard {
         (
             self.process_wait.take(),
             self.job_handle.take(),
-            self.stderr_task.take(),
             std::mem::take(&mut self.switch_ports),
             runtime_dir,
             socket_path,
@@ -231,7 +226,6 @@ impl Drop for ChildInitGuard {
             let _ = win32::terminate_process(wait.get().as_handle(), 1);
             drop(wait);
             self.job_handle.take();
-            self.stderr_task.take();
             // Release kernel VMSwitch DIO ports only after terminating child/job.
             self.switch_ports.clear();
             self.dir_guard.take();
@@ -392,7 +386,13 @@ impl OpenVmmWorker {
 
         // Spawn `openvmm.exe` under `worker_process_token` (when provided) inside
         // a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object with explicit handle
-        // inheritance (`NUL` stdin/stdout + redirected stderr pipe).
+        // inheritance (`NUL` stdin/stdout + stderr log file).
+        let stderr_log = win32::create_worker_stderr_log(&worker_log_path).with_context(|| {
+            format!(
+                "failed to create worker stderr log '{}'",
+                worker_log_path.display()
+            )
+        })?;
         let spawned = win32::spawn_worker_process(
             &config.openvmm_path,
             &[OsStr::new("--rpc"), OsStr::new(&rpc_arg)],
@@ -401,8 +401,10 @@ impl OpenVmmWorker {
                 .worker_process_token
                 .as_ref()
                 .map(|token| token.as_handle()),
+            stderr_log.as_handle(),
         )
         .with_context(|| format!("failed to launch '{}'", config.openvmm_path.display()))?;
+        drop(stderr_log);
 
         let process_id = spawned.process_id;
         let process_handle = win32::duplicate_handle_owned(spawned.process_handle.as_handle())
@@ -417,23 +419,9 @@ impl OpenVmmWorker {
         let process_wait = PolledWait::new(&driver, spawned.process_handle)
             .context("failed to register async process wait for openvmm.exe")?;
 
-        let stderr_pipe = PolledPipe::new(&driver, spawned.stderr_read)
-            .context("failed to register async stderr pipe reader")?;
-        let stderr_log = worker_log_path.clone();
-        let stderr_task = driver.spawn(format!("openvmm-stderr-{log_suffix}"), async move {
-            drain_polled_pipe_to_file_bounded(
-                stderr_pipe,
-                &stderr_log,
-                MAX_WORKER_STDERR_LOG_BYTES,
-                "stderr",
-            )
-            .await;
-        });
-
         let mut init_guard = ChildInitGuard {
             process_wait: Some(process_wait),
             job_handle: Some(spawned.job_handle),
-            stderr_task: Some(stderr_task),
             switch_ports: Vec::with_capacity(config.nics.len()),
             dir_guard: Some(dir_guard),
         };
@@ -554,7 +542,7 @@ impl OpenVmmWorker {
                     .await;
             }
             client.shutdown().await;
-            let (process_wait, job_handle, stderr_task, switch_ports, runtime_dir, socket_path) =
+            let (process_wait, job_handle, switch_ports, runtime_dir, socket_path) =
                 init_guard.disarm();
             if let Some(wait) = process_wait {
                 if child_alive {
@@ -565,9 +553,6 @@ impl OpenVmmWorker {
             drop(job_handle);
             // Release kernel switch ports only after `openvmm.exe` has exited.
             drop(switch_ports);
-            if let Some(task) = stderr_task {
-                finish_drain_task(&driver, task).await;
-            }
             let _ = std::fs::remove_file(&socket_path);
             let _ = std::fs::remove_dir(&runtime_dir);
             return Err(err);
@@ -591,7 +576,7 @@ impl OpenVmmWorker {
             ),
         );
 
-        let (process_wait, job_handle, stderr_task, switch_ports, runtime_dir, socket_path) =
+        let (process_wait, job_handle, switch_ports, runtime_dir, socket_path) =
             init_guard.disarm();
         let last_error = Arc::new(Mutex::new(String::new()));
         let (req_tx, req_rx) = mesh::channel();
@@ -613,7 +598,6 @@ impl OpenVmmWorker {
                 switch_ports,
                 vm_created: true,
                 com2_task: Some(com2_task),
-                stderr_task,
                 wait_vm_task: Some(wait_vm_task),
                 halt_coord,
                 last_error: actor_last_error,
@@ -682,7 +666,6 @@ impl OpenVmmWorker {
                 switch_ports: Vec::new(),
                 vm_created: true,
                 com2_task: None,
-                stderr_task: None,
                 wait_vm_task,
                 halt_coord,
                 last_error: actor_last_error,
@@ -927,7 +910,6 @@ struct WorkerActorState {
     switch_ports: Vec<vmswitch::kernel::SwitchPort>,
     vm_created: bool,
     com2_task: Option<Task<()>>,
-    stderr_task: Option<Task<()>>,
     wait_vm_task: Option<Task<()>>,
     halt_coord: Arc<Mutex<WaitVmCoordination>>,
     last_error: Arc<Mutex<String>>,
@@ -1247,10 +1229,6 @@ async fn run_worker_actor(mut state: WorkerActorState) {
     state._job_handle.take();
     state.switch_ports.clear();
 
-    if let Some(stderr_task) = state.stderr_task.take() {
-        finish_drain_task(&state.driver, stderr_task).await;
-    }
-
     if let Some(com2_task) = state.com2_task.take() {
         com2_task.cancel().await;
     }
@@ -1265,21 +1243,6 @@ fn build_rpc_client(driver: &DefaultDriver, socket_path: &Path) -> Client {
     ClientBuilder::new()
         .retry_timeout(RPC_RETRY_INTERVAL)
         .build(driver, UnixDialier::new(driver.clone(), socket_path))
-}
-
-async fn finish_drain_task(driver: &DefaultDriver, mut task: Task<()>) {
-    let mut timer = PolledTimer::new(driver);
-    let timed_out = {
-        let task_fut = std::pin::pin!(&mut task);
-        let timeout_fut = std::pin::pin!(timer.sleep(Duration::from_secs(1)));
-        matches!(
-            futures::future::select(task_fut, timeout_fut).await,
-            Either::Right(_)
-        )
-    };
-    if timed_out {
-        task.cancel().await;
-    }
 }
 
 async fn race_rpc_with_child_exit<T, F>(

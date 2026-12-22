@@ -27,8 +27,6 @@ const COM2_PIPE_RETRY_DELAY: Duration = Duration::from_millis(100);
 const MAX_ADAPTER_LOG_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum bytes written to a per-VM COM2 capture log before discarding output.
 pub(crate) const MAX_COM2_LOG_BYTES: u64 = 4 * 1024 * 1024;
-/// Maximum bytes written to a per-VM `openvmm.exe` stderr log before discarding output.
-pub(crate) const MAX_WORKER_STDERR_LOG_BYTES: u64 = 16 * 1024 * 1024;
 
 static ADAPTER_LOG_LOCK: Mutex<()> = Mutex::new(());
 
