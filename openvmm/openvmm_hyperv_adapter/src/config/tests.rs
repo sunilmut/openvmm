@@ -108,6 +108,7 @@ fn sample_host() -> HostLaunchParams {
         com1_pipe_mode: SerialPipeMode::Auto,
         worker_process_token: None,
         on_event: None,
+        restore_from_dir: None,
     }
 }
 
@@ -147,6 +148,7 @@ fn create_request(
         Some(COM2_SDDL),
         com1_connect,
         Some(COM1_SDDL),
+        None,
     )
 }
 
@@ -418,6 +420,55 @@ fn request_carries_log_id_memory_and_processors() {
     assert_eq!(vm.memory_config.expect("memory").memory_mb, MEMORY_MB);
     let processors = vm.processor_config.expect("processors");
     assert_eq!(processors.processor_count, PROCESSOR_COUNT);
+}
+
+#[test]
+fn create_and_restore_requests_carry_guest_bvt_state_configuration() {
+    let cfg = parse(sample_vm()).expect("sample VM parses");
+    let backing_file = Path::new(r"C:\test\logs\run\nonce\ram.bin");
+
+    let create = cfg
+        .to_create_vm_request(
+            COM2_PIPE,
+            Some(COM2_SDDL),
+            false,
+            Some(COM1_SDDL),
+            Some(backing_file),
+        )
+        .expect("create request");
+    let create_vm = create.config.expect("create VM config");
+    let memory = create_vm.memory_config.expect("memory config");
+    assert_eq!(
+        memory.backing_file_path.as_deref(),
+        Some(backing_file.to_str().expect("UTF-8 path"))
+    );
+    assert_eq!(
+        create_vm
+            .hvsocket_config
+            .expect("HvSocket config")
+            .windows_vm_id,
+        "921fbd7e-0437-4136-a386-b25ac2f562ff"
+    );
+
+    let restore = cfg
+        .to_restore_vm_request(
+            Path::new(r"C:\test\snapshots\vm"),
+            COM2_PIPE,
+            Some(COM2_SDDL),
+            false,
+            Some(COM1_SDDL),
+        )
+        .expect("restore request");
+    assert_eq!(restore.source_dir, r"C:\test\snapshots\vm");
+    assert!(
+        restore
+            .config
+            .expect("restore VM config")
+            .memory_config
+            .expect("memory config")
+            .backing_file_path
+            .is_none()
+    );
 }
 
 // Test: `StopOnReset` set to true and to false.
@@ -788,13 +839,13 @@ fn pipe_server_requires_security_descriptors() {
     let mut cfg = parse(sample_vm()).expect("sample VM parses");
 
     assert_error_contains(
-        cfg.to_create_vm_request(COM2_PIPE, Some(COM2_SDDL), false, None),
+        cfg.to_create_vm_request(COM2_PIPE, Some(COM2_SDDL), false, None, None),
         "COM1 SDDL is required",
     );
 
     cfg.com1_pipe_path = None;
     assert_error_contains(
-        cfg.to_create_vm_request(COM2_PIPE, None, false, None),
+        cfg.to_create_vm_request(COM2_PIPE, None, false, None, None),
         "COM2 SDDL is required",
     );
 }

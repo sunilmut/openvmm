@@ -13,11 +13,13 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::ERROR_INVALID_STATE;
 
 const HEADER_U32_SIZE_ALIGN: [usize; 2] = [4, 4];
-const HEADER_CREATE_PARAMS_SIZE_ALIGN: [usize; 2] = [80, 8];
-const HEADER_CREATE_PARAMS_OFFSETS: [usize; 12] = [0, 8, 16, 24, 32, 40, 48, 52, 53, 56, 64, 72];
-const HEADER_API_V1_SIZE_ALIGN: [usize; 2] = [160, 8];
-const HEADER_API_V1_OFFSETS: [usize; 20] = [
-    0, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144,
+const HEADER_CREATE_PARAMS_SIZE_ALIGN: [usize; 2] = [88, 8];
+const HEADER_CREATE_PARAMS_OFFSETS: [usize; 13] =
+    [0, 8, 16, 24, 32, 40, 48, 52, 53, 56, 64, 72, 80];
+const HEADER_API_V1_SIZE_ALIGN: [usize; 2] = [240, 8];
+const HEADER_API_V1_OFFSETS: [usize; 31] = [
+    0, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160,
+    168, 176, 184, 192, 200, 208, 216, 224, 232,
 ];
 const HEADER_API_V1_RESERVED_MODIFY_OFFSET: usize = 152;
 const HEADER_EVENT_SIZE_ALIGN: [usize; 2] = [24, 8];
@@ -104,6 +106,7 @@ impl CreateParamsFixture {
             worker_process_token: ptr::null_mut(),
             on_event: None,
             on_event_context: ptr::null_mut(),
+            restore_directory: ptr::null(),
         }
     }
 }
@@ -165,6 +168,7 @@ fn assert_create_params_layout() {
         offset_of!(OpenVmmHyperVCreateParams, worker_process_token),
         offset_of!(OpenVmmHyperVCreateParams, on_event),
         offset_of!(OpenVmmHyperVCreateParams, on_event_context),
+        offset_of!(OpenVmmHyperVCreateParams, restore_directory),
     ];
 
     assert_eq!(size_align, HEADER_CREATE_PARAMS_SIZE_ALIGN);
@@ -203,6 +207,17 @@ fn assert_api_v1_offsets() {
         offset_of!(OpenVmmHyperVApiV1, quiesce),
         offset_of!(OpenVmmHyperVApiV1, reserved_detach),
         offset_of!(OpenVmmHyperVApiV1, reserved_attach),
+        offset_of!(OpenVmmHyperVApiV1, reserved_modify),
+        offset_of!(OpenVmmHyperVApiV1, reset),
+        offset_of!(OpenVmmHyperVApiV1, save),
+        offset_of!(OpenVmmHyperVApiV1, get_heartbeat_status),
+        offset_of!(OpenVmmHyperVApiV1, get_kvp_status),
+        offset_of!(OpenVmmHyperVApiV1, get_shutdown_ic_status),
+        offset_of!(OpenVmmHyperVApiV1, kvp_enumerate),
+        offset_of!(OpenVmmHyperVApiV1, kvp_set),
+        offset_of!(OpenVmmHyperVApiV1, kvp_delete),
+        offset_of!(OpenVmmHyperVApiV1, kvp_get_ip_info),
+        offset_of!(OpenVmmHyperVApiV1, kvp_set_ip_info),
     ];
 
     assert_eq!(offsets, HEADER_API_V1_OFFSETS);

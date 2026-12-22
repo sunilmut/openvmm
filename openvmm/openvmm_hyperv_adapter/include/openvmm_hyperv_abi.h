@@ -54,7 +54,54 @@ typedef enum OpenVmmHyperVEventKind {
     OpenVmmHyperVEventKind_GuestHalted = 1,
     // The `openvmm.exe` worker process exited.
     OpenVmmHyperVEventKind_WorkerExited = 2,
+    // The guest rebooted; the VM was reset in place and keeps running.
+    OpenVmmHyperVEventKind_GuestReset = 3,
 } OpenVmmHyperVEventKind;
+
+// Operational status reported by the Hyper-V Heartbeat IC.
+typedef enum OpenVmmHyperVHeartbeatStatus {
+    // VMBus channel is disconnected or not yet negotiated.
+    OpenVmmHyperVHeartbeatStatus_Disconnected = 0,
+    // Negotiated, awaiting the initial guest heartbeat reply.
+    OpenVmmHyperVHeartbeatStatus_NoContact = 1,
+    // Guest is actively responding to heartbeats.
+    OpenVmmHyperVHeartbeatStatus_Ok = 2,
+    // Guest stopped responding after previously succeeding.
+    OpenVmmHyperVHeartbeatStatus_LostCommunication = 3,
+} OpenVmmHyperVHeartbeatStatus;
+
+// Guest application health state reported by Heartbeat IC v3.1+.
+typedef enum OpenVmmHyperVHeartbeatAppState {
+    OpenVmmHyperVHeartbeatAppState_Unknown = 0,
+    OpenVmmHyperVHeartbeatAppState_Healthy = 1,
+    OpenVmmHyperVHeartbeatAppState_Critical = 2,
+} OpenVmmHyperVHeartbeatAppState;
+
+// KVP pool selector matching Hyper-V `IC_KVP_EXCHANGE_POOL`.
+typedef enum OpenVmmHyperVKvpPool {
+    OpenVmmHyperVKvpPool_External = 0,
+    OpenVmmHyperVKvpPool_Guest = 1,
+    OpenVmmHyperVKvpPool_Auto = 2,
+    OpenVmmHyperVKvpPool_AutoExternal = 3,
+} OpenVmmHyperVKvpPool;
+
+// Guest network adapter IP configuration (KVP IC v5), using inline
+// NUL-terminated UTF-16 strings with semicolon-delimited lists.
+typedef struct OpenVmmHyperVKvpIpInfo {
+    uint32_t structSize;
+    // Address family bitmap (0 = None, 1 = IPv4, 2 = IPv6, 3 = IPv4v6).
+    uint8_t addressFamily;
+    uint8_t dhcpEnabled;
+    // Number of valid entries in `origins` (0..128).
+    uint16_t originCount;
+    // Flattened IPv4 + IPv6 address origins (0 = Unknown, 1 = Other,
+    // 2 = Static).
+    uint16_t origins[128];
+    WCHAR ipAddresses[1024];
+    WCHAR subnets[1024];
+    WCHAR gateways[512];
+    WCHAR dnsServers[1024];
+} OpenVmmHyperVKvpIpInfo;
 
 typedef struct OpenVmmHyperVEvent {
     uint32_t structSize;
@@ -96,6 +143,31 @@ typedef void(WINAPI* OpenVmmHyperVOnStateFn)(
     OpenVmmHyperVVmState state,
     PCWSTR errorMessage);
 
+// Completion of an asynchronous call that returns only a result; invoked
+// exactly once. `errorMessage` is NULL on success.
+typedef void(WINAPI* OpenVmmHyperVOnResultFn)(
+    void* context,
+    HRESULT result,
+    PCWSTR errorMessage);
+
+// Completion of `kvpEnumerate`; invoked exactly once. `key` and `value` are
+// non-NULL only when `result` succeeds. Past the last entry, `result` is
+// HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS).
+typedef void(WINAPI* OpenVmmHyperVOnKvpItemFn)(
+    void* context,
+    HRESULT result,
+    PCWSTR key,
+    PCWSTR value,
+    PCWSTR errorMessage);
+
+// Completion of `kvpGetIpInfo`; invoked exactly once. `info` is non-NULL
+// only when `result` succeeds.
+typedef void(WINAPI* OpenVmmHyperVOnKvpIpInfoFn)(
+    void* context,
+    HRESULT result,
+    const OpenVmmHyperVKvpIpInfo* info,
+    PCWSTR errorMessage);
+
 typedef struct OpenVmmHyperVCreateParams {
     uint32_t structSize;
     PCWSTR vmId;
@@ -117,6 +189,9 @@ typedef struct OpenVmmHyperVCreateParams {
     // Optional callback for unsolicited worker events.
     OpenVmmHyperVOnEventFn onEvent;
     void* onEventContext;
+    // Optional directory containing a saved OpenVMM snapshot. When non-NULL,
+    // `initialize` restores the VM paused instead of creating it.
+    PCWSTR restoreDirectory;
 } OpenVmmHyperVCreateParams;
 
 // Asynchronous operation without extra arguments. On success writes the
@@ -226,6 +301,68 @@ typedef struct OpenVmmHyperVApiV1 {
     const void* reservedDetach;
     const void* reservedAttach;
     const void* reservedModify;
+
+    // Hard-resets the VM in place.
+    OpenVmmHyperVOpFn reset;
+
+    // Saves guest memory and device state into `destinationDirectory`, then
+    // tears the VM down. The snapshot replaces any existing directory only
+    // once fully written.
+    HRESULT(WINAPI* save)(
+        OpenVmmHyperVWorker* worker,
+        PCWSTR destinationDirectory,
+        OpenVmmHyperVOnCompleteFn onComplete,
+        void* context,
+        uint64_t* operationId);
+
+    // Synchronous IC status getters answered from the last status reported
+    // by the VM (no RPC). Before the first report they read as disconnected.
+    // They fail with HRESULT_FROM_WIN32(ERROR_INVALID_STATE) when the VM is
+    // not running.
+    HRESULT(WINAPI* getHeartbeatStatus)(
+        const OpenVmmHyperVWorker* worker,
+        OpenVmmHyperVHeartbeatStatus* status,
+        OpenVmmHyperVHeartbeatAppState* appState);
+    HRESULT(WINAPI* getKvpStatus)(
+        const OpenVmmHyperVWorker* worker,
+        uint8_t* connected);
+    HRESULT(WINAPI* getShutdownIcStatus)(
+        const OpenVmmHyperVWorker* worker,
+        uint8_t* connected);
+
+    // Asynchronous KVP calls (not ordered with state operations). `pool` is
+    // an `OpenVmmHyperVKvpPool`.
+    HRESULT(WINAPI* kvpEnumerate)(
+        OpenVmmHyperVWorker* worker,
+        uint32_t pool,
+        uint32_t index,
+        OpenVmmHyperVOnKvpItemFn onItem,
+        void* context);
+    HRESULT(WINAPI* kvpSet)(
+        OpenVmmHyperVWorker* worker,
+        uint32_t pool,
+        PCWSTR key,
+        PCWSTR value,
+        OpenVmmHyperVOnResultFn onResult,
+        void* context);
+    HRESULT(WINAPI* kvpDelete)(
+        OpenVmmHyperVWorker* worker,
+        uint32_t pool,
+        PCWSTR key,
+        OpenVmmHyperVOnResultFn onResult,
+        void* context);
+    HRESULT(WINAPI* kvpGetIpInfo)(
+        OpenVmmHyperVWorker* worker,
+        PCWSTR macAddress,
+        OpenVmmHyperVOnKvpIpInfoFn onInfo,
+        void* context);
+    // `info` is read before the call returns.
+    HRESULT(WINAPI* kvpSetIpInfo)(
+        OpenVmmHyperVWorker* worker,
+        PCWSTR adapterId,
+        const OpenVmmHyperVKvpIpInfo* info,
+        OpenVmmHyperVOnResultFn onResult,
+        void* context);
 } OpenVmmHyperVApiV1;
 
 typedef HRESULT(WINAPI* OpenVmmHyperVGetApiFn)(

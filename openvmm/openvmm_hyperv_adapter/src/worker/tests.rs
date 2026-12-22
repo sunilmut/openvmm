@@ -12,6 +12,53 @@ use std::pin::Pin;
 use std::task::Context;
 use unix_socket::UnixListener;
 
+#[test]
+fn ic_status_cache_defaults_then_closes() {
+    let cache = IcStatusCache::default();
+    assert_eq!(cache.get(), Some(IcStatus::default()));
+
+    let snapshot = IcStatus {
+        heartbeat: HeartbeatInfo {
+            status: HeartbeatStatus::Ok,
+            app_state: HeartbeatAppState::Healthy,
+        },
+        kvp_connected: true,
+        shutdown_connected: true,
+    };
+    cache.store(snapshot);
+    assert_eq!(cache.get(), Some(snapshot));
+
+    cache.close();
+    assert_eq!(cache.get(), None);
+    cache.store(snapshot);
+    assert_eq!(cache.get(), None);
+}
+
+#[test]
+fn kvp_ip_info_format_parse_roundtrip() {
+    let formatted = FormattedKvpIpInfo {
+        address_family: 0x03,
+        dhcp_enabled: true,
+        origins: vec![0, 0],
+        ip_addresses: "10.0.0.5;fe80::1".into(),
+        subnets: "255.255.255.0;64".into(),
+        gateways: "10.0.0.1;fe80::fffe".into(),
+        dns_servers: "10.0.0.2".into(),
+    };
+    let parsed = parse_formatted_kvp_ip_info(&formatted).expect("parse");
+    assert!(parsed.ipv4_enabled && parsed.ipv6_enabled && parsed.dhcp_enabled);
+    assert_eq!(parsed.ipv4_addresses.len(), 1);
+    assert_eq!(parsed.ipv6_addresses[0].prefix_length, 64);
+    assert_eq!(parsed.ipv6_gateways, vec!["fe80::fffe".to_owned()]);
+    assert_eq!(format_kvp_ip_info(parsed), formatted);
+
+    let bad = FormattedKvpIpInfo {
+        ip_addresses: "not-an-ip".into(),
+        ..formatted
+    };
+    assert!(parse_formatted_kvp_ip_info(&bad).is_err());
+}
+
 struct TtrpcHarness {
     client: Client,
     cancel_send: mesh::OneshotSender<()>,

@@ -18,12 +18,17 @@
 //!   inherited log file handle.
 //! - Async child exit waiting uses `pal_async::wait::PolledWait<OwnedHandle>`
 //!   and `PolledTimer` with zero sleep-polling loops.
+//! - Integration component status (heartbeat, KVP, shutdown) is pushed by
+//!   `openvmm.exe` through the `WaitIcStatusChange` long-poll into a cache,
+//!   so status getters never issue an RPC. KVP data operations run on the
+//!   query connection and are not ordered with state operations.
 //! - Teardown is explicit: [`OpenVmmWorker::destroy`] stops the actor, tears
 //!   down the VM, and waits for every per-VM task, after which no callback
 //!   can fire. The shared `DefaultPool` thread shuts down when the last lease
 //!   drops.
 
 use crate::config::GuestPowerOp;
+use crate::config::KvpPool;
 use crate::config::SerialPipeMode;
 use crate::config::WorkerConfig;
 use crate::runtime::SharedRuntimeLease;
@@ -56,6 +61,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::task::Context;
@@ -78,6 +84,9 @@ const WORKER_EXIT_WAIT: Duration = Duration::from_secs(5);
 const OP_TIMEOUT_SLACK: Duration = Duration::from_secs(5);
 // Win32 `SOCKADDR_UN.sun_path` is 108 bytes including the trailing NUL.
 const MAX_AF_UNIX_PATH_BYTES: usize = 107;
+/// Sparse file in the runtime directory that backs guest RAM, so `SaveVM`
+/// can hard-link it into a snapshot on the same volume.
+const RAM_BACKING_FILE: &str = "ram.bin";
 
 static LAUNCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -136,11 +145,111 @@ impl From<vmservice::VmState> for VmState {
     }
 }
 
+/// Operational status reported by the Hyper-V Heartbeat IC.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
+pub enum HeartbeatStatus {
+    #[default]
+    Disconnected,
+    NoContact,
+    Ok,
+    LostCommunication,
+}
+
+/// Guest application health state reported by Heartbeat IC v3.1+.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
+pub enum HeartbeatAppState {
+    #[default]
+    Unknown,
+    Healthy,
+    Critical,
+}
+
+/// Combined Heartbeat IC status snapshot.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
+pub struct HeartbeatInfo {
+    pub status: HeartbeatStatus,
+    pub app_state: HeartbeatAppState,
+}
+
+/// Integration component status as last reported by `openvmm.exe`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
+pub struct IcStatus {
+    pub heartbeat: HeartbeatInfo,
+    pub kvp_connected: bool,
+    pub shutdown_connected: bool,
+}
+
+#[derive(Default)]
+struct IcStatusCacheInner {
+    snapshot: Option<IcStatus>,
+    closed: bool,
+}
+
+/// Integration component status fed by the actor's `WaitIcStatusChange`
+/// long-poll so getters answer without an RPC. Closed for good once the VM
+/// is torn down.
+#[derive(Default)]
+struct IcStatusCache {
+    inner: Mutex<IcStatusCacheInner>,
+}
+
+impl IcStatusCache {
+    /// Returns the cached status, `IcStatus::default()` (everything
+    /// disconnected) before the first report, or `None` once closed.
+    fn get(&self) -> Option<IcStatus> {
+        let inner = self.inner.lock();
+        (!inner.closed).then(|| inner.snapshot.unwrap_or_default())
+    }
+
+    fn store(&self, snapshot: IcStatus) {
+        let mut inner = self.inner.lock();
+        if !inner.closed {
+            inner.snapshot = Some(snapshot);
+        }
+    }
+
+    fn close(&self) {
+        let mut inner = self.inner.lock();
+        inner.closed = true;
+        inner.snapshot = None;
+    }
+}
+
+fn heartbeat_from_proto(resp: &vmservice::GetHeartbeatStatusResponse) -> HeartbeatInfo {
+    use vmservice::get_heartbeat_status_response::ApplicationState as ProtoApp;
+    use vmservice::get_heartbeat_status_response::Status as ProtoStatus;
+
+    let status = match ProtoStatus::from_i32(resp.status) {
+        Some(ProtoStatus::NoContact) => HeartbeatStatus::NoContact,
+        Some(ProtoStatus::Ok) => HeartbeatStatus::Ok,
+        Some(ProtoStatus::LostCommunication) => HeartbeatStatus::LostCommunication,
+        _ => HeartbeatStatus::Disconnected,
+    };
+    let app_state = match ProtoApp::from_i32(resp.application_state) {
+        Some(ProtoApp::Healthy) => HeartbeatAppState::Healthy,
+        Some(ProtoApp::Critical) => HeartbeatAppState::Critical,
+        _ => HeartbeatAppState::Unknown,
+    };
+    HeartbeatInfo { status, app_state }
+}
+
+/// Formatted guest KVP IP information matching Hyper-V `IKvpExchangePriv`.
+#[derive(Debug, Clone, Eq, PartialEq, Default)]
+pub struct FormattedKvpIpInfo {
+    pub address_family: u8,
+    pub dhcp_enabled: bool,
+    pub origins: Vec<u16>,
+    pub ip_addresses: String,
+    pub subnets: String,
+    pub gateways: String,
+    pub dns_servers: String,
+}
+
 /// Adapter-assigned identifier of an accepted state operation.
 pub type OpId = u64;
 
 /// State-changing operation executed in order by the per-VM actor.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub enum WorkerOp {
     /// Connects to `openvmm.exe` and creates the configured VM in a paused state.
     Initialize,
@@ -170,6 +279,14 @@ pub enum WorkerOp {
     /// Tears down the VM via `TeardownVM`; `openvmm.exe` stays alive until
     /// the worker is destroyed.
     PowerOff,
+    /// Hard-resets the VM in place via `ResetVM`.
+    Reset,
+    /// Saves guest memory and device state to `destination_dir` via `SaveVM`,
+    /// then tears down the VM and commits the snapshot.
+    Save {
+        /// Final snapshot directory; replaced if it already exists.
+        destination_dir: PathBuf,
+    },
 }
 
 impl WorkerOp {
@@ -183,6 +300,8 @@ impl WorkerOp {
             Self::Shutdown { force: true } => "Shutdown(force)",
             Self::GuestShutdown { .. } => "GuestShutdown",
             Self::PowerOff => "PowerOff",
+            Self::Reset => "Reset",
+            Self::Save { .. } => "Save",
         }
     }
 
@@ -191,13 +310,17 @@ impl WorkerOp {
         match self {
             Self::Initialize => RPC_CONNECT_TIMEOUT + RPC_CALL_TIMEOUT,
             Self::Shutdown { force: false } => SHUTDOWN_WAIT_TIMEOUT + 2 * RPC_CALL_TIMEOUT,
+            Self::Save { .. } => 2 * RPC_CALL_TIMEOUT + OP_TIMEOUT_SLACK,
             _ => RPC_CALL_TIMEOUT + OP_TIMEOUT_SLACK,
         }
     }
 
     /// Operations after which a guest halt is expected and not reported.
     fn stops_vm(&self) -> bool {
-        matches!(self, Self::Shutdown { .. } | Self::PowerOff)
+        matches!(
+            self,
+            Self::Shutdown { .. } | Self::PowerOff | Self::Save { .. }
+        )
     }
 }
 
@@ -206,6 +329,9 @@ impl WorkerOp {
 pub enum WorkerEventKind {
     /// The guest halted on its own, outside a host-requested stop.
     GuestHalted,
+    /// The guest rebooted and OpenVMM reset the VM in place; it is running
+    /// again. Only reported when the VM is not configured to stop on reset.
+    GuestReset,
     /// `openvmm.exe` exited while the worker was still in use.
     WorkerExited {
         /// Process exit code, if it could be read.
@@ -326,6 +452,7 @@ pub struct OpenVmmWorker {
     submit: Mutex<OpSubmitter>,
     control_tx: mesh::Sender<WorkerControl>,
     query: Arc<QueryClient>,
+    ic_cache: Arc<IcStatusCache>,
     actor_task: Option<Task<()>>,
     event_task: Option<Task<()>>,
     // Declared last so the tasks above are released before this lease.
@@ -390,6 +517,7 @@ impl Drop for RuntimeDirGuard {
     fn drop(&mut self) {
         if let Some(dir) = self.runtime_dir.take() {
             let _ = std::fs::remove_file(&self.socket_path);
+            let _ = std::fs::remove_file(dir.join(RAM_BACKING_FILE));
             let _ = std::fs::remove_dir(&dir);
         }
     }
@@ -482,6 +610,8 @@ struct ActorBuildResources {
     driver: DefaultDriver,
     event_tx: Option<mesh::Sender<WorkerEvent>>,
     last_error: Arc<Mutex<String>>,
+    vm_alive: Arc<AtomicBool>,
+    ic_cache: Arc<IcStatusCache>,
     req_rx: mesh::Receiver<WorkerRpc>,
     control_rx: mesh::Receiver<WorkerControl>,
 }
@@ -492,6 +622,7 @@ struct ActorComponents {
     req_tx: mesh::Sender<WorkerRpc>,
     control_tx: mesh::Sender<WorkerControl>,
     query: Arc<QueryClient>,
+    ic_cache: Arc<IcStatusCache>,
     actor_task: Task<()>,
     event_task: Option<Task<()>>,
 }
@@ -761,7 +892,7 @@ fn create_switch_ports(
 fn build_vm_create_request(
     config: &WorkerConfig,
     paths: &WorkerLaunchPaths,
-) -> anyhow::Result<vmservice::CreateVmRequest> {
+) -> anyhow::Result<CreateRequest> {
     let com1_connect =
         resolve_com1_connect(config.com1_pipe_mode, config.com1_pipe_path.as_deref())?;
     if config.com1_pipe_path.is_some() {
@@ -783,12 +914,28 @@ fn build_vm_create_request(
     };
     let com2_sddl = win32::build_com2_pipe_sddl(paths.vm_sid.as_deref())
         .context("failed to build COM2 pipe SDDL")?;
-    config.to_create_vm_request(
-        &paths.com2_pipe_path,
-        Some(&com2_sddl),
-        com1_connect,
-        com1_sddl.as_deref(),
-    )
+    if let Some(restore_dir) = &config.restore_from_dir {
+        win32::reject_reparse_point(restore_dir)
+            .context("restore directory must not be a reparse point")?;
+        config
+            .trace
+            .info(format_args!("  RestoreDirectory={}", restore_dir.display()));
+        Ok(CreateRequest::Restore(config.to_restore_vm_request(
+            restore_dir,
+            &paths.com2_pipe_path,
+            Some(&com2_sddl),
+            com1_connect,
+            com1_sddl.as_deref(),
+        )?))
+    } else {
+        Ok(CreateRequest::Create(config.to_create_vm_request(
+            &paths.com2_pipe_path,
+            Some(&com2_sddl),
+            com1_connect,
+            com1_sddl.as_deref(),
+            Some(&paths.runtime_dir.join(RAM_BACKING_FILE)),
+        )?))
+    }
 }
 
 fn build_actor_start(
@@ -823,6 +970,8 @@ fn build_actor_start(
             trace: config.trace.clone(),
             socket_path,
             runtime_dir: Some(runtime_dir),
+            vm_sid: paths.vm_sid,
+            watch_guest_reset: !config.stop_on_reset,
         },
         log_suffix: paths.log_suffix,
     })
@@ -851,9 +1000,11 @@ fn create_query_client(
     driver: &DefaultDriver,
     init: &ActorInit,
     last_error: &Arc<Mutex<String>>,
+    vm_alive: Arc<AtomicBool>,
 ) -> Arc<QueryClient> {
     Arc::new(QueryClient {
         client: build_rpc_client(driver, &init.socket_path),
+        vm_alive,
         last_error: Arc::clone(last_error),
         trace: init.trace.clone(),
     })
@@ -873,6 +1024,15 @@ fn build_worker_actor(
         switch_ports: init.switch_ports,
         create_req: init.create_req,
         status,
+        vm_alive: resources.vm_alive,
+        vm_sid: init.vm_sid,
+        watch_guest_reset: init.watch_guest_reset,
+        guest_reset: None,
+        guest_resets_seen: 0,
+        ic_status: None,
+        ic_generation: 0,
+        ic_cache: resources.ic_cache,
+        save_torn_down: None,
         com2: init.com2,
         com2_task: None,
         wait_vm: None,
@@ -899,6 +1059,7 @@ fn build_openvmm_worker(
     req_tx: mesh::Sender<WorkerRpc>,
     control_tx: mesh::Sender<WorkerControl>,
     query: Arc<QueryClient>,
+    ic_cache: Arc<IcStatusCache>,
     actor_task: Task<()>,
     event_task: Option<Task<()>>,
     runtime: SharedRuntimeLease,
@@ -914,6 +1075,7 @@ fn build_openvmm_worker(
         }),
         control_tx,
         query,
+        ic_cache,
         actor_task: Some(actor_task),
         event_task,
         _runtime: runtime,
@@ -927,7 +1089,9 @@ fn create_actor_components(
     name_suffix: &str,
 ) -> ActorComponents {
     let last_error = Arc::new(Mutex::new(String::new()));
-    let query = create_query_client(driver, &init, &last_error);
+    let vm_alive = Arc::new(AtomicBool::new(init.create_req.is_none()));
+    let ic_cache = Arc::new(IcStatusCache::default());
+    let query = create_query_client(driver, &init, &last_error, Arc::clone(&vm_alive));
     let (req_tx, req_rx) = mesh::channel();
     let (control_tx, control_rx) = mesh::channel();
     let (event_tx, event_task) = create_event_forwarder(driver, on_event, name_suffix);
@@ -939,6 +1103,8 @@ fn create_actor_components(
             driver: driver.clone(),
             event_tx,
             last_error: Arc::clone(&last_error),
+            vm_alive,
+            ic_cache: Arc::clone(&ic_cache),
             req_rx,
             control_rx,
         },
@@ -951,6 +1117,7 @@ fn create_actor_components(
         req_tx,
         control_tx,
         query,
+        ic_cache,
         actor_task,
         event_task,
     }
@@ -1006,6 +1173,7 @@ impl OpenVmmWorker {
             components.req_tx,
             components.control_tx,
             components.query,
+            components.ic_cache,
             components.actor_task,
             components.event_task,
             runtime,
@@ -1034,6 +1202,8 @@ impl OpenVmmWorker {
                 trace: Arc::new(VmTrace::new("test".into())),
                 socket_path,
                 runtime_dir: None,
+                vm_sid: None,
+                watch_guest_reset: true,
             },
             on_event,
             "test",
@@ -1141,6 +1311,83 @@ impl OpenVmmWorker {
         }
     }
 
+    /// Returns the last integration component status reported by
+    /// `openvmm.exe` without issuing an RPC. Before the first report every
+    /// component reads as disconnected. Fails once the VM is torn down.
+    pub fn ic_status(&self) -> anyhow::Result<IcStatus> {
+        let res = self
+            .ic_cache
+            .get()
+            .context("integration component status rejected: VM is not running");
+        self.query.record_error(res)
+    }
+
+    /// Reads the guest KVP entry at `(pool, index)`; `None` past the last
+    /// entry.
+    pub fn kvp_enumerate(
+        &self,
+        pool: KvpPool,
+        index: u32,
+    ) -> impl Future<Output = anyhow::Result<Option<(String, String)>>> + Send + 'static {
+        let query = Arc::clone(&self.query);
+        async move {
+            let res = query.handle_kvp_enumerate(pool, index).await;
+            query.record_error(res)
+        }
+    }
+
+    /// Sets a string key/value pair in a guest KVP pool.
+    pub fn kvp_set(
+        &self,
+        pool: KvpPool,
+        key: String,
+        value: String,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send + 'static {
+        let query = Arc::clone(&self.query);
+        async move {
+            let res = query.handle_kvp_set(pool, key, value).await;
+            query.record_error(res)
+        }
+    }
+
+    /// Deletes a key from a guest KVP pool.
+    pub fn kvp_delete(
+        &self,
+        pool: KvpPool,
+        key: String,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send + 'static {
+        let query = Arc::clone(&self.query);
+        async move {
+            let res = query.handle_kvp_delete(pool, key).await;
+            query.record_error(res)
+        }
+    }
+
+    /// Reads a guest network adapter's IP configuration via KVP IC v5.
+    pub fn kvp_get_ip_info(
+        &self,
+        mac_address: String,
+    ) -> impl Future<Output = anyhow::Result<FormattedKvpIpInfo>> + Send + 'static {
+        let query = Arc::clone(&self.query);
+        async move {
+            let res = query.handle_kvp_get_ip_info(mac_address).await;
+            query.record_error(res)
+        }
+    }
+
+    /// Configures a guest network adapter's IP settings via KVP IC v5.
+    pub fn kvp_set_ip_info(
+        &self,
+        adapter_id: String,
+        info: FormattedKvpIpInfo,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send + 'static {
+        let query = Arc::clone(&self.query);
+        async move {
+            let res = query.handle_kvp_set_ip_info(adapter_id, info).await;
+            query.record_error(res)
+        }
+    }
+
     /// Returns a copy of the most recent error message recorded on this worker.
     pub fn last_error(&self) -> String {
         self.last_error.lock().clone()
@@ -1171,11 +1418,21 @@ struct ActorInit {
     job: Option<Job>,
     switch_ports: Vec<vmswitch::kernel::SwitchPort>,
     /// `None` when the VM already exists (test connections).
-    create_req: Option<vmservice::CreateVmRequest>,
+    create_req: Option<CreateRequest>,
     com2: Option<Com2Capture>,
     trace: Arc<VmTrace>,
     socket_path: PathBuf,
     runtime_dir: Option<PathBuf>,
+    vm_sid: Option<String>,
+    /// Report in-place guest resets as [`WorkerEventKind::GuestReset`].
+    watch_guest_reset: bool,
+}
+
+/// How `Initialize` brings up the VM.
+enum CreateRequest {
+    Create(vmservice::CreateVmRequest),
+    /// Restore paused from a saved snapshot.
+    Restore(vmservice::RestoreVmRequest),
 }
 
 type OpFuture = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
@@ -1191,6 +1448,8 @@ enum Wake {
     Control(Option<WorkerControl>),
     ProcessExited,
     WaitVm(Result<(), mesh_rpc::service::Status>),
+    GuestReset(Result<vmservice::WaitGuestResetResponse, mesh_rpc::service::Status>),
+    IcStatus(Result<vmservice::WaitIcStatusChangeResponse, mesh_rpc::service::Status>),
     OpDone(anyhow::Result<()>),
     Request(Option<WorkerRpc>),
 }
@@ -1203,13 +1462,25 @@ struct WorkerActor {
     process_wait: Option<PolledWait<OwnedHandle>>,
     job: Option<Job>,
     switch_ports: Vec<vmswitch::kernel::SwitchPort>,
-    create_req: Option<vmservice::CreateVmRequest>,
+    create_req: Option<CreateRequest>,
     status: WorkerActorStatus,
+    vm_alive: Arc<AtomicBool>,
+    vm_sid: Option<String>,
+    watch_guest_reset: bool,
     com2: Option<Com2Capture>,
     com2_task: Option<Task<()>>,
     /// Outstanding `WaitVM` call; resolves when the guest halts.
     wait_vm: Option<mesh_rpc::client::Call<()>>,
     halt_waiters: Vec<mesh::OneshotSender<()>>,
+    /// Outstanding `WaitGuestReset` long-poll.
+    guest_reset: Option<mesh_rpc::client::Call<vmservice::WaitGuestResetResponse>>,
+    guest_resets_seen: u64,
+    /// Outstanding `WaitIcStatusChange` long-poll feeding `ic_cache`.
+    ic_status: Option<mesh_rpc::client::Call<vmservice::WaitIcStatusChangeResponse>>,
+    ic_generation: u64,
+    ic_cache: Arc<IcStatusCache>,
+    /// Set when SaveVM has torn down the VM, even if snapshot commit fails.
+    save_torn_down: Option<Arc<AtomicBool>>,
     in_flight: Option<InFlight>,
     /// Cancel requests for operations that are still queued.
     cancelled: BTreeSet<OpId>,
@@ -1237,6 +1508,8 @@ impl WorkerActor {
                 Wake::Control(None) => self.status.control_open = false,
                 Wake::ProcessExited => self.on_process_exited(),
                 Wake::WaitVm(res) => self.on_wait_vm(res),
+                Wake::GuestReset(res) => self.on_guest_reset(res),
+                Wake::IcStatus(res) => self.on_ic_status(res),
                 Wake::OpDone(res) => self.finish_op(res),
                 Wake::Request(Some(WorkerRpc::Op(rpc))) => self.begin_op(rpc),
                 // The handle was dropped without `destroy`.
@@ -1278,6 +1551,18 @@ impl WorkerActor {
             if let Poll::Ready(res) = Pin::new(call).poll(cx) {
                 self.wait_vm = None;
                 return Poll::Ready(Wake::WaitVm(res));
+            }
+        }
+        if let Some(call) = &mut self.guest_reset {
+            if let Poll::Ready(res) = Pin::new(call).poll(cx) {
+                self.guest_reset = None;
+                return Poll::Ready(Wake::GuestReset(res));
+            }
+        }
+        if let Some(call) = &mut self.ic_status {
+            if let Poll::Ready(res) = Pin::new(call).poll(cx) {
+                self.ic_status = None;
+                return Poll::Ready(Wake::IcStatus(res));
             }
         }
         if let Some(in_flight) = &mut self.in_flight {
@@ -1328,9 +1613,9 @@ impl WorkerActor {
         }
         self.trace
             .info(format_args!("Op {op_id}: {} begin", op.name()));
-        match self.build_op(op) {
+        match self.build_op(&op) {
             Ok(fut) => {
-                let fut = with_op_timeout(&self.driver, op, fut);
+                let fut = with_op_timeout(&self.driver, op.timeout(), fut);
                 self.in_flight = Some(InFlight {
                     op_id,
                     op,
@@ -1350,7 +1635,7 @@ impl WorkerActor {
         }
     }
 
-    fn reject_unless_created(&self, op: WorkerOp) -> anyhow::Result<()> {
+    fn reject_unless_created(&self, op: &WorkerOp) -> anyhow::Result<()> {
         if self.status.process_exited {
             bail!(
                 "{} rejected: openvmm.exe worker process has exited",
@@ -1366,18 +1651,36 @@ impl WorkerActor {
         Ok(())
     }
 
-    fn build_op(&mut self, op: WorkerOp) -> anyhow::Result<OpFuture> {
+    fn build_op(&mut self, op: &WorkerOp) -> anyhow::Result<OpFuture> {
         let client = Arc::clone(&self.client);
         Ok(match op {
             WorkerOp::Initialize => self.build_initialize_op(client)?,
             WorkerOp::Start | WorkerOp::Resume => self.build_resume_op(client, op)?,
             WorkerOp::Pause => self.build_pause_op(client, op)?,
             WorkerOp::GuestShutdown { operation, force } => {
-                self.build_guest_shutdown_op(client, op, operation, force)?
+                self.build_guest_shutdown_op(client, op, *operation, *force)?
+            }
+            WorkerOp::Reset => {
+                self.reject_unless_created(op)?;
+                Box::pin(call_empty(client, vmservice::Vm::ResetVm, "ResetVM"))
             }
             WorkerOp::Shutdown { force: false } => self.build_graceful_shutdown_op(client, op)?,
             WorkerOp::Shutdown { force: true } | WorkerOp::PowerOff => {
                 self.build_forced_shutdown_op(client)
+            }
+            WorkerOp::Save { destination_dir } => {
+                self.reject_unless_created(op)?;
+                // Saving tears the VM down, so the resulting halt is expected.
+                self.status.expected_stop = true;
+                let torn_down = Arc::new(AtomicBool::new(false));
+                self.save_torn_down = Some(Arc::clone(&torn_down));
+                Box::pin(save_vm(
+                    client,
+                    destination_dir.clone(),
+                    self.vm_sid.clone(),
+                    self.trace.clone(),
+                    torn_down,
+                ))
             }
         })
     }
@@ -1394,7 +1697,7 @@ impl WorkerActor {
         Ok(Box::pin(initialize_vm(client, req, self.trace.clone())))
     }
 
-    fn build_resume_op(&self, client: Arc<Client>, op: WorkerOp) -> anyhow::Result<OpFuture> {
+    fn build_resume_op(&self, client: Arc<Client>, op: &WorkerOp) -> anyhow::Result<OpFuture> {
         self.reject_unless_created(op)?;
         Ok(Box::pin(call_empty(
             client,
@@ -1403,7 +1706,7 @@ impl WorkerActor {
         )))
     }
 
-    fn build_pause_op(&self, client: Arc<Client>, op: WorkerOp) -> anyhow::Result<OpFuture> {
+    fn build_pause_op(&self, client: Arc<Client>, op: &WorkerOp) -> anyhow::Result<OpFuture> {
         self.reject_unless_created(op)?;
         Ok(Box::pin(call_empty(
             client,
@@ -1415,7 +1718,7 @@ impl WorkerActor {
     fn build_guest_shutdown_op(
         &self,
         client: Arc<Client>,
-        op: WorkerOp,
+        op: &WorkerOp,
         operation: GuestPowerOp,
         force: bool,
     ) -> anyhow::Result<OpFuture> {
@@ -1426,7 +1729,7 @@ impl WorkerActor {
     fn build_graceful_shutdown_op(
         &mut self,
         client: Arc<Client>,
-        op: WorkerOp,
+        op: &WorkerOp,
     ) -> anyhow::Result<OpFuture> {
         self.reject_unless_created(op)?;
         let halted = self.register_halt_waiter()?;
@@ -1484,7 +1787,9 @@ impl WorkerActor {
                 self.status.vm_created = true;
                 self.on_vm_created();
             }
-            WorkerOp::Shutdown { .. } | WorkerOp::PowerOff => self.on_vm_stopped(),
+            WorkerOp::Shutdown { .. } | WorkerOp::PowerOff | WorkerOp::Save { .. } => {
+                self.on_vm_torn_down()
+            }
             _ => {}
         }
         self.last_error.lock().clear();
@@ -1496,15 +1801,6 @@ impl WorkerActor {
         rpc.complete(Ok(sequence));
     }
 
-    fn on_vm_stopped(&mut self) {
-        self.status.vm_created = false;
-        self.status.needs_teardown = false;
-        self.wait_vm = None;
-        self.halt_waiters.clear();
-        // Release ports after the VM has torn down and disconnected its NIC endpoints.
-        self.switch_ports.clear();
-    }
-
     fn complete_op_failure(
         &mut self,
         op_id: OpId,
@@ -1512,17 +1808,30 @@ impl WorkerActor {
         rpc: Rpc<(), Result<u64, OpError>>,
         err: anyhow::Error,
     ) {
-        self.on_op_failed(op);
+        self.on_op_failed(&op);
         let hr = op_failure_hr(&err);
         let err = err.context(format!("operation {op_id} ({}) failed", op.name()));
         self.record_error(&err);
         rpc.complete(Err(OpError::new(hr, &err)));
     }
 
-    fn on_op_failed(&mut self, op: WorkerOp) {
-        if op == (WorkerOp::Shutdown { force: false }) {
-            // The VM is still running; a later halt is guest-initiated again.
-            self.status.expected_stop = false;
+    fn on_op_failed(&mut self, op: &WorkerOp) {
+        match op {
+            WorkerOp::Shutdown { force: false } => {
+                self.status.expected_stop = false;
+            }
+            WorkerOp::Save { .. } => {
+                let torn_down = self
+                    .save_torn_down
+                    .take()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire));
+                if torn_down {
+                    self.on_vm_torn_down();
+                } else {
+                    self.status.expected_stop = false;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1543,7 +1852,7 @@ impl WorkerActor {
         }) = self.in_flight.take()
         {
             drop(fut);
-            self.on_op_failed(op);
+            self.on_op_failed(&op);
             let err = anyhow::anyhow!("operation {op_id} ({}) aborted: {reason}", op.name());
             self.record_error(&err);
             rpc.complete(Err(OpError::new(hr, &err)));
@@ -1551,7 +1860,12 @@ impl WorkerActor {
     }
 
     fn on_vm_created(&mut self) {
+        self.vm_alive.store(true, Ordering::Release);
         self.wait_vm = Some(self.client.call().start(vmservice::Vm::WaitVm, ()));
+        if self.watch_guest_reset {
+            self.arm_guest_reset();
+        }
+        self.arm_ic_status();
         if let Some(com2) = self.com2.take() {
             self.com2_task = Some(self.driver.spawn(
                 format!("openvmm-com2-{}", self.name_suffix),
@@ -1562,6 +1876,97 @@ impl WorkerActor {
                     com2.log_path,
                 ),
             ));
+        }
+    }
+
+    /// Marks the VM as gone and drops everything that only makes sense while
+    /// it exists.
+    fn on_vm_torn_down(&mut self) {
+        self.status.vm_created = false;
+        self.status.needs_teardown = false;
+        self.vm_alive.store(false, Ordering::Release);
+        self.ic_cache.close();
+        self.wait_vm = None;
+        self.guest_reset = None;
+        self.ic_status = None;
+        self.halt_waiters.clear();
+        // Release kernel VMSwitch DIO ports once the VM has torn down and
+        // disconnected its NIC endpoints.
+        self.switch_ports.clear();
+    }
+
+    fn arm_guest_reset(&mut self) {
+        self.guest_reset = Some(self.client.call().start(
+            vmservice::Vm::WaitGuestReset,
+            vmservice::WaitGuestResetRequest {
+                seen_count: self.guest_resets_seen,
+            },
+        ));
+    }
+
+    fn arm_ic_status(&mut self) {
+        self.ic_status = Some(self.client.call().start(
+            vmservice::Vm::WaitIcStatusChange,
+            vmservice::WaitIcStatusChangeRequest {
+                seen_generation: self.ic_generation,
+            },
+        ));
+    }
+
+    fn on_guest_reset(
+        &mut self,
+        res: Result<vmservice::WaitGuestResetResponse, mesh_rpc::service::Status>,
+    ) {
+        match res {
+            Ok(resp) => {
+                if resp.reset_count > self.guest_resets_seen {
+                    self.guest_resets_seen = resp.reset_count;
+                    self.trace
+                        .info(format_args!("Guest reset (count={})", resp.reset_count));
+                    self.emit(WorkerEventKind::GuestReset);
+                }
+                if self.status.vm_created {
+                    self.arm_guest_reset();
+                }
+            }
+            Err(status) => {
+                if self.status.vm_created && !self.status.process_exited {
+                    self.trace
+                        .warn(format_args!("WaitGuestReset terminated: {status:?}"));
+                }
+            }
+        }
+    }
+
+    fn on_ic_status(
+        &mut self,
+        res: Result<vmservice::WaitIcStatusChangeResponse, mesh_rpc::service::Status>,
+    ) {
+        match res {
+            Ok(resp) => {
+                self.ic_generation = resp.generation;
+                self.ic_cache.store(IcStatus {
+                    heartbeat: resp
+                        .heartbeat
+                        .as_ref()
+                        .map(heartbeat_from_proto)
+                        .unwrap_or_default(),
+                    kvp_connected: resp.kvp_connected,
+                    shutdown_connected: resp.shutdown_connected,
+                });
+                if self.status.vm_created {
+                    self.arm_ic_status();
+                }
+            }
+            Err(status) => {
+                // Without the long-poll the cache would go stale, so stop
+                // serving it rather than report old values.
+                self.ic_cache.close();
+                if self.status.vm_created && !self.status.process_exited {
+                    self.trace
+                        .warn(format_args!("WaitIcStatusChange terminated: {status:?}"));
+                }
+            }
         }
     }
 
@@ -1604,7 +2009,11 @@ impl WorkerActor {
             .info(format_args!("openvmm.exe exited (exit code: {code})"));
         self.status.vm_created = false;
         self.status.needs_teardown = false;
+        self.vm_alive.store(false, Ordering::Release);
+        self.ic_cache.close();
         self.wait_vm = None;
+        self.guest_reset = None;
+        self.ic_status = None;
         self.halt_waiters.clear();
         self.abort_in_flight(
             win32::hr_from_win32(ERROR_PROCESS_ABORTED),
@@ -1642,6 +2051,10 @@ impl WorkerActor {
 
     async fn cleanup(mut self) {
         self.wait_vm = None;
+        self.guest_reset = None;
+        self.ic_status = None;
+        self.vm_alive.store(false, Ordering::Release);
+        self.ic_cache.close();
         let child_alive = self.child_is_alive();
         if child_alive {
             self.request_child_shutdown().await;
@@ -1667,15 +2080,15 @@ impl WorkerActor {
 
         let _ = std::fs::remove_file(&self.socket_path);
         if let Some(runtime_dir) = self.runtime_dir.take() {
+            let _ = std::fs::remove_file(runtime_dir.join(RAM_BACKING_FILE));
             let _ = std::fs::remove_dir(&runtime_dir);
         }
         self.trace.info("Destroy: worker torn down");
     }
 }
 
-fn with_op_timeout(driver: &DefaultDriver, op: WorkerOp, fut: OpFuture) -> OpFuture {
+fn with_op_timeout(driver: &DefaultDriver, timeout: Duration, fut: OpFuture) -> OpFuture {
     let mut timer = PolledTimer::new(driver);
-    let timeout = op.timeout();
     Box::pin(async move {
         let fut = std::pin::pin!(fut);
         let sleep = std::pin::pin!(timer.sleep(timeout));
@@ -1700,7 +2113,7 @@ where
 
 async fn initialize_vm(
     client: Arc<Client>,
-    create_req: vmservice::CreateVmRequest,
+    create_req: CreateRequest,
     trace: Arc<VmTrace>,
 ) -> anyhow::Result<()> {
     let caps = client
@@ -1714,14 +2127,128 @@ async fn initialize_vm(
         "CapabilitiesVM succeeded, supported_guest_os={:?}",
         caps.supported_guest_os
     ));
-    client
-        .call()
-        .timeout(Some(RPC_CALL_TIMEOUT))
-        .start(vmservice::Vm::CreateVm, create_req)
-        .await
-        .map_err(|status| anyhow::anyhow!("CreateVM failed: {status:?}"))?;
-    trace.info("CreateVM succeeded; VM is initialized and ready for Start");
+    match create_req {
+        CreateRequest::Create(req) => {
+            client
+                .call()
+                .timeout(Some(RPC_CALL_TIMEOUT))
+                .start(vmservice::Vm::CreateVm, req)
+                .await
+                .map_err(|status| anyhow::anyhow!("CreateVM failed: {status:?}"))?;
+            trace.info("CreateVM succeeded; VM is initialized and ready for Start");
+        }
+        CreateRequest::Restore(req) => {
+            let resp = client
+                .call()
+                .timeout(Some(RPC_CALL_TIMEOUT))
+                .start(vmservice::Vm::RestoreVm, req)
+                .await
+                .map_err(|status| anyhow::anyhow!("RestoreVM failed: {status:?}"))?;
+            trace.info(format_args!(
+                "RestoreVM succeeded (snapshot_id={}); VM is paused and ready for Start",
+                resp.snapshot_id
+            ));
+        }
+    }
     Ok(())
+}
+
+/// Saves the VM into `destination_dir`, then tears it down.
+///
+/// The snapshot is written into a protected staging directory next to the
+/// destination and only renamed into place after the VM is torn down, which
+/// releases any mapping of a previous `memory.bin` there (re-saving a restored
+/// VM). `torn_down` is set once teardown has been issued.
+async fn save_vm(
+    client: Arc<Client>,
+    destination_dir: PathBuf,
+    vm_sid: Option<String>,
+    trace: Arc<VmTrace>,
+    torn_down: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    win32::reject_reparse_point(&destination_dir)
+        .context("save destination must not be a reparse point")?;
+    let parent = destination_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .context("save destination must have a parent directory")?;
+    win32::reject_reparse_point(parent)
+        .context("save destination parent must not be a reparse point")?;
+    std::fs::create_dir_all(parent).with_context(|| {
+        format!(
+            "failed to create save parent directory '{}'",
+            parent.display()
+        )
+    })?;
+
+    let nonce = generate_nonce_hex()?;
+    let staging_parent = parent.join(format!(".save-staging-{nonce}"));
+    win32::create_protected_directory(&staging_parent, vm_sid.as_deref()).with_context(|| {
+        format!(
+            "failed to create protected save staging directory '{}'",
+            staging_parent.display()
+        )
+    })?;
+
+    let staging_snap = staging_parent.join("snap");
+    let res = async {
+        let staging_snap_str = staging_snap
+            .to_str()
+            .context("save staging path is not valid UTF-8")?
+            .to_owned();
+        trace.info(format_args!(
+            "Save -> SaveVM(staging='{}', final='{}')",
+            staging_snap.display(),
+            destination_dir.display()
+        ));
+        let resp = client
+            .call()
+            .timeout(Some(RPC_CALL_TIMEOUT))
+            .start(
+                vmservice::Vm::SaveVm,
+                vmservice::SaveVmRequest {
+                    destination_dir: staging_snap_str,
+                },
+            )
+            .await
+            .map_err(|status| anyhow::anyhow!("SaveVM failed: {status:?}"))?;
+        trace.info(format_args!(
+            "SaveVM succeeded (snapshot_id={}); tearing down VM and committing snapshot",
+            resp.snapshot_id
+        ));
+
+        teardown_vm(&client, &trace).await;
+        torn_down.store(true, Ordering::Release);
+
+        if destination_dir.exists() {
+            std::fs::remove_dir_all(&destination_dir).with_context(|| {
+                format!(
+                    "failed to remove prior snapshot directory '{}'",
+                    destination_dir.display()
+                )
+            })?;
+        }
+        std::fs::rename(&staging_snap, &destination_dir).with_context(|| {
+            format!(
+                "failed to move snapshot '{}' into '{}'",
+                staging_snap.display(),
+                destination_dir.display()
+            )
+        })?;
+        anyhow::Ok(())
+    }
+    .await;
+
+    if res.is_ok() {
+        let _ = std::fs::remove_dir(&staging_parent);
+        trace.info(format_args!(
+            "Save committed cleanly to '{}'",
+            destination_dir.display()
+        ));
+    } else {
+        let _ = std::fs::remove_dir_all(&staging_parent);
+    }
+    res
 }
 
 async fn guest_shutdown(
@@ -1848,16 +2375,24 @@ async fn teardown_vm(client: &Client, trace: &VmTrace) {
     }
 }
 
-/// Connection used for VM state queries that must not queue behind
+/// Connection used for queries (VM state, KVP) that must not queue behind
 /// long-running state operations on the worker actor, matching vmwp, which
 /// serves these on threads separate from its ordered state dispatcher.
 struct QueryClient {
     client: Client,
+    vm_alive: Arc<AtomicBool>,
     last_error: Arc<Mutex<String>>,
     trace: Arc<VmTrace>,
 }
 
 impl QueryClient {
+    fn ensure_vm_created(&self, op_name: &str) -> anyhow::Result<()> {
+        if !self.vm_alive.load(Ordering::Acquire) {
+            bail!("{op_name} rejected: VM is not running");
+        }
+        Ok(())
+    }
+
     /// Records failures only. Unlike the actor, a successful query never
     /// clears the last error, so a concurrent query cannot erase the error of
     /// a failed state operation before the host reads it.
@@ -1888,6 +2423,242 @@ impl QueryClient {
             .map_err(|status| anyhow::anyhow!("PropertiesVM failed: {status:?}"))?;
         vm_state_from_rpc_value(props.state)
     }
+
+    async fn handle_kvp_enumerate(
+        &self,
+        pool: KvpPool,
+        index: u32,
+    ) -> anyhow::Result<Option<(String, String)>> {
+        self.ensure_vm_created("EnumerateKvp")?;
+        let resp = self
+            .client
+            .call()
+            .timeout(Some(RPC_CALL_TIMEOUT))
+            .start(
+                vmservice::Vm::EnumerateKvp,
+                vmservice::EnumerateKvpRequest {
+                    pool: vmservice::KvpPool::from(pool) as i32,
+                    index,
+                },
+            )
+            .await
+            .map_err(|status| anyhow::anyhow!("EnumerateKvp failed: {status:?}"))?;
+        if !resp.found {
+            return Ok(None);
+        }
+        let item = resp
+            .item
+            .context("EnumerateKvp returned found=true without item")?;
+        let val = match item.value {
+            Some(vmservice::kvp_item::Value::StringValue(s)) => s,
+            Some(vmservice::kvp_item::Value::U32Value(v)) => v.to_string(),
+            Some(vmservice::kvp_item::Value::U64Value(v)) => v.to_string(),
+            None => String::new(),
+        };
+        Ok(Some((item.key, val)))
+    }
+
+    async fn handle_kvp_set(
+        &self,
+        pool: KvpPool,
+        key: String,
+        value: String,
+    ) -> anyhow::Result<()> {
+        self.ensure_vm_created("SetKvp")?;
+        self.client
+            .call()
+            .timeout(Some(RPC_CALL_TIMEOUT))
+            .start(
+                vmservice::Vm::SetKvp,
+                vmservice::SetKvpRequest {
+                    pool: vmservice::KvpPool::from(pool) as i32,
+                    item: Some(vmservice::KvpItem {
+                        key,
+                        value: Some(vmservice::kvp_item::Value::StringValue(value)),
+                    }),
+                },
+            )
+            .await
+            .map_err(|status| anyhow::anyhow!("SetKvp failed: {status:?}"))
+    }
+
+    async fn handle_kvp_delete(&self, pool: KvpPool, key: String) -> anyhow::Result<()> {
+        self.ensure_vm_created("DeleteKvp")?;
+        self.client
+            .call()
+            .timeout(Some(RPC_CALL_TIMEOUT))
+            .start(
+                vmservice::Vm::DeleteKvp,
+                vmservice::DeleteKvpRequest {
+                    pool: vmservice::KvpPool::from(pool) as i32,
+                    key,
+                },
+            )
+            .await
+            .map_err(|status| anyhow::anyhow!("DeleteKvp failed: {status:?}"))
+    }
+
+    async fn handle_kvp_get_ip_info(
+        &self,
+        mac_address: String,
+    ) -> anyhow::Result<FormattedKvpIpInfo> {
+        self.ensure_vm_created("GetKvpIpInfo")?;
+        let resp = self
+            .client
+            .call()
+            .timeout(Some(RPC_CALL_TIMEOUT))
+            .start(
+                vmservice::Vm::GetKvpIpInfo,
+                vmservice::GetKvpIpInfoRequest {
+                    adapter_id: mac_address,
+                },
+            )
+            .await
+            .map_err(|status| anyhow::anyhow!("GetKvpIpInfo failed: {status:?}"))?;
+        let info = resp
+            .info
+            .context("GetKvpIpInfo returned empty info payload")?;
+        Ok(format_kvp_ip_info(info))
+    }
+
+    async fn handle_kvp_set_ip_info(
+        &self,
+        adapter_id: String,
+        info: FormattedKvpIpInfo,
+    ) -> anyhow::Result<()> {
+        self.ensure_vm_created("SetKvpIpInfo")?;
+        let proto_info = parse_formatted_kvp_ip_info(&info)?;
+        self.client
+            .call()
+            .timeout(Some(RPC_CALL_TIMEOUT))
+            .start(
+                vmservice::Vm::SetKvpIpInfo,
+                vmservice::SetKvpIpInfoRequest {
+                    adapter_id,
+                    info: Some(proto_info),
+                },
+            )
+            .await
+            .map_err(|status| anyhow::anyhow!("SetKvpIpInfo failed: {status:?}"))
+    }
+}
+
+fn format_kvp_ip_info(info: vmservice::KvpIpInfo) -> FormattedKvpIpInfo {
+    let mut address_family = 0u8;
+    if info.ipv4_enabled {
+        address_family |= 0x01;
+    }
+    if info.ipv6_enabled {
+        address_family |= 0x02;
+    }
+
+    let origin_to_u16 = |raw: i32| -> u16 {
+        match vmservice::KvpAddressOrigin::from_i32(raw) {
+            Some(vmservice::KvpAddressOrigin::Other) => 1,
+            Some(vmservice::KvpAddressOrigin::Static) => 2,
+            _ => 0,
+        }
+    };
+
+    let mut ips = Vec::with_capacity(info.ipv4_addresses.len() + info.ipv6_addresses.len());
+    let mut subnets = Vec::with_capacity(info.ipv4_addresses.len() + info.ipv6_addresses.len());
+    let mut origins = Vec::with_capacity(info.ipv4_addresses.len() + info.ipv6_addresses.len());
+
+    for a in info.ipv4_addresses {
+        ips.push(a.address);
+        subnets.push(a.subnet);
+        origins.push(origin_to_u16(a.origin));
+    }
+    for a in info.ipv6_addresses {
+        ips.push(a.address);
+        subnets.push(a.prefix_length.to_string());
+        origins.push(origin_to_u16(a.origin));
+    }
+
+    let mut gateways = info.ipv4_gateways;
+    gateways.extend(info.ipv6_gateways);
+
+    let mut dns_servers = info.ipv4_dns_servers;
+    dns_servers.extend(info.ipv6_dns_servers);
+
+    FormattedKvpIpInfo {
+        address_family,
+        dhcp_enabled: info.dhcp_enabled,
+        origins,
+        ip_addresses: ips.join(";"),
+        subnets: subnets.join(";"),
+        gateways: gateways.join(";"),
+        dns_servers: dns_servers.join(";"),
+    }
+}
+
+fn parse_formatted_kvp_ip_info(info: &FormattedKvpIpInfo) -> anyhow::Result<vmservice::KvpIpInfo> {
+    let mut ipv4_addresses = Vec::new();
+    let mut ipv6_addresses = Vec::new();
+    let ips: Vec<&str> = info
+        .ip_addresses
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let subs: Vec<&str> = info
+        .subnets
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    for (idx, ip_str) in ips.iter().enumerate() {
+        let sub_str = subs.get(idx).copied().unwrap_or("");
+        if let Ok(v4) = ip_str.parse::<std::net::Ipv4Addr>() {
+            ipv4_addresses.push(vmservice::KvpIpv4AddressInfo {
+                address: v4.to_string(),
+                subnet: sub_str.to_owned(),
+                origin: vmservice::KvpAddressOrigin::Unknown as i32,
+            });
+        } else if let Ok(v6) = ip_str.parse::<std::net::Ipv6Addr>() {
+            let prefix_length: u32 = sub_str
+                .trim_start_matches('/')
+                .parse()
+                .with_context(|| format!("invalid IPv6 prefix '{sub_str}'"))?;
+            ipv6_addresses.push(vmservice::KvpIpv6AddressInfo {
+                address: v6.to_string(),
+                prefix_length,
+                origin: vmservice::KvpAddressOrigin::Unknown as i32,
+            });
+        } else {
+            bail!("invalid IP address '{ip_str}'");
+        }
+    }
+
+    let split_v4_v6 = |list: &str| -> anyhow::Result<(Vec<String>, Vec<String>)> {
+        let mut v4s = Vec::new();
+        let mut v6s = Vec::new();
+        for item in list.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            if item.parse::<std::net::Ipv4Addr>().is_ok() {
+                v4s.push(item.to_owned());
+            } else if item.parse::<std::net::Ipv6Addr>().is_ok() {
+                v6s.push(item.to_owned());
+            } else {
+                bail!("invalid IP address '{item}'");
+            }
+        }
+        Ok((v4s, v6s))
+    };
+
+    let (ipv4_gateways, ipv6_gateways) = split_v4_v6(&info.gateways)?;
+    let (ipv4_dns_servers, ipv6_dns_servers) = split_v4_v6(&info.dns_servers)?;
+
+    Ok(vmservice::KvpIpInfo {
+        ipv4_enabled: (info.address_family & 0x01) != 0,
+        ipv6_enabled: (info.address_family & 0x02) != 0,
+        dhcp_enabled: info.dhcp_enabled,
+        ipv4_addresses,
+        ipv6_addresses,
+        ipv4_gateways,
+        ipv6_gateways,
+        ipv4_dns_servers,
+        ipv6_dns_servers,
+    })
 }
 
 fn vm_state_from_rpc_value(value: i32) -> anyhow::Result<VmState> {

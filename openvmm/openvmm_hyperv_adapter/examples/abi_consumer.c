@@ -55,6 +55,16 @@ int main(void) {
     CHECK(api.reservedDetach == NULL);
     CHECK(api.reservedAttach == NULL);
     CHECK(api.reservedModify == NULL);
+    CHECK(api.reset != NULL);
+    CHECK(api.save != NULL);
+    CHECK(api.getHeartbeatStatus != NULL);
+    CHECK(api.getKvpStatus != NULL);
+    CHECK(api.getShutdownIcStatus != NULL);
+    CHECK(api.kvpEnumerate != NULL);
+    CHECK(api.kvpSet != NULL);
+    CHECK(api.kvpDelete != NULL);
+    CHECK(api.kvpGetIpInfo != NULL);
+    CHECK(api.kvpSetIpInfo != NULL);
 
     params.structSize = (uint32_t)sizeof(params);
     params.vmConfigJson = "{}";

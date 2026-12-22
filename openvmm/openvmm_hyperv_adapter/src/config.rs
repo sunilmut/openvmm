@@ -114,6 +114,44 @@ impl TryFrom<u32> for GuestPowerOp {
     }
 }
 
+/// KVP pool selector matching Hyper-V `IC_KVP_EXCHANGE_POOL`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum KvpPool {
+    /// Host-to-guest external pool (`ICKvpExchangePoolExternal = 0`).
+    External,
+    /// Guest-to-host pool (`ICKvpExchangePoolGuest = 1`).
+    Guest,
+    /// Guest intrinsic/auto pool (`ICKvpExchangePoolAuto = 2`).
+    Auto,
+    /// Host intrinsic/auto-external pool (`ICKvpExchangePoolAutoExternal = 3`).
+    AutoExternal,
+}
+
+impl TryFrom<u32> for KvpPool {
+    type Error = anyhow::Error;
+
+    fn try_from(raw: u32) -> Result<Self, Self::Error> {
+        match raw {
+            0 => Ok(Self::External),
+            1 => Ok(Self::Guest),
+            2 => Ok(Self::Auto),
+            3 => Ok(Self::AutoExternal),
+            other => bail!("invalid KvpPool value {other} (expected 0..=3)"),
+        }
+    }
+}
+
+impl From<KvpPool> for vmservice::KvpPool {
+    fn from(pool: KvpPool) -> Self {
+        match pool {
+            KvpPool::External => Self::External,
+            KvpPool::Guest => Self::Guest,
+            KvpPool::Auto => Self::Auto,
+            KvpPool::AutoExternal => Self::AutoExternal,
+        }
+    }
+}
+
 /// Host-controlled worker launch policy and OS handles passed separately from
 /// VM configuration JSON.
 pub struct HostLaunchParams {
@@ -132,6 +170,8 @@ pub struct HostLaunchParams {
     pub worker_process_token: Option<OwnedHandle>,
     /// Optional callback for unsolicited worker events (guest halt, worker exit).
     pub on_event: Option<WorkerEventCallback>,
+    /// Optional directory containing a previously saved OpenVMM snapshot.
+    pub restore_from_dir: Option<PathBuf>,
 }
 
 /// Validated SCSI disk attachment.
@@ -228,6 +268,8 @@ pub struct WorkerConfig {
     pub worker_process_token: Option<OwnedHandle>,
     /// Optional callback for unsolicited worker events (guest halt, worker exit).
     pub on_event: Option<WorkerEventCallback>,
+    /// Optional snapshot directory to restore from via `RestoreVM`.
+    pub restore_from_dir: Option<PathBuf>,
 }
 
 /// Trims `value` and treats an empty result as missing.
@@ -549,6 +591,7 @@ impl WorkerConfig {
             nics,
             worker_process_token: host.worker_process_token,
             on_event: host.on_event,
+            restore_from_dir: host.restore_from_dir,
         })
     }
 
@@ -657,26 +700,23 @@ impl WorkerConfig {
         Ok(())
     }
 
-    /// Translates this configuration into an `openvmm_ttrpc_vmservice::CreateVmRequest`.
-    ///
-    /// `com2_pipe_path` is the pipe on which the adapter collects COM2 output;
-    /// an empty string leaves COM2 unconfigured. `com1_connect` selects whether
-    /// `openvmm.exe` connects to the COM1 pipe as a client (`true`) or creates
-    /// it as a server (`false`). The SDDL values are used only when the
-    /// corresponding pipe is created as a server.
-    pub fn to_create_vm_request(
+    /// Builds the core `vmservice::VmConfig` shared by `CreateVM` and `RestoreVM`.
+    pub fn to_vm_config(
         &self,
         com2_pipe_path: &str,
         com2_sddl: Option<&str>,
         com1_connect: bool,
         com1_sddl: Option<&str>,
-    ) -> anyhow::Result<vmservice::CreateVmRequest> {
+        memory_backing_file: Option<&Path>,
+    ) -> anyhow::Result<vmservice::VmConfig> {
         self.validate()?;
-
-        Ok(vmservice::CreateVmRequest {
-            config: Some(self.vm_config(com2_pipe_path, com2_sddl, com1_connect, com1_sddl)?),
-            log_id: self.trace.vm_id.clone(),
-        })
+        self.vm_config(
+            com2_pipe_path,
+            com2_sddl,
+            com1_connect,
+            com1_sddl,
+            memory_backing_file,
+        )
     }
 
     /// Builds the TTRPC `VmConfig`. The caller must have validated `self`.
@@ -686,13 +726,25 @@ impl WorkerConfig {
         com2_sddl: Option<&str>,
         com1_connect: bool,
         com1_sddl: Option<&str>,
+        memory_backing_file: Option<&Path>,
     ) -> anyhow::Result<vmservice::VmConfig> {
         let firmware_path =
             path_to_utf8(&self.firmware_path).context("firmware_path is not valid UTF-8")?;
+        let backing_file_path = memory_backing_file
+            .map(|path| path_to_utf8(path).context("memory_backing_file is not valid UTF-8"))
+            .transpose()?;
+        let hvsocket_config =
+            parse_non_zero_guid(&self.trace.vm_id)
+                .ok()
+                .map(|guid| vmservice::HvSocketConfig {
+                    path: String::new(),
+                    windows_vm_id: guid.to_string(),
+                });
 
         Ok(vmservice::VmConfig {
             memory_config: Some(vmservice::MemoryConfig {
                 memory_mb: self.memory_mb,
+                backing_file_path,
                 ..Default::default()
             }),
             processor_config: Some(vmservice::ProcessorConfig {
@@ -711,9 +763,53 @@ impl WorkerConfig {
                 initial_variables: self.initial_variables(),
                 secure_boot_enabled: self.secure_boot_enabled,
             })),
+            hvsocket_config,
             guest_power_actions: self.guest_power_actions(),
             smbios_config: self.smbios_config(),
             ..Default::default()
+        })
+    }
+
+    /// Translates this configuration into a `CreateVmRequest`.
+    pub fn to_create_vm_request(
+        &self,
+        com2_pipe_path: &str,
+        com2_sddl: Option<&str>,
+        com1_connect: bool,
+        com1_sddl: Option<&str>,
+        memory_backing_file: Option<&Path>,
+    ) -> anyhow::Result<vmservice::CreateVmRequest> {
+        let vm_config = self.to_vm_config(
+            com2_pipe_path,
+            com2_sddl,
+            com1_connect,
+            com1_sddl,
+            memory_backing_file,
+        )?;
+        Ok(vmservice::CreateVmRequest {
+            config: Some(vm_config),
+            log_id: self.trace.vm_id.clone(),
+        })
+    }
+
+    /// Translates this configuration into a `RestoreVmRequest`.
+    pub fn to_restore_vm_request(
+        &self,
+        source_dir: &Path,
+        com2_pipe_path: &str,
+        com2_sddl: Option<&str>,
+        com1_connect: bool,
+        com1_sddl: Option<&str>,
+    ) -> anyhow::Result<vmservice::RestoreVmRequest> {
+        let source_dir = path_to_utf8(source_dir).context("restore_from_dir is not valid UTF-8")?;
+        let vm_config =
+            self.to_vm_config(com2_pipe_path, com2_sddl, com1_connect, com1_sddl, None)?;
+        Ok(vmservice::RestoreVmRequest {
+            source_dir,
+            config: Some(vm_config),
+            expected_snapshot_id: None,
+            resume: false,
+            kind: vmservice::RestoreKind::SameVm as i32,
         })
     }
 
