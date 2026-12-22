@@ -31,8 +31,10 @@ os.2020 repo                                  openvmm repo (this workspace)
 
 ## Module layout
 
-- `include/openvmm_vmms_abi.h` — Canonical pure-C/C++ ABI v1 header verified by
-  compile-time size/alignment/offset tests in `src/abi.rs`.
+- `include/openvmm_vmms_abi.h` — Canonical pure-C/C++ ABI v1 header. The
+  Windows x64 check-in gate builds the adapter DLL, compiles the C consumer in
+  `examples/abi_consumer.c` against this header and the DLL import library, and
+  runs it against the built DLL.
 - `src/abi.rs` — Exports `OpenVmmVmmsGetApi`, validates `requestedAbiVersion`,
   `struct_size`, and `reserved` bytes, marshals UTF-16 parameters, supports
   two-call surrogate-safe error queries, and wraps all FFI entry points in

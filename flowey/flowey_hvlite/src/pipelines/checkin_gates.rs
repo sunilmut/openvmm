@@ -641,6 +641,8 @@ impl IntoPipeline for CheckinGatesCli {
                 pipeline.new_typed_artifact(format!("{arch_tag}-windows-igvmfilegen"));
             let (pub_vmgs_lib, _use_vmgs_lib) =
                 pipeline.new_typed_artifact(format!("{arch_tag}-windows-vmgs_lib"));
+            let (pub_vmms_adapter, _use_vmms_adapter) =
+                pipeline.new_typed_artifact(format!("{arch_tag}-windows-vmms-adapter"));
             let (pub_hypestv, _use_hypestv) =
                 pipeline.new_typed_artifact(format!("{arch_tag}-windows-hypestv"));
             let (pub_ohcldiag_dev, _use_ohcldiag_dev) =
@@ -672,6 +674,16 @@ impl IntoPipeline for CheckinGatesCli {
                         },
                         profile: CommonProfile::from_release(release),
                         vmgs_lib,
+                    }
+                })
+                .publish(pub_vmms_adapter, |vmms_adapter| {
+                    flowey_lib_hvlite::build_and_test_vmms_adapter::Request {
+                        target: CommonTriple::Common {
+                            arch,
+                            platform: CommonPlatform::WindowsMsvc,
+                        },
+                        profile: CommonProfile::from_release(release),
+                        vmms_adapter,
                     }
                 })
                 .publish(pub_igvmfilegen, |igvmfilegen| {
