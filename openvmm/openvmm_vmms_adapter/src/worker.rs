@@ -2151,6 +2151,31 @@ mod tests {
     }
 
     #[test]
+    fn guest_halt_and_op_completions_share_one_sequence() {
+        let (tx, mut rx) = mesh::channel::<WorkerEvent>();
+        let cb: WorkerEventCallback = Arc::new(move |event| tx.send(event));
+        let mut harness =
+            test_support::MockServerHarness::start_with_options(8989, true, false, Some(cb));
+        let worker = harness.worker();
+
+        let start = block_on(worker.run(WorkerOp::Start)).expect("start");
+        harness.trigger_guest_halt();
+        let halt = block_on(rx.next()).expect("halt event");
+        assert_eq!(halt.kind, WorkerEventKind::GuestHalted);
+        let pause = block_on(worker.run(WorkerOp::Pause)).expect("pause");
+        // A host stop after the guest halted completes without waiting.
+        let shutdown = block_on(worker.run(WorkerOp::Shutdown { force: false })).expect("shutdown");
+        assert!(start.sequence < halt.sequence, "{start:?} {halt:?}");
+        assert!(halt.sequence < pause.sequence, "{halt:?} {pause:?}");
+        assert!(pause.sequence < shutdown.sequence);
+
+        harness.destroy_worker();
+        // The halt is not re-reported, and nothing follows destroy.
+        assert!(rx.try_recv().is_err());
+        harness.shutdown_server();
+    }
+
+    #[test]
     fn resolve_com1_connect_respects_mode_and_auto_detection() {
         let missing = PathBuf::from(format!(
             r"\\.\pipe\ov-test-mode-{}",

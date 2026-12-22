@@ -302,6 +302,31 @@ pub(crate) fn log_line(path: &Path, line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn quiesce_refuses_runtime_thread_then_joins_once_idle() {
+        let (tx, rx) = mesh::oneshot();
+        // The detached task's lease drops on the runtime thread, which cannot
+        // join itself; when it is the last lease, `quiesce` must join it.
+        spawn_detached("quiesce-on-runtime", async move { tx.send(quiesce()) });
+        assert_eq!(
+            futures::executor::block_on(rx).expect("result"),
+            Err(QuiesceError::OnRuntimeThread)
+        );
+
+        // Other tests share the runtime, so wait for it to go idle.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            match quiesce() {
+                Ok(()) => break,
+                Err(QuiesceError::Busy) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("quiesce: {err:?}"),
+            }
+        }
+    }
 
     #[test]
     fn shared_runtime_reuses_single_pool_and_cleans_up_on_last_lease() {
