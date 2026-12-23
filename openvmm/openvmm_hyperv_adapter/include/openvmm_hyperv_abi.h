@@ -208,10 +208,11 @@ typedef struct OpenVmmHyperVApiV1 {
         OpenVmmHyperVOnStateFn onState,
         void* context);
 
-    // Copies the last diagnostic UTF-16 error message for `worker` (or the
-    // calling thread's last `createWorker` error when `worker` is NULL).
-    // Passing `buffer == NULL` or `bufferChars == 0` returns the required
-    // length in UTF-16 code units excluding the terminator.
+    // Copies the calling thread's last `createWorker` error message when
+    // `worker` is NULL. A non-NULL `worker` yields an empty string because
+    // worker errors go to ETW. Passing `buffer == NULL` or `bufferChars == 0`
+    // returns the required length in UTF-16 code units excluding the
+    // terminator.
     uint32_t(WINAPI* getLastErrorMessage)(
         const OpenVmmHyperVWorker* worker,
         PWSTR buffer,

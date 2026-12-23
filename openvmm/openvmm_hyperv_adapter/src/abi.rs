@@ -344,8 +344,10 @@ pub struct OpenVmmHyperVApiV1 {
         on_state: Option<OpenVmmHyperVOnStateFn>,
         context: *mut c_void,
     ) -> HRESULT,
-    /// Copies the worker's most recent UTF-16 error message into `buffer`.
-    /// Returns the number of UTF-16 code units written (excluding NUL).
+    /// Copies the calling thread's most recent UTF-16 error message into
+    /// `buffer` when `worker` is null. A non-null `worker` yields an empty
+    /// string because worker errors go to ETW. Returns the number of UTF-16
+    /// code units written (excluding NUL).
     pub get_last_error_message: unsafe extern "system" fn(
         worker: *const OpenVmmHyperVWorker,
         buffer: *mut u16,
@@ -1112,9 +1114,8 @@ unsafe extern "system" fn abi_quiesce() -> HRESULT {
 
 /// # Safety
 ///
-/// `worker` must be null (to read the calling thread's last creation/FFI error)
-/// or a live handle returned by `abi_create_worker`. If `buffer` is non-null
-/// and `buffer_chars > 0`, `buffer` must be writable for `buffer_chars` UTF-16
+/// `worker` is never dereferenced. If `buffer` is non-null and
+/// `buffer_chars > 0`, `buffer` must be writable for `buffer_chars` UTF-16
 /// code units.
 unsafe extern "system" fn abi_get_last_error_message(
     worker: *const OpenVmmHyperVWorker,
@@ -1122,11 +1123,12 @@ unsafe extern "system" fn abi_get_last_error_message(
     buffer_chars: u32,
 ) -> u32 {
     ffi_try_u32(|| {
+        // Only failures that happen before a worker exists keep their text;
+        // a worker traces its errors to ETW instead.
         let msg = if worker.is_null() {
             get_last_thread_error()
         } else {
-            // SAFETY: `worker` is a live handle returned by `abi_create_worker`.
-            unsafe { (*worker.cast::<AbiWorker>()).worker.last_error() }
+            String::new()
         };
         let encoded: Vec<u16> = msg.encode_utf16().collect();
         if buffer.is_null() || buffer_chars == 0 {

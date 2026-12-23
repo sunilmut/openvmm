@@ -345,7 +345,7 @@ fn post_power_off_lifecycle_operations_are_rejected_cleanly() {
     // Operations requiring a created VM fail cleanly with recorded diagnostics.
     let err = block_on(worker.run(WorkerOp::Start)).expect_err("start after power off");
     assert_eq!(err.hr, hr_from_win32(ERROR_INVALID_STATE));
-    assert!(worker.last_error().contains("already been torn down"));
+    assert!(err.message.contains("already been torn down"));
     assert_rejected(worker, WorkerOp::Pause);
     assert_rejected(worker, WorkerOp::Resume);
     assert_rejected(

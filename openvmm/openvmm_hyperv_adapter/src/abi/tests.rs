@@ -44,7 +44,6 @@ const INVALID_VM_ID: &str = r"..\escape";
 const AUTO_PIPE_MODE: u8 = 0;
 const INVALID_PIPE_MODE: u8 = 3;
 const EXTRA_STRUCT_SIZE_BYTES: u32 = 8;
-const TEST_ERROR_PROCESS_ID: u32 = 999;
 const CANCEL_TEST_PROCESS_ID: u32 = 4545;
 const GUEST_HALT_TEST_PROCESS_ID: u32 = 4646;
 const TEST_ERROR_MESSAGE: &str = "ab🦀c";
@@ -616,24 +615,23 @@ fn abi_null_worker_operation_guards() {
 // the complete string and terminator.
 #[test]
 fn abi_get_last_error_message_sizing_and_surrogate_safe_truncation() {
-    let mut harness = MockServerHarness::start(TEST_ERROR_PROCESS_ID, true);
-    harness.worker().set_last_error_for_test(TEST_ERROR_MESSAGE);
-    let raw = into_raw(&mut harness);
-    let calls = Calls::new();
+    set_last_thread_error(TEST_ERROR_MESSAGE);
+    let null = ptr::null();
 
-    // SAFETY: `raw` is a live worker handle until `calls.destroy`.
+    // SAFETY: A null worker selects the calling thread's error, and each
+    // buffer is writable for the supplied capacity.
     unsafe {
         // The crab string encodes to five units: ['a', 'b', high, low, 'c'].
         // Query required length without writing.
         assert_eq!(
-            abi_get_last_error_message(raw, ptr::null_mut(), 0),
+            abi_get_last_error_message(null, ptr::null_mut(), 0),
             TEST_ERROR_UTF16_LENGTH
         );
 
         // Buffer of 4 code units leaves 3 chars + NUL, which would split the
         // surrogate pair at index 2; truncation must back off to 2 ("ab").
         let mut small = [UTF16_BUFFER_SENTINEL; SMALL_ERROR_BUFFER_CAPACITY];
-        let written = abi_get_last_error_message(raw, small.as_mut_ptr(), small.len() as u32);
+        let written = abi_get_last_error_message(null, small.as_mut_ptr(), small.len() as u32);
         assert_eq!(written, TRUNCATED_ERROR_UTF16_LENGTH);
         assert_eq!(small[SMALL_ERROR_TERMINATOR_INDEX], 0);
         assert_eq!(
@@ -643,7 +641,7 @@ fn abi_get_last_error_message_sizing_and_surrogate_safe_truncation() {
 
         // Full buffer fits entire string cleanly.
         let mut full = [0u16; FULL_ERROR_BUFFER_CAPACITY];
-        let written = abi_get_last_error_message(raw, full.as_mut_ptr(), full.len() as u32);
+        let written = abi_get_last_error_message(null, full.as_mut_ptr(), full.len() as u32);
         assert_eq!(written, TEST_ERROR_UTF16_LENGTH);
         assert_eq!(full[FULL_ERROR_TERMINATOR_INDEX], 0);
         assert_eq!(
@@ -651,8 +649,7 @@ fn abi_get_last_error_message_sizing_and_surrogate_safe_truncation() {
             TEST_ERROR_MESSAGE
         );
     }
-    calls.destroy(raw);
-    harness.shutdown_server();
+    clear_last_thread_error();
 }
 
 // Test: The FFI panic boundary catches a Rust panic.
@@ -759,6 +756,8 @@ fn assert_rejected_after_teardown(raw: *mut OpenVmmHyperVWorker, calls: &Calls) 
                 .expect("message")
                 .contains(TEARDOWN_ERROR_FRAGMENT)
         );
+        // The worker traces the failure instead of storing its text.
+        assert_eq!(abi_get_last_error_message(raw, ptr::null_mut(), 0), 0);
         assert_eq!(abi_cancel(raw, UNKNOWN_OPERATION_ID), win32::HR_OK);
     }
 }
