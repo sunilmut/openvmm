@@ -367,7 +367,7 @@ fn guest_power_op_converts_only_the_defined_values() {
 fn config_carries_host_parameters_and_topology() {
     let cfg = parse(sample_vm()).expect("sample VM parses");
 
-    assert_eq!(cfg.vm_id, VM_ID);
+    assert_eq!(cfg.trace.vm_id, VM_ID);
     assert_eq!(cfg.openvmm_path, Path::new(OPENVMM_PATH));
     assert_eq!(cfg.firmware_path, Path::new(FIRMWARE_PATH));
     assert_eq!(cfg.log_directory, Path::new(LOG_DIRECTORY));

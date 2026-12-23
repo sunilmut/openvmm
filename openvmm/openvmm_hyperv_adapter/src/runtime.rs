@@ -4,7 +4,7 @@
 //! Shared async runtime lease (`pal_async::DefaultPool`) and bounded pipe/log
 //! sinks for `openvmm_hyperv_adapter`.
 
-use crate::trace;
+use crate::trace::VmTrace;
 use crate::win32;
 use futures::AsyncReadExt as _;
 use pal_async::DefaultDriver;
@@ -53,7 +53,6 @@ pub(crate) fn is_on_runtime_thread() -> bool {
 static SHARED_RUNTIME: Mutex<Option<SharedRuntime>> = Mutex::new(None);
 
 struct SharedRuntime {
-    _trace: trace::Registration,
     driver: DefaultDriver,
     pool_thread: Option<JoinHandle<()>>,
     active_leases: usize,
@@ -76,13 +75,7 @@ impl SharedRuntimeLease {
                     pool.run();
                 })
                 .expect("failed to spawn openvmm-hyperv-adapter runtime thread");
-            // UNSAFETY: Register a callback for the shared runtime's lifetime.
-            #[expect(unsafe_code)]
-            // SAFETY: SHARED_RUNTIME serializes registration and the last
-            // lease's drop. A live runtime prevents quiesce and DLL unload.
-            let trace = unsafe { trace::Registration::new() };
             SharedRuntime {
-                _trace: trace,
                 driver,
                 pool_thread: Some(pool_thread),
                 active_leases: 0,
@@ -183,22 +176,21 @@ pub(crate) fn quiesce() -> Result<(), QuiesceError> {
 /// [`MAX_COM2_LOG_BYTES`].
 pub(crate) async fn drain_com2_pipe_async(
     driver: DefaultDriver,
-    vm_id: Arc<str>,
+    trace: Arc<VmTrace>,
     pipe_path: String,
     log_path: PathBuf,
 ) {
     let pipe = match connect_com2_pipe(&driver, &pipe_path).await {
         Ok(pipe) => pipe,
         Err(err) => {
-            trace::warn(
-                &vm_id,
-                format_args!("failed to attach async COM2 pipe reader to {pipe_path}: {err}"),
-            );
+            trace.warn(format_args!(
+                "failed to attach async COM2 pipe reader to {pipe_path}: {err}"
+            ));
             return;
         }
     };
 
-    drain_polled_pipe_to_file_bounded(pipe, &log_path, MAX_COM2_LOG_BYTES, &vm_id).await;
+    drain_polled_pipe_to_file_bounded(pipe, &log_path, MAX_COM2_LOG_BYTES, &trace).await;
 }
 
 async fn connect_com2_pipe(driver: &DefaultDriver, pipe_path: &str) -> io::Result<PolledPipe> {
@@ -234,27 +226,24 @@ pub(crate) async fn drain_polled_pipe_to_file_bounded(
     mut pipe: PolledPipe,
     log_path: &Path,
     max_bytes: u64,
-    vm_id: &str,
+    trace: &VmTrace,
 ) {
     let mut out = match open_pipe_log(log_path) {
         Ok(file) => file,
         Err(err) => {
-            trace::warn(
-                vm_id,
-                format_args!("failed to open pipe log {}: {err}", log_path.display()),
-            );
+            trace.warn(format_args!(
+                "failed to open pipe log {}: {err}",
+                log_path.display()
+            ));
             return;
         }
     };
 
-    if let Err(err) = drain_pipe_contents(&mut pipe, &mut out, log_path, max_bytes, vm_id).await {
-        trace::warn(
-            vm_id,
-            format_args!(
-                "failed while draining pipe log {}: {err}",
-                log_path.display()
-            ),
-        );
+    if let Err(err) = drain_pipe_contents(&mut pipe, &mut out, log_path, max_bytes, trace).await {
+        trace.warn(format_args!(
+            "failed while draining pipe log {}: {err}",
+            log_path.display()
+        ));
     }
 }
 
@@ -272,7 +261,7 @@ async fn drain_pipe_contents(
     out: &mut std::fs::File,
     log_path: &Path,
     max_bytes: u64,
-    vm_id: &str,
+    trace: &VmTrace,
 ) -> io::Result<()> {
     let mut written: u64 = 0;
     let mut truncated_logged = false;
@@ -286,7 +275,7 @@ async fn drain_pipe_contents(
             out,
             &buf[..n],
             log_path,
-            vm_id,
+            trace,
             max_bytes,
             &mut written,
             &mut truncated_logged,
@@ -298,7 +287,7 @@ fn write_pipe_chunk(
     out: &mut std::fs::File,
     chunk: &[u8],
     log_path: &Path,
-    vm_id: &str,
+    trace: &VmTrace,
     max_bytes: u64,
     written: &mut u64,
     truncated_logged: &mut bool,
@@ -306,13 +295,10 @@ fn write_pipe_chunk(
     if *written >= max_bytes {
         if !*truncated_logged {
             *truncated_logged = true;
-            trace::warn(
-                vm_id,
-                format_args!(
-                    "COM2 log {} reached {max_bytes} bytes; discarding further output",
-                    log_path.display()
-                ),
-            );
+            trace.warn(format_args!(
+                "COM2 log {} reached {max_bytes} bytes; discarding further output",
+                log_path.display()
+            ));
         }
         return Ok(());
     }
@@ -416,7 +402,7 @@ mod tests {
                 read_pipe,
                 &log_path_clone,
                 TEST_COM2_LOG_CAP_BYTES,
-                "test",
+                &VmTrace::new("test".into()),
             )
             .await;
         });

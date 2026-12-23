@@ -22,9 +22,10 @@ pal_async.workspace = true
 parking_lot.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["std"] }
-tracelogging.workspace = true
 tracing.workspace = true
 vmswitch.workspace = true
+win_etw_macros.workspace = true
+win_etw_provider.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",

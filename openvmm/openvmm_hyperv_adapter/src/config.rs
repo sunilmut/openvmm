@@ -15,7 +15,7 @@
 //!   TTRPC with [`WorkerConfig::to_create_vm_request`].
 
 use crate::hcs_schema;
-use crate::trace;
+use crate::trace::VmTrace;
 use crate::win32;
 use crate::worker::WorkerEventCallback;
 use anyhow::Context as _;
@@ -27,6 +27,7 @@ use std::collections::HashSet;
 use std::os::windows::io::OwnedHandle;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Default guest memory size in MiB when omitted or `0` in HCS JSON.
 pub const DEFAULT_MEMORY_MB: u64 = 1024;
@@ -195,8 +196,8 @@ impl SmbiosSystemConfig {
 
 /// Validated configuration for launching an OpenVMM worker and creating its VM.
 pub struct WorkerConfig {
-    /// VM identifier string (plain GUID without braces).
-    pub vm_id: String,
+    /// VM identity and its TraceLogging registration.
+    pub trace: Arc<VmTrace>,
     /// Full host path to `openvmm.exe`.
     pub openvmm_path: PathBuf,
     /// Full host path to UEFI firmware (`MSVM.fd`).
@@ -291,7 +292,7 @@ fn secure_boot_from_chipset(
 /// `SystemInformation` takes precedence over the older `BiosGUID` and
 /// `BiosSerialNumber` fields.
 fn smbios_from_chipset(
-    vm_id: &str,
+    trace: &VmTrace,
     chipset: &hcs_schema::HcsChipset,
 ) -> Option<SmbiosSystemConfig> {
     let sys = chipset.system_information.as_ref();
@@ -309,7 +310,7 @@ fn smbios_from_chipset(
         serial_number: non_empty_string(serial_number),
         sku_number: non_empty_string(sys.and_then(|s| s.sku_number.clone())),
         family: non_empty_string(sys.and_then(|s| s.family.clone())),
-        uuid: smbios_uuid(vm_id, uuid),
+        uuid: smbios_uuid(trace, uuid),
     };
 
     (!cfg.is_empty()).then_some(cfg)
@@ -320,13 +321,13 @@ fn smbios_from_chipset(
 /// A missing, empty, or all-zero value gives `None`. A malformed value also
 /// gives `None`, with a warning: the UUID only changes what the guest sees as
 /// its identity, so it does not justify failing the VM.
-fn smbios_uuid(vm_id: &str, raw: Option<&str>) -> Option<Guid> {
+fn smbios_uuid(trace: &VmTrace, raw: Option<&str>) -> Option<Guid> {
     let raw = trimmed(raw)?;
 
     match parse_guid_allow_zero(raw) {
         Ok(guid) => Some(guid).filter(|&g| g != Guid::ZERO),
         Err(_) => {
-            trace::warn(vm_id, "ignoring malformed SMBIOS system UUID");
+            trace.warn("ignoring malformed SMBIOS system UUID");
             None
         }
     }
@@ -344,7 +345,7 @@ fn com1_pipe_from_hcs(devices: &hcs_schema::HcsDevices) -> Option<PathBuf> {
 /// any other key (such as a GUID) takes the lowest index that no numeric key
 /// claims, in key order.
 fn scsi_disks_from_hcs(
-    vm_id: &str,
+    trace: &VmTrace,
     controllers: BTreeMap<String, hcs_schema::HcsScsiController>,
 ) -> anyhow::Result<Vec<ScsiDiskConfig>> {
     let numeric_indexes: HashSet<u32> = controllers
@@ -364,7 +365,7 @@ fn scsi_disks_from_hcs(
             let lun: u32 = lun_key.parse().with_context(|| {
                 format!("invalid SCSI LUN key '{lun_key}' on controller '{ctrl_key}'")
             })?;
-            let Some(disk) = scsi_disk_from_attachment(vm_id, controller, lun, attachment) else {
+            let Some(disk) = scsi_disk_from_attachment(trace, controller, lun, attachment) else {
                 continue;
             };
 
@@ -404,7 +405,7 @@ fn take_free_controller_index(
 /// virtual disk (such as a DVD or ISO drive) is skipped with a warning,
 /// because the OpenVMM SCSI `DiskType` supports only VHD and VHDX images.
 fn scsi_disk_from_attachment(
-    vm_id: &str,
+    trace: &VmTrace,
     controller: u32,
     lun: u32,
     attachment: hcs_schema::HcsScsiAttachment,
@@ -413,12 +414,9 @@ fn scsi_disk_from_attachment(
 
     if let Some(ty) = attachment.attachment_type.as_deref() {
         if !ty.eq_ignore_ascii_case("VirtualDisk") {
-            trace::warn(
-                vm_id,
-                format_args!(
-                    "skipping unsupported HCS SCSI attachment type {ty} at {controller}:{lun}"
-                ),
-            );
+            trace.warn(format_args!(
+                "skipping unsupported HCS SCSI attachment type {ty} at {controller}:{lun}"
+            ));
             return None;
         }
     }
@@ -521,19 +519,21 @@ impl WorkerConfig {
         let (memory_mb, processor_count) = topology_from_hcs(vm.compute_topology.as_ref());
         let (secure_boot_enabled, secure_boot_template) =
             secure_boot_from_chipset(vm.chipset.as_ref())?;
+        validate_vm_id(&host.vm_id)?;
+        let trace = Arc::new(VmTrace::new(host.vm_id));
         let smbios_system = vm
             .chipset
             .as_ref()
-            .and_then(|chipset| smbios_from_chipset(&host.vm_id, chipset));
+            .and_then(|chipset| smbios_from_chipset(&trace, chipset));
 
         // `Devices` is optional in HCS; a missing object means no devices.
         let devices = vm.devices.unwrap_or_default();
         let com1_pipe_path = com1_pipe_from_hcs(&devices);
-        let scsi_disks = scsi_disks_from_hcs(&host.vm_id, devices.scsi)?;
+        let scsi_disks = scsi_disks_from_hcs(&trace, devices.scsi)?;
         let nics = nics_from_hcs(devices.network_adapters)?;
 
         Ok(Self {
-            vm_id: host.vm_id,
+            trace,
             openvmm_path: host.openvmm_path,
             firmware_path: host.firmware_path,
             scsi_disks,
@@ -554,7 +554,6 @@ impl WorkerConfig {
 
     /// Validates required paths and parameters before launching a worker.
     pub fn validate(&self) -> anyhow::Result<()> {
-        validate_vm_id(&self.vm_id)?;
         if self.openvmm_path.as_os_str().is_empty() {
             bail!("openvmm_path must not be empty");
         }
@@ -673,7 +672,7 @@ impl WorkerConfig {
 
         Ok(vmservice::CreateVmRequest {
             config: Some(self.vm_config(com2_pipe_path, com1_connect)?),
-            log_id: self.vm_id.clone(),
+            log_id: self.trace.vm_id.clone(),
         })
     }
 

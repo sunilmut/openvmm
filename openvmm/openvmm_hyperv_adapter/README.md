@@ -148,11 +148,11 @@ callbacks have no sequence field.
   pipe server or have the worker create one. The adapter drains the worker's
   COM2 pipe into a bounded log and passes an inherited stderr log file to
   the worker. The stderr log is not yet size-capped.
-- **Adapter diagnostics:** The DLL registers its own handle to the VMMS
+- **Adapter diagnostics:** The DLL registers each worker with the VMMS
   TraceLogging provider `Microsoft.Windows.HyperV.Management`
   (`4ddf50d0-75de-4fbe-8f08-f8936638e7a1`). Capture keyword `0x40`
   (VirtualMachine) at informational level or higher verbosity. Filter for
-  `OpenVmmAdapter` events and the `VmId` field. The shared runtime drops
+  `OpenVmmAdapter` events and the `VmId` field. Worker teardown releases
   the registration before DLL unload. There is no adapter log file.
 
 ## Security and isolation

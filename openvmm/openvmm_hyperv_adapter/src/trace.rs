@@ -4,38 +4,24 @@
 //! TraceLogging diagnostics for the Hyper-V management service.
 
 use std::fmt::Display;
+use win_etw_macros::trace_logging_provider;
+use win_etw_provider::EventOptions;
+use win_etw_provider::Level;
 
-// Match VMMS's HyperVManagementTrace, including its non-name-derived GUID
-// and Keyword::VirtualMachine. The DLL owns only its own registration.
-tracelogging::define_provider!(
-    VMMS,
-    "Microsoft.Windows.HyperV.Management",
-    id("4ddf50d0-75de-4fbe-8f08-f8936638e7a1")
-);
-const VIRTUAL_MACHINE: u64 = 0x40;
-
-pub(crate) struct Registration(());
-
-impl Registration {
-    /// # Safety
-    /// The shared runtime lock must serialize creation and drop of the sole
-    /// registration. Drop it before allowing the host to unload the DLL.
-    // UNSAFETY: ETW installs a callback into the DLL until unregister.
-    #[expect(unsafe_code)]
-    pub(crate) unsafe fn new() -> Self {
-        // SAFETY: The caller guarantees the registration and unload ordering.
-        let status = unsafe { VMMS.register() };
-        if status != 0 {
-            tracing::warn!(status, "could not register the VMMS ETW provider");
-        }
-        Self(())
-    }
+// HyperVManagementTrace and Keyword::VirtualMachine in VMMS.
+#[trace_logging_provider(
+    name = "Microsoft.Windows.HyperV.Management",
+    guid = "4ddf50d0-75de-4fbe-8f08-f8936638e7a1"
+)]
+trait Vmms {
+    #[event(level = "info", keyword = 0x40)]
+    fn OpenVmmAdapter(VmId: &str, Message: &str);
 }
 
-impl Drop for Registration {
-    fn drop(&mut self) {
-        VMMS.unregister();
-    }
+/// The last worker reference drops the registration before DLL unload.
+pub(crate) struct VmTrace {
+    pub(crate) vm_id: String,
+    provider: Vmms,
 }
 
 // Leave room for TraceLogging metadata, the VM ID, and ETW headers even
@@ -46,24 +32,41 @@ fn bounded(message: &str) -> &str {
     &message[..message.floor_char_boundary(MAX_MESSAGE_BYTES)]
 }
 
-macro_rules! diagnostic {
-    ($name:ident, $level:ident) => {
-        pub(crate) fn $name(vm_id: &str, message: impl Display) {
-            tracelogging::write_event!(
-                VMMS,
-                "OpenVmmAdapter",
-                level($level),
-                keyword(VIRTUAL_MACHINE),
-                str8("VmId", vm_id),
-                str8("Message", bounded(&message.to_string())),
+impl VmTrace {
+    pub(crate) fn new(vm_id: String) -> Self {
+        let provider = Vmms::new_err().unwrap_or_else(|err| {
+            tracing::warn!(?err, "could not register the VMMS ETW provider");
+            Vmms::null()
+        });
+        Self { vm_id, provider }
+    }
+
+    fn write(&self, level: Level, message: impl Display) {
+        if self.provider.OpenVmmAdapter_is_enabled(Some(level)) {
+            let options = EventOptions {
+                level: Some(level),
+                ..Default::default()
+            };
+            self.provider.OpenVmmAdapter(
+                Some(&options),
+                &self.vm_id,
+                bounded(&message.to_string()),
             );
         }
-    };
-}
+    }
 
-diagnostic!(info, Informational);
-diagnostic!(warn, Warning);
-diagnostic!(error, Error);
+    pub(crate) fn info(&self, message: impl Display) {
+        self.write(Level::INFO, message);
+    }
+
+    pub(crate) fn warn(&self, message: impl Display) {
+        self.write(Level::WARN, message);
+    }
+
+    pub(crate) fn error(&self, message: impl Display) {
+        self.write(Level::ERROR, message);
+    }
+}
 
 #[cfg(test)]
 mod tests {

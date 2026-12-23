@@ -28,7 +28,7 @@ use crate::config::SerialPipeMode;
 use crate::config::WorkerConfig;
 use crate::runtime::SharedRuntimeLease;
 use crate::runtime::drain_com2_pipe_async;
-use crate::trace;
+use crate::trace::VmTrace;
 use crate::win32;
 use anyhow::Context as _;
 use anyhow::bail;
@@ -575,11 +575,11 @@ fn generate_com2_pipe_path() -> anyhow::Result<String> {
 }
 
 fn build_log_paths(config: &WorkerConfig, sequence: u64) -> WorkerLogPaths {
-    let log_suffix = format!("{}-{sequence}", config.vm_id);
+    let log_suffix = format!("{}-{sequence}", config.trace.vm_id);
     WorkerLogPaths {
         com2_log_path: config
             .log_directory
-            .join(format!("com2-{}.log", config.vm_id)),
+            .join(format!("com2-{}.log", config.trace.vm_id)),
         worker_log_path: config
             .log_directory
             .join(format!("openvmm-{log_suffix}.log")),
@@ -619,54 +619,46 @@ fn build_launch_paths(
 
 fn log_nic_launch_details(config: &WorkerConfig) {
     for (index, nic) in config.nics.iter().enumerate() {
-        trace::info(
-            &config.vm_id,
-            format_args!(
-                "  Nic[{index}]=id:{} mac:{} switch:{} port:{}",
-                nic.nic_id, nic.mac_address, nic.switch_id, nic.port_id
-            ),
-        );
+        config.trace.info(format_args!(
+            "  Nic[{index}]=id:{} mac:{} switch:{} port:{}",
+            nic.nic_id, nic.mac_address, nic.switch_id, nic.port_id
+        ));
     }
 }
 
 fn log_launch_identity(config: &WorkerConfig, paths: &WorkerLaunchPaths) {
-    let vm_id = &config.vm_id;
-    trace::info(vm_id, "CreateWorker: starting OpenVMM worker");
-    trace::info(
-        vm_id,
-        format_args!("  OpenVmmPath={}", config.openvmm_path.display()),
-    );
-    trace::info(
-        vm_id,
-        format_args!("  FirmwarePath={}", config.firmware_path.display()),
-    );
+    let trace = &config.trace;
+    trace.info("CreateWorker: starting OpenVMM worker");
+    trace.info(format_args!(
+        "  OpenVmmPath={}",
+        config.openvmm_path.display()
+    ));
+    trace.info(format_args!(
+        "  FirmwarePath={}",
+        config.firmware_path.display()
+    ));
     if let Some(sid) = &paths.vm_sid {
-        trace::info(vm_id, format_args!("  WorkerTokenSid={sid}"));
+        trace.info(format_args!("  WorkerTokenSid={sid}"));
     }
     if let Some(com1) = &config.com1_pipe_path {
-        trace::info(vm_id, format_args!("  Com1PipePath={}", com1.display()));
+        trace.info(format_args!("  Com1PipePath={}", com1.display()));
     }
 }
 
 fn log_disk_details(config: &WorkerConfig) {
     for disk in &config.scsi_disks {
-        trace::info(
-            &config.vm_id,
-            format_args!(
-                "  ScsiDisk[{}:{}]={} (read_only={})",
-                disk.controller,
-                disk.lun,
-                disk.host_path.display(),
-                disk.read_only
-            ),
-        );
+        config.trace.info(format_args!(
+            "  ScsiDisk[{}:{}]={} (read_only={})",
+            disk.controller,
+            disk.lun,
+            disk.host_path.display(),
+            disk.read_only
+        ));
     }
 }
 
 fn log_launch_resources(config: &WorkerConfig) {
-    trace::info(
-        &config.vm_id,
-        format_args!(
+    config.trace.info(format_args!(
             "  MemoryMB={} VCPUs={} SecureBoot={} Template={:?} StopOnReset={} DiskCount={} NicCount={}",
             config.memory_mb,
             config.processor_count,
@@ -684,10 +676,9 @@ fn log_launch_resources(config: &WorkerConfig) {
 fn log_launch_summary(config: &WorkerConfig, paths: &WorkerLaunchPaths) {
     log_launch_identity(config, paths);
     log_launch_resources(config);
-    trace::info(
-        &config.vm_id,
-        format_args!("  SocketPath={}", paths.socket_path.display()),
-    );
+    config
+        .trace
+        .info(format_args!("  SocketPath={}", paths.socket_path.display()));
 }
 
 fn launch_worker_child(
@@ -723,14 +714,13 @@ fn launch_worker_process(
     runtime: SharedRuntimeLease,
 ) -> anyhow::Result<SpawnedWorker> {
     let spawned = launch_worker_child(config, paths)
-        .inspect_err(|err| trace::error(&config.vm_id, format_args!("{err:#}")))?;
+        .inspect_err(|err| config.trace.error(format_args!("{err:#}")))?;
     let process_id = spawned.process_id;
     let process_handle = win32::duplicate_handle_owned(spawned.process_handle.as_handle())
         .context("DuplicateHandle failed for newly spawned worker process")?;
-    trace::info(
-        &config.vm_id,
-        format_args!("Launched openvmm.exe PID={process_id}"),
-    );
+    config
+        .trace
+        .info(format_args!("Launched openvmm.exe PID={process_id}"));
     let driver = runtime.driver();
     let process_wait = PolledWait::new(&driver, spawned.process_handle)
         .context("failed to register async process wait for openvmm.exe")?;
@@ -759,13 +749,10 @@ fn create_switch_ports(
                 nic.switch_id, nic.port_id
             )
         })?;
-        trace::info(
-            &config.vm_id,
-            format_args!(
-                "  Created VMSwitch DIO port for nic[{index}]: switch={} port={}",
-                nic.switch_id, nic.port_id
-            ),
-        );
+        config.trace.info(format_args!(
+            "  Created VMSwitch DIO port for nic[{index}]: switch={} port={}",
+            nic.switch_id, nic.port_id
+        ));
         init_guard.switch_ports.push(port);
     }
     Ok(())
@@ -778,14 +765,11 @@ fn build_vm_create_request(
     let com1_connect =
         resolve_com1_connect(config.com1_pipe_mode, config.com1_pipe_path.as_deref())?;
     if config.com1_pipe_path.is_some() {
-        trace::info(
-            &config.vm_id,
-            format_args!(
-                "  Com1PipeMode={:?} -> {}",
-                config.com1_pipe_mode,
-                if com1_connect { "client" } else { "server" }
-            ),
-        );
+        config.trace.info(format_args!(
+            "  Com1PipeMode={:?} -> {}",
+            config.com1_pipe_mode,
+            if com1_connect { "client" } else { "server" }
+        ));
     }
     config.to_create_vm_request(&paths.com2_pipe_path, com1_connect)
 }
@@ -819,7 +803,7 @@ fn build_actor_start(
                 pipe_path: paths.com2_pipe_path,
                 log_path: paths.com2_log_path,
             }),
-            vm_id: Arc::from(config.vm_id.as_str()),
+            trace: config.trace.clone(),
             socket_path,
             runtime_dir: Some(runtime_dir),
         },
@@ -854,7 +838,7 @@ fn create_query_client(
     Arc::new(QueryClient {
         client: build_rpc_client(driver, &init.socket_path),
         last_error: Arc::clone(last_error),
-        vm_id: init.vm_id.clone(),
+        trace: init.trace.clone(),
     })
 }
 
@@ -880,7 +864,7 @@ fn build_worker_actor(
         cancelled: BTreeSet::new(),
         event_tx: resources.event_tx,
         last_error: resources.last_error,
-        vm_id: init.vm_id,
+        trace: init.trace,
         socket_path: init.socket_path,
         runtime_dir: init.runtime_dir,
         req_rx: resources.req_rx,
@@ -970,12 +954,12 @@ impl OpenVmmWorker {
     /// synchronous kernel calls, so the host gets the process handle
     /// immediately. Submit [`WorkerOp::Initialize`] to connect over `AF_UNIX`
     /// TTRPC and create the VM.
-    pub fn spawn(config: WorkerConfig, runtime: SharedRuntimeLease) -> anyhow::Result<Self> {
+    pub fn spawn(config: WorkerConfig) -> anyhow::Result<Self> {
         config.validate()?;
         let vm_sid = prepare_log_directory(&config)?;
         let paths = build_launch_paths(&config, vm_sid)?;
         log_launch_summary(&config, &paths);
-        let spawned = launch_worker_process(&config, &paths, runtime)?;
+        let spawned = launch_worker_process(&config, &paths, SharedRuntimeLease::acquire())?;
         let start = build_actor_start(&config, paths, spawned)?;
         Ok(Self::start_actor(
             start.process_id,
@@ -1030,7 +1014,7 @@ impl OpenVmmWorker {
                 switch_ports: Vec::new(),
                 create_req: None,
                 com2: None,
-                vm_id: Arc::from("test"),
+                trace: Arc::new(VmTrace::new("test".into())),
                 socket_path,
                 runtime_dir: None,
             },
@@ -1172,7 +1156,7 @@ struct ActorInit {
     /// `None` when the VM already exists (test connections).
     create_req: Option<vmservice::CreateVmRequest>,
     com2: Option<Com2Capture>,
-    vm_id: Arc<str>,
+    trace: Arc<VmTrace>,
     socket_path: PathBuf,
     runtime_dir: Option<PathBuf>,
 }
@@ -1214,7 +1198,7 @@ struct WorkerActor {
     cancelled: BTreeSet<OpId>,
     event_tx: Option<mesh::Sender<WorkerEvent>>,
     last_error: Arc<Mutex<String>>,
-    vm_id: Arc<str>,
+    trace: Arc<VmTrace>,
     socket_path: PathBuf,
     runtime_dir: Option<PathBuf>,
     req_rx: mesh::Receiver<WorkerRpc>,
@@ -1243,7 +1227,7 @@ impl WorkerActor {
             }
         };
 
-        trace::info(&self.vm_id, "Destroy: tearing down worker");
+        self.trace.info("Destroy: tearing down worker");
         self.abort_in_flight(E_ABORT, "worker is being destroyed");
         while let Ok(WorkerRpc::Op(rpc)) = self.req_rx.try_recv() {
             let ((op_id, op), rpc) = rpc.split();
@@ -1297,7 +1281,7 @@ impl WorkerActor {
 
     fn emit(&mut self, kind: WorkerEventKind) {
         let sequence = self.next_sequence();
-        trace::info(&self.vm_id, format_args!("Event #{sequence}: {kind:?}"));
+        self.trace.info(format_args!("Event #{sequence}: {kind:?}"));
         if let Some(tx) = &self.event_tx {
             tx.send(WorkerEvent { sequence, kind });
         }
@@ -1305,7 +1289,7 @@ impl WorkerActor {
 
     fn record_error(&self, err: &anyhow::Error) {
         let msg = format!("{err:#}");
-        trace::error(&self.vm_id, &msg);
+        self.trace.error(&msg);
         *self.last_error.lock() = msg;
     }
 
@@ -1325,7 +1309,8 @@ impl WorkerActor {
             rpc.complete(Err(OpError::new(E_ABORT, &err)));
             return;
         }
-        trace::info(&self.vm_id, format_args!("Op {op_id}: {} begin", op.name()));
+        self.trace
+            .info(format_args!("Op {op_id}: {} begin", op.name()));
         match self.build_op(op) {
             Ok(fut) => {
                 let fut = with_op_timeout(&self.driver, op, fut);
@@ -1389,7 +1374,7 @@ impl WorkerActor {
             .take()
             .context("Initialize rejected: VM is already initialized")?;
         self.status.needs_teardown = true;
-        Ok(Box::pin(initialize_vm(client, req, self.vm_id.clone())))
+        Ok(Box::pin(initialize_vm(client, req, self.trace.clone())))
     }
 
     fn build_resume_op(&self, client: Arc<Client>, op: WorkerOp) -> anyhow::Result<OpFuture> {
@@ -1433,7 +1418,7 @@ impl WorkerActor {
             client,
             self.driver.clone(),
             halted,
-            self.vm_id.clone(),
+            self.trace.clone(),
         )))
     }
 
@@ -1443,9 +1428,9 @@ impl WorkerActor {
             // Already torn down (or nothing left to tear down): stopping is idempotent.
             Box::pin(async { Ok(()) })
         } else {
-            let vm_id = self.vm_id.clone();
+            let trace = self.trace.clone();
             Box::pin(async move {
-                teardown_vm(&client, &vm_id).await;
+                teardown_vm(&client, &trace).await;
                 Ok(())
             })
         }
@@ -1487,10 +1472,10 @@ impl WorkerActor {
         }
         self.last_error.lock().clear();
         let sequence = self.next_sequence();
-        trace::info(
-            &self.vm_id,
-            format_args!("Op {op_id}: {} completed (#{sequence})", op.name()),
-        );
+        self.trace.info(format_args!(
+            "Op {op_id}: {} completed (#{sequence})",
+            op.name()
+        ));
         rpc.complete(Ok(sequence));
     }
 
@@ -1555,7 +1540,7 @@ impl WorkerActor {
                 format!("openvmm-com2-{}", self.name_suffix),
                 drain_com2_pipe_async(
                     self.driver.clone(),
-                    self.vm_id.clone(),
+                    self.trace.clone(),
                     com2.pipe_path,
                     com2.log_path,
                 ),
@@ -1573,9 +1558,9 @@ impl WorkerActor {
                 let stopping = self.status.expected_stop
                     || self.in_flight.as_ref().is_some_and(|f| f.op.stops_vm());
                 if stopping {
-                    trace::info(&self.vm_id, "Guest halted during host-requested stop");
+                    self.trace.info("Guest halted during host-requested stop");
                 } else {
-                    trace::info(&self.vm_id, "Guest halted (WaitVM completed)");
+                    self.trace.info("Guest halted (WaitVM completed)");
                     self.emit(WorkerEventKind::GuestHalted);
                 }
             }
@@ -1584,10 +1569,8 @@ impl WorkerActor {
                 // the halt.
                 self.halt_waiters.clear();
                 if self.status.vm_created && !self.status.process_exited {
-                    trace::warn(
-                        &self.vm_id,
-                        format_args!("WaitVM terminated unexpectedly: {status:?}"),
-                    );
+                    self.trace
+                        .warn(format_args!("WaitVM terminated unexpectedly: {status:?}"));
                 }
             }
         }
@@ -1600,10 +1583,8 @@ impl WorkerActor {
             .as_ref()
             .and_then(|w| win32::try_get_exit_code(w.get().as_handle()).ok().flatten());
         let code = exit_code.map_or_else(|| "unknown".to_owned(), |c| format!("0x{c:x} ({c})"));
-        trace::info(
-            &self.vm_id,
-            format_args!("openvmm.exe exited (exit code: {code})"),
-        );
+        self.trace
+            .info(format_args!("openvmm.exe exited (exit code: {code})"));
         self.status.vm_created = false;
         self.status.needs_teardown = false;
         self.wait_vm = None;
@@ -1656,7 +1637,7 @@ impl WorkerActor {
         }
         if let Some(wait) = process_wait {
             if child_alive {
-                wait_or_kill_process_async(&driver, wait, WORKER_EXIT_WAIT, &self.vm_id).await;
+                wait_or_kill_process_async(&driver, wait, WORKER_EXIT_WAIT, &self.trace).await;
             }
         }
         self.job.take();
@@ -1671,7 +1652,7 @@ impl WorkerActor {
         if let Some(runtime_dir) = self.runtime_dir.take() {
             let _ = std::fs::remove_dir(&runtime_dir);
         }
-        trace::info(&self.vm_id, "Destroy: worker torn down");
+        self.trace.info("Destroy: worker torn down");
     }
 }
 
@@ -1703,7 +1684,7 @@ where
 async fn initialize_vm(
     client: Arc<Client>,
     create_req: vmservice::CreateVmRequest,
-    vm_id: Arc<str>,
+    trace: Arc<VmTrace>,
 ) -> anyhow::Result<()> {
     let caps = client
         .call()
@@ -1712,23 +1693,17 @@ async fn initialize_vm(
         .start(vmservice::Vm::CapabilitiesVm, ())
         .await
         .map_err(|status| anyhow::anyhow!("CapabilitiesVM failed: {status:?}"))?;
-    trace::info(
-        &vm_id,
-        format_args!(
-            "CapabilitiesVM succeeded, supported_guest_os={:?}",
-            caps.supported_guest_os
-        ),
-    );
+    trace.info(format_args!(
+        "CapabilitiesVM succeeded, supported_guest_os={:?}",
+        caps.supported_guest_os
+    ));
     client
         .call()
         .timeout(Some(RPC_CALL_TIMEOUT))
         .start(vmservice::Vm::CreateVm, create_req)
         .await
         .map_err(|status| anyhow::anyhow!("CreateVM failed: {status:?}"))?;
-    trace::info(
-        &vm_id,
-        "CreateVM succeeded; VM is initialized and ready for Start",
-    );
+    trace.info("CreateVM succeeded; VM is initialized and ready for Start");
     Ok(())
 }
 
@@ -1761,11 +1736,11 @@ async fn graceful_shutdown(
     client: Arc<Client>,
     driver: DefaultDriver,
     halted: mesh::OneshotReceiver<()>,
-    vm_id: Arc<str>,
+    trace: Arc<VmTrace>,
 ) -> anyhow::Result<()> {
     let halted = match poll_halt(halted).await {
         HaltPoll::Halted => {
-            teardown_vm(&client, &vm_id).await;
+            teardown_vm(&client, &trace).await;
             return Ok(());
         }
         HaltPoll::WatcherEnded => bail!("guest halt watcher ended during ACPI shutdown"),
@@ -1776,7 +1751,7 @@ async fn graceful_shutdown(
         if status.code == mesh_rpc::service::Code::FailedPrecondition as i32 {
             match poll_halt(halted).await {
                 HaltPoll::Halted => {
-                    teardown_vm(&client, &vm_id).await;
+                    teardown_vm(&client, &trace).await;
                     return Ok(());
                 }
                 HaltPoll::WatcherEnded => {
@@ -1789,7 +1764,7 @@ async fn graceful_shutdown(
     }
 
     wait_for_guest_halt(&driver, halted).await?;
-    teardown_vm(&client, &vm_id).await;
+    teardown_vm(&client, &trace).await;
     Ok(())
 }
 
@@ -1839,21 +1814,20 @@ async fn wait_for_guest_halt(
 
 /// Tears down the VM. A failure is logged and otherwise ignored so stopping
 /// stays idempotent.
-async fn teardown_vm(client: &Client, vm_id: &str) {
+async fn teardown_vm(client: &Client, trace: &VmTrace) {
     // TODO: decide whether a TeardownVM failure should fail the stop
     // operation. Logging it lets the stop report success even when the VM was
     // not torn down.
-    trace::info(vm_id, "TeardownVM");
+    trace.info("TeardownVM");
     let res = client
         .call()
         .timeout(Some(RPC_CALL_TIMEOUT))
         .start(vmservice::Vm::TeardownVm, ())
         .await;
     if let Err(status) = res {
-        trace::warn(
-            vm_id,
-            format_args!("TeardownVM returned {status:?}; proceeding with shutdown"),
-        );
+        trace.warn(format_args!(
+            "TeardownVM returned {status:?}; proceeding with shutdown"
+        ));
     }
 }
 
@@ -1863,7 +1837,7 @@ async fn teardown_vm(client: &Client, vm_id: &str) {
 struct QueryClient {
     client: Client,
     last_error: Arc<Mutex<String>>,
-    vm_id: Arc<str>,
+    trace: Arc<VmTrace>,
 }
 
 impl QueryClient {
@@ -1873,7 +1847,7 @@ impl QueryClient {
     fn record_error<T>(&self, res: anyhow::Result<T>) -> anyhow::Result<T> {
         if let Err(err) = &res {
             let msg = format!("{err:#}");
-            trace::error(&self.vm_id, &msg);
+            self.trace.error(&msg);
             *self.last_error.lock() = msg;
         }
         res
@@ -1915,7 +1889,7 @@ async fn wait_or_kill_process_async(
     driver: &DefaultDriver,
     mut process_wait: PolledWait<OwnedHandle>,
     timeout: Duration,
-    vm_id: &str,
+    trace: &VmTrace,
 ) {
     let mut timer = PolledTimer::new(driver);
     let timed_out = {
@@ -1927,7 +1901,7 @@ async fn wait_or_kill_process_async(
         )
     };
     if timed_out {
-        trace::warn(vm_id, "openvmm.exe did not exit within timeout; killing");
+        trace.warn("openvmm.exe did not exit within timeout; killing");
 
         // TODO: log a `terminate_process` failure and bound the wait below.
         // If termination fails, this wait has no timeout and can block the
