@@ -14,5 +14,6 @@ pub mod abi;
 mod config;
 mod hcs_schema;
 mod runtime;
+mod trace;
 mod win32;
 mod worker;

@@ -4,6 +4,7 @@
 //! Shared async runtime lease (`pal_async::DefaultPool`) and bounded pipe/log
 //! sinks for `openvmm_hyperv_adapter`.
 
+use crate::trace;
 use crate::win32;
 use futures::AsyncReadExt as _;
 use pal_async::DefaultDriver;
@@ -22,16 +23,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 
 const COM2_PIPE_CONNECT_ATTEMPTS: usize = 50;
 const COM2_PIPE_RETRY_DELAY: Duration = Duration::from_millis(100);
-const MAX_ADAPTER_LOG_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum bytes written to a per-VM COM2 capture log before discarding output.
 pub(crate) const MAX_COM2_LOG_BYTES: u64 = 4 * 1024 * 1024;
-
-static ADAPTER_LOG_LOCK: Mutex<()> = Mutex::new(());
 
 thread_local! {
     /// Set to `true` on the background `DefaultPool` runtime thread so
@@ -57,6 +53,7 @@ pub(crate) fn is_on_runtime_thread() -> bool {
 static SHARED_RUNTIME: Mutex<Option<SharedRuntime>> = Mutex::new(None);
 
 struct SharedRuntime {
+    _trace: trace::Registration,
     driver: DefaultDriver,
     pool_thread: Option<JoinHandle<()>>,
     active_leases: usize,
@@ -79,7 +76,13 @@ impl SharedRuntimeLease {
                     pool.run();
                 })
                 .expect("failed to spawn openvmm-hyperv-adapter runtime thread");
+            // UNSAFETY: Register a callback for the shared runtime's lifetime.
+            #[expect(unsafe_code)]
+            // SAFETY: SHARED_RUNTIME serializes registration and the last
+            // lease's drop. A live runtime prevents quiesce and DLL unload.
+            let trace = unsafe { trace::Registration::new() };
             SharedRuntime {
+                _trace: trace,
                 driver,
                 pool_thread: Some(pool_thread),
                 active_leases: 0,
@@ -180,23 +183,22 @@ pub(crate) fn quiesce() -> Result<(), QuiesceError> {
 /// [`MAX_COM2_LOG_BYTES`].
 pub(crate) async fn drain_com2_pipe_async(
     driver: DefaultDriver,
+    vm_id: Arc<str>,
     pipe_path: String,
     log_path: PathBuf,
 ) {
     let pipe = match connect_com2_pipe(&driver, &pipe_path).await {
         Ok(pipe) => pipe,
         Err(err) => {
-            tracing::warn!(
-                target: "openvmm_hyperv_adapter",
-                pipe = %pipe_path,
-                error = %err,
-                "failed to attach async COM2 pipe reader"
+            trace::warn(
+                &vm_id,
+                format_args!("failed to attach async COM2 pipe reader to {pipe_path}: {err}"),
             );
             return;
         }
     };
 
-    drain_polled_pipe_to_file_bounded(pipe, &log_path, MAX_COM2_LOG_BYTES, "COM2").await;
+    drain_polled_pipe_to_file_bounded(pipe, &log_path, MAX_COM2_LOG_BYTES, &vm_id).await;
 }
 
 async fn connect_com2_pipe(driver: &DefaultDriver, pipe_path: &str) -> io::Result<PolledPipe> {
@@ -232,29 +234,26 @@ pub(crate) async fn drain_polled_pipe_to_file_bounded(
     mut pipe: PolledPipe,
     log_path: &Path,
     max_bytes: u64,
-    stream_name: &str,
+    vm_id: &str,
 ) {
     let mut out = match open_pipe_log(log_path) {
         Ok(file) => file,
         Err(err) => {
-            tracing::warn!(
-                target: "openvmm_hyperv_adapter",
-                path = %log_path.display(),
-                error = %err,
-                "failed to open pipe log"
+            trace::warn(
+                vm_id,
+                format_args!("failed to open pipe log {}: {err}", log_path.display()),
             );
             return;
         }
     };
 
-    if let Err(err) =
-        drain_pipe_contents(&mut pipe, &mut out, log_path, max_bytes, stream_name).await
-    {
-        tracing::warn!(
-            target: "openvmm_hyperv_adapter",
-            path = %log_path.display(),
-            error = %err,
-            "failed while draining pipe log"
+    if let Err(err) = drain_pipe_contents(&mut pipe, &mut out, log_path, max_bytes, vm_id).await {
+        trace::warn(
+            vm_id,
+            format_args!(
+                "failed while draining pipe log {}: {err}",
+                log_path.display()
+            ),
         );
     }
 }
@@ -273,7 +272,7 @@ async fn drain_pipe_contents(
     out: &mut std::fs::File,
     log_path: &Path,
     max_bytes: u64,
-    stream_name: &str,
+    vm_id: &str,
 ) -> io::Result<()> {
     let mut written: u64 = 0;
     let mut truncated_logged = false;
@@ -287,7 +286,7 @@ async fn drain_pipe_contents(
             out,
             &buf[..n],
             log_path,
-            stream_name,
+            vm_id,
             max_bytes,
             &mut written,
             &mut truncated_logged,
@@ -299,7 +298,7 @@ fn write_pipe_chunk(
     out: &mut std::fs::File,
     chunk: &[u8],
     log_path: &Path,
-    stream_name: &str,
+    vm_id: &str,
     max_bytes: u64,
     written: &mut u64,
     truncated_logged: &mut bool,
@@ -307,12 +306,12 @@ fn write_pipe_chunk(
     if *written >= max_bytes {
         if !*truncated_logged {
             *truncated_logged = true;
-            tracing::warn!(
-                target: "openvmm_hyperv_adapter",
-                stream = stream_name,
-                path = %log_path.display(),
-                max_bytes,
-                "log reached byte cap; discarding further output"
+            trace::warn(
+                vm_id,
+                format_args!(
+                    "COM2 log {} reached {max_bytes} bytes; discarding further output",
+                    log_path.display()
+                ),
             );
         }
         return Ok(());
@@ -322,57 +321,6 @@ fn write_pipe_chunk(
     out.write_all(&chunk[..allowed])?;
     *written += allowed as u64;
     Ok(())
-}
-
-/// Appends a timestamped diagnostic line to the per-VM adapter log file,
-/// truncating it at [`MAX_ADAPTER_LOG_BYTES`] and rejecting reparse points.
-pub(crate) fn log_line(path: &Path, line: &str) {
-    tracing::info!(target: "openvmm_hyperv_adapter", "{line}");
-    let _guard = ADAPTER_LOG_LOCK.lock();
-    if win32::reject_reparse_point(path).is_err() {
-        return;
-    }
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let prefix = format!("[{}.{:03}] ", ts.as_secs(), ts.subsec_millis());
-    let truncation_marker = " [truncated]";
-    let available =
-        (MAX_ADAPTER_LOG_BYTES as usize).saturating_sub(prefix.len() + truncation_marker.len() + 1);
-    let mut record = String::with_capacity(
-        prefix.len() + line.len().min(available) + truncation_marker.len() + 1,
-    );
-    record.push_str(&prefix);
-    if line.len() <= available {
-        record.push_str(line);
-    } else {
-        let mut end = available;
-        while !line.is_char_boundary(end) {
-            end -= 1;
-        }
-        record.push_str(&line[..end]);
-        record.push_str(truncation_marker);
-    }
-    record.push('\n');
-
-    let record_len = record.len() as u64;
-    let existing_len = match std::fs::metadata(path) {
-        Ok(meta) => meta.len(),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => 0,
-        Err(_) => return,
-    };
-    let truncate = existing_len.saturating_add(record_len) > MAX_ADAPTER_LOG_BYTES;
-    let mut opts = OpenOptions::new();
-    opts.create(true);
-    if truncate {
-        opts.write(true).truncate(true);
-    } else {
-        opts.append(true);
-    }
-    let Ok(mut file) = opts.open(path) else {
-        return;
-    };
-    let _ = file.write_all(record.as_bytes());
 }
 
 #[cfg(test)]
@@ -468,7 +416,7 @@ mod tests {
                 read_pipe,
                 &log_path_clone,
                 TEST_COM2_LOG_CAP_BYTES,
-                "COM2",
+                "test",
             )
             .await;
         });
@@ -482,39 +430,5 @@ mod tests {
         drain_task.await;
         let contents = std::fs::read_to_string(&log_path).expect("read com2 log");
         assert_eq!(contents, TEST_COM2_LOG_EXPECTED);
-    }
-
-    // Test: An adapter log record larger than the entire file cap.
-    // Expected: The record is truncated at a UTF-8 boundary and the file does
-    // not exceed the cap.
-    #[test]
-    fn adapter_log_truncates_oversized_record_to_hard_cap() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let log_path = dir.path().join("adapter.log");
-        let line = "é".repeat(MAX_ADAPTER_LOG_BYTES as usize / 2 + 1);
-
-        log_line(&log_path, &line);
-
-        let contents = std::fs::read_to_string(&log_path).expect("read adapter log");
-        assert!(contents.len() as u64 <= MAX_ADAPTER_LOG_BYTES);
-        assert!(contents.ends_with(" [truncated]\n"));
-    }
-
-    // Test: Appending a record would exceed the adapter log cap.
-    // Expected: The previous contents are replaced before the new record is
-    // written.
-    #[test]
-    fn adapter_log_truncates_before_append_would_exceed_cap() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let log_path = dir.path().join("adapter.log");
-        std::fs::write(&log_path, vec![b'x'; MAX_ADAPTER_LOG_BYTES as usize - 1])
-            .expect("write previous adapter log");
-
-        log_line(&log_path, "next record");
-
-        let contents = std::fs::read(&log_path).expect("read adapter log");
-        assert!(contents.len() as u64 <= MAX_ADAPTER_LOG_BYTES);
-        assert!(contents.starts_with(b"["));
-        assert!(contents.ends_with(b"next record\n"));
     }
 }

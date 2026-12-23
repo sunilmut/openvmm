@@ -17,7 +17,9 @@ use crate::config::WorkerConfig;
 use crate::hcs_schema::MAX_HCS_JSON_BYTES;
 use crate::runtime;
 use crate::runtime::QuiesceError;
+use crate::runtime::SharedRuntimeLease;
 use crate::runtime::spawn_detached;
+use crate::trace;
 use crate::win32;
 use crate::worker::OpError;
 use crate::worker::OpenVmmWorker;
@@ -89,7 +91,7 @@ where
         Ok(hr) => hr,
         Err(payload) => {
             let msg = panic_payload_to_string(payload);
-            tracing::error!(target: "openvmm_hyperv_adapter", "{msg}");
+            trace::error("", &msg);
             set_last_thread_error(msg);
             win32::HR_UNEXPECTED
         }
@@ -102,7 +104,7 @@ where
 {
     if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(f)) {
         let msg = panic_payload_to_string(payload);
-        tracing::error!(target: "openvmm_hyperv_adapter", "{msg}");
+        trace::error("", &msg);
         set_last_thread_error(msg);
     }
 }
@@ -115,7 +117,7 @@ where
         Ok(v) => v,
         Err(payload) => {
             let msg = panic_payload_to_string(payload);
-            tracing::error!(target: "openvmm_hyperv_adapter", "{msg}");
+            trace::error("", &msg);
             set_last_thread_error(msg);
             0
         }
@@ -460,13 +462,14 @@ unsafe extern "system" fn abi_create_worker(
             Ok(params) => params,
             Err(hr) => return hr,
         };
+        let runtime = SharedRuntimeLease::acquire();
         let config = match build_worker_config(params) {
             Ok(config) => config,
             Err(hr) => return hr,
         };
 
         // SAFETY: `worker` was checked for null and cleared above.
-        unsafe { launch_abi_worker(config, worker) }
+        unsafe { launch_abi_worker(config, runtime, worker) }
     })
 }
 
@@ -636,9 +639,10 @@ fn build_worker_config(params: ValidatedCreateParams<'_>) -> Result<WorkerConfig
 /// `worker` must point to writable storage for an ABI worker pointer.
 unsafe fn launch_abi_worker(
     config: WorkerConfig,
+    runtime: SharedRuntimeLease,
     worker: *mut *mut OpenVmmHyperVWorker,
 ) -> HRESULT {
-    match OpenVmmWorker::spawn(config) {
+    match OpenVmmWorker::spawn(config, runtime) {
         Ok(instance) => {
             let boxed = Box::new(AbiWorker::new(instance));
             // SAFETY: The caller checked `worker` and transfers ownership to

@@ -294,7 +294,6 @@ impl MockServerHarness {
     ) -> Self {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let socket_path = tempdir.path().join("mock-worker.sock");
-        let log_path = tempdir.path().join("adapter-mock.log");
         let listener = UnixListener::bind(&socket_path).expect("bind mock unix socket");
         let server = start_mock_server(
             listener,
@@ -303,7 +302,7 @@ impl MockServerHarness {
                 halt_on_shutdown,
             },
         );
-        let worker = start_mock_worker(process_id, socket_path, log_path, on_event);
+        let worker = start_mock_worker(process_id, socket_path, on_event);
 
         Self {
             worker: Some(worker),
@@ -345,19 +344,11 @@ impl MockServerHarness {
 fn start_mock_worker(
     process_id: u32,
     socket_path: PathBuf,
-    log_path: PathBuf,
     on_event: Option<WorkerEventCallback>,
 ) -> OpenVmmWorker {
     let runtime = SharedRuntimeLease::acquire();
     let client = build_rpc_client(&runtime.driver(), &socket_path);
-    OpenVmmWorker::from_test_connection(
-        process_id,
-        client,
-        runtime,
-        socket_path,
-        log_path,
-        on_event,
-    )
+    OpenVmmWorker::from_test_connection(process_id, client, runtime, socket_path, on_event)
 }
 
 impl Drop for MockServerHarness {

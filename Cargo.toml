@@ -513,6 +513,7 @@ opentelemetry-etw-traces = { version = "0.1.1", default-features = false }
 # upstream direct processor until it is included in a release.
 opentelemetry-user-events-trace = { git = "https://github.com/open-telemetry/opentelemetry-rust-contrib", rev = "07c16a0b1e0aa7b6fcd4dc3031b68b78d3892d9e", default-features = false }
 opentelemetry_sdk = { version = "0.32", default-features = false, features = ["trace"] }
+tracelogging = "1.2.4"
 tracing = "0.1"
 tracing-opentelemetry = { version = "0.33", default-features = false }
 tracing-subscriber = "0.3.20"

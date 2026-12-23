@@ -146,9 +146,14 @@ callbacks have no sequence field.
   the adapter does not proxy guest network traffic.
 - **Serial console and diagnostics:** COM1 can connect to an existing named
   pipe server or have the worker create one. The adapter drains the worker's
-  COM2 pipe into a bounded log, maintains a separate bounded adapter log, and
-  passes an inherited stderr log file to the worker. The stderr log is not yet
-  size-capped.
+  COM2 pipe into a bounded log and passes an inherited stderr log file to
+  the worker. The stderr log is not yet size-capped.
+- **Adapter diagnostics:** The DLL registers its own handle to the VMMS
+  TraceLogging provider `Microsoft.Windows.HyperV.Management`
+  (`4ddf50d0-75de-4fbe-8f08-f8936638e7a1`). Capture keyword `0x40`
+  (VirtualMachine) at informational level or higher verbosity. Filter for
+  `OpenVmmAdapter` events and the `VmId` field. The shared runtime drops
+  the registration before DLL unload. There is no adapter log file.
 
 ## Security and isolation
 
@@ -163,7 +168,7 @@ callbacks have no sequence field.
   token's privilege separation.
 - **VM files and IPC:** A randomly named, protected per-VM runtime directory
   holds the AF_UNIX RPC socket. The configured log directory holds the
-  adapter, COM2, and worker stderr logs; protecting that parent directory
+  COM2 and worker stderr logs; protecting that parent directory
   without a worker token is still a follow-up.
 
 ## Implementation map
@@ -176,8 +181,9 @@ callbacks have no sequence field.
   HCS JSON types, validation, and TTRPC request translation.
 - [src/worker.rs](src/worker.rs): per-VM actor, process lifecycle, and VMSwitch
   port ownership.
-- [src/runtime.rs](src/runtime.rs) and [src/win32.rs](src/win32.rs): shared async
-  runtime, console/logging, process launch, and Windows security helpers.
+- [src/runtime.rs](src/runtime.rs), [src/trace.rs](src/trace.rs), and
+  [src/win32.rs](src/win32.rs): shared async runtime, console capture,
+  ETW diagnostics, process launch, and Windows security helpers.
   [Worker tests](src/worker/tests.rs) use a
   [mock VM service](src/worker/test_support.rs).
 
