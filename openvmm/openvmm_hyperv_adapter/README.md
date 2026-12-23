@@ -1,6 +1,6 @@
 # `openvmm_hyperv_adapter`
 
-The Hyper-V VM management service (`vmms.exe`) loads
+A host process, such as the Hyper-V VM management service (`vmms.exe`), loads
 `openvmm_hyperv_adapter.dll` to use OpenVMM as a VM backend. The adapter
 translates HCS compute-system configuration and manages Windows-specific
 process, network, serial-console, and logging integration. Each VM runs in its
@@ -12,8 +12,8 @@ This crate builds both the DLL (`cdylib`) and an `rlib` for Rust tests.
 ```text
 Windows host repo                          OpenVMM repo (this workspace)
 +-------------------------------+          +---------------------------------------+
-| vmms.exe                      |  C ABI   | openvmm_hyperv_adapter.dll           |
-| Hyper-V VM management service |<========>| (loaded into vmms.exe)                |
+| Host process, such as         |  C ABI   | openvmm_hyperv_adapter.dll            |
+| vmms.exe or vmcompute.exe     |<========>| (loaded into the host)                |
 +-------------------------------+   v1     |      | private AF_UNIX TTRPC           |
                                            |      v                                |
                                            | per-VM openvmm.exe --rpc             |
@@ -24,8 +24,8 @@ Windows host repo                          OpenVMM repo (this workspace)
 Process and identity boundaries (per VM):
 
 ```text
-+------------------- vmms.exe (host identity) -------------------+
-| Hyper-V VM management service + openvmm_hyperv_adapter.dll     |
++----------------- host process (host identity) -----------------+
+| host service + openvmm_hyperv_adapter.dll                      |
 |                         same process                           |
 +------------------------------+---------------------------------+
                                | launches / private AF_UNIX TTRPC
@@ -49,11 +49,11 @@ Process and identity boundaries (per VM):
 In the steps below, `api.<name>` denotes a function pointer in the adapter's
 v1 API table that the host invokes.
 
-1. **Configure:** The host obtains the adapter's v1 API table (`api`) through
-   `OpenVmmHyperVGetApi` and invokes `api.createWorker` with HCS
-   `Schema::ComputeSystem` JSON plus host-controlled paths and an optional
-   per-VM worker token. The adapter validates and translates these inputs
-   into a worker configuration and a TTRPC `CreateVmRequest`.
+1. **Configure:** The host calls `OpenVmmHyperVGetApi` with its ETW provider
+   to get the adapter's v1 API table (`api`), then invokes `api.createWorker`
+   with HCS `Schema::ComputeSystem` JSON plus host-controlled paths and an
+   optional per-VM worker token. The adapter validates and translates these
+   inputs into a worker configuration and a TTRPC `CreateVmRequest`.
 2. **Launch:** The adapter's implementation of `api.createWorker` creates a
    protected per-VM `run\<nonce>\` directory for the RPC socket, starts
    `openvmm.exe --rpc` in a Job Object, and creates VMSwitch DirectIO ports
@@ -100,7 +100,7 @@ The queue holds ready tasks, not commands or results. Arrows show message
 flow, not scheduling.
 
 ```text
-adapter DLL (vmms.exe)                                          workers
+adapter DLL (host process)                                      workers
 
   VM A                 +------- DefaultPool A --------+
                        | driver A / IOCP thread A     |
@@ -110,7 +110,7 @@ adapter DLL (vmms.exe)                                          workers
   [ops A] --------+--->| actor task A <---------------+--TTRPC--> openvmm A
   [control A] ----+    |       | operation result     |
                        |       v                      |
-  VMMS callback A <----| completion task(s) A         |
+  host callback A <----| completion task(s) A         |
                        +------------------------------+
 
   VM B                 +------- DefaultPool B --------+
@@ -121,7 +121,7 @@ adapter DLL (vmms.exe)                                          workers
   [ops B] --------+--->| actor task B <---------------+--TTRPC--> openvmm B
   [control B] ----+    |       | operation result     |
                        |       v                      |
-  VMMS callback B <----| completion task(s) B         |
+  host callback B <----| completion task(s) B         |
                        +------------------------------+
 ```
 
@@ -155,28 +155,28 @@ callbacks have no sequence field.
 ## Host-side I/O
 
 - **Networking:** The adapter creates and holds each VMSwitch DirectIO port
-  in `vmms.exe` for the VM lifetime. It passes the port identifiers to the
+  in the host process for the VM lifetime. It passes the port identifiers to the
   worker in `CreateVmRequest` so the guest's synthetic NICs use those ports;
   the adapter does not proxy guest network traffic.
 - **Serial console and diagnostics:** COM1 can connect to an existing named
   pipe server or have the worker create one. The adapter drains the worker's
   COM2 pipe into a bounded log and passes an inherited stderr log file to
   the worker. The stderr log is not yet size-capped.
-- **Adapter diagnostics:** The DLL registers each worker with the VMMS
-  TraceLogging provider `Microsoft.Windows.HyperV.Management`
-  (`4ddf50d0-75de-4fbe-8f08-f8936638e7a1`). Capture keyword `0x40`
-  (VirtualMachine) at informational level or higher verbosity. Filter for
-  `OpenVmmAdapter` events and the `VmId` field. Worker teardown releases
-  the registration before DLL unload. There is no adapter log file.
+- **Adapter diagnostics:** The DLL writes TraceLogging events to the ETW
+  provider that the host passes to `OpenVmmHyperVGetApi`, and sets the host's
+  keyword on each event. Capture that provider and keyword at informational
+  level or higher verbosity. Filter for `OpenVmmAdapter` events and the
+  `VmId` field. Worker teardown releases the registration before DLL unload.
+  There is no adapter log file.
 
 ## Security and isolation
 
-- **Host and adapter:** The DLL runs inside `vmms.exe` under the host's
+- **Host and adapter:** The DLL runs inside the host process under the host's
   identity. The C ABI is a repository boundary, not a process or privilege
   boundary; the adapter validates input but is not isolated from its host.
 - **Worker process:** A host-supplied per-VM token (such as a `WpToken`) runs
   `openvmm.exe` under that identity when available; without one, the worker
-  inherits `vmms.exe`'s identity. Its kill-on-close Job Object governs
+  inherits the host's identity. Its kill-on-close Job Object governs
   lifetime, while process mitigations and a policy disallowing child
   processes constrain execution. None of these substitutes for a per-VM
   token's privilege separation.

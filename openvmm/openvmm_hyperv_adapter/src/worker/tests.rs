@@ -493,7 +493,7 @@ fn generate_nonce_hex_produces_unique_32_hex_chars() {
 fn com2_pipe_paths_use_independent_nonces() {
     let first = generate_com2_pipe_path().expect("first COM2 pipe path");
     let second = generate_com2_pipe_path().expect("second COM2 pipe path");
-    let prefix = r"\\.\pipe\vmms-openvmm-";
+    let prefix = r"\\.\pipe\openvmm-hyperv-";
     let first_nonce = first
         .strip_prefix(prefix)
         .and_then(|path| path.strip_suffix("-com2"))

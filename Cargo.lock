@@ -6488,7 +6488,6 @@ dependencies = [
  "tracing",
  "unix_socket",
  "vmswitch",
- "win_etw_macros",
  "win_etw_provider",
  "windows-sys 0.61.0",
 ]
@@ -8288,12 +8287,6 @@ dependencies = [
  "cpufeatures",
  "digest",
 ]
-
-[[package]]
-name = "sha1_smol"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
 
 [[package]]
 name = "sha2"
@@ -10114,11 +10107,6 @@ name = "uuid"
 version = "1.23.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "144d6b123cef80b301b8f72a9e2ca4370ddec21950d0a103dd22c437006d2db7"
-dependencies = [
- "js-sys",
- "sha1_smol",
- "wasm-bindgen",
-]
 
 [[package]]
 name = "valuable"
@@ -12204,20 +12192,6 @@ name = "widestring"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd7cf3379ca1aac9eea11fba24fd7e315d621f8dfe35c8d7d2be8b793726e07d"
-
-[[package]]
-name = "win_etw_macros"
-version = "0.1.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cebbf2941e6eb360f378b21254b8f0638a6f2d88bdbb2c1784cb44caf606fa7b"
-dependencies = [
- "proc-macro2",
- "quote",
- "sha1_smol",
- "syn 1.0.109",
- "uuid",
- "win_etw_metadata",
-]
 
 [[package]]
 name = "win_etw_metadata"

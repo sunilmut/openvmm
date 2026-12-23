@@ -566,7 +566,7 @@ fn validate_socket_path(socket_path: &Path) -> anyhow::Result<()> {
 
 fn generate_com2_pipe_path() -> anyhow::Result<String> {
     let nonce = generate_nonce_hex()?;
-    Ok(format!(r"\\.\pipe\vmms-openvmm-{nonce}-com2"))
+    Ok(format!(r"\\.\pipe\openvmm-hyperv-{nonce}-com2"))
 }
 
 fn build_log_paths(config: &WorkerConfig, sequence: u64) -> WorkerLogPaths {

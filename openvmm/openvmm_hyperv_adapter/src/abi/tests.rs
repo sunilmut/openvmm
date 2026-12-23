@@ -13,6 +13,8 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::ERROR_INVALID_STATE;
 
 const HEADER_U32_SIZE_ALIGN: [usize; 2] = [4, 4];
+const HEADER_HOST_PARAMS_SIZE_ALIGN: [usize; 2] = [40, 8];
+const HEADER_HOST_PARAMS_OFFSETS: [usize; 5] = [0, 4, 20, 24, 32];
 const HEADER_CREATE_PARAMS_SIZE_ALIGN: [usize; 2] = [80, 8];
 const HEADER_CREATE_PARAMS_OFFSETS: [usize; 12] = [0, 8, 16, 24, 32, 40, 48, 52, 53, 56, 64, 72];
 const HEADER_API_V1_SIZE_ALIGN: [usize; 2] = [160, 8];
@@ -36,6 +38,7 @@ const ERR_INVALID_PIPE: &str = "invalid com1_pipe_path";
 const ERR_STRUCT_SIZE: &str = "params.struct_size does not match";
 const TOO_SMALL_API_SIZE: u32 = 4;
 const UNSUPPORTED_ABI_VERSION: u32 = 99;
+const UNWRITTEN_ABI_VERSION: u32 = 0xDEAD_BEEF;
 const TEST_VM_ID: &str = "921FBD7E-0437-4136-A386-B25AC2F562FF";
 const TEST_OPENVMM_PATH: &str = r"C:\test\openvmm.exe";
 const TEST_FIRMWARE_PATH: &str = r"C:\test\MSVM.fd";
@@ -68,6 +71,54 @@ const PANIC_TEST_MESSAGE: &str = "boom across ffi";
 
 fn wide(s: &str) -> Vec<u16> {
     win32::encode_wide_nul(OsStr::new(s))
+}
+
+struct HostParamsFixture {
+    provider: HostProvider,
+    name: Vec<u8>,
+}
+
+impl HostParamsFixture {
+    fn new() -> Self {
+        let provider = trace::test_host_provider();
+        let name = [provider.name.as_bytes(), b"\0"].concat();
+        Self { provider, name }
+    }
+
+    fn params(&self) -> OpenVmmHyperVHostParams {
+        OpenVmmHyperVHostParams {
+            struct_size: size_of::<OpenVmmHyperVHostParams>() as u32,
+            trace_provider_id: self.provider.id,
+            reserved: 0,
+            trace_provider_name: self.name.as_ptr().cast(),
+            trace_keyword: self.provider.keyword,
+        }
+    }
+}
+
+/// Calls `OpenVmmHyperVGetApi` and checks that it writes the table only when
+/// it succeeds.
+///
+/// # Safety
+///
+/// `host_params` must meet the preconditions of `OpenVmmHyperVGetApi`.
+unsafe fn get_api(host_params: *const OpenVmmHyperVHostParams) -> HRESULT {
+    let mut storage = MaybeUninit::<OpenVmmHyperVApiV1>::uninit();
+    let api = storage.as_mut_ptr();
+    // SAFETY: `api` is writable storage for a table, the caller guarantees
+    // `host_params`, and the field read back is initialized.
+    unsafe {
+        ptr::addr_of_mut!((*api).struct_size).write(size_of::<OpenVmmHyperVApiV1>() as u32);
+        ptr::addr_of_mut!((*api).abi_version).write(UNWRITTEN_ABI_VERSION);
+        let hr = OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, host_params, api);
+        let expected = if hr == win32::HR_OK {
+            OPENVMM_HYPERV_ABI_VERSION
+        } else {
+            UNWRITTEN_ABI_VERSION
+        };
+        assert_eq!(ptr::addr_of!((*api).abi_version).read(), expected);
+        hr
+    }
 }
 
 struct CreateParamsFixture {
@@ -143,6 +194,24 @@ fn assert_enum_layout() {
 
     assert_eq!(vm_state, HEADER_U32_SIZE_ALIGN);
     assert_eq!(guest_power, HEADER_U32_SIZE_ALIGN);
+}
+
+#[cfg(target_pointer_width = "64")]
+fn assert_host_params_layout() {
+    let size_align = [
+        size_of::<OpenVmmHyperVHostParams>(),
+        align_of::<OpenVmmHyperVHostParams>(),
+    ];
+    let offsets = [
+        offset_of!(OpenVmmHyperVHostParams, struct_size),
+        offset_of!(OpenVmmHyperVHostParams, trace_provider_id),
+        offset_of!(OpenVmmHyperVHostParams, reserved),
+        offset_of!(OpenVmmHyperVHostParams, trace_provider_name),
+        offset_of!(OpenVmmHyperVHostParams, trace_keyword),
+    ];
+
+    assert_eq!(size_align, HEADER_HOST_PARAMS_SIZE_ALIGN);
+    assert_eq!(offsets, HEADER_HOST_PARAMS_OFFSETS);
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -234,6 +303,7 @@ fn assert_event_layout() {
 #[test]
 fn abi_layout_matches_c_header_contract() {
     assert_enum_layout();
+    assert_host_params_layout();
     assert_create_params_layout();
     assert_api_v1_size_align();
     assert_api_v1_offsets();
@@ -244,29 +314,36 @@ fn abi_layout_matches_c_header_contract() {
 // Expected: Invalid inputs are rejected; a valid table is fully initialized.
 #[test]
 fn get_api_validates_version_and_struct_size() {
-    // SAFETY: Passing null explicitly to verify E_POINTER validation.
-    let null_hr = unsafe { OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, ptr::null_mut()) };
-    assert_eq!(null_hr, win32::HR_POINTER);
-
+    let host = HostParamsFixture::new();
+    let host_params = host.params();
     let mut api = MaybeUninit::<OpenVmmHyperVApiV1>::uninit();
+    // SAFETY: Passing null explicitly to verify E_POINTER validation.
+    let null_hrs = unsafe {
+        [
+            OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, &host_params, ptr::null_mut()),
+            OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, ptr::null(), api.as_mut_ptr()),
+        ]
+    };
+    assert_eq!(null_hrs, [win32::HR_POINTER; 2]);
+
     // SAFETY: The API reads this initialized field, and the final call writes
     // the complete table before `assume_init`.
     unsafe {
         ptr::addr_of_mut!((*api.as_mut_ptr()).struct_size).write(TOO_SMALL_API_SIZE);
         assert_eq!(
-            OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, api.as_mut_ptr()),
+            OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, &host_params, api.as_mut_ptr()),
             win32::HR_INVALIDARG
         );
 
         ptr::addr_of_mut!((*api.as_mut_ptr()).struct_size)
             .write(size_of::<OpenVmmHyperVApiV1>() as u32);
         assert_eq!(
-            OpenVmmHyperVGetApi(UNSUPPORTED_ABI_VERSION, api.as_mut_ptr()),
+            OpenVmmHyperVGetApi(UNSUPPORTED_ABI_VERSION, &host_params, api.as_mut_ptr()),
             win32::HR_NOINTERFACE
         );
 
         assert_eq!(
-            OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, api.as_mut_ptr()),
+            OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, &host_params, api.as_mut_ptr()),
             win32::HR_OK
         );
         let initialized = api.assume_init();
@@ -278,6 +355,85 @@ fn get_api_validates_version_and_struct_size() {
             initialized.struct_size,
             size_of::<OpenVmmHyperVApiV1>() as u32
         );
+    }
+}
+
+// Test: API lookup with invalid host parameters, including the function table
+// that a caller built for the two-parameter signature passes.
+// Expected: Each call reports `HR_INVALIDARG` and does not write the table.
+#[test]
+fn get_api_rejects_invalid_host_params() {
+    let host = HostParamsFixture::new();
+    let mut too_long = vec![b'a'; trace::MAX_PROVIDER_NAME_BYTES + 1];
+    too_long.push(0);
+    let bad_names: [&[u8]; 3] = [b"\0", b"\xff\0", &too_long];
+    let mut cases = vec![
+        OpenVmmHyperVHostParams {
+            struct_size: size_of::<OpenVmmHyperVHostParams>() as u32 + EXTRA_STRUCT_SIZE_BYTES,
+            ..host.params()
+        },
+        OpenVmmHyperVHostParams {
+            reserved: 1,
+            ..host.params()
+        },
+        OpenVmmHyperVHostParams {
+            trace_provider_id: Guid::ZERO,
+            ..host.params()
+        },
+        OpenVmmHyperVHostParams {
+            trace_provider_name: ptr::null(),
+            ..host.params()
+        },
+    ];
+    cases.extend(bad_names.map(|name| OpenVmmHyperVHostParams {
+        trace_provider_name: name.as_ptr().cast(),
+        ..host.params()
+    }));
+    for params in &cases {
+        // SAFETY: Each name is null or NUL-terminated and outlives the call.
+        assert_eq!(unsafe { get_api(params) }, win32::HR_INVALIDARG);
+    }
+
+    let table = api_v1_table(size_of::<OpenVmmHyperVApiV1>() as u32);
+    // SAFETY: `table` is readable, aligned, and larger than the host
+    // parameters, and its `struct_size` does not match them.
+    let hr = unsafe { get_api(ptr::from_ref(&table).cast()) };
+    assert_eq!(hr, win32::HR_INVALIDARG);
+}
+
+// Test: API lookup after an earlier lookup set the ETW provider.
+// Expected: The same provider succeeds again. A different GUID, name, or
+// keyword reports `ERROR_ALREADY_INITIALIZED` and does not write the table.
+#[test]
+fn get_api_keeps_the_first_provider() {
+    let host = HostParamsFixture::new();
+    // SAFETY: The fixture owns the NUL-terminated provider name.
+    unsafe {
+        assert_eq!(get_api(&host.params()), win32::HR_OK);
+        assert_eq!(get_api(&host.params()), win32::HR_OK);
+    }
+
+    let mut other_id = host.provider.id;
+    other_id.data1 ^= 1;
+    let other_name = b"OpenVmm.HyperVAdapter.Other\0";
+    let others = [
+        OpenVmmHyperVHostParams {
+            trace_provider_id: other_id,
+            ..host.params()
+        },
+        OpenVmmHyperVHostParams {
+            trace_provider_name: other_name.as_ptr().cast(),
+            ..host.params()
+        },
+        OpenVmmHyperVHostParams {
+            trace_keyword: host.provider.keyword << 1,
+            ..host.params()
+        },
+    ];
+    for params in &others {
+        // SAFETY: Each name is NUL-terminated and outlives the call.
+        let hr = unsafe { get_api(params) };
+        assert_eq!(hr, win32::hr_from_win32(ERROR_ALREADY_INITIALIZED));
     }
 }
 
