@@ -17,7 +17,6 @@ use crate::config::WorkerConfig;
 use crate::hcs_schema::MAX_HCS_JSON_BYTES;
 use crate::runtime;
 use crate::runtime::QuiesceError;
-use crate::runtime::spawn_detached;
 use crate::trace::VmTrace;
 use crate::win32;
 use crate::worker::OpError;
@@ -28,11 +27,11 @@ use crate::worker::WorkerEventCallback;
 use crate::worker::WorkerEventKind;
 use crate::worker::WorkerOp;
 use futures::StreamExt as _;
+use pal_async::task::Spawn as _;
 use std::any::Any;
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::ffi::c_void;
-use std::future::Future;
 use std::os::windows::ffi::OsStringExt as _;
 use std::os::windows::io::FromRawHandle as _;
 use std::os::windows::io::OwnedHandle;
@@ -196,7 +195,7 @@ pub struct OpenVmmHyperVEvent {
 
 /// Callback for unsolicited worker events (guest halt, worker exit).
 ///
-/// Runs on the adapter's runtime thread. `event` is valid only for the
+/// Runs on the worker's IOCP thread. `event` is valid only for the
 /// duration of the call. Implementations must be thread-safe and
 /// non-blocking, and must not call `quiesce` or unload the adapter. Never runs
 /// after the worker's `destroy_worker` completion has been invoked.
@@ -263,7 +262,7 @@ pub struct OpenVmmHyperVCreateParams {
 ///
 /// Asynchronous functions follow one contract: a call that fails returns an
 /// error and never invokes its callback; a call that succeeds invokes its
-/// callback exactly once, on the adapter's runtime thread, possibly before the
+/// callback exactly once, on the worker's IOCP thread, possibly before the
 /// call returns to the caller.
 #[repr(C)]
 pub struct OpenVmmHyperVApiV1 {
@@ -809,10 +808,13 @@ unsafe fn submit_op(
     }
     let completion = CCompletion::new(callback, context, id);
     let guard = abi.forwarders.clone();
-    spawn_detached(format!("openvmm-op-{id}"), async move {
-        completion.complete(pending.await.map(|c| c.sequence));
-        drop(guard);
-    });
+    abi.worker
+        .driver()
+        .spawn(format!("openvmm-op-{id}"), async move {
+            completion.complete(pending.await.map(|c| c.sequence));
+            drop(guard);
+        })
+        .detach();
     win32::HR_OK
 }
 
@@ -862,16 +864,19 @@ unsafe extern "system" fn abi_destroy_worker(
             forwarders,
             mut forwarders_done,
         } = *abi;
+        let driver = worker.driver().clone();
         let destroyed = worker.destroy();
         drop(forwarders);
         let completion = CCompletion::new(callback, context, 0);
-        spawn_detached("openvmm-destroy", async move {
-            destroyed.await;
-            // The actor has completed every operation, so each forwarding
-            // task finishes and drops its sender.
-            while forwarders_done.next().await.is_some() {}
-            completion.complete(Ok(0));
-        });
+        driver
+            .spawn("openvmm-destroy", async move {
+                destroyed.await;
+                // The actor has completed every operation, so each forwarding
+                // task finishes and drops its sender.
+                while forwarders_done.next().await.is_some() {}
+                completion.complete(Ok(0));
+            })
+            .detach();
         win32::HR_OK
     })
 }
@@ -1058,45 +1063,40 @@ unsafe extern "system" fn abi_query_state(
         let Some(callback) = on_state else {
             return win32::HR_POINTER;
         };
-        spawn_query_state_forwarder(
-            abi.worker.query_state(),
-            callback,
-            context as usize,
-            abi.forwarders.clone(),
-        );
+        spawn_query_state_forwarder(abi, callback, context as usize);
         win32::HR_OK
     })
 }
 
-fn spawn_query_state_forwarder(
-    query: impl Future<Output = anyhow::Result<VmState>> + Send + 'static,
-    callback: OpenVmmHyperVOnStateFn,
-    context: usize,
-    guard: mesh::Sender<()>,
-) {
-    spawn_detached("openvmm-query-state", async move {
-        let (hr, state, message) = match query.await {
-            Ok(state) => (win32::HR_OK, OpenVmmHyperVVmState::from(state), None),
-            Err(err) => (
-                win32::hr_from_error(&err),
-                OpenVmmHyperVVmState::Uninitialized,
-                Some(to_wide_nul(&format!("{err:#}"))),
-            ),
-        };
-        ffi_try_void(|| {
-            // SAFETY: The caller of `query_state` guarantees that `callback`
-            // is thread-safe and `context` stays valid until the callback.
-            unsafe {
-                callback(
-                    context as *mut c_void,
-                    hr,
-                    state,
-                    message.as_ref().map_or(ptr::null(), |m| m.as_ptr()),
-                );
-            }
-        });
-        drop(guard);
-    });
+fn spawn_query_state_forwarder(abi: &AbiWorker, callback: OpenVmmHyperVOnStateFn, context: usize) {
+    let query = abi.worker.query_state();
+    let guard = abi.forwarders.clone();
+    abi.worker
+        .driver()
+        .spawn("openvmm-query-state", async move {
+            let (hr, state, message) = match query.await {
+                Ok(state) => (win32::HR_OK, OpenVmmHyperVVmState::from(state), None),
+                Err(err) => (
+                    win32::hr_from_error(&err),
+                    OpenVmmHyperVVmState::Uninitialized,
+                    Some(to_wide_nul(&format!("{err:#}"))),
+                ),
+            };
+            ffi_try_void(|| {
+                // SAFETY: The caller of `query_state` guarantees that `callback`
+                // is thread-safe and `context` stays valid until the callback.
+                unsafe {
+                    callback(
+                        context as *mut c_void,
+                        hr,
+                        state,
+                        message.as_ref().map_or(ptr::null(), |m| m.as_ptr()),
+                    );
+                }
+            });
+            drop(guard);
+        })
+        .detach();
 }
 
 /// # Safety
