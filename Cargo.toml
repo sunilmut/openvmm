@@ -529,6 +529,7 @@ stackfuture = "0.3"
 unicycle = "0.10.2"
 
 # --- Synchronization primitives ---
+crossbeam-utils = { version = "0.8", default-features = false }
 once_cell = "1.7"
 parking_lot = "0.12"
 spin = "0.10.0"

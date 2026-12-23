@@ -288,6 +288,40 @@ fn poll_once_pending<F: Future>(future: &mut Pin<Box<F>>) {
     assert!(future.as_mut().poll(&mut context).is_pending());
 }
 
+// Test: Block one VM's IOCP thread while another VM runs and shuts down.
+// Expected: The second VM progresses independently on a distinct thread,
+// and the first can still process requests after the second is destroyed.
+#[test]
+fn blocked_worker_does_not_stall_another_vm() {
+    let first = test_support::MockServerHarness::start(4243, true);
+    let second = test_support::MockServerHarness::start(4244, true);
+    let (entered, blocked) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let timeout = Duration::from_secs(10);
+    let blocker = first.worker().driver().spawn("block-first", async move {
+        entered.send(std::thread::current().id()).expect("entered");
+        wait.recv_timeout(timeout).is_ok()
+    });
+    let first_thread = blocked.recv_timeout(timeout).expect("first running");
+    let second_thread = block_on(
+        second
+            .worker()
+            .driver()
+            .spawn("second", async { std::thread::current().id() }),
+    );
+    assert_ne!(first_thread, second_thread);
+    block_on(second.worker().run(WorkerOp::Start)).expect("start second");
+    assert_eq!(
+        block_on(second.worker().query_state()).expect("query"),
+        VmState::Running
+    );
+    second.shutdown_server();
+    release.send(()).expect("first still blocked");
+    assert!(block_on(blocker));
+    block_on(first.worker().run(WorkerOp::Start)).expect("start first");
+    first.shutdown_server();
+}
+
 // Test: The worker serializes lifecycle operations and waits for guest halt.
 // Expected: State transitions and graceful teardown complete in order.
 #[test]

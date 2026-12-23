@@ -4,8 +4,7 @@
 //! Core OpenVMM worker lifecycle manager (safe, async Rust).
 //!
 //! Spawns a dedicated out-of-process `openvmm.exe --rpc` instance per VM and
-//! drives all lifecycle operations asynchronously on a shared, ref-counted
-//! `pal_async::DefaultPool` runtime ([`crate::runtime::SharedRuntimeLease`]):
+//! drives its lifecycle operations on that VM's `pal_async::DefaultPool`:
 //!
 //! - Per-VM async actor task (`WorkerActor`) owns all VM state and runs
 //!   TTRPC state operations (`openvmm_ttrpc_vmservice`) strictly in submission
@@ -14,7 +13,7 @@
 //!   State queries use a separate connection so they never queue behind a
 //!   long-running state operation.
 //! - Async COM2 capture uses `pal_async::pipe::PolledPipe` and `PolledTimer`
-//!   with zero per-VM OS threads; `openvmm.exe` stderr goes straight to an
+//!   without an extra thread; `openvmm.exe` stderr goes straight to an
 //!   inherited log file handle.
 //! - Async child exit waiting uses `pal_async::wait::PolledWait<OwnedHandle>`
 //!   and `PolledTimer` with zero sleep-polling loops.
@@ -24,15 +23,14 @@
 //!   query connection and are not ordered with state operations.
 //! - Teardown is explicit: [`OpenVmmWorker::destroy`] stops the actor, tears
 //!   down the VM, and waits for every per-VM task, after which no callback
-//!   can fire. The shared `DefaultPool` thread shuts down when the last lease
-//!   drops.
+//!   can fire. The pool exits when its last driver and task are dropped.
 
 use crate::config::GuestPowerOp;
 use crate::config::KvpPool;
 use crate::config::SerialPipeMode;
 use crate::config::WorkerConfig;
-use crate::runtime::SharedRuntimeLease;
 use crate::runtime::drain_com2_pipe_async;
+use crate::runtime::start_vm_driver;
 use crate::trace::VmTrace;
 use crate::win32;
 use anyhow::Context as _;
@@ -358,7 +356,7 @@ pub struct OpCompletion {
 }
 
 /// Host callback for unsolicited worker events. Invoked from a forwarding
-/// task on the adapter runtime, never from the actor itself.
+/// task on the worker's IOCP thread, never from the actor itself.
 pub type WorkerEventCallback = Arc<dyn Fn(WorkerEvent) + Send + Sync>;
 
 /// Ordered state-operation requests to the per-VM actor.
@@ -441,7 +439,7 @@ impl Future for PendingOp {
 }
 
 /// Manages a single out-of-process `openvmm.exe` worker via an async actor task
-/// on the shared `pal_async::DefaultPool` runtime.
+/// on its own `pal_async::DefaultPool`.
 pub struct OpenVmmWorker {
     process_id: u32,
     process_handle: Option<Arc<OwnedHandle>>,
@@ -455,8 +453,7 @@ pub struct OpenVmmWorker {
     ic_cache: Arc<IcStatusCache>,
     actor_task: Option<Task<()>>,
     event_task: Option<Task<()>>,
-    // Declared last so the tasks above are released before this lease.
-    _runtime: SharedRuntimeLease,
+    driver: DefaultDriver,
 }
 
 #[derive(Default)]
@@ -594,14 +591,13 @@ struct SpawnedWorker {
     process_handle: OwnedHandle,
     job_handle: Job,
     process_wait: PolledWait<OwnedHandle>,
-    runtime: SharedRuntimeLease,
     driver: DefaultDriver,
 }
 
 struct ActorStart {
     process_id: u32,
     process_handle: OwnedHandle,
-    runtime: SharedRuntimeLease,
+    driver: DefaultDriver,
     init: ActorInit,
     log_suffix: String,
 }
@@ -842,8 +838,8 @@ fn launch_worker_child(
 fn launch_worker_process(
     config: &WorkerConfig,
     paths: &WorkerLaunchPaths,
-    runtime: SharedRuntimeLease,
 ) -> anyhow::Result<SpawnedWorker> {
+    let driver = start_vm_driver(&config.trace.vm_id).context("failed to start VM IOCP thread")?;
     let spawned = launch_worker_child(config, paths)
         .inspect_err(|err| config.trace.error(format_args!("{err:#}")))?;
     let process_id = spawned.process_id;
@@ -852,7 +848,6 @@ fn launch_worker_process(
     config
         .trace
         .info(format_args!("Launched openvmm.exe PID={process_id}"));
-    let driver = runtime.driver();
     let process_wait = PolledWait::new(&driver, spawned.process_handle)
         .context("failed to register async process wait for openvmm.exe")?;
     Ok(SpawnedWorker {
@@ -860,7 +855,6 @@ fn launch_worker_process(
         process_handle,
         job_handle: spawned.job_handle,
         process_wait,
-        runtime,
         driver,
     })
 }
@@ -956,7 +950,6 @@ fn build_actor_start(
     Ok(ActorStart {
         process_id: spawned.process_id,
         process_handle: spawned.process_handle,
-        runtime: spawned.runtime,
         init: ActorInit {
             client: build_rpc_client(&spawned.driver, &socket_path),
             process_wait,
@@ -973,6 +966,7 @@ fn build_actor_start(
             vm_sid: paths.vm_sid,
             watch_guest_reset: !config.stop_on_reset,
         },
+        driver: spawned.driver,
         log_suffix: paths.log_suffix,
     })
 }
@@ -1047,7 +1041,6 @@ fn build_worker_actor(
         req_rx: resources.req_rx,
         control_rx: resources.control_rx,
         name_suffix: name_suffix.to_owned(),
-        _runtime: SharedRuntimeLease::acquire(),
     }
 }
 
@@ -1062,7 +1055,7 @@ fn build_openvmm_worker(
     ic_cache: Arc<IcStatusCache>,
     actor_task: Task<()>,
     event_task: Option<Task<()>>,
-    runtime: SharedRuntimeLease,
+    driver: DefaultDriver,
 ) -> OpenVmmWorker {
     OpenVmmWorker {
         process_id,
@@ -1078,7 +1071,7 @@ fn build_openvmm_worker(
         ic_cache,
         actor_task: Some(actor_task),
         event_task,
-        _runtime: runtime,
+        driver,
     }
 }
 
@@ -1143,12 +1136,12 @@ impl OpenVmmWorker {
         let vm_sid = prepare_log_directory(&config)?;
         let paths = build_launch_paths(&config, vm_sid)?;
         log_launch_summary(&config, &paths);
-        let spawned = launch_worker_process(&config, &paths, SharedRuntimeLease::acquire())?;
+        let spawned = launch_worker_process(&config, &paths)?;
         let start = build_actor_start(&config, paths, spawned)?;
         Ok(Self::start_actor(
             start.process_id,
             Some(start.process_handle),
-            start.runtime,
+            start.driver,
             start.init,
             config.on_event,
             &start.log_suffix,
@@ -1158,12 +1151,11 @@ impl OpenVmmWorker {
     fn start_actor(
         process_id: u32,
         process_handle: Option<OwnedHandle>,
-        runtime: SharedRuntimeLease,
+        driver: DefaultDriver,
         init: ActorInit,
         on_event: Option<WorkerEventCallback>,
         name_suffix: &str,
     ) -> Self {
-        let driver = runtime.driver();
         let components = create_actor_components(&driver, init, on_event, name_suffix);
         build_openvmm_worker(
             process_id,
@@ -1176,22 +1168,26 @@ impl OpenVmmWorker {
             components.ic_cache,
             components.actor_task,
             components.event_task,
-            runtime,
+            driver,
         )
+    }
+
+    pub(crate) fn driver(&self) -> &DefaultDriver {
+        &self.driver
     }
 
     #[cfg(test)]
     pub(crate) fn from_test_connection(
         process_id: u32,
         client: Client,
-        runtime: SharedRuntimeLease,
+        driver: DefaultDriver,
         socket_path: PathBuf,
         on_event: Option<WorkerEventCallback>,
     ) -> Self {
         Self::start_actor(
             process_id,
             None,
-            runtime,
+            driver,
             ActorInit {
                 client,
                 process_wait: None,
@@ -1492,8 +1488,6 @@ struct WorkerActor {
     req_rx: mesh::Receiver<WorkerRpc>,
     control_rx: mesh::Receiver<WorkerControl>,
     name_suffix: String,
-    // Keeps the shared runtime referenced until the actor has fully cleaned up.
-    _runtime: SharedRuntimeLease,
 }
 
 impl WorkerActor {

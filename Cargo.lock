@@ -6473,6 +6473,7 @@ name = "openvmm_hyperv_adapter"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "crossbeam-utils",
  "futures",
  "getrandom 0.4.2",
  "guid",
