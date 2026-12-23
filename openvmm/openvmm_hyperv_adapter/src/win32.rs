@@ -109,7 +109,7 @@ pub const HR_FAIL: HRESULT = E_FAIL;
 /// Windows `E_UNEXPECTED`.
 pub const HR_UNEXPECTED: HRESULT = E_UNEXPECTED;
 /// Security Quality of Service flags preventing a named-pipe server from
-/// impersonating the calling `vmms.exe` service account.
+/// impersonating the host process's account.
 pub const PIPE_CLIENT_SQOS_FLAGS: u32 = SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS;
 
 /// Prefix of every local Win32 named-pipe path.
