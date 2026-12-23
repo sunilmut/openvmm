@@ -68,9 +68,10 @@ typedef struct OpenVmmHyperVEvent {
     uint8_t reserved[3];
 } OpenVmmHyperVEvent;
 
-// Callbacks run on the adapter's runtime thread. Implementations must be
-// thread-safe and non-blocking, and must not call `quiesce` or unload the
-// adapter. Pointer arguments are valid only for the duration of the call.
+// Callbacks run on the worker's IOCP thread and can run concurrently for
+// different workers. Implementations must be thread-safe and non-blocking,
+// and must not call `quiesce` or unload the adapter. Pointer arguments are
+// valid only for the duration of the call.
 
 // Unsolicited worker events. Never runs after the worker's `destroyWorker`
 // completion has been invoked.

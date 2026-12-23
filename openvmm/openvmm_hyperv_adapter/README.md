@@ -95,20 +95,34 @@ and zero or one outbound event queue. These queues are not shared between VMs:
   carries guest-halt and worker-exit notifications from the actor to its
   event callback task. Without `onEvent`, no event queue is created.
 
+Each pool uses one runnable queue to schedule **all tasks for its VM**.
+The queue holds ready tasks, not commands or results. Arrows show message
+flow, not scheduling.
+
 ```text
-adapter DLL (inside vmms.exe)                          worker processes
-  VM A [ops A] -----+--> actor task A <--TTRPC--> openvmm A
-                    |          |
-       [control A] -+          v
-  VMMS callback A <-- completion task(s) A
+adapter DLL (vmms.exe)                                          workers
 
-  VM B [ops B] -----+--> actor task B <--TTRPC--> openvmm B
-                    |          |
-       [control B] -+          v
-  VMMS callback B <-- completion task(s) B
+  VM A                 +------- DefaultPool A --------+
+                       | driver A / IOCP thread A     |
+                       | [runnable queue A]           |
+                       |   for scheduling all A tasks |
+                       |                              |
+  [ops A] --------+--->| actor task A <---------------+--TTRPC--> openvmm A
+  [control A] ----+    |       | operation result     |
+                       |       v                      |
+  VMMS callback A <----| completion task(s) A         |
+                       +------------------------------+
 
-  shared adapter runtime (ready A/B actor and completion tasks):
-    [runnable queue] --> [one IOCP thread]
+  VM B                 +------- DefaultPool B --------+
+                       | driver B / IOCP thread B     |
+                       | [runnable queue B]           |
+                       |   for scheduling all B tasks |
+                       |                              |
+  [ops B] --------+--->| actor task B <---------------+--TTRPC--> openvmm B
+  [control B] ----+    |       | operation result     |
+                       |       v                      |
+  VMMS callback B <----| completion task(s) B         |
+                       +------------------------------+
 ```
 
 The actor checks control messages first, then process-exit and guest-halt
@@ -119,17 +133,17 @@ their callbacks before its own completion. `api.queryState` bypasses these
 queues, using a separate per-VM RPC connection; its result is not ordered
 with state operations.
 
-The adapter spawns a separate async actor task per VM; query and callback
-forwarding tasks are separate too. All of them run on the process-wide
-`DefaultPool` (one IOCP thread). The pool has a shared runnable-task queue,
-distinct from the per-VM command queues. When an actor's polled queue, an
-adapter-to-worker TTRPC call, a process wait, or a timer becomes ready, the
-runtime wakes it; a single task poll can process several ready messages
-before returning `Pending`. While awaiting the worker's TTRPC response with
-nothing else ready, the actor yields so other VMs can progress. Scheduling
-is cooperative: there is no per-VM thread, time slice, or cross-VM
-service-order or latency guarantee. A blocking callback or task that does
-not yield can delay every VM, so host callbacks must be non-blocking.
+Each worker owns one `DefaultPool` with its own IOCP thread and driver.
+The actor, queries, COM2 capture, event and completion callbacks all run
+on that VM's pool. A ready TTRPC call, process wait, or timer wakes the
+waiting task.
+Scheduling within a VM is cooperative, so a blocking callback can stall
+that VM. Other VMs run independently and their callbacks can run concurrently.
+
+The pool exits after the last driver and task are dropped. Each exiting
+thread hands off its join handle and joins the previous retired thread, if
+any. `api.quiesce` joins the last retired thread and reports `ERROR_BUSY`
+while any thread remains unjoined. There is no shared IOCP or driver lock.
 
 There is no outbound completion queue: each accepted operation and each
 `api.queryState` call has its own callback-forwarding task. Callback delivery
@@ -185,7 +199,7 @@ callbacks have no sequence field.
 - [src/worker.rs](src/worker.rs): per-VM actor, process lifecycle, and VMSwitch
   port ownership.
 - [src/runtime.rs](src/runtime.rs), [src/trace.rs](src/trace.rs), and
-  [src/win32.rs](src/win32.rs): shared async runtime, console capture,
+  [src/win32.rs](src/win32.rs): per-VM async runtime, console capture,
   ETW diagnostics, process launch, and Windows security helpers.
   [Worker tests](src/worker/tests.rs) use a
   [mock VM service](src/worker/test_support.rs).
