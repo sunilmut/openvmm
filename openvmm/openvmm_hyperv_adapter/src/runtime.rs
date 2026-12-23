@@ -135,7 +135,7 @@ async fn connect_com2_pipe(driver: &DefaultDriver, pipe_path: &str) -> io::Resul
         // `PolledPipe::new` calls `SetNamedPipeHandleState(PIPE_NOWAIT)`, which
         // requires `FILE_WRITE_ATTRIBUTES` (`read(true).write(true)`).
         // Pass `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS` so a pipe server
-        // can never impersonate `vmms.exe` (`LocalSystem`).
+        // can never impersonate the host process.
         match OpenOptions::new()
             .read(true)
             .write(true)

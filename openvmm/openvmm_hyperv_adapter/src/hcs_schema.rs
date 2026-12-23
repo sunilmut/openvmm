@@ -1,8 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Parser for the Windows HCS `ComputeSystem` JSON document that the Hyper-V
-//! management service (`vmms.exe`) passes to the adapter.
+//! Parser for the Windows HCS `ComputeSystem` JSON document that the host
+//! passes to the adapter.
 //!
 //! The module has two parts:
 //!

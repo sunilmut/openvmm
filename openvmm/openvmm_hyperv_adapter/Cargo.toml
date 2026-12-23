@@ -25,13 +25,13 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["std"] }
 tracing.workspace = true
 vmswitch.workspace = true
-win_etw_macros.workspace = true
 win_etw_provider.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Etw",
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }
