@@ -1,18 +1,16 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Shared async runtime lease (`pal_async::DefaultPool`) and bounded pipe/log
-//! sinks for `openvmm_hyperv_adapter`.
+//! Per-VM IOCP threads, DLL quiescence and bounded COM2 capture.
 
 use crate::trace::VmTrace;
 use crate::win32;
+use crossbeam_utils::atomic::AtomicCell;
 use futures::AsyncReadExt as _;
 use pal_async::DefaultDriver;
 use pal_async::DefaultPool;
 use pal_async::pipe::PolledPipe;
-use pal_async::task::Spawn as _;
 use pal_async::timer::PolledTimer;
-use parking_lot::Mutex;
 use std::cell::Cell;
 use std::fs::OpenOptions;
 use std::io;
@@ -21,6 +19,9 @@ use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -30,120 +31,57 @@ const COM2_PIPE_RETRY_DELAY: Duration = Duration::from_millis(100);
 pub(crate) const MAX_COM2_LOG_BYTES: u64 = 4 * 1024 * 1024;
 
 thread_local! {
-    /// Set to `true` on the background `DefaultPool` runtime thread so
-    /// [`quiesce`] can refuse to join the runtime from itself.
+    /// A callback cannot quiesce the DLL from its own pool.
     static ON_RUNTIME_THREAD: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Runtime threads whose last lease dropped on the runtime thread itself, so
-/// they could not be joined there. [`quiesce`] joins them.
-static PENDING_JOINS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+// Count threads until join returns, not just until the pool stops. The DLL
+// must stay loaded through thread exit even if two callers race to quiesce.
+static UNJOINED: AtomicUsize = AtomicUsize::new(0);
+type RetiredThread = Option<Box<JoinHandle<()>>>;
+static RETIRED: AtomicCell<RetiredThread> = AtomicCell::new(None);
+const _: () = assert!(AtomicCell::<RetiredThread>::is_lock_free());
 
-/// Returns `true` when called on the adapter's internal `DefaultPool` thread.
-pub(crate) fn is_on_runtime_thread() -> bool {
-    ON_RUNTIME_THREAD.with(Cell::get)
-}
-
-/// Ref-counted process-wide `pal_async::DefaultPool` shared by all active
-/// `OpenVmmWorker` instances.
-///
-/// The background IOCP thread is spawned on demand when the first lease is
-/// acquired. When the final lease drops, the thread is joined immediately, or,
-/// if the final lease dropped on the runtime thread itself, by [`quiesce`].
-static SHARED_RUNTIME: Mutex<Option<SharedRuntime>> = Mutex::new(None);
-
-struct SharedRuntime {
-    driver: DefaultDriver,
-    pool_thread: Option<JoinHandle<()>>,
-    active_leases: usize,
-}
-
-pub(crate) struct SharedRuntimeLease {
-    driver: Option<DefaultDriver>,
-}
-
-impl SharedRuntimeLease {
-    pub(crate) fn acquire() -> Self {
-        let mut guard = SHARED_RUNTIME.lock();
-        let runtime = guard.get_or_insert_with(|| {
-            let pool = DefaultPool::new();
-            let driver = pool.driver();
-            let pool_thread = std::thread::Builder::new()
-                .name("openvmm-hyperv-adapter".to_owned())
-                .spawn(move || {
-                    ON_RUNTIME_THREAD.with(|flag| flag.set(true));
-                    pool.run();
-                })
-                .expect("failed to spawn openvmm-hyperv-adapter runtime thread");
-            SharedRuntime {
-                driver,
-                pool_thread: Some(pool_thread),
-                active_leases: 0,
-            }
-        });
-        runtime.active_leases += 1;
-        Self {
-            driver: Some(runtime.driver.clone()),
-        }
-    }
-
-    pub(crate) fn driver(&self) -> DefaultDriver {
-        self.driver
-            .as_ref()
-            .expect("SharedRuntimeLease driver dropped prematurely")
-            .clone()
-    }
-}
-
-impl Drop for SharedRuntimeLease {
-    fn drop(&mut self) {
-        // Drop this lease's driver clone BEFORE joining the pool thread so
-        // `DefaultPool` observes zero remaining driver references and exits.
-        self.driver.take();
-
-        let to_join = {
-            let mut guard = SHARED_RUNTIME.lock();
-            let Some(runtime) = guard.as_mut() else {
-                return;
-            };
-            runtime.active_leases = runtime.active_leases.saturating_sub(1);
-            if runtime.active_leases != 0 {
-                return;
-            }
-            let mut runtime = guard.take().expect("runtime present");
-            let pool_thread = runtime.pool_thread.take();
-            drop(runtime);
-            match pool_thread {
-                // The runtime thread cannot join itself; leave that to
-                // `quiesce`. Record it under the lock so `quiesce` never sees
-                // the runtime as neither active nor pending.
-                Some(handle) if handle.thread().id() == std::thread::current().id() => {
-                    PENDING_JOINS.lock().push(handle);
-                    None
-                }
-                other => other,
-            }
-        };
-        if let Some(handle) = to_join {
-            let _ = handle.join();
-        }
-    }
-}
-
-/// Spawns `fut` on the shared runtime as a detached task that keeps the
-/// runtime alive until it finishes.
-pub(crate) fn spawn_detached(
-    name: impl Into<Arc<str>>,
-    fut: impl Future<Output = ()> + Send + 'static,
-) {
-    let lease = SharedRuntimeLease::acquire();
-    lease
-        .driver()
-        .spawn(name, async move {
-            fut.await;
-            drop(lease);
+/// Each VM has its own pool. The driver and its outstanding tasks keep the
+/// scheduler alive until the last callback returns.
+pub(crate) fn start_vm_driver(vm_id: &str) -> io::Result<DefaultDriver> {
+    let pool = DefaultPool::new();
+    let driver = pool.driver();
+    let (tx, rx) = mpsc::channel();
+    let builder = std::thread::Builder::new().name(format!("openvmm-hyperv-{vm_id}"));
+    UNJOINED.fetch_add(1, Ordering::Relaxed);
+    let thread = builder
+        .spawn(move || {
+            let _retire = RetireOnExit(rx);
+            ON_RUNTIME_THREAD.set(true);
+            pool.run();
         })
-        .detach();
+        .inspect_err(|_| {
+            UNJOINED.fetch_sub(1, Ordering::Release);
+        })?;
+    tx.send(thread).expect("pool retains its join receiver");
+    Ok(driver)
+}
+
+// A thread cannot join itself. Once its pool has stopped, leave its handle
+// for the next exiting thread or quiesce. This bounds retained handles even
+// when another VM keeps the DLL loaded indefinitely.
+struct RetireOnExit(mpsc::Receiver<JoinHandle<()>>);
+
+impl Drop for RetireOnExit {
+    fn drop(&mut self) {
+        let thread = self.0.recv().expect("creator sends the join handle");
+        join_retired(RETIRED.swap(Some(Box::new(thread))));
+    }
+}
+
+fn join_retired(thread: RetiredThread) {
+    if let Some(thread) = thread {
+        if thread.join().is_err() {
+            tracing::error!("OpenVMM adapter IOCP thread panicked");
+        }
+        UNJOINED.fetch_sub(1, Ordering::Release);
+    }
 }
 
 /// Why [`quiesce`] could not finish.
@@ -151,22 +89,19 @@ pub(crate) fn spawn_detached(
 pub(crate) enum QuiesceError {
     /// Called on the runtime thread.
     OnRuntimeThread,
-    /// Workers or outstanding operations still hold the runtime.
+    /// At least one pool is still running or being joined.
     Busy,
 }
 
 /// Joins every runtime thread that has shut down. Succeeds only when no
 /// runtime is active, after which the DLL has no threads of its own left.
 pub(crate) fn quiesce() -> Result<(), QuiesceError> {
-    if is_on_runtime_thread() {
+    if ON_RUNTIME_THREAD.get() {
         return Err(QuiesceError::OnRuntimeThread);
     }
-    if SHARED_RUNTIME.lock().is_some() {
+    join_retired(RETIRED.take());
+    if UNJOINED.load(Ordering::Acquire) != 0 {
         return Err(QuiesceError::Busy);
-    }
-    let pending = std::mem::take(&mut *PENDING_JOINS.lock());
-    for handle in pending {
-        let _ = handle.join();
     }
     Ok(())
 }
@@ -312,6 +247,7 @@ fn write_pipe_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pal_async::task::Spawn as _;
     use std::time::Instant;
 
     const QUIESCE_TEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -319,22 +255,61 @@ mod tests {
     const TEST_COM2_LOG_EXPECTED: &str = "0123456789ABCDEF";
     const TEST_COM2_LOG_PAYLOAD: &[u8] = b"0123456789ABCDEF_EXCESS_BYTES_THAT_MUST_BE_DROPPED";
 
-    // Test: Quiescing from the runtime thread is rejected, then succeeds once
-    // the final runtime lease has shut the pool down.
-    // Expected: The call on the runtime thread returns `OnRuntimeThread`; the
-    // external call joins the stopped runtime.
+    // Test: Drop the driver while its last callback is still running.
+    // Expected: The callback cannot join itself and external quiesce stays
+    // busy until the callback returns and the pool exits.
     #[test]
     fn quiesce_refuses_runtime_thread_then_joins_once_idle() {
+        let driver = start_vm_driver("quiesce").expect("start driver");
         let (tx, rx) = mesh::oneshot();
-        // The detached task's lease drops on the runtime thread, which cannot
-        // join itself; when it is the last lease, `quiesce` must join it.
-        spawn_detached("quiesce-on-runtime", async move { tx.send(quiesce()) });
+        let (resume, wait) = mesh::oneshot();
+        driver
+            .spawn("quiesce-on-runtime", async move {
+                tx.send(quiesce());
+                let _ = wait.await;
+            })
+            .detach();
+        drop(driver);
         assert_eq!(
             futures::executor::block_on(rx).expect("result"),
             Err(QuiesceError::OnRuntimeThread)
         );
+        assert_eq!(quiesce(), Err(QuiesceError::Busy));
+        resume.send(());
+        wait_for_quiescence();
+    }
 
-        // Other tests share the runtime, so wait for it to go idle.
+    // The pool is already stopped when thread-local destructors run. Even
+    // competing quiesce calls must wait for those destructors before unload.
+    #[test]
+    fn quiesce_waits_for_concurrent_thread_exits() {
+        thread_local! {
+            static UNTIL_EXIT: std::cell::OnceCell<Arc<()>> = const { std::cell::OnceCell::new() };
+        }
+
+        let alive = Arc::new(());
+        let mut drivers = Vec::new();
+        for _ in 0..8 {
+            let driver = start_vm_driver("retire").expect("start driver");
+            let token = Arc::clone(&alive);
+            futures::executor::block_on(driver.spawn("track-exit", async move {
+                UNTIL_EXIT.with(|cell| cell.set(token).expect("new VM thread"));
+            }));
+            drivers.push(driver);
+        }
+        std::thread::scope(|scope| {
+            let check = || {
+                wait_for_quiescence();
+                assert_eq!(Arc::strong_count(&alive), 1);
+            };
+            scope.spawn(check);
+            drop(drivers);
+            check();
+        });
+    }
+
+    fn wait_for_quiescence() {
+        // Quiescence covers the entire DLL, including other tests' workers.
         let deadline = Instant::now() + QUIESCE_TEST_TIMEOUT;
         loop {
             match quiesce() {
@@ -345,45 +320,6 @@ mod tests {
                 Err(err) => panic!("quiesce: {err:?}"),
             }
         }
-    }
-
-    // Test: Two leases share one runtime; dropping one keeps it active.
-    // Expected: The pool remains available until the final lease is dropped.
-    #[test]
-    fn shared_runtime_reuses_single_pool_and_cleans_up_on_last_lease() {
-        let lease1 = SharedRuntimeLease::acquire();
-        let lease2 = SharedRuntimeLease::acquire();
-        assert!(
-            SHARED_RUNTIME
-                .lock()
-                .as_ref()
-                .is_some_and(|r| r.active_leases >= 2)
-        );
-
-        drop(lease1);
-        assert!(
-            SHARED_RUNTIME
-                .lock()
-                .as_ref()
-                .is_some_and(|r| r.active_leases >= 1)
-        );
-
-        drop(lease2);
-    }
-
-    // Test: The runtime thread flag is set only on the pool thread.
-    // Expected: The caller sees `false` and a task on the pool sees `true`.
-    #[test]
-    fn runtime_thread_flag_is_set_on_pool_thread_only() {
-        assert!(!is_on_runtime_thread());
-        let lease = SharedRuntimeLease::acquire();
-        let on_rt = futures::executor::block_on(
-            lease
-                .driver()
-                .spawn("check-rt-thread", async { is_on_runtime_thread() }),
-        );
-        assert!(on_rt);
-        drop(lease);
     }
 
     // Test: Draining a pipe with more data than the log cap.

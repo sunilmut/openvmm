@@ -346,9 +346,9 @@ fn start_mock_worker(
     socket_path: PathBuf,
     on_event: Option<WorkerEventCallback>,
 ) -> OpenVmmWorker {
-    let runtime = SharedRuntimeLease::acquire();
-    let client = build_rpc_client(&runtime.driver(), &socket_path);
-    OpenVmmWorker::from_test_connection(process_id, client, runtime, socket_path, on_event)
+    let driver = start_vm_driver("test").expect("start mock VM driver");
+    let client = build_rpc_client(&driver, &socket_path);
+    OpenVmmWorker::from_test_connection(process_id, client, driver, socket_path, on_event)
 }
 
 impl Drop for MockServerHarness {
