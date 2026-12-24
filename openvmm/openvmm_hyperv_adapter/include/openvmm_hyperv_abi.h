@@ -129,28 +129,25 @@ typedef void(WINAPI* OpenVmmHyperVOnEventFn)(
 
 // Completion of an accepted asynchronous operation; invoked exactly once.
 // `sequence` orders the completion against other completions and events of
-// the same worker (0 on failure). `errorMessage` is NULL on success.
+// the same worker (0 on failure).
 typedef void(WINAPI* OpenVmmHyperVOnCompleteFn)(
     void* context,
     uint64_t operationId,
     HRESULT result,
-    uint64_t sequence,
-    PCWSTR errorMessage);
+    uint64_t sequence);
 
 // Completion of `queryState`; invoked exactly once. `state` is valid only
 // when `result` succeeds.
 typedef void(WINAPI* OpenVmmHyperVOnStateFn)(
     void* context,
     HRESULT result,
-    OpenVmmHyperVVmState state,
-    PCWSTR errorMessage);
+    OpenVmmHyperVVmState state);
 
 // Completion of an asynchronous call that returns only a result; invoked
-// exactly once. `errorMessage` is NULL on success.
+// exactly once.
 typedef void(WINAPI* OpenVmmHyperVOnResultFn)(
     void* context,
-    HRESULT result,
-    PCWSTR errorMessage);
+    HRESULT result);
 
 // Completion of `kvpEnumerate`; invoked exactly once. `key` and `value` are
 // non-NULL only when `result` succeeds. Past the last entry, `result` is
@@ -159,16 +156,14 @@ typedef void(WINAPI* OpenVmmHyperVOnKvpItemFn)(
     void* context,
     HRESULT result,
     PCWSTR key,
-    PCWSTR value,
-    PCWSTR errorMessage);
+    PCWSTR value);
 
 // Completion of `kvpGetIpInfo`; invoked exactly once. `info` is non-NULL
 // only when `result` succeeds.
 typedef void(WINAPI* OpenVmmHyperVOnKvpIpInfoFn)(
     void* context,
     HRESULT result,
-    const OpenVmmHyperVKvpIpInfo* info,
-    PCWSTR errorMessage);
+    const OpenVmmHyperVKvpIpInfo* info);
 
 typedef struct OpenVmmHyperVCreateParams {
     uint32_t structSize;
@@ -209,6 +204,9 @@ typedef HRESULT(WINAPI* OpenVmmHyperVOpFn)(
 // callback exactly once, possibly before the call returns. Operations on a
 // worker run in submission order; callbacks for different operations may be
 // invoked in any order, so order by `sequence`.
+//
+// Return values and callbacks carry only an HRESULT. The adapter writes the
+// reason for each failure to the host's ETW provider.
 typedef struct OpenVmmHyperVApiV1 {
     uint32_t structSize;
     uint32_t abiVersion;
@@ -285,16 +283,6 @@ typedef struct OpenVmmHyperVApiV1 {
         OpenVmmHyperVWorker* worker,
         OpenVmmHyperVOnStateFn onState,
         void* context);
-
-    // Copies the calling thread's last `createWorker` error message when
-    // `worker` is NULL. A non-NULL `worker` yields an empty string because
-    // worker errors go to ETW. Passing `buffer == NULL` or `bufferChars == 0`
-    // returns the required length in UTF-16 code units excluding the
-    // terminator.
-    uint32_t(WINAPI* getLastErrorMessage)(
-        const OpenVmmHyperVWorker* worker,
-        PWSTR buffer,
-        uint32_t bufferChars);
 
     // Joins the adapter's runtime threads once no worker or callback is
     // outstanding. Returns S_OK when the DLL may be unloaded,

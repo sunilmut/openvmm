@@ -18,12 +18,12 @@ const HEADER_HOST_PARAMS_OFFSETS: [usize; 5] = [0, 4, 20, 24, 32];
 const HEADER_CREATE_PARAMS_SIZE_ALIGN: [usize; 2] = [88, 8];
 const HEADER_CREATE_PARAMS_OFFSETS: [usize; 13] =
     [0, 8, 16, 24, 32, 40, 48, 52, 53, 56, 64, 72, 80];
-const HEADER_API_V1_SIZE_ALIGN: [usize; 2] = [240, 8];
-const HEADER_API_V1_OFFSETS: [usize; 31] = [
+const HEADER_API_V1_SIZE_ALIGN: [usize; 2] = [232, 8];
+const HEADER_API_V1_OFFSETS: [usize; 30] = [
     0, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160,
-    168, 176, 184, 192, 200, 208, 216, 224, 232,
+    168, 176, 184, 192, 200, 208, 216, 224,
 ];
-const HEADER_API_V1_RESERVED_MODIFY_OFFSET: usize = 152;
+const HEADER_API_V1_RESERVED_MODIFY_OFFSET: usize = 144;
 const HEADER_EVENT_SIZE_ALIGN: [usize; 2] = [24, 8];
 const HEADER_EVENT_OFFSETS: [usize; 6] = [0, 4, 8, 16, 20, 21];
 const VALID_HCS_JSON: &[u8] = br#"{"SchemaVersion":{"Major":2,"Minor":5},"VirtualMachine":{"ComputeTopology":{"Memory":{"SizeInMB":1024},"Processor":{"Count":2}}}}"#;
@@ -51,24 +51,14 @@ const INVALID_PIPE_MODE: u8 = 3;
 const EXTRA_STRUCT_SIZE_BYTES: u32 = 8;
 const CANCEL_TEST_PROCESS_ID: u32 = 4545;
 const GUEST_HALT_TEST_PROCESS_ID: u32 = 4646;
-const TEST_ERROR_MESSAGE: &str = "ab🦀c";
 const DROPPED_OPERATION_ID: u64 = 42;
 const COMPLETED_OPERATION_ID: u64 = 43;
 const TEST_COMPLETION_SEQUENCE: u64 = 7;
 const RESERVED_BYTE_COUNT: usize = 3;
-const TEST_ERROR_UTF16_LENGTH: u32 = 5;
-const TRUNCATED_ERROR_UTF16_LENGTH: u32 = 2;
-const SMALL_ERROR_BUFFER_CAPACITY: usize = 4;
-const FULL_ERROR_BUFFER_CAPACITY: usize = 6;
-const SMALL_ERROR_TERMINATOR_INDEX: usize = 2;
-const FULL_ERROR_TERMINATOR_INDEX: usize = 5;
-const UTF16_BUFFER_SENTINEL: u16 = 0xFFFF;
-const TRUNCATED_ERROR_PREFIX: &str = "ab";
 const NO_FORCE: u8 = 0;
 const FORCE: u8 = 1;
 const POWER_OFF_REPEAT_COUNT: usize = 2;
 const SEQUENCE_PAIR_SIZE: usize = 2;
-const TEARDOWN_ERROR_FRAGMENT: &str = "torn down";
 const PANIC_TEST_MESSAGE: &str = "boom across ffi";
 
 fn wide(s: &str) -> Vec<u16> {
@@ -161,28 +151,24 @@ impl CreateParamsFixture {
     }
 }
 
-fn last_thread_error_message() -> String {
-    // SAFETY: Null handles select the calling-thread error; a null output
-    // buffer with zero length requests only its required size.
-    let needed = unsafe { abi_get_last_error_message(ptr::null(), ptr::null_mut(), 0) };
-    assert!(needed > 0);
-    let mut buffer = vec![0u16; needed as usize + 1];
-    // SAFETY: The buffer is writable for the supplied capacity.
-    let written = unsafe {
-        abi_get_last_error_message(ptr::null(), buffer.as_mut_ptr(), buffer.len() as u32)
-    };
-    String::from_utf16_lossy(&buffer[..written as usize])
+/// Calls the inner `create_worker` and returns its error.
+fn create_worker_error(params: *const OpenVmmHyperVCreateParams) -> CreateError {
+    let mut worker = ptr::null_mut();
+    // SAFETY: The caller passes null or a fixture that owns all parameter
+    // strings and JSON bytes, and `worker` is writable.
+    let result = unsafe { create_worker(params, &mut worker) };
+    assert!(worker.is_null());
+    match result {
+        Ok(()) => panic!("create_worker accepted invalid parameters"),
+        Err(err) => err,
+    }
 }
 
 fn assert_create_worker_rejected(params: &OpenVmmHyperVCreateParams, expected_error: &str) {
-    let mut worker = ptr::null_mut();
-    // SAFETY: The fixture owns all parameter strings and JSON bytes.
-    let hr = unsafe { abi_create_worker(params, &mut worker) };
+    let err = create_worker_error(params);
 
-    assert_eq!(hr, win32::HR_INVALIDARG);
-    assert!(worker.is_null());
-    let message = last_thread_error_message();
-    assert!(message.contains(expected_error), "{message}");
+    assert_eq!(err.hr, win32::HR_INVALIDARG);
+    assert!(err.message.contains(expected_error), "{}", err.message);
 }
 
 fn assert_enum_layout() {
@@ -271,7 +257,6 @@ fn assert_api_v1_offsets() {
         offset_of!(OpenVmmHyperVApiV1, power_off),
         offset_of!(OpenVmmHyperVApiV1, cancel),
         offset_of!(OpenVmmHyperVApiV1, query_state),
-        offset_of!(OpenVmmHyperVApiV1, get_last_error_message),
         offset_of!(OpenVmmHyperVApiV1, quiesce),
         offset_of!(OpenVmmHyperVApiV1, reserved_detach),
         offset_of!(OpenVmmHyperVApiV1, reserved_attach),
@@ -454,7 +439,7 @@ fn get_api_keeps_the_first_provider() {
 
 // Test: Creating a worker with null parameters or output storage.
 // Expected: The call reports `HR_POINTER`, clears no invalid storage, and
-// records the null-parameter error when the output pointer is valid.
+// reports the null-parameter error when the output pointer is valid.
 #[test]
 fn abi_create_worker_rejects_null_parameters() {
     let mut worker = ptr::null_mut();
@@ -469,7 +454,9 @@ fn abi_create_worker_rejects_null_parameters() {
         win32::HR_POINTER
     );
     assert!(worker.is_null());
-    assert!(last_thread_error_message().contains(ERR_PARAMS_NULL));
+    let err = create_worker_error(ptr::null());
+    assert_eq!(err.hr, win32::HR_POINTER);
+    assert!(err.message.contains(ERR_PARAMS_NULL), "{}", err.message);
 }
 
 // Test: Creating a worker with non-zero reserved bytes.
@@ -577,7 +564,6 @@ struct Done {
     id: u64,
     hr: HRESULT,
     sequence: u64,
-    message: Option<String>,
 }
 
 /// Collects C callbacks; its address is the callback context.
@@ -664,38 +650,16 @@ impl Calls {
 /// # Safety
 ///
 /// `ctx` must point to a live [`Calls`].
-unsafe extern "system" fn record_done(
-    ctx: *mut c_void,
-    id: u64,
-    hr: HRESULT,
-    sequence: u64,
-    message: *const u16,
-) {
-    // SAFETY: Tests pass a live `Calls` as the context, and `message` is
-    // null or NUL-terminated for the duration of the call.
-    let (calls, message) = unsafe {
-        (
-            &*ctx.cast::<Calls>(),
-            (!message.is_null()).then(|| read_required_wide_string(message).expect("utf16")),
-        )
-    };
-    let _ = calls.done_tx.send(Done {
-        id,
-        hr,
-        sequence,
-        message,
-    });
+unsafe extern "system" fn record_done(ctx: *mut c_void, id: u64, hr: HRESULT, sequence: u64) {
+    // SAFETY: Tests pass a live `Calls` as the context.
+    let calls = unsafe { &*ctx.cast::<Calls>() };
+    let _ = calls.done_tx.send(Done { id, hr, sequence });
 }
 
 /// # Safety
 ///
 /// `ctx` must point to a live [`Calls`].
-unsafe extern "system" fn record_state(
-    ctx: *mut c_void,
-    hr: HRESULT,
-    state: OpenVmmHyperVVmState,
-    _message: *const u16,
-) {
+unsafe extern "system" fn record_state(ctx: *mut c_void, hr: HRESULT, state: OpenVmmHyperVVmState) {
     // SAFETY: Tests pass a live `Calls` as the context.
     let calls = unsafe { &*ctx.cast::<Calls>() };
     let _ = calls.state_tx.send((hr, state));
@@ -781,58 +745,14 @@ fn abi_null_worker_operation_guards() {
     calls.assert_idle();
 }
 
-// Test: The ABI returns the required length and truncates UTF-16 safely.
-// Expected: Truncation does not split a surrogate pair; a large buffer gets
-// the complete string and terminator.
-#[test]
-fn abi_get_last_error_message_sizing_and_surrogate_safe_truncation() {
-    set_last_thread_error(TEST_ERROR_MESSAGE);
-    let null = ptr::null();
-
-    // SAFETY: A null worker selects the calling thread's error, and each
-    // buffer is writable for the supplied capacity.
-    unsafe {
-        // The crab string encodes to five units: ['a', 'b', high, low, 'c'].
-        // Query required length without writing.
-        assert_eq!(
-            abi_get_last_error_message(null, ptr::null_mut(), 0),
-            TEST_ERROR_UTF16_LENGTH
-        );
-
-        // Buffer of 4 code units leaves 3 chars + NUL, which would split the
-        // surrogate pair at index 2; truncation must back off to 2 ("ab").
-        let mut small = [UTF16_BUFFER_SENTINEL; SMALL_ERROR_BUFFER_CAPACITY];
-        let written = abi_get_last_error_message(null, small.as_mut_ptr(), small.len() as u32);
-        assert_eq!(written, TRUNCATED_ERROR_UTF16_LENGTH);
-        assert_eq!(small[SMALL_ERROR_TERMINATOR_INDEX], 0);
-        assert_eq!(
-            String::from_utf16(&small[..written as usize]).unwrap(),
-            TRUNCATED_ERROR_PREFIX
-        );
-
-        // Full buffer fits entire string cleanly.
-        let mut full = [0u16; FULL_ERROR_BUFFER_CAPACITY];
-        let written = abi_get_last_error_message(null, full.as_mut_ptr(), full.len() as u32);
-        assert_eq!(written, TEST_ERROR_UTF16_LENGTH);
-        assert_eq!(full[FULL_ERROR_TERMINATOR_INDEX], 0);
-        assert_eq!(
-            String::from_utf16(&full[..written as usize]).unwrap(),
-            TEST_ERROR_MESSAGE
-        );
-    }
-    clear_last_thread_error();
-}
-
 // Test: The FFI panic boundary catches a Rust panic.
-// Expected: It returns `HR_UNEXPECTED` and records the panic message.
+// Expected: It returns `HR_UNEXPECTED` instead of unwinding into the caller.
 #[test]
 fn ffi_try_catches_panics_and_returns_e_unexpected() {
-    clear_last_thread_error();
     let hr = ffi_try_hr(|| {
         panic!("{PANIC_TEST_MESSAGE}");
     });
     assert_eq!(hr, win32::HR_UNEXPECTED);
-    assert!(get_last_thread_error().contains(PANIC_TEST_MESSAGE));
 }
 
 const MOCK_PROCESS_ID: u32 = 7777;
@@ -879,7 +799,6 @@ fn run_state_transitions(raw: *mut OpenVmmHyperVWorker, calls: &Calls) -> Vec<u6
         // SAFETY: `raw` is live; Calls supplies valid callback arguments.
         let done = calls.run(|callback, context, id| unsafe { op(raw, callback, context, id) });
         assert_eq!(done.hr, win32::HR_OK);
-        assert!(done.message.is_none());
         sequences.push(done.sequence);
         assert_eq!(calls.state(raw), state);
     }
@@ -922,13 +841,6 @@ fn assert_rejected_after_teardown(raw: *mut OpenVmmHyperVWorker, calls: &Calls) 
         let done = calls.run(|callback, context, id| abi_start(raw, callback, context, id));
         assert_eq!(done.hr, win32::hr_from_win32(ERROR_INVALID_STATE));
         assert_eq!(done.sequence, 0);
-        assert!(
-            done.message
-                .expect("message")
-                .contains(TEARDOWN_ERROR_FRAGMENT)
-        );
-        // The worker traces the failure instead of storing its text.
-        assert_eq!(abi_get_last_error_message(raw, ptr::null_mut(), 0), 0);
         assert_eq!(abi_cancel(raw, UNKNOWN_OPERATION_ID), win32::HR_OK);
     }
 }
@@ -976,7 +888,6 @@ fn cancel_shutdown_with_queued_pause(raw: *mut OpenVmmHyperVWorker, calls: &Call
         assert_eq!(abi_cancel(raw, shutdown_id), win32::HR_OK);
         let done = calls.done();
         assert_eq!((done.id, done.hr), (shutdown_id, E_ABORT));
-        assert!(done.message.is_some());
     }
     (shutdown_id, pause_id)
 }
