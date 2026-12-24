@@ -67,12 +67,16 @@ v1 API table that the host invokes.
 4. **Stop and unload:** The host invokes `api.shutdown` to request ACPI
    shutdown; the adapter waits for guest halt and tears down the VM. Forced
    shutdown skips the cooperative wait. The host can invoke
-   `api.guestShutdown` for a Hyper-V shutdown-integration action without
-   tearing down the worker. Once `api.createWorker` succeeds, the host owns
-   the worker even if `api.initialize` fails: it must invoke
-   `api.destroyWorker` and wait for its completion, which follows all other
-   operations and event callbacks. After destroying all workers, the host
-   invokes `api.quiesce` and may unload the DLL only when it returns `S_OK`.
+   `api.guestShutdown` to ask the guest, through the Hyper-V Shutdown IC, to
+   power off, reboot, or hibernate without tearing down the worker. It
+   completes when the guest accepts the request, or with
+   `HRESULT_FROM_WIN32(ERROR_NOT_READY)` when the guest cannot accept it yet.
+   A guest that then powers off raises a guest-halt event. Once
+   `api.createWorker` succeeds, the host owns the worker even if
+   `api.initialize` fails: it must invoke `api.destroyWorker` and wait for its
+   completion, which follows all other operations and event callbacks. After
+   destroying all workers, the host invokes `api.quiesce` and may unload the
+   DLL only when it returns `S_OK`.
 
 Accepted asynchronous operations invoke their completion callback exactly
 once, possibly before the call returns; rejected calls invoke none. Callback
