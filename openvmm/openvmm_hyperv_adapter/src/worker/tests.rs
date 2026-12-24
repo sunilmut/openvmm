@@ -649,3 +649,25 @@ fn guest_shutdown_sends_hyperv_ic_power_operations_without_teardown() {
     harness.destroy_worker();
     harness.shutdown_server();
 }
+
+// Test: A Hyper-V IC power-off that the guest cannot accept yet.
+// Expected: The request fails with ERROR_NOT_READY without teardown.
+#[test]
+fn guest_shutdown_rejected_by_unready_guest_reports_not_ready() {
+    let mut harness = test_support::MockServerHarness::start(7778, true);
+    let worker = harness.worker();
+
+    // The mock rejects the IC request with FailedPrecondition until Start.
+    let err = block_on(worker.run(WorkerOp::GuestShutdown {
+        operation: GuestPowerOp::PowerOff,
+        force: false,
+    }))
+    .expect_err("Hyper-V IC power-off before the guest is ready");
+
+    assert_eq!(err.hr, hr_from_win32(ERROR_NOT_READY));
+    assert_eq!(harness.shutdown_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 0);
+
+    harness.destroy_worker();
+    harness.shutdown_server();
+}

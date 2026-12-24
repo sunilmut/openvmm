@@ -259,7 +259,9 @@ typedef struct OpenVmmHyperVApiV1 {
     // Invokes the Hyper-V Shutdown Integration Component (`MECHANISM_HYPERV_IC`)
     // for guest power-off, reboot, or hibernate without tearing down the
     // worker. `operation` is an `OpenVmmHyperVGuestPowerOp`. Completes once the
-    // guest IC acknowledges the request.
+    // guest IC acknowledges the request, or with
+    // `HRESULT_FROM_WIN32(ERROR_NOT_READY)` when the guest cannot accept it
+    // yet, for example before its Shutdown IC connects.
     HRESULT(WINAPI* guestShutdown)(
         OpenVmmHyperVWorker* worker,
         uint32_t operation,
