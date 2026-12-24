@@ -324,7 +324,10 @@ pub struct OpenVmmHyperVApiV1 {
     ) -> HRESULT,
     /// Invokes the Hyper-V Shutdown Integration Component for guest power-off,
     /// reboot, or hibernate without tearing down the worker (async).
-    /// `operation` is an [`OpenVmmHyperVGuestPowerOp`] discriminant.
+    /// `operation` is an [`OpenVmmHyperVGuestPowerOp`] discriminant. Completes
+    /// once the guest IC acknowledges the request, or with
+    /// `HRESULT_FROM_WIN32(ERROR_NOT_READY)` when the guest cannot accept it
+    /// yet, for example before its Shutdown IC connects.
     pub guest_shutdown: unsafe extern "system" fn(
         worker: *mut OpenVmmHyperVWorker,
         operation: u32,
