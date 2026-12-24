@@ -214,6 +214,12 @@ no process-wide lock, and VMs share no IOCP or driver.
   finished.
 - **Actor state:** Each VM's actor task owns its state, so the state needs
   no lock. Other code reaches the actor only through its queues.
+- **Integration component status:** Each VM caches its heartbeat, KVP, and
+  Shutdown IC status under a short per-VM lock, so the IC status functions
+  need no RPC. The actor updates the cache and closes it at teardown or when
+  the status stream fails; reads then fail.
+- **VM flags:** Per-VM atomic flags tell the KVP functions whether the VM
+  exists, and tell the actor whether a failed save already tore it down.
 - **Process-wide state:** The thread tracking for `api.quiesce` and the
   launch number in log file names use atomic variables.
 
