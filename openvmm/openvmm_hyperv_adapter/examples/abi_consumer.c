@@ -7,7 +7,6 @@
 #include "openvmm_hyperv_abi.h"
 
 #include <stdio.h>
-#include <wchar.h>
 
 #define CHECK(condition)                  \
     do {                                  \
@@ -27,8 +26,6 @@ int main(void) {
     OpenVmmHyperVApiV1 api = {0};
     OpenVmmHyperVCreateParams params = {0};
     OpenVmmHyperVWorker* worker = NULL;
-    WCHAR error[128];
-    uint32_t errorChars;
 
     host.structSize = (uint32_t)sizeof(host);
     host.traceProviderId = ExampleProviderId;
@@ -62,7 +59,6 @@ int main(void) {
     CHECK(api.powerOff != NULL);
     CHECK(api.cancel != NULL);
     CHECK(api.queryState != NULL);
-    CHECK(api.getLastErrorMessage != NULL);
     CHECK(api.quiesce != NULL);
     CHECK(api.reservedDetach == NULL);
     CHECK(api.reservedAttach == NULL);
@@ -77,12 +73,6 @@ int main(void) {
     worker = (OpenVmmHyperVWorker*)(uintptr_t)1;
     CHECK(api.createWorker(&params, &worker) == E_INVALIDARG);
     CHECK(worker == NULL);
-
-    errorChars = api.getLastErrorMessage(NULL, NULL, 0);
-    CHECK(errorChars > 0 && errorChars < (uint32_t)(sizeof(error) / sizeof(error[0])));
-    CHECK(api.getLastErrorMessage(
-              NULL, error, (uint32_t)(sizeof(error) / sizeof(error[0]))) == errorChars);
-    CHECK(wcsstr(error, L"params.vm_id") != NULL);
 
     return 0;
 }

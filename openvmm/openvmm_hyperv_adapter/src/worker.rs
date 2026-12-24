@@ -248,8 +248,6 @@ enum WorkerControl {
     Destroy(Rpc<(), ()>),
 }
 
-/// Result of an accepted operation; resolves when the actor completes it.
-#[must_use]
 /// Failure of an accepted operation, with the HRESULT reported to the host.
 #[derive(Debug, Clone)]
 pub struct OpError {
@@ -309,20 +307,33 @@ fn op_failure_hr(err: &anyhow::Error) -> HRESULT {
     }
 }
 
-pub struct PendingOp(PendingRpc<Result<u64, OpError>>);
+/// Result of an accepted operation; resolves when the actor completes it.
+#[must_use]
+pub struct PendingOp {
+    op_id: OpId,
+    rpc: PendingRpc<Result<u64, OpError>>,
+    trace: Arc<VmTrace>,
+}
 
 impl Future for PendingOp {
     type Output = Result<OpCompletion, OpError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let res = ready!(Pin::new(&mut self.get_mut().0).poll(cx));
+        let this = self.get_mut();
+        let res = ready!(Pin::new(&mut this.rpc).poll(cx));
         Poll::Ready(match res {
             Ok(Ok(sequence)) => Ok(OpCompletion { sequence }),
             Ok(Err(err)) => Err(err),
-            Err(_) => Err(OpError {
-                hr: E_ABORT,
-                message: "OpenVMM worker actor ended before completing the operation".to_owned(),
-            }),
+            Err(_) => {
+                // The actor did not complete this operation, so it did not
+                // trace the failure.
+                let err = anyhow::anyhow!(
+                    "operation {}: OpenVMM worker actor ended before completing the operation",
+                    this.op_id
+                );
+                this.trace.error(format_args!("{err:#}"));
+                Err(OpError::new(E_ABORT, &err))
+            }
         })
     }
 }
@@ -723,8 +734,7 @@ fn launch_worker_process(
     paths: &WorkerLaunchPaths,
 ) -> anyhow::Result<SpawnedWorker> {
     let driver = start_vm_driver(&config.trace.vm_id).context("failed to start VM IOCP thread")?;
-    let spawned = launch_worker_child(config, paths)
-        .inspect_err(|err| config.trace.error(format_args!("{err:#}")))?;
+    let spawned = launch_worker_child(config, paths)?;
     let process_id = spawned.process_id;
     let process_handle = win32::duplicate_handle_owned(spawned.process_handle.as_handle())
         .context("DuplicateHandle failed for newly spawned worker process")?;
@@ -1071,8 +1081,13 @@ impl OpenVmmWorker {
         let mut submit = self.submit.lock();
         submit.last_op_id += 1;
         let op_id = submit.last_op_id;
-        let pending = submit.tx.call(WorkerRpc::Op, (op_id, op));
-        (op_id, PendingOp(pending))
+        let rpc = submit.tx.call(WorkerRpc::Op, (op_id, op));
+        let pending = PendingOp {
+            op_id,
+            rpc,
+            trace: self.trace.clone(),
+        };
+        (op_id, pending)
     }
 
     /// Submits `op` and waits for it to complete.
@@ -1225,6 +1240,7 @@ impl WorkerActor {
                 "operation {op_id} ({}) aborted: worker is being destroyed",
                 op.name()
             );
+            self.record_error(&err);
             rpc.complete(Err(OpError::new(E_ABORT, &err)));
         }
         self.event_tx = None;

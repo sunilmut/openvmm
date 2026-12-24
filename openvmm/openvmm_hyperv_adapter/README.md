@@ -170,8 +170,10 @@ callbacks have no sequence field.
   provider that the host passes to `OpenVmmHyperVGetApi`, and sets the host's
   keyword on each event. Capture that provider and keyword at informational
   level or higher verbosity. Filter for `OpenVmmAdapter` events and the
-  `VmId` field. Worker teardown releases the registration before DLL unload.
-  There is no adapter log file.
+  `VmId` field. The ABI reports only an `HRESULT`; an error event gives the
+  reason for each failure. A `createWorker` failure before the VM ID is
+  validated has an empty `VmId`. Worker teardown releases the registration
+  before DLL unload. There is no adapter log file.
 
 ## Security and isolation
 
