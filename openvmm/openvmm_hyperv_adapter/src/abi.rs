@@ -32,10 +32,10 @@ use futures::StreamExt as _;
 use guid::Guid;
 use pal_async::task::Spawn as _;
 use std::any::Any;
-use std::cell::RefCell;
 use std::ffi::OsString;
 use std::ffi::c_char;
 use std::ffi::c_void;
+use std::fmt::Display;
 use std::os::windows::ffi::OsStringExt as _;
 use std::os::windows::io::FromRawHandle as _;
 use std::os::windows::io::OwnedHandle;
@@ -56,26 +56,6 @@ pub const OPENVMM_HYPERV_ABI_VERSION: u32 = 1;
 /// Maximum UTF-16 code units scanned when reading a caller-supplied string.
 const MAX_WIDE_STRING_CHARS: usize = 32_768;
 
-thread_local! {
-    /// Stores the most recent calling-thread error for operations that fail
-    /// before an [`OpenVmmWorker`] handle exists (such as `create_worker`) or
-    /// when a panic is intercepted at the FFI boundary.
-    static LAST_THREAD_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
-}
-
-fn set_last_thread_error(msg: impl Into<String>) {
-    let msg = msg.into();
-    LAST_THREAD_ERROR.with(|slot| *slot.borrow_mut() = msg);
-}
-
-fn clear_last_thread_error() {
-    LAST_THREAD_ERROR.with(|slot| slot.borrow_mut().clear());
-}
-
-fn get_last_thread_error() -> String {
-    LAST_THREAD_ERROR.with(|slot| slot.borrow().clone())
-}
-
 fn panic_payload_to_string(payload: Box<dyn Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         format!("internal adapter panic: {s}")
@@ -93,9 +73,7 @@ where
     match std::panic::catch_unwind(AssertUnwindSafe(f)) {
         Ok(hr) => hr,
         Err(payload) => {
-            let msg = panic_payload_to_string(payload);
-            VmTrace::new(String::new()).error(&msg);
-            set_last_thread_error(msg);
+            VmTrace::new(String::new()).error(panic_payload_to_string(payload));
             win32::HR_UNEXPECTED
         }
     }
@@ -106,24 +84,7 @@ where
     F: FnOnce(),
 {
     if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(f)) {
-        let msg = panic_payload_to_string(payload);
-        VmTrace::new(String::new()).error(&msg);
-        set_last_thread_error(msg);
-    }
-}
-
-fn ffi_try_u32<F>(f: F) -> u32
-where
-    F: FnOnce() -> u32,
-{
-    match std::panic::catch_unwind(AssertUnwindSafe(f)) {
-        Ok(v) => v,
-        Err(payload) => {
-            let msg = panic_payload_to_string(payload);
-            VmTrace::new(String::new()).error(&msg);
-            set_last_thread_error(msg);
-            0
-        }
+        VmTrace::new(String::new()).error(panic_payload_to_string(payload));
     }
 }
 
@@ -211,25 +172,19 @@ pub type OpenVmmHyperVOnEventFn =
 /// once per accepted call.
 ///
 /// `sequence` orders the completion against other completions and events of
-/// the same worker (zero on failure). `error_message` is null on success, or a
-/// NUL-terminated UTF-16 message valid only for the duration of the call. The
-/// same threading rules as [`OpenVmmHyperVOnEventFn`] apply.
+/// the same worker (zero on failure). The same threading rules as
+/// [`OpenVmmHyperVOnEventFn`] apply.
 pub type OpenVmmHyperVOnCompleteFn = unsafe extern "system" fn(
     context: *mut c_void,
     operation_id: u64,
     result: HRESULT,
     sequence: u64,
-    error_message: *const u16,
 );
 
 /// Completion callback for [`OpenVmmHyperVApiV1::query_state`]. Invoked exactly
 /// once per accepted call; `state` is valid only when `result` succeeds.
-pub type OpenVmmHyperVOnStateFn = unsafe extern "system" fn(
-    context: *mut c_void,
-    result: HRESULT,
-    state: OpenVmmHyperVVmState,
-    error_message: *const u16,
-);
+pub type OpenVmmHyperVOnStateFn =
+    unsafe extern "system" fn(context: *mut c_void, result: HRESULT, state: OpenVmmHyperVVmState);
 
 /// Parameters passed to [`OpenVmmHyperVApiV1::create_worker`].
 #[repr(C)]
@@ -269,6 +224,9 @@ pub struct OpenVmmHyperVCreateParams {
 /// error and never invokes its callback; a call that succeeds invokes its
 /// callback exactly once, on the worker's IOCP thread, possibly before the
 /// call returns to the caller.
+///
+/// Return values and callbacks carry only an `HRESULT`. The adapter writes the
+/// reason for each failure to the host's ETW provider.
 #[repr(C)]
 pub struct OpenVmmHyperVApiV1 {
     /// Must equal `size_of::<OpenVmmHyperVApiV1>() as u32`.
@@ -352,15 +310,6 @@ pub struct OpenVmmHyperVApiV1 {
         on_state: Option<OpenVmmHyperVOnStateFn>,
         context: *mut c_void,
     ) -> HRESULT,
-    /// Copies the calling thread's most recent UTF-16 error message into
-    /// `buffer` when `worker` is null. A non-null `worker` yields an empty
-    /// string because worker errors go to ETW. Returns the number of UTF-16
-    /// code units written (excluding NUL).
-    pub get_last_error_message: unsafe extern "system" fn(
-        worker: *const OpenVmmHyperVWorker,
-        buffer: *mut u16,
-        buffer_chars: u32,
-    ) -> u32,
     /// Joins the adapter's runtime threads once no worker or callback is
     /// outstanding. Returns `S_OK` when the DLL may be unloaded,
     /// `HRESULT_FROM_WIN32(ERROR_BUSY)` while work is outstanding, and
@@ -487,7 +436,6 @@ fn api_v1_table(struct_size: u32) -> OpenVmmHyperVApiV1 {
         power_off: abi_power_off,
         cancel: abi_cancel,
         query_state: abi_query_state,
-        get_last_error_message: abi_get_last_error_message,
         quiesce: abi_quiesce,
         reserved_detach: ptr::null(),
         reserved_attach: ptr::null(),
@@ -503,30 +451,70 @@ unsafe extern "system" fn abi_create_worker(
     params: *const OpenVmmHyperVCreateParams,
     worker: *mut *mut OpenVmmHyperVWorker,
 ) -> HRESULT {
-    ffi_try_hr(|| {
-        clear_last_thread_error();
-        if worker.is_null() {
-            set_last_thread_error("worker out-parameter must not be null");
-            return win32::HR_POINTER;
-        }
-        // SAFETY: `worker` is non-null per the check above.
-        unsafe {
-            *worker = ptr::null_mut();
-        }
-        // SAFETY: The FFI caller guarantees that the parameter struct and all
-        // referenced input buffers remain readable for this call.
-        let params = match unsafe { validate_create_params(params) } {
-            Ok(params) => params,
-            Err(hr) => return hr,
-        };
-        let config = match build_worker_config(params) {
-            Ok(config) => config,
-            Err(hr) => return hr,
-        };
-
-        // SAFETY: `worker` was checked for null and cleared above.
-        unsafe { launch_abi_worker(config, worker) }
+    // SAFETY: Forwarded under the same contract.
+    ffi_try_hr(|| match unsafe { create_worker(params, worker) } {
+        Ok(()) => win32::HR_OK,
+        Err(err) => err.trace(),
     })
+}
+
+/// A `create_worker` failure. No worker exists to report it, so
+/// [`abi_create_worker`] traces it before returning its `HRESULT`.
+struct CreateError {
+    hr: HRESULT,
+    message: String,
+    /// The VM's trace, once the configuration has a validated VM ID.
+    trace: Option<Arc<VmTrace>>,
+}
+
+impl CreateError {
+    fn new(hr: HRESULT, message: impl Display) -> Self {
+        Self {
+            hr,
+            message: message.to_string(),
+            trace: None,
+        }
+    }
+
+    /// Writes the failure to the host's ETW provider and returns its
+    /// `HRESULT`. Without a VM trace, the event has an empty `VmId`.
+    fn trace(self) -> HRESULT {
+        let message = format!(
+            "createWorker failed with HRESULT {:#010x}: {}",
+            self.hr as u32, self.message
+        );
+        match self.trace {
+            Some(trace) => trace.error(message),
+            None => VmTrace::new(String::new()).error(message),
+        }
+        self.hr
+    }
+}
+
+/// # Safety
+///
+/// Same contract as [`abi_create_worker`].
+unsafe fn create_worker(
+    params: *const OpenVmmHyperVCreateParams,
+    worker: *mut *mut OpenVmmHyperVWorker,
+) -> Result<(), CreateError> {
+    if worker.is_null() {
+        return Err(CreateError::new(
+            win32::HR_POINTER,
+            "worker out-parameter must not be null",
+        ));
+    }
+    // SAFETY: `worker` is non-null per the check above.
+    unsafe {
+        *worker = ptr::null_mut();
+    }
+    // SAFETY: The FFI caller guarantees that the parameter struct and all
+    // referenced input buffers remain readable for this call.
+    let params = unsafe { validate_create_params(params) }?;
+    let config = build_worker_config(params)?;
+
+    // SAFETY: `worker` was checked for null and cleared above.
+    unsafe { launch_abi_worker(config, worker) }
 }
 
 struct ValidatedCreateParams<'a> {
@@ -541,21 +529,27 @@ struct ValidatedCreateParams<'a> {
 /// duration of the call.
 unsafe fn validate_create_params<'a>(
     params: *const OpenVmmHyperVCreateParams,
-) -> Result<ValidatedCreateParams<'a>, HRESULT> {
+) -> Result<ValidatedCreateParams<'a>, CreateError> {
     if params.is_null() {
-        set_last_thread_error("params must not be null");
-        return Err(win32::HR_POINTER);
+        return Err(CreateError::new(
+            win32::HR_POINTER,
+            "params must not be null",
+        ));
     }
 
     // SAFETY: The caller guarantees that `params` points to a readable struct.
     let params = unsafe { &*params };
     if params.struct_size != size_of::<OpenVmmHyperVCreateParams>() as u32 {
-        set_last_thread_error("params.struct_size does not match OpenVmmHyperVCreateParams");
-        return Err(win32::HR_INVALIDARG);
+        return Err(CreateError::new(
+            win32::HR_INVALIDARG,
+            "params.struct_size does not match OpenVmmHyperVCreateParams",
+        ));
     }
     if params.reserved != [0; 3] {
-        set_last_thread_error("params.reserved bytes must be zero");
-        return Err(win32::HR_INVALIDARG);
+        return Err(CreateError::new(
+            win32::HR_INVALIDARG,
+            "params.reserved bytes must be zero",
+        ));
     }
 
     let com1_pipe_mode = parse_serial_pipe_mode(params.com1_pipe_mode)?;
@@ -568,32 +562,30 @@ unsafe fn validate_create_params<'a>(
     })
 }
 
-fn parse_serial_pipe_mode(value: u8) -> Result<SerialPipeMode, HRESULT> {
+fn parse_serial_pipe_mode(value: u8) -> Result<SerialPipeMode, CreateError> {
     match value {
         0 => Ok(SerialPipeMode::Auto),
         1 => Ok(SerialPipeMode::ServerOnly),
         2 => Ok(SerialPipeMode::ClientOnly),
-        _ => {
-            set_last_thread_error(
-                "params.com1_pipe_mode must be 0 (Auto), 1 (ServerOnly), or 2 (ClientOnly)",
-            );
-            Err(win32::HR_INVALIDARG)
-        }
+        _ => Err(CreateError::new(
+            win32::HR_INVALIDARG,
+            "params.com1_pipe_mode must be 0 (Auto), 1 (ServerOnly), or 2 (ClientOnly)",
+        )),
     }
 }
 
 /// # Safety
 ///
 /// `params.vm_config_json` must point to `vm_config_json_bytes` readable bytes.
-unsafe fn read_vm_config_json(params: &OpenVmmHyperVCreateParams) -> Result<&[u8], HRESULT> {
+unsafe fn read_vm_config_json(params: &OpenVmmHyperVCreateParams) -> Result<&[u8], CreateError> {
     if params.vm_config_json.is_null()
         || params.vm_config_json_bytes == 0
         || (params.vm_config_json_bytes as usize) > MAX_HCS_JSON_BYTES
     {
-        set_last_thread_error(
+        return Err(CreateError::new(
+            win32::HR_INVALIDARG,
             "params.vm_config_json must be non-null with byte length in 1..=4MiB",
-        );
-        return Err(win32::HR_INVALIDARG);
+        ));
     }
 
     // SAFETY: Covered by this function's caller contract.
@@ -615,26 +607,23 @@ struct CreateWorkerPaths {
 /// string for the duration of the call.
 unsafe fn read_create_worker_paths(
     params: &OpenVmmHyperVCreateParams,
-) -> Result<CreateWorkerPaths, HRESULT> {
+) -> Result<CreateWorkerPaths, CreateError> {
+    let invalid = |message: &str| CreateError::new(win32::HR_INVALIDARG, message);
     // SAFETY: The ABI caller guarantees that each input string is readable.
     let Ok(vm_id) = (unsafe { read_required_wide_string(params.vm_id) }) else {
-        set_last_thread_error("params.vm_id is missing or invalid UTF-16");
-        return Err(win32::HR_INVALIDARG);
+        return Err(invalid("params.vm_id is missing or invalid UTF-16"));
     };
     // SAFETY: The ABI caller guarantees that each input string is readable.
     let Ok(openvmm_path) = (unsafe { read_required_wide_path(params.openvmm_path) }) else {
-        set_last_thread_error("params.openvmm_path is missing or invalid");
-        return Err(win32::HR_INVALIDARG);
+        return Err(invalid("params.openvmm_path is missing or invalid"));
     };
     // SAFETY: The ABI caller guarantees that each input string is readable.
     let Ok(firmware_path) = (unsafe { read_required_wide_path(params.firmware_path) }) else {
-        set_last_thread_error("params.firmware_path is missing or invalid");
-        return Err(win32::HR_INVALIDARG);
+        return Err(invalid("params.firmware_path is missing or invalid"));
     };
     // SAFETY: The ABI caller guarantees that each input string is readable.
     let Ok(log_directory) = (unsafe { read_required_wide_path(params.log_directory) }) else {
-        set_last_thread_error("params.log_directory is missing or invalid");
-        return Err(win32::HR_INVALIDARG);
+        return Err(invalid("params.log_directory is missing or invalid"));
     };
 
     Ok(CreateWorkerPaths {
@@ -648,7 +637,7 @@ unsafe fn read_create_worker_paths(
 /// # Safety
 ///
 /// `handle` must be null or a valid live access-token handle.
-unsafe fn duplicate_worker_token(handle: HANDLE) -> Result<Option<OwnedHandle>, HRESULT> {
+unsafe fn duplicate_worker_token(handle: HANDLE) -> Result<Option<OwnedHandle>, CreateError> {
     if handle.is_null() {
         return Ok(None);
     }
@@ -657,14 +646,14 @@ unsafe fn duplicate_worker_token(handle: HANDLE) -> Result<Option<OwnedHandle>, 
     // duplicates it before the caller can close it.
     match unsafe { win32::duplicate_raw_handle_owned(handle) } {
         Ok(token) => Ok(Some(token)),
-        Err(err) => {
-            set_last_thread_error(format!("failed to duplicate worker_process_token: {err}"));
-            Err(win32::hr_from_win32(err.raw_os_error().unwrap_or(87) as u32))
-        }
+        Err(err) => Err(CreateError::new(
+            win32::hr_from_win32(err.raw_os_error().unwrap_or(87) as u32),
+            format_args!("failed to duplicate worker_process_token: {err}"),
+        )),
     }
 }
 
-fn build_worker_config(params: ValidatedCreateParams<'_>) -> Result<WorkerConfig, HRESULT> {
+fn build_worker_config(params: ValidatedCreateParams<'_>) -> Result<WorkerConfig, CreateError> {
     // SAFETY: All pointer validity requirements come from the C ABI contract.
     let paths = unsafe { read_create_worker_paths(params.params) }?;
     // SAFETY: The ABI caller guarantees that this is a live access-token handle.
@@ -684,10 +673,8 @@ fn build_worker_config(params: ValidatedCreateParams<'_>) -> Result<WorkerConfig
         on_event,
     };
 
-    WorkerConfig::from_hcs_json(host, params.vm_config_json).map_err(|err| {
-        set_last_thread_error(format!("{err:#}"));
-        win32::HR_INVALIDARG
-    })
+    WorkerConfig::from_hcs_json(host, params.vm_config_json)
+        .map_err(|err| CreateError::new(win32::HR_INVALIDARG, format_args!("{err:#}")))
 }
 
 /// # Safety
@@ -696,22 +683,20 @@ fn build_worker_config(params: ValidatedCreateParams<'_>) -> Result<WorkerConfig
 unsafe fn launch_abi_worker(
     config: WorkerConfig,
     worker: *mut *mut OpenVmmHyperVWorker,
-) -> HRESULT {
-    match OpenVmmWorker::spawn(config) {
-        Ok(instance) => {
-            let boxed = Box::new(AbiWorker::new(instance));
-            // SAFETY: The caller checked `worker` and transfers ownership to
-            // the ABI caller, who releases it through `destroy_worker`.
-            unsafe {
-                worker.write(Box::into_raw(boxed).cast::<OpenVmmHyperVWorker>());
-            }
-            win32::HR_OK
-        }
-        Err(err) => {
-            set_last_thread_error(format!("{err:#}"));
-            win32::hr_from_error(&err)
-        }
+) -> Result<(), CreateError> {
+    let trace = config.trace.clone();
+    let instance = OpenVmmWorker::spawn(config).map_err(|err| CreateError {
+        hr: win32::hr_from_error(&err),
+        message: format!("{err:#}"),
+        trace: Some(trace),
+    })?;
+    let boxed = Box::new(AbiWorker::new(instance));
+    // SAFETY: The caller checked `worker` and transfers ownership to the ABI
+    // caller, who releases it through `destroy_worker`.
+    unsafe {
+        worker.write(Box::into_raw(boxed).cast::<OpenVmmHyperVWorker>());
     }
+    Ok(())
 }
 
 /// Adapts a C event callback to a [`WorkerEventCallback`].
@@ -787,26 +772,20 @@ impl CCompletion {
 
     fn complete(mut self, result: Result<u64, OpError>) {
         self.pending = false;
-        self.invoke(result);
+        match result {
+            Ok(sequence) => self.invoke(win32::HR_OK, sequence),
+            // The worker traced the failure.
+            Err(err) => self.invoke(err.hr, 0),
+        }
     }
 
-    fn invoke(&self, result: Result<u64, OpError>) {
-        let (hr, sequence, message) = match result {
-            Ok(sequence) => (win32::HR_OK, sequence, None),
-            Err(err) => (err.hr, 0, Some(to_wide_nul(&err.message))),
-        };
+    fn invoke(&self, hr: HRESULT, sequence: u64) {
         ffi_try_void(|| {
             // SAFETY: The caller of the accepting function guarantees that
             // `callback` is thread-safe and that `context` stays valid until
             // the callback runs.
             unsafe {
-                (self.callback)(
-                    self.context as *mut c_void,
-                    self.operation_id,
-                    hr,
-                    sequence,
-                    message.as_ref().map_or(ptr::null(), |m| m.as_ptr()),
-                );
+                (self.callback)(self.context as *mut c_void, self.operation_id, hr, sequence);
             }
         });
     }
@@ -816,16 +795,13 @@ impl Drop for CCompletion {
     fn drop(&mut self) {
         if self.pending {
             self.pending = false;
-            self.invoke(Err(OpError {
-                hr: E_ABORT,
-                message: "operation abandoned before completion".to_owned(),
-            }));
+            VmTrace::new(String::new()).error(format_args!(
+                "operation {} abandoned before completion",
+                self.operation_id
+            ));
+            self.invoke(E_ABORT, 0);
         }
     }
-}
-
-fn to_wide_nul(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// # Safety
@@ -1133,24 +1109,19 @@ fn spawn_query_state_forwarder(abi: &AbiWorker, callback: OpenVmmHyperVOnStateFn
     abi.worker
         .driver()
         .spawn("openvmm-query-state", async move {
-            let (hr, state, message) = match query.await {
-                Ok(state) => (win32::HR_OK, OpenVmmHyperVVmState::from(state), None),
+            // `query_state` traces its own failures.
+            let (hr, state) = match query.await {
+                Ok(state) => (win32::HR_OK, OpenVmmHyperVVmState::from(state)),
                 Err(err) => (
                     win32::hr_from_error(&err),
                     OpenVmmHyperVVmState::Uninitialized,
-                    Some(to_wide_nul(&format!("{err:#}"))),
                 ),
             };
             ffi_try_void(|| {
                 // SAFETY: The caller of `query_state` guarantees that `callback`
                 // is thread-safe and `context` stays valid until the callback.
                 unsafe {
-                    callback(
-                        context as *mut c_void,
-                        hr,
-                        state,
-                        message.as_ref().map_or(ptr::null(), |m| m.as_ptr()),
-                    );
+                    callback(context as *mut c_void, hr, state);
                 }
             });
             drop(guard);
@@ -1166,48 +1137,6 @@ unsafe extern "system" fn abi_quiesce() -> HRESULT {
         Ok(()) => win32::HR_OK,
         Err(QuiesceError::Busy) => win32::hr_from_win32(ERROR_BUSY),
         Err(QuiesceError::OnRuntimeThread) => RPC_E_WRONG_THREAD,
-    })
-}
-
-/// # Safety
-///
-/// `worker` is never dereferenced. If `buffer` is non-null and
-/// `buffer_chars > 0`, `buffer` must be writable for `buffer_chars` UTF-16
-/// code units.
-unsafe extern "system" fn abi_get_last_error_message(
-    worker: *const OpenVmmHyperVWorker,
-    buffer: *mut u16,
-    buffer_chars: u32,
-) -> u32 {
-    ffi_try_u32(|| {
-        // Only failures that happen before a worker exists keep their text;
-        // a worker traces its errors to ETW instead.
-        let msg = if worker.is_null() {
-            get_last_thread_error()
-        } else {
-            String::new()
-        };
-        let encoded: Vec<u16> = msg.encode_utf16().collect();
-        if buffer.is_null() || buffer_chars == 0 {
-            return encoded.len().min(u32::MAX as usize) as u32;
-        }
-
-        let mut copy_len = encoded.len().min((buffer_chars - 1) as usize);
-        // Never leave a dangling UTF-16 high surrogate at the truncation boundary.
-        if copy_len > 0
-            && copy_len < encoded.len()
-            && (0xD800..=0xDBFF).contains(&encoded[copy_len - 1])
-        {
-            copy_len -= 1;
-        }
-
-        // SAFETY: `buffer` has space for at least `buffer_chars` `u16` elements
-        // (`copy_len + 1 <= buffer_chars`).
-        unsafe {
-            ptr::copy_nonoverlapping(encoded.as_ptr(), buffer, copy_len);
-            *buffer.add(copy_len) = 0;
-        }
-        copy_len as u32
     })
 }
 
