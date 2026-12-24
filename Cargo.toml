@@ -714,7 +714,6 @@ signal-hook = { version = "0.3", default-features = false }
 
 # --- Windows bindings ---
 ntapi = "0.4"
-win_etw_macros = "0.1"
 win_etw_provider = "0.1.11"
 win_etw_tracing = "0.1.4"
 winapi = "0.3"

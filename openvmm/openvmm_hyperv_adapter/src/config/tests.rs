@@ -40,7 +40,7 @@ const ZERO_GUID: &str = "00000000-0000-0000-0000-000000000000";
 
 // Sample serial ports.
 const COM1_PIPE: &str = r"\\.\pipe\Ubuntu-com1";
-const COM2_PIPE: &str = r"\\.\pipe\vmms-openvmm-test-com2";
+const COM2_PIPE: &str = r"\\.\pipe\openvmm-hyperv-test-com2";
 const COM1_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GRGW;;;BA)";
 const COM2_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 

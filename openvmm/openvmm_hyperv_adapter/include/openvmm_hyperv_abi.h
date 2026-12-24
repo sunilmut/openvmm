@@ -4,8 +4,9 @@
 // Canonical C/C++ header for the versioned C ABI exported by
 // `openvmm_hyperv_adapter.dll` (`openvmm/openvmm_hyperv_adapter/src/abi.rs`).
 //
-// Consumers load the DLL dynamically via `LoadLibraryExW` and resolve
-// `OpenVmmHyperVGetApi`.
+// Consumers load the DLL dynamically via `LoadLibraryExW`, resolve
+// `OpenVmmHyperVGetApi` with `GetProcAddress`, and call it with their ETW
+// provider to get the function table.
 
 #pragma once
 
@@ -283,10 +284,11 @@ typedef struct OpenVmmHyperVApiV1 {
         OpenVmmHyperVOnStateFn onState,
         void* context);
 
-    // Copies the last diagnostic UTF-16 error message for `worker` (or the
-    // calling thread's last `createWorker` error when `worker` is NULL).
-    // Passing `buffer == NULL` or `bufferChars == 0` returns the required
-    // length in UTF-16 code units excluding the terminator.
+    // Copies the calling thread's last `createWorker` error message when
+    // `worker` is NULL. A non-NULL `worker` yields an empty string because
+    // worker errors go to ETW. Passing `buffer == NULL` or `bufferChars == 0`
+    // returns the required length in UTF-16 code units excluding the
+    // terminator.
     uint32_t(WINAPI* getLastErrorMessage)(
         const OpenVmmHyperVWorker* worker,
         PWSTR buffer,
@@ -366,12 +368,34 @@ typedef struct OpenVmmHyperVApiV1 {
         void* context);
 } OpenVmmHyperVApiV1;
 
+// Host information passed to `OpenVmmHyperVGetApi`. The adapter writes its
+// TraceLogging events to the host's ETW provider.
+typedef struct OpenVmmHyperVHostParams {
+    // Must equal `sizeof(OpenVmmHyperVHostParams)`.
+    uint32_t structSize;
+    // Required nonzero GUID of the host's ETW provider.
+    GUID traceProviderId;
+    // Must be zero.
+    uint32_t reserved;
+    // Required UTF-8 NUL-terminated name of the host's ETW provider, at most
+    // 32,767 bytes long without the NUL.
+    const char* traceProviderName;
+    // Keyword set on every adapter event.
+    uint64_t traceKeyword;
+} OpenVmmHyperVHostParams;
+
+// Call before any other adapter function. The first successful call sets the
+// ETW provider in `hostParams` for the life of the DLL. A later call with the
+// same provider succeeds; a call with a different provider fails with
+// HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED) and does not write `api`.
 typedef HRESULT(WINAPI* OpenVmmHyperVGetApiFn)(
     uint32_t requestedAbiVersion,
+    const OpenVmmHyperVHostParams* hostParams,
     OpenVmmHyperVApiV1* api);
 
 HRESULT WINAPI OpenVmmHyperVGetApi(
     uint32_t requestedAbiVersion,
+    const OpenVmmHyperVHostParams* hostParams,
     OpenVmmHyperVApiV1* api);
 
 #ifdef __cplusplus

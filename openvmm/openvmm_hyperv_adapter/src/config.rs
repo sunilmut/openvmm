@@ -165,8 +165,9 @@ pub struct HostLaunchParams {
     pub log_directory: PathBuf,
     /// COM1 named-pipe server/client negotiation mode.
     pub com1_pipe_mode: SerialPipeMode,
-    /// Optional per-VM Windows access token (e.g., `NT VIRTUAL MACHINE\<VM-GUID>`
-    /// from VMMS's `WpToken`) used to launch `openvmm.exe` via `CreateProcessAsUserW`.
+    /// Optional per-VM Windows access token (e.g., Hyper-V's
+    /// `NT VIRTUAL MACHINE\<VM-GUID>` token) used to launch `openvmm.exe` via
+    /// `CreateProcessAsUserW`.
     pub worker_process_token: Option<OwnedHandle>,
     /// Optional callback for unsolicited worker events (guest halt, worker exit).
     pub on_event: Option<WorkerEventCallback>,

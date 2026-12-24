@@ -17,23 +17,35 @@
         }                                 \
     } while (0)
 
+// {f3031e4b-2be6-493e-8175-3e2c1ec085b1}: an example ETW provider. A real host
+// passes its own provider.
+static const GUID ExampleProviderId = {
+    0xf3031e4b, 0x2be6, 0x493e, {0x81, 0x75, 0x3e, 0x2c, 0x1e, 0xc0, 0x85, 0xb1}};
+
 int main(void) {
+    OpenVmmHyperVHostParams host = {0};
     OpenVmmHyperVApiV1 api = {0};
     OpenVmmHyperVCreateParams params = {0};
     OpenVmmHyperVWorker* worker = NULL;
     WCHAR error[128];
     uint32_t errorChars;
 
-    CHECK(OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION_1, NULL) == E_POINTER);
+    host.structSize = (uint32_t)sizeof(host);
+    host.traceProviderId = ExampleProviderId;
+    host.traceProviderName = "OpenVmm.HyperVAdapter.Example";
+    host.traceKeyword = 0x1;
+
+    CHECK(OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION_1, &host, NULL) == E_POINTER);
+    CHECK(OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION_1, NULL, &api) == E_POINTER);
 
     api.structSize = (uint32_t)sizeof(api);
-    CHECK(OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION_1 + 1, &api) == E_NOINTERFACE);
+    CHECK(OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION_1 + 1, &host, &api) == E_NOINTERFACE);
 
     api.structSize = (uint32_t)(sizeof(api) - sizeof(void*));
-    CHECK(OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION_1, &api) == E_INVALIDARG);
+    CHECK(OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION_1, &host, &api) == E_INVALIDARG);
 
     api.structSize = (uint32_t)sizeof(api);
-    CHECK(OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION_1, &api) == S_OK);
+    CHECK(OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION_1, &host, &api) == S_OK);
     CHECK(api.structSize == sizeof(api));
     CHECK(api.abiVersion == OPENVMM_HYPERV_ABI_VERSION_1);
     CHECK(api.createWorker != NULL);

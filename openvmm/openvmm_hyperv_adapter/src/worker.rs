@@ -444,7 +444,7 @@ pub struct OpenVmmWorker {
     process_id: u32,
     process_handle: Option<Arc<OwnedHandle>>,
     job_handle: Option<OwnedHandle>,
-    last_error: Arc<Mutex<String>>,
+    trace: Arc<VmTrace>,
     // Assigning the operation ID and sending under one lock keeps IDs
     // monotonic in queue order, which lets the actor discard late cancels.
     submit: Mutex<OpSubmitter>,
@@ -605,7 +605,6 @@ struct ActorStart {
 struct ActorBuildResources {
     driver: DefaultDriver,
     event_tx: Option<mesh::Sender<WorkerEvent>>,
-    last_error: Arc<Mutex<String>>,
     vm_alive: Arc<AtomicBool>,
     ic_cache: Arc<IcStatusCache>,
     req_rx: mesh::Receiver<WorkerRpc>,
@@ -614,7 +613,7 @@ struct ActorBuildResources {
 
 struct ActorComponents {
     job_handle: Option<OwnedHandle>,
-    last_error: Arc<Mutex<String>>,
+    trace: Arc<VmTrace>,
     req_tx: mesh::Sender<WorkerRpc>,
     control_tx: mesh::Sender<WorkerControl>,
     query: Arc<QueryClient>,
@@ -698,7 +697,7 @@ fn validate_socket_path(socket_path: &Path) -> anyhow::Result<()> {
 
 fn generate_com2_pipe_path() -> anyhow::Result<String> {
     let nonce = generate_nonce_hex()?;
-    Ok(format!(r"\\.\pipe\vmms-openvmm-{nonce}-com2"))
+    Ok(format!(r"\\.\pipe\openvmm-hyperv-{nonce}-com2"))
 }
 
 fn build_log_paths(config: &WorkerConfig, sequence: u64) -> WorkerLogPaths {
@@ -993,13 +992,11 @@ fn create_event_forwarder(
 fn create_query_client(
     driver: &DefaultDriver,
     init: &ActorInit,
-    last_error: &Arc<Mutex<String>>,
     vm_alive: Arc<AtomicBool>,
 ) -> Arc<QueryClient> {
     Arc::new(QueryClient {
         client: build_rpc_client(driver, &init.socket_path),
         vm_alive,
-        last_error: Arc::clone(last_error),
         trace: init.trace.clone(),
     })
 }
@@ -1034,7 +1031,6 @@ fn build_worker_actor(
         in_flight: None,
         cancelled: BTreeSet::new(),
         event_tx: resources.event_tx,
-        last_error: resources.last_error,
         trace: init.trace,
         socket_path: init.socket_path,
         runtime_dir: init.runtime_dir,
@@ -1048,7 +1044,7 @@ fn build_openvmm_worker(
     process_id: u32,
     process_handle: Option<OwnedHandle>,
     job_handle: Option<OwnedHandle>,
-    last_error: Arc<Mutex<String>>,
+    trace: Arc<VmTrace>,
     req_tx: mesh::Sender<WorkerRpc>,
     control_tx: mesh::Sender<WorkerControl>,
     query: Arc<QueryClient>,
@@ -1061,7 +1057,7 @@ fn build_openvmm_worker(
         process_id,
         process_handle: process_handle.map(Arc::new),
         job_handle,
-        last_error,
+        trace,
         submit: Mutex::new(OpSubmitter {
             last_op_id: 0,
             tx: req_tx,
@@ -1081,10 +1077,10 @@ fn create_actor_components(
     on_event: Option<WorkerEventCallback>,
     name_suffix: &str,
 ) -> ActorComponents {
-    let last_error = Arc::new(Mutex::new(String::new()));
+    let trace = init.trace.clone();
     let vm_alive = Arc::new(AtomicBool::new(init.create_req.is_none()));
     let ic_cache = Arc::new(IcStatusCache::default());
-    let query = create_query_client(driver, &init, &last_error, Arc::clone(&vm_alive));
+    let query = create_query_client(driver, &init, Arc::clone(&vm_alive));
     let (req_tx, req_rx) = mesh::channel();
     let (control_tx, control_rx) = mesh::channel();
     let (event_tx, event_task) = create_event_forwarder(driver, on_event, name_suffix);
@@ -1095,7 +1091,6 @@ fn create_actor_components(
         ActorBuildResources {
             driver: driver.clone(),
             event_tx,
-            last_error: Arc::clone(&last_error),
             vm_alive,
             ic_cache: Arc::clone(&ic_cache),
             req_rx,
@@ -1106,7 +1101,7 @@ fn create_actor_components(
 
     ActorComponents {
         job_handle,
-        last_error,
+        trace,
         req_tx,
         control_tx,
         query,
@@ -1161,7 +1156,7 @@ impl OpenVmmWorker {
             process_id,
             process_handle,
             components.job_handle,
-            components.last_error,
+            components.trace,
             components.req_tx,
             components.control_tx,
             components.query,
@@ -1206,11 +1201,6 @@ impl OpenVmmWorker {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_last_error_for_test(&self, msg: &str) {
-        *self.last_error.lock() = msg.to_owned();
-    }
-
     /// Returns the OS process identifier of the child `openvmm.exe` worker.
     pub fn process_id(&self) -> u32 {
         self.process_id
@@ -1228,7 +1218,7 @@ impl OpenVmmWorker {
                     .context("DuplicateHandle failed for worker process")
             });
         if let Err(err) = &res {
-            *self.last_error.lock() = format!("{err:#}");
+            self.trace.error(format_args!("{err:#}"));
         }
         res
     }
@@ -1244,7 +1234,7 @@ impl OpenVmmWorker {
                     .context("DuplicateHandle failed for worker job")
             });
         if let Err(err) = &res {
-            *self.last_error.lock() = format!("{err:#}");
+            self.trace.error(format_args!("{err:#}"));
         }
         res
     }
@@ -1383,11 +1373,6 @@ impl OpenVmmWorker {
             query.record_error(res)
         }
     }
-
-    /// Returns a copy of the most recent error message recorded on this worker.
-    pub fn last_error(&self) -> String {
-        self.last_error.lock().clone()
-    }
 }
 
 impl Drop for OpenVmmWorker {
@@ -1481,7 +1466,6 @@ struct WorkerActor {
     /// Cancel requests for operations that are still queued.
     cancelled: BTreeSet<OpId>,
     event_tx: Option<mesh::Sender<WorkerEvent>>,
-    last_error: Arc<Mutex<String>>,
     trace: Arc<VmTrace>,
     socket_path: PathBuf,
     runtime_dir: Option<PathBuf>,
@@ -1584,9 +1568,7 @@ impl WorkerActor {
     }
 
     fn record_error(&self, err: &anyhow::Error) {
-        let msg = format!("{err:#}");
-        self.trace.error(&msg);
-        *self.last_error.lock() = msg;
+        self.trace.error(format_args!("{err:#}"));
     }
 
     fn take_cancelled(&mut self, op_id: OpId) -> bool {
@@ -1786,7 +1768,6 @@ impl WorkerActor {
             }
             _ => {}
         }
-        self.last_error.lock().clear();
         let sequence = self.next_sequence();
         self.trace.info(format_args!(
             "Op {op_id}: {} completed (#{sequence})",
@@ -2375,7 +2356,6 @@ async fn teardown_vm(client: &Client, trace: &VmTrace) {
 struct QueryClient {
     client: Client,
     vm_alive: Arc<AtomicBool>,
-    last_error: Arc<Mutex<String>>,
     trace: Arc<VmTrace>,
 }
 
@@ -2387,14 +2367,10 @@ impl QueryClient {
         Ok(())
     }
 
-    /// Records failures only. Unlike the actor, a successful query never
-    /// clears the last error, so a concurrent query cannot erase the error of
-    /// a failed state operation before the host reads it.
+    /// Traces a failed query and returns `res` unchanged.
     fn record_error<T>(&self, res: anyhow::Result<T>) -> anyhow::Result<T> {
         if let Err(err) = &res {
-            let msg = format!("{err:#}");
-            self.trace.error(&msg);
-            *self.last_error.lock() = msg;
+            self.trace.error(format_args!("{err:#}"));
         }
         res
     }

@@ -18,6 +18,8 @@ use crate::config::WorkerConfig;
 use crate::hcs_schema::MAX_HCS_JSON_BYTES;
 use crate::runtime;
 use crate::runtime::QuiesceError;
+use crate::trace;
+use crate::trace::HostProvider;
 use crate::trace::VmTrace;
 use crate::win32;
 use crate::worker::FormattedKvpIpInfo;
@@ -32,10 +34,12 @@ use crate::worker::WorkerEventCallback;
 use crate::worker::WorkerEventKind;
 use crate::worker::WorkerOp;
 use futures::StreamExt as _;
+use guid::Guid;
 use pal_async::task::Spawn as _;
 use std::any::Any;
 use std::cell::RefCell;
 use std::ffi::OsString;
+use std::ffi::c_char;
 use std::ffi::c_void;
 use std::future::Future;
 use std::os::windows::ffi::OsStringExt as _;
@@ -46,6 +50,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::E_ABORT;
+use windows_sys::Win32::Foundation::ERROR_ALREADY_INITIALIZED;
 use windows_sys::Win32::Foundation::ERROR_BUSY;
 use windows_sys::Win32::Foundation::ERROR_INVALID_STATE;
 use windows_sys::Win32::Foundation::HANDLE;
@@ -461,8 +466,10 @@ pub struct OpenVmmHyperVApiV1 {
         on_state: Option<OpenVmmHyperVOnStateFn>,
         context: *mut c_void,
     ) -> HRESULT,
-    /// Copies the worker's most recent UTF-16 error message into `buffer`.
-    /// Returns the number of UTF-16 code units written (excluding NUL).
+    /// Copies the calling thread's most recent UTF-16 error message into
+    /// `buffer` when `worker` is null. A non-null `worker` yields an empty
+    /// string because worker errors go to ETW. Returns the number of UTF-16
+    /// code units written (excluding NUL).
     pub get_last_error_message: unsafe extern "system" fn(
         worker: *const OpenVmmHyperVWorker,
         buffer: *mut u16,
@@ -564,9 +571,37 @@ pub type OpenVmmHyperVOpFn = unsafe extern "system" fn(
     operation_id: *mut u64,
 ) -> HRESULT;
 
+/// Host information passed to [`OpenVmmHyperVGetApi`].
+///
+/// The adapter writes its TraceLogging events to the host's ETW provider.
+#[repr(C)]
+pub struct OpenVmmHyperVHostParams {
+    /// Must equal `size_of::<OpenVmmHyperVHostParams>() as u32`.
+    pub struct_size: u32,
+    /// Required nonzero GUID of the host's ETW provider.
+    pub trace_provider_id: Guid,
+    /// Reserved; must be zero.
+    pub reserved: u32,
+    /// Required UTF-8 NUL-terminated name of the host's ETW provider, at most
+    /// 32,767 bytes long without the NUL.
+    pub trace_provider_name: *const c_char,
+    /// Keyword set on every adapter event.
+    pub trace_keyword: u64,
+}
+
 /// Primary DLL entry point returning the versioned [`OpenVmmHyperVApiV1`] table.
 ///
+/// The host finds this export with `GetProcAddress` and calls it before any
+/// other adapter function. The first successful call sets the ETW provider in
+/// `host_params` for the life of the DLL. A later call with the same provider
+/// succeeds; a call with a different provider fails with
+/// `HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED)` and does not write `api`.
+///
 /// # Safety
+///
+/// `host_params` must point to a properly aligned, readable
+/// [`OpenVmmHyperVHostParams`] whose `trace_provider_name` is null or points
+/// to a NUL-terminated string.
 ///
 /// `api` must point to properly aligned writable storage for an
 /// [`OpenVmmHyperVApiV1`]. Its `struct_size` field must be initialized and
@@ -574,15 +609,26 @@ pub type OpenVmmHyperVOpFn = unsafe extern "system" fn(
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn OpenVmmHyperVGetApi(
     requested_abi_version: u32,
+    host_params: *const OpenVmmHyperVHostParams,
     api: *mut OpenVmmHyperVApiV1,
 ) -> HRESULT {
     ffi_try_hr(|| {
-        if api.is_null() {
+        if host_params.is_null() || api.is_null() {
             return win32::HR_POINTER;
         }
         if requested_abi_version != OPENVMM_HYPERV_ABI_VERSION {
             return win32::HR_NOINTERFACE;
         }
+
+        // Validate `host_params` before reading `api`. A caller built for the
+        // earlier two-parameter signature passes its function table as
+        // `host_params`, and the table's `struct_size` does not match.
+        // SAFETY: The caller guarantees that `host_params` is aligned and
+        // readable.
+        let host = match unsafe { read_host_params(host_params) } {
+            Ok(host) => host,
+            Err(hr) => return hr,
+        };
 
         // SAFETY: The caller guarantees that `api` is aligned and that its
         // `struct_size` field is initialized and readable.
@@ -590,6 +636,16 @@ pub unsafe extern "system" fn OpenVmmHyperVGetApi(
         let expected_size = size_of::<OpenVmmHyperVApiV1>() as u32;
         if struct_size < expected_size {
             return win32::HR_INVALIDARG;
+        }
+
+        if trace::set_host_provider(&host).is_err() {
+            // This event goes to the provider set by the first call.
+            VmTrace::new(String::new()).warn(format_args!(
+                "OpenVmmHyperVGetApi rejected ETW provider {} {{{}}} with keyword \
+                 {:#x}: the adapter already uses a different provider",
+                host.name, host.id, host.keyword
+            ));
+            return win32::hr_from_win32(ERROR_ALREADY_INITIALIZED);
         }
 
         let table = api_v1_table(expected_size);
@@ -1772,9 +1828,8 @@ unsafe extern "system" fn abi_quiesce() -> HRESULT {
 
 /// # Safety
 ///
-/// `worker` must be null (to read the calling thread's last creation/FFI error)
-/// or a live handle returned by `abi_create_worker`. If `buffer` is non-null
-/// and `buffer_chars > 0`, `buffer` must be writable for `buffer_chars` UTF-16
+/// `worker` is never dereferenced. If `buffer` is non-null and
+/// `buffer_chars > 0`, `buffer` must be writable for `buffer_chars` UTF-16
 /// code units.
 unsafe extern "system" fn abi_get_last_error_message(
     worker: *const OpenVmmHyperVWorker,
@@ -1782,11 +1837,12 @@ unsafe extern "system" fn abi_get_last_error_message(
     buffer_chars: u32,
 ) -> u32 {
     ffi_try_u32(|| {
+        // Only failures that happen before a worker exists keep their text;
+        // a worker traces its errors to ETW instead.
         let msg = if worker.is_null() {
             get_last_thread_error()
         } else {
-            // SAFETY: `worker` is a live handle returned by `abi_create_worker`.
-            unsafe { (*worker.cast::<AbiWorker>()).worker.last_error() }
+            String::new()
         };
         let encoded: Vec<u16> = msg.encode_utf16().collect();
         if buffer.is_null() || buffer_chars == 0 {
@@ -1866,6 +1922,69 @@ unsafe fn read_required_wide_path(ptr: *const u16) -> Result<PathBuf, HRESULT> {
         Some(s) => Ok(PathBuf::from(s)),
         None => Err(win32::HR_INVALIDARG),
     }
+}
+
+/// Reads and validates [`OpenVmmHyperVHostParams`].
+///
+/// # Safety
+///
+/// `params` must be aligned, and its `struct_size` field must be readable. If
+/// `struct_size` is correct, the whole structure must be readable, and
+/// `trace_provider_name` must be null or point to a NUL-terminated string.
+unsafe fn read_host_params(
+    params: *const OpenVmmHyperVHostParams,
+) -> Result<HostProvider, HRESULT> {
+    // SAFETY: The caller guarantees that `struct_size` is aligned and
+    // readable.
+    let struct_size = unsafe { ptr::addr_of!((*params).struct_size).read() };
+    if struct_size != size_of::<OpenVmmHyperVHostParams>() as u32 {
+        return Err(win32::HR_INVALIDARG);
+    }
+    // SAFETY: The size check passed, so the caller guarantees that the whole
+    // structure is readable.
+    let params = unsafe { &*params };
+    if params.reserved != 0 || params.trace_provider_id == Guid::ZERO {
+        return Err(win32::HR_INVALIDARG);
+    }
+    // SAFETY: The caller guarantees that `trace_provider_name` is null or
+    // points to a NUL-terminated string.
+    let name = unsafe { read_provider_name(params.trace_provider_name) }?;
+    Ok(HostProvider {
+        id: params.trace_provider_id,
+        name,
+        keyword: params.trace_keyword,
+    })
+}
+
+/// Reads a nonempty UTF-8 provider name of at most
+/// [`trace::MAX_PROVIDER_NAME_BYTES`] bytes.
+///
+/// # Safety
+///
+/// If non-null, `ptr` must point to a NUL-terminated string.
+unsafe fn read_provider_name(ptr: *const c_char) -> Result<String, HRESULT> {
+    if ptr.is_null() {
+        return Err(win32::HR_INVALIDARG);
+    }
+    let ptr = ptr.cast::<u8>();
+    let mut len = 0;
+    // Scan at most one byte past the longest valid name.
+    while len <= trace::MAX_PROVIDER_NAME_BYTES {
+        // SAFETY: The caller guarantees a NUL terminator, and the scan stops
+        // at the first one.
+        if unsafe { *ptr.add(len) } == 0 {
+            break;
+        }
+        len += 1;
+    }
+    if len == 0 || len > trace::MAX_PROVIDER_NAME_BYTES {
+        return Err(win32::HR_INVALIDARG);
+    }
+    // SAFETY: `ptr` has `len` readable bytes before the NUL.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|_| win32::HR_INVALIDARG)
 }
 
 #[cfg(test)]

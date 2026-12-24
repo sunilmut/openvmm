@@ -392,7 +392,7 @@ fn post_power_off_lifecycle_operations_are_rejected_cleanly() {
     // Operations requiring a created VM fail cleanly with recorded diagnostics.
     let err = block_on(worker.run(WorkerOp::Start)).expect_err("start after power off");
     assert_eq!(err.hr, hr_from_win32(ERROR_INVALID_STATE));
-    assert!(worker.last_error().contains("already been torn down"));
+    assert!(err.message.contains("already been torn down"));
     assert_rejected(worker, WorkerOp::Pause);
     assert_rejected(worker, WorkerOp::Resume);
     assert_rejected(
@@ -540,7 +540,7 @@ fn generate_nonce_hex_produces_unique_32_hex_chars() {
 fn com2_pipe_paths_use_independent_nonces() {
     let first = generate_com2_pipe_path().expect("first COM2 pipe path");
     let second = generate_com2_pipe_path().expect("second COM2 pipe path");
-    let prefix = r"\\.\pipe\vmms-openvmm-";
+    let prefix = r"\\.\pipe\openvmm-hyperv-";
     let first_nonce = first
         .strip_prefix(prefix)
         .and_then(|path| path.strip_suffix("-com2"))

@@ -1,32 +1,227 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! TraceLogging diagnostics for the Hyper-V management service.
+//! TraceLogging diagnostics written to the host's ETW provider.
+//!
+//! The host passes its provider GUID, name, and keyword to
+//! `OpenVmmHyperVGetApi`. Each [`VmTrace`] registers that provider and writes
+//! `OpenVmmAdapter` events with two UTF-8 fields, `VmId` and `Message`, so
+//! adapter events appear in the host's trace.
+//!
+//! The provider is known only at run time, so the adapter encodes the
+//! TraceLogging metadata itself instead of using `win_etw_macros`. The
+//! encoding is public: see "How to send a TraceLogging event to ETW", "How to
+//! encode metadata", and the `TlgIn_t` and `TlgOut_t` enumerations in the
+//! Windows SDK header `TraceLoggingProvider.h`, and
+//! [Provider Traits](https://learn.microsoft.com/windows/win32/etw/provider-traits).
+//! The event metadata is byte-identical to the `win_etw_macros` output for the
+//! same event. `win_etw_provider` registers the provider and writes the
+//! events.
 
+use guid::Guid;
 use std::fmt::Display;
-use win_etw_macros::trace_logging_provider;
-use win_etw_provider::EventOptions;
+use std::sync::OnceLock;
+use win_etw_provider::EtwProvider;
+use win_etw_provider::EventDataDescriptor;
+use win_etw_provider::EventDescriptor;
 use win_etw_provider::Level;
+use win_etw_provider::Provider as _;
+use windows_sys::Win32::System::Diagnostics::Etw::TDH_INTYPE_MANIFEST_COUNTEDANSISTRING;
+use windows_sys::Win32::System::Diagnostics::Etw::TDH_OUTTYPE_UTF8;
 
-// HyperVManagementTrace and Keyword::VirtualMachine in VMMS.
-#[trace_logging_provider(
-    name = "Microsoft.Windows.HyperV.Management",
-    guid = "4ddf50d0-75de-4fbe-8f08-f8936638e7a1"
-)]
-trait Vmms {
-    #[event(level = "info", keyword = 0x40)]
-    fn OpenVmmAdapter(VmId: &str, Message: &str);
+/// Maximum length of a provider name in bytes, excluding the NUL terminator.
+pub(crate) const MAX_PROVIDER_NAME_BYTES: usize = 32_767;
+
+/// ETW provider supplied by the host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HostProvider {
+    /// Provider GUID.
+    pub(crate) id: Guid,
+    /// Nonempty UTF-8 provider name without NUL characters, at most
+    /// [`MAX_PROVIDER_NAME_BYTES`] long.
+    pub(crate) name: String,
+    /// Keyword set on every event.
+    pub(crate) keyword: u64,
 }
 
-/// The last worker reference drops the registration before DLL unload.
+/// Error returned when the adapter already writes to a different provider.
+#[derive(Debug)]
+pub(crate) struct ProviderAlreadySet;
+
+/// The host's provider and its encoded provider traits.
+struct Identity {
+    host: HostProvider,
+    traits: Box<[u8]>,
+}
+
+impl Identity {
+    fn new(host: HostProvider) -> Self {
+        let traits = provider_traits(&host.name).into();
+        Self { host, traits }
+    }
+}
+
+static IDENTITY: OnceLock<Identity> = OnceLock::new();
+
+/// Sets the provider that every later [`VmTrace`] writes to.
+///
+/// The first call wins. A later call with the same provider succeeds; a call
+/// with a different provider fails.
+pub(crate) fn set_host_provider(host: &HostProvider) -> Result<(), ProviderAlreadySet> {
+    let identity = IDENTITY.get_or_init(|| Identity::new(host.clone()));
+    if identity.host == *host {
+        Ok(())
+    } else {
+        Err(ProviderAlreadySet)
+    }
+}
+
+#[cfg(not(test))]
+fn identity() -> Option<&'static Identity> {
+    IDENTITY.get()
+}
+
+// Unit tests write to a test provider instead of a host's provider.
+#[cfg(test)]
+fn identity() -> Option<&'static Identity> {
+    Some(IDENTITY.get_or_init(|| Identity::new(test_host_provider())))
+}
+
+/// Provider that unit tests write to.
+#[cfg(test)]
+pub(crate) fn test_host_provider() -> HostProvider {
+    HostProvider {
+        id: guid::guid!("26aa5241-4589-4781-a7d6-11fabb8debd0"),
+        name: "OpenVmm.HyperVAdapter.Test".to_owned(),
+        keyword: 0x1,
+    }
+}
+
+/// `WINEVENT_CHANNEL_TRACELOGGING` (`winmeta.h`), the default channel of a
+/// TraceLogging event.
+const CHANNEL_TRACELOGGING: u8 = 11;
+
+/// `_TlgInChain`: the field metadata includes an `OutType` byte.
+const IN_CHAIN: u8 = 0x80;
+
+/// `_TlgInTypeMask`: an `InType` uses the low 5 bits; the other bits are
+/// flags.
+const IN_TYPE_MASK: u8 = 31;
+
+/// `TlgInCOUNTEDANSISTRING`, equal to `TDH_INTYPE_MANIFEST_COUNTEDANSISTRING`
+/// (`tdh.h`): a `UINT16` byte count followed by the bytes.
+const IN_COUNTED_ANSI_STRING: u8 = in_type(TDH_INTYPE_MANIFEST_COUNTEDANSISTRING);
+
+/// `TlgOutUTF8`, equal to `TDH_OUTTYPE_UTF8` (`tdh.h`).
+const OUT_UTF8: u8 = out_type(TDH_OUTTYPE_UTF8);
+
+const fn in_type(value: i32) -> u8 {
+    assert!(value > 0 && value <= IN_TYPE_MASK as i32);
+    value as u8
+}
+
+// `OutType` uses the low 7 bits; the high bit (`_TlgOutChain`) is a flag.
+const fn out_type(value: i32) -> u8 {
+    assert!(value > 0 && value < 0x80);
+    value as u8
+}
+
+const EVENT_NAME: &str = "OpenVmmAdapter";
+
+/// Field names. Each field is a `TraceLoggingCountedUtf8String`.
+const EVENT_FIELDS: [&str; 2] = ["VmId", "Message"];
+
+/// `EventMetadata`, encoded at compile time.
+static EVENT_METADATA: [u8; event_metadata_len(EVENT_NAME, &EVENT_FIELDS)] =
+    event_metadata(EVENT_NAME, &EVENT_FIELDS);
+
+/// Returns the size of `EventMetadata`: `UINT16 Size`, one `Extension` byte,
+/// the NUL-terminated event name, and for each field the NUL-terminated name,
+/// `InType`, and `OutType`.
+const fn event_metadata_len(name: &str, fields: &[&str]) -> usize {
+    let mut len = 2 + 1 + name.len() + 1;
+    let mut i = 0;
+    while i < fields.len() {
+        len += fields[i].len() + 1 + 2;
+        i += 1;
+    }
+    assert!(len <= u16::MAX as usize, "event metadata is too large");
+    len
+}
+
+/// Encodes `EventMetadata` for an event whose fields are counted UTF-8
+/// strings.
+const fn event_metadata<const N: usize>(name: &str, fields: &[&str]) -> [u8; N] {
+    assert!(N == event_metadata_len(name, fields));
+    let mut metadata = [0; N];
+    let size = (N as u16).to_le_bytes();
+    metadata[0] = size[0];
+    metadata[1] = size[1];
+    // `metadata[2]` is the `Extension` byte. Zero means no event tags.
+    let mut at = put_name(&mut metadata, 3, name);
+    let mut i = 0;
+    while i < fields.len() {
+        at = put_name(&mut metadata, at, fields[i]);
+        metadata[at] = IN_COUNTED_ANSI_STRING | IN_CHAIN;
+        metadata[at + 1] = OUT_UTF8;
+        at += 2;
+        i += 1;
+    }
+    metadata
+}
+
+/// Writes `name` and a NUL terminator at `at`; returns the next offset.
+const fn put_name<const N: usize>(metadata: &mut [u8; N], mut at: usize, name: &str) -> usize {
+    let bytes = name.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        assert!(bytes[i] != 0, "names must not contain NUL");
+        metadata[at] = bytes[i];
+        at += 1;
+        i += 1;
+    }
+    metadata[at] = 0;
+    at + 1
+}
+
+/// The largest provider traits blob: the `UINT16` size, the longest name, and
+/// its NUL.
+const MAX_PROVIDER_TRAITS_BYTES: usize = 2 + MAX_PROVIDER_NAME_BYTES + 1;
+
+// Provider traits store their total size in a `UINT16`.
+const _: () = assert!(MAX_PROVIDER_TRAITS_BYTES <= u16::MAX as usize);
+
+/// Encodes provider traits: `UINT16 TraitsSize`, the UTF-8 provider name, and
+/// a NUL, with no other traits.
+fn provider_traits(name: &str) -> Vec<u8> {
+    debug_assert!(!name.is_empty() && name.len() <= MAX_PROVIDER_NAME_BYTES);
+    let size = 2 + name.len() + 1;
+    let mut traits = Vec::with_capacity(size);
+    traits.extend_from_slice(&(size as u16).to_le_bytes());
+    traits.extend_from_slice(name.as_bytes());
+    traits.push(0);
+    traits
+}
+
+/// A registration of the host's provider.
+struct HostEtw {
+    identity: &'static Identity,
+    provider: EtwProvider,
+}
+
+/// Writes events for one VM. The last worker reference drops the
+/// registration before DLL unload.
 pub(crate) struct VmTrace {
     pub(crate) vm_id: String,
-    provider: Vmms,
+    etw: Option<HostEtw>,
 }
 
 // Leave room for TraceLogging metadata, the VM ID, and ETW headers even
 // when a diagnostic includes a long path or an error returned by the worker.
 const MAX_MESSAGE_BYTES: usize = 32 * 1024;
+
+// Field lengths are `UINT16` byte counts.
+const _: () = assert!(MAX_MESSAGE_BYTES <= u16::MAX as usize);
 
 fn bounded(message: &str) -> &str {
     &message[..message.floor_char_boundary(MAX_MESSAGE_BYTES)]
@@ -34,25 +229,56 @@ fn bounded(message: &str) -> &str {
 
 impl VmTrace {
     pub(crate) fn new(vm_id: String) -> Self {
-        let provider = Vmms::new_err().unwrap_or_else(|err| {
-            tracing::warn!(?err, "could not register the VMMS ETW provider");
-            Vmms::null()
+        let etw = identity().and_then(|identity| {
+            match EtwProvider::new(&identity.host.id.into()) {
+                Ok(mut provider) => {
+                    // Like `win_etw_macros`, keep writing events if this fails.
+                    if let Err(err) = provider.set_provider_traits(&identity.traits) {
+                        tracing::warn!(?err, "could not set the ETW provider traits");
+                    }
+                    Some(HostEtw { identity, provider })
+                }
+                Err(err) => {
+                    tracing::warn!(?err, "could not register the host ETW provider");
+                    None
+                }
+            }
         });
-        Self { vm_id, provider }
+        Self { vm_id, etw }
     }
 
     fn write(&self, level: Level, message: impl Display) {
-        if self.provider.OpenVmmAdapter_is_enabled(Some(level)) {
-            let options = EventOptions {
-                level: Some(level),
-                ..Default::default()
-            };
-            self.provider.OpenVmmAdapter(
-                Some(&options),
-                &self.vm_id,
-                bounded(&message.to_string()),
-            );
+        let Some(etw) = &self.etw else {
+            return;
+        };
+        let keyword = etw.identity.host.keyword;
+        if !etw.provider.is_enabled(level.0, keyword) {
+            return;
         }
+        let message = message.to_string();
+        let (vm_id, message) = (bounded(&self.vm_id), bounded(&message));
+        let (vm_id_len, message_len) = (vm_id.len() as u16, message.len() as u16);
+        let descriptor = EventDescriptor {
+            id: 0,
+            version: 0,
+            channel: CHANNEL_TRACELOGGING,
+            level,
+            opcode: 0,
+            task: 0,
+            keyword,
+        };
+        etw.provider.write(
+            None,
+            &descriptor,
+            &[
+                EventDataDescriptor::for_provider_metadata(&etw.identity.traits),
+                EventDataDescriptor::for_event_metadata(&EVENT_METADATA),
+                EventDataDescriptor::from(&vm_id_len),
+                EventDataDescriptor::from(vm_id),
+                EventDataDescriptor::from(&message_len),
+                EventDataDescriptor::from(message),
+            ],
+        );
     }
 
     pub(crate) fn info(&self, message: impl Display) {
@@ -76,5 +302,118 @@ mod tests {
     fn long_diagnostics_end_at_a_utf8_boundary() {
         let prefix = "a".repeat(MAX_MESSAGE_BYTES - 1);
         assert_eq!(bounded(&format!("{prefix}\u{e9}")), prefix);
+    }
+
+    // `win_etw_macros` generated these event bytes. The traits are a `u16`
+    // size that counts itself, then the NUL-terminated provider name.
+    #[test]
+    fn metadata_matches_win_etw_macros() {
+        assert_eq!(
+            EVENT_METADATA.as_slice(),
+            b"\x23\x00\x00OpenVmmAdapter\0VmId\0\x97\x23Message\0\x97\x23"
+        );
+        assert_eq!(
+            provider_traits(&test_host_provider().name),
+            b"\x1d\x00OpenVmm.HyperVAdapter.Test\0"
+        );
+    }
+
+    // UNSAFETY: Calls `TdhGetEventInformation` to decode the metadata the way
+    // trace consumers do.
+    #[expect(unsafe_code)]
+    #[test]
+    fn tdh_decodes_metadata() {
+        use std::ptr::null;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Diagnostics::Etw::DecodingSourceTlg;
+        use windows_sys::Win32::System::Diagnostics::Etw::EVENT_HEADER_EXT_TYPE_EVENT_SCHEMA_TL;
+        use windows_sys::Win32::System::Diagnostics::Etw::EVENT_HEADER_EXT_TYPE_PROV_TRAITS;
+        use windows_sys::Win32::System::Diagnostics::Etw::EVENT_HEADER_EXTENDED_DATA_ITEM;
+        use windows_sys::Win32::System::Diagnostics::Etw::EVENT_PROPERTY_INFO;
+        use windows_sys::Win32::System::Diagnostics::Etw::EVENT_RECORD;
+        use windows_sys::Win32::System::Diagnostics::Etw::PropertyStruct;
+        use windows_sys::Win32::System::Diagnostics::Etw::TDH_INTYPE_COUNTEDANSISTRING;
+        use windows_sys::Win32::System::Diagnostics::Etw::TRACE_EVENT_INFO;
+        use windows_sys::Win32::System::Diagnostics::Etw::TdhGetEventInformation;
+
+        let provider = test_host_provider();
+        let traits = provider_traits(&provider.name);
+        let item = |ext_type: u32, data: &[u8]| EVENT_HEADER_EXTENDED_DATA_ITEM {
+            ExtType: ext_type as u16,
+            DataSize: data.len() as u16,
+            DataPtr: data.as_ptr() as u64,
+            ..Default::default()
+        };
+        let mut items = [
+            item(EVENT_HEADER_EXT_TYPE_EVENT_SCHEMA_TL, &EVENT_METADATA),
+            item(EVENT_HEADER_EXT_TYPE_PROV_TRAITS, &traits),
+        ];
+        let record = EVENT_RECORD {
+            ExtendedDataCount: items.len() as u16,
+            ExtendedData: items.as_mut_ptr(),
+            ..Default::default()
+        };
+
+        let mut size = 0;
+        // SAFETY: `record` points to `items`, which point to live buffers. A
+        // null buffer asks for the required size.
+        let status = unsafe { TdhGetEventInformation(&record, 0, null(), null_mut(), &mut size) };
+        assert_eq!(status, ERROR_INSUFFICIENT_BUFFER);
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+        // SAFETY: As above, and `buffer` holds `size` bytes aligned for
+        // `TRACE_EVENT_INFO`.
+        let status = unsafe {
+            TdhGetEventInformation(&record, 0, null(), buffer.as_mut_ptr().cast(), &mut size)
+        };
+        assert_eq!(status, ERROR_SUCCESS);
+
+        let info = buffer.as_ptr().cast::<TRACE_EVENT_INFO>();
+        // SAFETY: TDH wrote a `TRACE_EVENT_INFO` with `PropertyCount`
+        // property entries to `buffer`.
+        let (info, properties) = unsafe {
+            let first =
+                std::ptr::addr_of!((*info).EventPropertyInfoArray).cast::<EVENT_PROPERTY_INFO>();
+            let count = (*info).PropertyCount as usize;
+            (info.read(), std::slice::from_raw_parts(first, count))
+        };
+        // TDH stores NUL-terminated UTF-16 strings at byte offsets from the
+        // start of `buffer`.
+        let bytes: Vec<u8> = buffer.iter().flat_map(|word| word.to_ne_bytes()).collect();
+        let text = |offset: u32| {
+            let (units, _) = bytes[offset as usize..].as_chunks::<2>();
+            let units: Vec<u16> = units
+                .iter()
+                .map(|&unit| u16::from_ne_bytes(unit))
+                .take_while(|&unit| unit != 0)
+                .collect();
+            String::from_utf16(&units).unwrap()
+        };
+
+        assert_eq!(info.DecodingSource, DecodingSourceTlg);
+        assert_eq!(text(info.ProviderNameOffset), provider.name);
+        // TDH reports the TraceLogging event name as the task name.
+        assert_eq!(text(info.TaskNameOffset), EVENT_NAME);
+        let fields: Vec<_> = properties
+            .iter()
+            .map(|property| {
+                assert_eq!(property.Flags & PropertyStruct, 0);
+                // SAFETY: A property that is not a structure uses
+                // `nonStructType`.
+                let field = unsafe { property.Anonymous1.nonStructType };
+                (text(property.NameOffset), field.InType, field.OutType)
+            })
+            .collect();
+        // TDH reports `TDH_INTYPE_MANIFEST_COUNTEDANSISTRING` as
+        // `TDH_INTYPE_COUNTEDANSISTRING`.
+        let expected = EVENT_FIELDS.map(|name| {
+            (
+                name.to_owned(),
+                TDH_INTYPE_COUNTEDANSISTRING as u16,
+                TDH_OUTTYPE_UTF8 as u16,
+            )
+        });
+        assert_eq!(fields, expected);
     }
 }
