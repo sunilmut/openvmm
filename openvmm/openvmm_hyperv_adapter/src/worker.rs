@@ -62,6 +62,7 @@ use std::task::ready;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::E_ABORT;
 use windows_sys::Win32::Foundation::ERROR_INVALID_STATE;
+use windows_sys::Win32::Foundation::ERROR_NOT_READY;
 use windows_sys::Win32::Foundation::ERROR_PROCESS_ABORTED;
 use windows_sys::Win32::Foundation::ERROR_TIMEOUT;
 use windows_sys::Win32::Foundation::HANDLE;
@@ -285,10 +286,24 @@ impl std::fmt::Display for OpTimedOut {
 
 impl std::error::Error for OpTimedOut {}
 
+/// Marks a guest power request that the guest cannot accept yet.
+#[derive(Debug)]
+struct GuestNotReady;
+
+impl std::fmt::Display for GuestNotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("guest is not ready for the power request")
+    }
+}
+
+impl std::error::Error for GuestNotReady {}
+
 /// Maps a failed operation's error to the HRESULT reported to the host.
 fn op_failure_hr(err: &anyhow::Error) -> HRESULT {
     if err.downcast_ref::<OpTimedOut>().is_some() {
         win32::hr_from_win32(ERROR_TIMEOUT)
+    } else if err.downcast_ref::<GuestNotReady>().is_some() {
+        win32::hr_from_win32(ERROR_NOT_READY)
     } else {
         win32::hr_from_error(err)
     }
@@ -1699,9 +1714,23 @@ async fn guest_shutdown(
         .timeout(Some(RPC_CALL_TIMEOUT))
         .start(vmservice::Vm::ShutdownVm, req)
         .await
-        .map_err(|status| {
-            anyhow::anyhow!("Hyper-V IC ShutdownVM({operation:?}) failed: {status:?}")
-        })
+        .map_err(|status| guest_shutdown_error(operation, status))
+}
+
+fn guest_shutdown_error(
+    operation: GuestPowerOp,
+    status: mesh_rpc::service::Status,
+) -> anyhow::Error {
+    let not_ready = status.code == mesh_rpc::service::Code::FailedPrecondition as i32;
+    let err = anyhow::anyhow!("Hyper-V IC ShutdownVM({operation:?}) failed: {status:?}");
+    // `openvmm.exe` returns FailedPrecondition when the guest cannot take the
+    // request, for example before its Shutdown IC connects. The Hyper-V worker
+    // reports this case as E_NOTREADY, so the host may retry later.
+    if not_ready {
+        err.context(GuestNotReady)
+    } else {
+        err
+    }
 }
 
 async fn graceful_shutdown(
