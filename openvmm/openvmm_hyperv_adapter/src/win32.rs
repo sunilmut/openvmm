@@ -17,9 +17,8 @@
 //!   mitigations.
 
 // UNSAFETY: Calling Windows C APIs not wrapped directly by `pal::windows`
-// (`WaitNamedPipeW`, `GetTokenInformation`, `ConvertSidToStringSidW`,
-// `SetNamedSecurityInfoW`, `GetSecurityDescriptorDacl`, `DuplicateTokenEx`,
-// `AdjustTokenPrivileges`, `GetExitCodeProcess`).
+// (`WaitNamedPipeW`, `SetNamedSecurityInfoW`, `GetSecurityDescriptorDacl`,
+// `DuplicateTokenEx`, `AdjustTokenPrivileges`, `GetExitCodeProcess`).
 #![expect(unsafe_code)]
 
 use pal::windows::BorrowedHandleExt as _;
@@ -31,6 +30,7 @@ use pal::windows::process::MitigationPolicyAction;
 use pal::windows::process::Stdio;
 use pal::windows::security::LocalSecurityDescriptor;
 use pal::windows::security::create_directory_with_security;
+use pal::windows::security::token_user_sid;
 use std::ffi::OsStr;
 use std::io;
 use std::os::windows::ffi::OsStrExt as _;
@@ -52,28 +52,23 @@ use windows_sys::Win32::Foundation::E_POINTER;
 use windows_sys::Win32::Foundation::E_UNEXPECTED;
 use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
-use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 use windows_sys::Win32::Foundation::ERROR_SEM_TIMEOUT;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Foundation::LUID;
-use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Foundation::S_OK;
 use windows_sys::Win32::Foundation::STILL_ACTIVE;
 use windows_sys::Win32::Security::ACL;
 use windows_sys::Win32::Security::AdjustTokenPrivileges;
-use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::Authorization::SE_FILE_OBJECT;
 use windows_sys::Win32::Security::Authorization::SetNamedSecurityInfoW;
 use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::DuplicateTokenEx;
 use windows_sys::Win32::Security::GetSecurityDescriptorDacl;
-use windows_sys::Win32::Security::GetTokenInformation;
 use windows_sys::Win32::Security::LUID_AND_ATTRIBUTES;
 use windows_sys::Win32::Security::LookupPrivilegeValueW;
 use windows_sys::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION;
-use windows_sys::Win32::Security::PSID;
 use windows_sys::Win32::Security::SE_PRIVILEGE_ENABLED;
 use windows_sys::Win32::Security::SecurityImpersonation;
 use windows_sys::Win32::Security::TOKEN_ADJUST_DEFAULT;
@@ -83,9 +78,7 @@ use windows_sys::Win32::Security::TOKEN_ASSIGN_PRIMARY;
 use windows_sys::Win32::Security::TOKEN_DUPLICATE;
 use windows_sys::Win32::Security::TOKEN_PRIVILEGES;
 use windows_sys::Win32::Security::TOKEN_QUERY;
-use windows_sys::Win32::Security::TOKEN_USER;
 use windows_sys::Win32::Security::TokenPrimary;
-use windows_sys::Win32::Security::TokenUser;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_sys::Win32::Storage::FileSystem::SECURITY_ANONYMOUS;
 use windows_sys::Win32::Storage::FileSystem::SECURITY_SQOS_PRESENT;
@@ -93,7 +86,6 @@ use windows_sys::Win32::System::Pipes::NMPWAIT_NOWAIT;
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 use windows_sys::core::HRESULT;
-use windows_sys::core::PWSTR;
 
 /// Windows `S_OK`.
 pub const HR_OK: HRESULT = S_OK;
@@ -135,14 +127,8 @@ enum HelperError {
     InvalidHandle,
     #[error("invalid VM SID string")]
     InvalidVmSid,
-    #[error("TokenUser returned null SID")]
-    NullTokenSid,
     #[error("unexpected SID format from token")]
     UnexpectedSidFormat,
-    #[error("unexpected TokenUser buffer size")]
-    TokenUserBufferSize,
-    #[error("SID string contained invalid UTF-16")]
-    SidStringNotUtf16,
     #[error("security descriptor has no DACL")]
     NoDacl,
     #[error("refusing to operate on reparse point '{}'", .0.display())]
@@ -159,11 +145,7 @@ impl HelperError {
             | Self::InvalidHandle
             | Self::InvalidVmSid => io::ErrorKind::InvalidInput,
             Self::ReparsePoint(_) => io::ErrorKind::PermissionDenied,
-            Self::NullTokenSid
-            | Self::UnexpectedSidFormat
-            | Self::TokenUserBufferSize
-            | Self::SidStringNotUtf16
-            | Self::NoDacl => io::ErrorKind::Other,
+            Self::UnexpectedSidFormat | Self::NoDacl => io::ErrorKind::Other,
         }
     }
 }
@@ -310,110 +292,14 @@ fn is_valid_sid_string(sid: &str) -> bool {
         && sid[4..].bytes().all(|b| b.is_ascii_digit() || b == b'-')
 }
 
-/// RAII guard for strings allocated by Win32 `LocalAlloc` (`ConvertSidToStringSidW`).
-struct LocalAllocGuard(*mut core::ffi::c_void);
-
-impl Drop for LocalAllocGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` was allocated by `LocalAlloc` via `ConvertSidToStringSidW`
-            // and has not yet been freed.
-            unsafe {
-                LocalFree(self.0);
-            }
-        }
-    }
-}
-
 /// Extracts the string SID (e.g., `S-1-5-83-1-...`) of the user represented by
-/// `token` via `GetTokenInformation(TokenUser)`.
+/// `token`.
 pub fn get_token_user_sid_string(token: BorrowedHandle<'_>) -> io::Result<String> {
-    let buf = query_token_user(token)?;
-
-    // SAFETY: `query_token_user` returns a buffer that begins with a valid
-    // `TOKEN_USER`.
-    let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-    if sid.is_null() {
-        return Err(HelperError::NullTokenSid.into());
-    }
-
-    // SAFETY: `sid` points into `buf`, which outlives this call.
-    let sid_str = unsafe { sid_to_string(sid) }?;
+    let sid_str = token_user_sid(token)?.to_string_sid();
     if !is_valid_sid_string(&sid_str) {
         return Err(HelperError::UnexpectedSidFormat.into());
     }
-
     Ok(sid_str)
-}
-
-/// Reads `TokenUser` for `token` into a buffer that begins with a `TOKEN_USER`.
-///
-/// The buffer is `u64`-aligned so it can be viewed as a `TOKEN_USER`, and the
-/// SID that structure points to lives inside the same buffer.
-fn query_token_user(token: BorrowedHandle<'_>) -> io::Result<Vec<u64>> {
-    let raw_token = token.as_raw_handle() as HANDLE;
-
-    // The first call is expected to fail with `ERROR_INSUFFICIENT_BUFFER` and
-    // report the size to allocate.
-    let mut needed: u32 = 0;
-    // SAFETY: Querying the required buffer length for `TokenUser`.
-    let ok = unsafe { GetTokenInformation(raw_token, TokenUser, ptr::null_mut(), 0, &mut needed) };
-    if ok == 0 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
-            return Err(err);
-        }
-    }
-    if needed < size_of::<TOKEN_USER>() as u32 {
-        return Err(HelperError::TokenUserBufferSize.into());
-    }
-
-    let words = (needed as usize).div_ceil(size_of::<u64>());
-    let mut buf = vec![0u64; words];
-    let mut returned: u32 = 0;
-    // SAFETY: `buf` is at least `needed` bytes and aligned for `TOKEN_USER`.
-    let ok = unsafe {
-        GetTokenInformation(
-            raw_token,
-            TokenUser,
-            buf.as_mut_ptr().cast(),
-            needed,
-            &mut returned,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    Ok(buf)
-}
-
-/// Converts a binary SID to its string form (`S-1-...`).
-///
-/// # Safety
-///
-/// `sid` must point to a valid SID that stays alive for the duration of the call.
-unsafe fn sid_to_string(sid: PSID) -> io::Result<String> {
-    let mut sid_wstr: PWSTR = ptr::null_mut();
-    // SAFETY: The caller guarantees `sid` is valid. `LocalAllocGuard` frees
-    // `sid_wstr`.
-    let converted = unsafe { ConvertSidToStringSidW(sid, &mut sid_wstr) };
-    if converted == 0 || sid_wstr.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    let _guard = LocalAllocGuard(sid_wstr.cast());
-
-    let mut len = 0usize;
-    // SAFETY: `ConvertSidToStringSidW` returns a NUL-terminated UTF-16 string.
-    unsafe {
-        while *sid_wstr.add(len) != 0 {
-            len += 1;
-        }
-    }
-    // SAFETY: `sid_wstr` has `len` valid UTF-16 units.
-    let units = unsafe { std::slice::from_raw_parts(sid_wstr, len) };
-
-    String::from_utf16(units).map_err(|_| HelperError::SidStringNotUtf16.into())
 }
 
 /// Rejects an existing filesystem path if it is an NTFS symlink, junction, or
