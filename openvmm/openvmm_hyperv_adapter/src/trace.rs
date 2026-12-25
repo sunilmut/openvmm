@@ -300,6 +300,7 @@ impl VmTrace {
 #[expect(unsafe_code)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     #[test]
     fn long_diagnostics_end_at_a_utf8_boundary() {

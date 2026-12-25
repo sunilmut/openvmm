@@ -10,6 +10,7 @@ use std::mem::MaybeUninit;
 use std::mem::offset_of;
 use std::sync::mpsc;
 use std::time::Duration;
+use test_with_tracing::test;
 use windows_sys::Win32::Foundation::ERROR_INVALID_STATE;
 
 const HEADER_U32_SIZE_ALIGN: [usize; 2] = [4, 4];

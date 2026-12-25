@@ -11,6 +11,7 @@ use pal_async::DefaultPool;
 use pal_async::task::Spawn as _;
 use std::pin::Pin;
 use std::task::Context;
+use test_with_tracing::test;
 use unix_socket::UnixListener;
 
 #[test]

@@ -19,7 +19,6 @@ mesh_rpc.workspace = true
 pal.workspace = true
 pal_async.workspace = true
 
-crossbeam-utils.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 parking_lot.workspace = true
@@ -41,6 +40,7 @@ windows-sys = { workspace = true, features = [
 unix_socket.workspace = true
 
 tempfile.workspace = true
+test_with_tracing.workspace = true
 
 [lints]
 workspace = true

@@ -68,6 +68,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
+use test_with_tracing::test;
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Foundation::E_ABORT;
 use windows_sys::Win32::Foundation::E_INVALIDARG;
