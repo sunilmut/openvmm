@@ -755,6 +755,16 @@ debug = false
 [profile.bench]
 debug = true
 
+# The Hyper-V adapter DLL turns a panic into an error HRESULT for its host
+# process, which `panic = 'abort'` would end instead.
+[profile.hyperv-adapter-dev]
+inherits = 'dev'
+panic = 'unwind'
+
+[profile.hyperv-adapter-release]
+inherits = 'release'
+panic = 'unwind'
+
 [profile.boot-dev]
 inherits = 'dev'
 panic = 'abort'

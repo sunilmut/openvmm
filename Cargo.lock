@@ -6486,7 +6486,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.16",
- "tracing",
  "unix_socket",
  "vmswitch",
  "win_etw_provider",

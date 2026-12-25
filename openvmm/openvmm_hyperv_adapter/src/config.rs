@@ -63,8 +63,14 @@ pub enum VmIdError {
 #[derive(Debug, Error)]
 pub enum GuidError {
     /// The string is not a plain or braced GUID.
-    #[error("invalid GUID string '{0}'")]
-    Malformed(String),
+    #[error("invalid GUID string '{value}'")]
+    Malformed {
+        /// The rejected string.
+        value: String,
+        /// Why parsing failed.
+        #[source]
+        source: guid::ParseError,
+    },
     /// The GUID is all-zero where a real ID is required.
     #[error("GUID must not be all-zero")]
     Zero,
@@ -1184,14 +1190,10 @@ impl WorkerConfig {
 
 /// Parses a plain or braced GUID string, accepting the all-zero GUID.
 fn parse_guid_allow_zero(value: &str) -> Result<Guid, GuidError> {
-    let unbraced = value
-        .strip_prefix('{')
-        .and_then(|s| s.strip_suffix('}'))
-        .unwrap_or(value);
-
-    unbraced
-        .parse()
-        .map_err(|_| GuidError::Malformed(value.to_owned()))
+    value.parse().map_err(|source| GuidError::Malformed {
+        value: value.to_owned(),
+        source,
+    })
 }
 
 /// Parses a canonical plain or braced GUID string

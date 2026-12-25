@@ -39,13 +39,12 @@ use crate::worker::WorkerEventKind;
 use crate::worker::WorkerOp;
 use futures::StreamExt as _;
 use guid::Guid;
-use pal_async::task::Spawn as _;
-use std::any::Any;
 use std::ffi::OsString;
 use std::ffi::c_char;
 use std::ffi::c_void;
 use std::future::Future;
 use std::io;
+use std::marker::PhantomData;
 use std::os::windows::ffi::OsStringExt as _;
 use std::os::windows::io::OwnedHandle;
 use std::panic::AssertUnwindSafe;
@@ -70,16 +69,6 @@ const MAX_WIDE_STRING_CHARS: usize = 32_768;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_NO_MORE_ITEMS: u32 = 259;
 
-fn panic_payload_to_string(payload: Box<dyn Any + Send>) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        format!("internal adapter panic: {s}")
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        format!("internal adapter panic: {s}")
-    } else {
-        "internal adapter panic".to_owned()
-    }
-}
-
 fn ffi_try_hr<F>(f: F) -> HRESULT
 where
     F: FnOnce() -> HRESULT,
@@ -87,7 +76,7 @@ where
     match std::panic::catch_unwind(AssertUnwindSafe(f)) {
         Ok(hr) => hr,
         Err(payload) => {
-            VmTrace::new(String::new()).error(panic_payload_to_string(payload));
+            VmTrace::new(String::new()).error(runtime::panic_payload_to_string(payload));
             win32::HR_UNEXPECTED
         }
     }
@@ -98,7 +87,7 @@ where
     F: FnOnce(),
 {
     if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(f)) {
-        VmTrace::new(String::new()).error(panic_payload_to_string(payload));
+        VmTrace::new(String::new()).error(runtime::panic_payload_to_string(payload));
     }
 }
 
@@ -1007,12 +996,13 @@ impl CCompletion {
     }
 
     fn complete(mut self, result: Result<u64, OpError>) {
-        self.pending = false;
-        match result {
-            Ok(sequence) => self.invoke(win32::HR_OK, sequence),
+        let (hr, sequence) = match result {
+            Ok(sequence) => (win32::HR_OK, sequence),
             // The worker traced the failure.
-            Err(err) => self.invoke(err.hr(), 0),
-        }
+            Err(err) => (err.hr(), 0),
+        };
+        self.pending = false;
+        self.invoke(hr, sequence);
     }
 
     fn invoke(&self, hr: HRESULT, sequence: u64) {
@@ -1036,6 +1026,55 @@ impl Drop for CCompletion {
                 self.operation_id
             ));
             self.invoke(E_ABORT, 0);
+        }
+    }
+}
+
+/// Owns a host callback that receives a result. The callback runs exactly
+/// once: with the result, with `E_UNEXPECTED` if `deliver` panics, or with
+/// `E_ABORT` if this is dropped first.
+///
+/// `deliver` must invoke the C callback as its last step and must not panic
+/// for an `Err` input. A panic in `deliver` then means that the callback did
+/// not run.
+struct HostCallback<T, D: Fn(Result<T, HRESULT>)> {
+    trace: Arc<VmTrace>,
+    deliver: D,
+    pending: bool,
+    _result: PhantomData<fn(T)>,
+}
+
+impl<T, D: Fn(Result<T, HRESULT>)> HostCallback<T, D> {
+    fn new(trace: Arc<VmTrace>, deliver: D) -> Self {
+        Self {
+            trace,
+            deliver,
+            pending: true,
+            _result: PhantomData,
+        }
+    }
+
+    fn complete(mut self, result: Result<T, HRESULT>) {
+        self.pending = false;
+        if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| (self.deliver)(result)))
+        {
+            self.trace.error(runtime::panic_payload_to_string(payload));
+            self.fail(win32::HR_UNEXPECTED);
+        }
+    }
+
+    fn fail(&self, hr: HRESULT) {
+        ffi_try_void(|| (self.deliver)(Err(hr)));
+    }
+}
+
+impl<T, D: Fn(Result<T, HRESULT>)> Drop for HostCallback<T, D> {
+    fn drop(&mut self) {
+        if self.pending {
+            self.pending = false;
+            self.trace
+                .error("host callback abandoned before completion");
+            self.fail(E_ABORT);
         }
     }
 }
@@ -1101,13 +1140,16 @@ unsafe fn submit_op(
     }
     let completion = CCompletion::new(callback, context, id);
     let guard = abi.forwarders.clone();
-    abi.worker
-        .driver()
-        .spawn(format!("openvmm-op-{id}"), async move {
+    runtime::spawn_contained(
+        abi.worker.driver(),
+        Arc::clone(abi.worker.trace()),
+        format!("openvmm-op-{id}"),
+        async move {
             completion.complete(pending.await.map(|c| c.sequence));
             drop(guard);
-        })
-        .detach();
+        },
+    )
+    .detach();
     win32::HR_OK
 }
 
@@ -1158,18 +1200,18 @@ unsafe extern "system" fn abi_destroy_worker(
             mut forwarders_done,
         } = *abi;
         let driver = worker.driver().clone();
+        let trace = Arc::clone(worker.trace());
         let destroyed = worker.destroy();
         drop(forwarders);
         let completion = CCompletion::new(callback, context, 0);
-        driver
-            .spawn("openvmm-destroy", async move {
-                destroyed.await;
-                // The actor has completed every operation, so each forwarding
-                // task finishes and drops its sender.
-                while forwarders_done.next().await.is_some() {}
-                completion.complete(Ok(0));
-            })
-            .detach();
+        runtime::spawn_contained(&driver, trace, "openvmm-destroy", async move {
+            destroyed.await;
+            // The actor has completed every operation, so each forwarding
+            // task finishes and drops its sender.
+            while forwarders_done.next().await.is_some() {}
+            completion.complete(Ok(0));
+        })
+        .detach();
         win32::HR_OK
     })
 }
@@ -1313,32 +1355,37 @@ unsafe extern "system" fn abi_save(
 }
 
 /// Runs `fut` on the worker's IOCP thread and hands its result to `deliver`, which
-/// invokes the caller's C callback. The forwarder guard makes
-/// `destroy_worker` wait for the callback.
+/// invokes the caller's C callback. A panic in `fut` reports `E_UNEXPECTED`.
+/// The forwarder guard makes `destroy_worker` wait for the callback.
 fn spawn_callback<T, E, F, D>(abi: &AbiWorker, name: &'static str, fut: F, deliver: D)
 where
     T: Send + 'static,
     E: std::error::Error + Send + 'static,
     F: Future<Output = Result<T, E>> + Send + 'static,
-    D: FnOnce(Result<T, HRESULT>) + Send + 'static,
+    D: Fn(Result<T, HRESULT>) + Send + 'static,
 {
+    let trace = Arc::clone(abi.worker.trace());
+    // Created before the spawn, so that a task that never runs reports
+    // `E_ABORT`.
+    let callback = HostCallback::new(Arc::clone(&trace), deliver);
     let guard = abi.forwarders.clone();
-    abi.worker
-        .driver()
-        .spawn(name, async move {
+    runtime::spawn_contained(abi.worker.driver(), Arc::clone(&trace), name, async move {
+        let res = match runtime::contain_panic(&trace, name, fut).await {
             // The worker traced the failure.
-            let res = fut.await.map_err(|err| win32::hr_from_error(&err));
-            ffi_try_void(|| deliver(res));
-            drop(guard);
-        })
-        .detach();
+            Some(res) => res.map_err(|err| win32::hr_from_error(&err)),
+            None => Err(win32::HR_UNEXPECTED),
+        };
+        callback.complete(res);
+        drop(guard);
+    })
+    .detach();
 }
 
 /// Reports a result-only completion to an [`OpenVmmHyperVOnResultFn`].
 fn deliver_result(
     callback: OpenVmmHyperVOnResultFn,
     context: usize,
-) -> impl FnOnce(Result<(), HRESULT>) + Send + 'static {
+) -> impl Fn(Result<(), HRESULT>) + Send + 'static {
     move |res| {
         let hr = res.err().unwrap_or(win32::HR_OK);
         // SAFETY: The caller of the accepting function guarantees that
@@ -1778,25 +1825,15 @@ unsafe extern "system" fn abi_query_state(
 
 fn spawn_query_state_forwarder(abi: &AbiWorker, callback: OpenVmmHyperVOnStateFn, context: usize) {
     let query = abi.worker.query_state();
-    let guard = abi.forwarders.clone();
-    abi.worker
-        .driver()
-        .spawn("openvmm-query-state", async move {
-            // `query_state` traces its own failures.
-            let (hr, state) = match query.await {
-                Ok(state) => (win32::HR_OK, OpenVmmHyperVVmState::from(state)),
-                Err(err) => (err.hr(), OpenVmmHyperVVmState::Uninitialized),
-            };
-            ffi_try_void(|| {
-                // SAFETY: The caller of `query_state` guarantees that `callback`
-                // is thread-safe and `context` stays valid until the callback.
-                unsafe {
-                    callback(context as *mut c_void, hr, state);
-                }
-            });
-            drop(guard);
-        })
-        .detach();
+    spawn_callback(abi, "openvmm-query-state", query, move |res| {
+        let (hr, state) = match res {
+            Ok(state) => (win32::HR_OK, OpenVmmHyperVVmState::from(state)),
+            Err(hr) => (hr, OpenVmmHyperVVmState::Uninitialized),
+        };
+        // SAFETY: The caller of `query_state` guarantees that `callback` is
+        // thread-safe and `context` stays valid until the callback.
+        unsafe { callback(context as *mut c_void, hr, state) }
+    });
 }
 
 /// # Safety

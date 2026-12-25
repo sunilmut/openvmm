@@ -8,6 +8,7 @@ use crate::win32::hr_from_win32;
 use futures::Future;
 use futures::executor::block_on;
 use pal_async::DefaultPool;
+use pal_async::task::Spawn as _;
 use std::pin::Pin;
 use std::task::Context;
 use unix_socket::UnixListener;

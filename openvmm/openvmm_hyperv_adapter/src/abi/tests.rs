@@ -61,6 +61,9 @@ const FORCE: u8 = 1;
 const POWER_OFF_REPEAT_COUNT: usize = 2;
 const SEQUENCE_PAIR_SIZE: usize = 2;
 const PANIC_TEST_MESSAGE: &str = "boom across ffi";
+const PANIC_TEST_PROCESS_ID: u32 = 4747;
+const HOST_CALLBACK_ID: u64 = 44;
+const PANIC_SEQUENCE: u64 = 99;
 
 fn wide(s: &str) -> Vec<u16> {
     win32::encode_wide_nul(OsStr::new(s))
@@ -1033,4 +1036,77 @@ fn dropped_completion_reports_e_abort_once() {
         )
     );
     calls.assert_idle();
+}
+
+/// Records through `record_done` and panics for [`PANIC_SEQUENCE`] before
+/// the C callback runs.
+fn record_or_panic(context: usize) -> impl Fn(Result<u64, HRESULT>) + Send + 'static {
+    move |res| {
+        let (hr, sequence) = match res {
+            Ok(PANIC_SEQUENCE) => panic!("{PANIC_TEST_MESSAGE}"),
+            Ok(sequence) => (win32::HR_OK, sequence),
+            Err(hr) => (hr, 0),
+        };
+        // SAFETY: Tests pass a live `Calls` as the context.
+        unsafe { record_done(context as *mut c_void, HOST_CALLBACK_ID, hr, sequence) }
+    }
+}
+
+// Test: A host callback whose delivery panics, one that is dropped, and one
+// that completes.
+// Expected: Each invokes the C callback exactly once, with `E_UNEXPECTED`,
+// `E_ABORT`, and its result.
+#[test]
+fn host_callback_reports_each_outcome_once() {
+    let calls = Calls::new();
+    let context = calls.ctx() as usize;
+    let trace = Arc::new(VmTrace::new(String::new()));
+    let callback = || HostCallback::new(Arc::clone(&trace), record_or_panic(context));
+    for (outcome, expected) in [
+        (Some(PANIC_SEQUENCE), (win32::HR_UNEXPECTED, 0)),
+        (None, (E_ABORT, 0)),
+        (
+            Some(TEST_COMPLETION_SEQUENCE),
+            (win32::HR_OK, TEST_COMPLETION_SEQUENCE),
+        ),
+    ] {
+        match outcome {
+            Some(sequence) => callback().complete(Ok(sequence)),
+            None => drop(callback()),
+        }
+        let done = calls.done();
+        assert_eq!(
+            (done.id, done.hr, done.sequence),
+            (HOST_CALLBACK_ID, expected.0, expected.1)
+        );
+        calls.assert_idle();
+    }
+}
+
+async fn panicking_request() -> Result<u64, io::Error> {
+    panic!("{PANIC_TEST_MESSAGE}")
+}
+
+// Test: A callback request panics on the VM's IOCP thread.
+// Expected: Its C callback reports `E_UNEXPECTED`, and the thread still
+// serves a state query and the destroy completion.
+#[test]
+fn panicking_callback_request_reports_e_unexpected() {
+    let mut harness = MockServerHarness::start(PANIC_TEST_PROCESS_ID, true);
+    let raw = into_raw(&mut harness);
+    let calls = Calls::new();
+    // SAFETY: `raw` is a live worker handle.
+    let abi = unsafe { worker_ref(raw) }.expect("worker");
+    spawn_callback(
+        abi,
+        "test-panicking-request",
+        panicking_request(),
+        record_or_panic(calls.ctx() as usize),
+    );
+    let done = calls.done();
+    assert_eq!((done.id, done.hr), (HOST_CALLBACK_ID, win32::HR_UNEXPECTED));
+    calls.state(raw);
+    calls.destroy(raw);
+    calls.assert_idle();
+    harness.shutdown_server();
 }
