@@ -229,22 +229,22 @@ fn bounded(message: &str) -> &str {
 
 impl VmTrace {
     pub(crate) fn new(vm_id: String) -> Self {
+        let mut traits_error = None;
         let etw = identity().and_then(|identity| {
-            match EtwProvider::new(&identity.host.id.into()) {
-                Ok(mut provider) => {
-                    // Like `win_etw_macros`, keep writing events if this fails.
-                    if let Err(err) = provider.set_provider_traits(&identity.traits) {
-                        tracing::warn!(?err, "could not set the ETW provider traits");
-                    }
-                    Some(HostEtw { identity, provider })
-                }
-                Err(err) => {
-                    tracing::warn!(?err, "could not register the host ETW provider");
-                    None
-                }
-            }
+            // If registration fails, this VM writes no diagnostics: the host's
+            // provider is the only place the adapter writes them.
+            let mut provider = EtwProvider::new(&identity.host.id.into()).ok()?;
+            // Like `win_etw_macros`, keep writing events if this fails.
+            traits_error = provider.set_provider_traits(&identity.traits).err();
+            Some(HostEtw { identity, provider })
         });
-        Self { vm_id, etw }
+        let trace = Self { vm_id, etw };
+        if let Some(err) = traits_error {
+            trace.warn(format_args!(
+                "could not set the ETW provider traits: {err:?}"
+            ));
+        }
+        trace
     }
 
     fn write(&self, level: Level, message: impl Display) {
@@ -295,6 +295,9 @@ impl VmTrace {
 }
 
 #[cfg(test)]
+// UNSAFETY: Calls `TdhGetEventInformation` to decode the metadata the way
+// trace consumers do.
+#[expect(unsafe_code)]
 mod tests {
     use super::*;
 
@@ -318,9 +321,6 @@ mod tests {
         );
     }
 
-    // UNSAFETY: Calls `TdhGetEventInformation` to decode the metadata the way
-    // trace consumers do.
-    #[expect(unsafe_code)]
     #[test]
     fn tdh_decodes_metadata() {
         use std::ptr::null;

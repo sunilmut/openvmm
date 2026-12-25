@@ -5,6 +5,7 @@
 
 use crate::common::CommonProfile;
 use crate::common::CommonTriple;
+use crate::run_cargo_build::BuildProfile;
 use crate::run_cargo_build::CargoBuildOutput;
 use flowey::node::prelude::*;
 use flowey_lib_common::run_cargo_build::CargoCrateType;
@@ -54,7 +55,11 @@ impl SimpleFlowNode for Node {
             crate_name: "openvmm_hyperv_adapter".into(),
             out_name: "openvmm_hyperv_adapter".into(),
             crate_type: CargoCrateType::DynamicLib,
-            profile: profile.into(),
+            // These profiles unwind, so the adapter can report a panic.
+            profile: match profile {
+                CommonProfile::Release => BuildProfile::HyperVAdapterRelease,
+                CommonProfile::Debug => BuildProfile::HyperVAdapterDev,
+            },
             features: Default::default(),
             target: target.as_triple(),
             no_split_dbg_info: false,
