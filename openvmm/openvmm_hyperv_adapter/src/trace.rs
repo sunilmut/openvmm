@@ -295,6 +295,9 @@ impl VmTrace {
 }
 
 #[cfg(test)]
+// UNSAFETY: Calls `TdhGetEventInformation` to decode the metadata the way
+// trace consumers do.
+#[expect(unsafe_code)]
 mod tests {
     use super::*;
 
@@ -318,9 +321,6 @@ mod tests {
         );
     }
 
-    // UNSAFETY: Calls `TdhGetEventInformation` to decode the metadata the way
-    // trace consumers do.
-    #[expect(unsafe_code)]
     #[test]
     fn tdh_decodes_metadata() {
         use std::ptr::null;
