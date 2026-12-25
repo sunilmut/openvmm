@@ -9,6 +9,7 @@ use serde_json::Value;
 use serde_json::json;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt as _;
+use test_with_tracing::test;
 use vmservice::uefi::initial_variables::SecureBootTemplate as WireTemplate;
 
 // Host launch parameters.

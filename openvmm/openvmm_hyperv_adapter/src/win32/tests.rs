@@ -13,6 +13,8 @@ use std::os::windows::ffi::OsStringExt as _;
 use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
+use test_with_tracing::test;
+use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
 use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
@@ -20,6 +22,7 @@ use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
 use windows_sys::Win32::Security::Authorization::SDDL_REVISION_1;
 use windows_sys::Win32::Security::PSECURITY_DESCRIPTOR;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
+use windows_sys::core::PWSTR;
 
 // Values from the Windows documentation. They are written out here instead of
 // reusing the code under test, so a regression cannot change them too.
@@ -157,6 +160,21 @@ fn create_test_pipe_server(pipe_path: &Path, default_timeout_ms: u32) -> OwnedHa
 fn current_user_sid() -> String {
     let token = pal::windows::security::open_process_token(TOKEN_QUERY).expect("open token");
     get_token_user_sid_string(token.as_handle()).expect("token user SID")
+}
+
+/// Frees a buffer that a Win32 call allocated with `LocalAlloc`.
+struct LocalAllocGuard(*mut core::ffi::c_void);
+
+impl Drop for LocalAllocGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` came from `LocalAlloc` and is not freed
+            // anywhere else.
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
 }
 
 /// Reads the security descriptor of `path`. The returned guard frees it.
