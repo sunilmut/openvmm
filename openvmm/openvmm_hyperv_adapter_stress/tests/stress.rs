@@ -5,26 +5,31 @@
 //!
 //! Drives many workers backed by `mock_openvmm` with random operations,
 //! cancellations, and destroys, plus periodic drain-and-quiesce barriers.
-//! `mock_openvmm` injects delays, RPC errors, hangs, guest halts, and
-//! crashes. The test checks the ABI contract:
+//! `mock_openvmm` injects startup failures, delays, RPC errors, hangs,
+//! dropped connections, guest halt, reset, and IC storms, and crashes. The
+//! test checks the ABI contract:
 //!
 //! - An accepted call invokes its callback exactly once. A rejected call
 //!   invokes none.
 //! - The `destroy_worker` completion is the last callback of a worker.
 //! - Sequence numbers are unique per worker, and successful operations
 //!   complete in submission order.
-//! - Operations and destroys finish within their deadlines.
-//! - `quiesce` succeeds once every worker is destroyed, and no worker
-//!   process or host handle leaks.
+//! - Operations and destroys finish within their deadlines, and some
+//!   callback arrives at least every two minutes.
+//! - `quiesce` succeeds once every worker is destroyed, no worker process
+//!   leaks, and host handles, threads, and memory do not grow.
 //! - A successful `save` leaves a snapshot, a failed one leaves nothing, and
 //!   no save leaves a staging directory behind.
 //! - Synchronous IC getters return values in range, and KVP calls invoke
 //!   their callback exactly once with pointers that match the result.
 //!
-//! Run with `cargo test -p openvmm_hyperv_adapter_stress -- --ignored
-//! --nocapture`. `OPENVMM_HYPERV_STRESS_SECS` (default 10) sets the duration,
+//! Run with `RUST_LOG=info cargo test -p openvmm_hyperv_adapter_stress --
+//! --ignored --nocapture`. Without `RUST_LOG`, debug tracing floods the
+//! output. `OPENVMM_HYPERV_STRESS_SECS` (default 10) sets the duration,
 //! `OPENVMM_HYPERV_STRESS_WORKERS` (default 64) the number of concurrent
-//! workers, and `OPENVMM_HYPERV_STRESS_SEED` the random seed.
+//! workers, and `OPENVMM_HYPERV_STRESS_SEED` the random seed. The seed fixes
+//! the operation mix, but not the fault sequence, which also depends on
+//! timing and on a random socket path.
 
 #![cfg(windows)]
 // UNSAFETY: Calling the adapter's C ABI and its callbacks.
@@ -87,6 +92,13 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::PROCESSENTRY32W;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::Process32FirstW;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::Process32NextW;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::TH32CS_SNAPPROCESS;
+use windows_sys::Win32::System::Diagnostics::ToolHelp::TH32CS_SNAPTHREAD;
+use windows_sys::Win32::System::Diagnostics::ToolHelp::THREADENTRY32;
+use windows_sys::Win32::System::Diagnostics::ToolHelp::Thread32First;
+use windows_sys::Win32::System::Diagnostics::ToolHelp::Thread32Next;
+use windows_sys::Win32::System::ProcessStatus::K32GetProcessMemoryInfo;
+use windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS;
+use windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::Threading::GetProcessHandleCount;
 use windows_sys::core::HRESULT;
@@ -102,13 +114,19 @@ const MIN_BARRIER_INTERVAL: Duration = Duration::from_secs(5);
 /// Graceful shutdown is the longest operation: a 30 s halt wait plus two
 /// 60 s RPCs.
 const OP_DEADLINE: Duration = Duration::from_secs(180);
-/// Destroy tears down (5 s), quits (2 s), and waits for exit (5 s).
-const DESTROY_DEADLINE: Duration = Duration::from_secs(30);
+/// Destroy tears down (5 s), quits (2 s), and waits for exit (5 s). A hung
+/// or dead mock must not hold it for longer than this.
+const DESTROY_DEADLINE: Duration = Duration::from_secs(60);
 const QUIESCE_DEADLINE: Duration = Duration::from_secs(30);
 const PROCESS_EXIT_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_PENDING_OPS: usize = 8;
 const MAX_OPS_PER_WORKER: u64 = 80;
 const HANDLE_LEAK_SLACK: u32 = 64;
+const THREAD_LEAK_SLACK: u32 = 16;
+const MEMORY_LEAK_SLACK: usize = 128 << 20;
+/// No completion or destroy callback for this long means the adapter is
+/// stuck.
+const NO_PROGRESS_DEADLINE: Duration = Duration::from_secs(120);
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(30);
 const WRONG_THREAD_PROBE_INTERVAL: u64 = 509;
 const MAX_RECORDED_VIOLATIONS: usize = 1000;
@@ -142,6 +160,8 @@ static API: OnceLock<Api> = OnceLock::new();
 static VIOLATIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static VIOLATION_COUNT: AtomicUsize = AtomicUsize::new(0);
 static CALLBACKS: AtomicU64 = AtomicU64::new(0);
+/// Completion and destroy callbacks so far.
+static PROGRESS: AtomicU64 = AtomicU64::new(0);
 static STATS: Stats = Stats::new();
 /// Snapshots from successful saves, which later workers restore from.
 static SNAPSHOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -156,6 +176,35 @@ fn violation(message: String) {
     let mut violations = VIOLATIONS.lock();
     if violations.len() < MAX_RECORDED_VIOLATIONS {
         violations.push(message);
+    }
+}
+
+/// Reports a period of [`NO_PROGRESS_DEADLINE`] without a completion or
+/// destroy callback.
+struct Watchdog {
+    progress: u64,
+    since: Instant,
+}
+
+impl Watchdog {
+    fn new() -> Self {
+        Self {
+            progress: PROGRESS.load(Ordering::Relaxed),
+            since: Instant::now(),
+        }
+    }
+
+    fn check(&mut self, now: Instant) {
+        let progress = PROGRESS.load(Ordering::Relaxed);
+        if progress != self.progress {
+            self.progress = progress;
+            self.since = now;
+        } else if now.duration_since(self.since) > NO_PROGRESS_DEADLINE {
+            violation(format!(
+                "no completion or destroy callback for {NO_PROGRESS_DEADLINE:?}"
+            ));
+            self.since = now;
+        }
     }
 }
 
@@ -546,7 +595,7 @@ impl Track {
 
 fn track_ref<'a>(context: *mut c_void) -> &'a Track {
     // SAFETY: Every context is a `Track` that `Shared::tracks` keeps alive
-    // until the test ends.
+    // until a successful `quiesce` after its worker is destroyed.
     unsafe { &*context.cast::<Track>() }
 }
 
@@ -571,6 +620,7 @@ fn probe_wrong_thread() {
 /// `context` must be a `Track` from [`Track::context`].
 unsafe extern "system" fn on_complete(context: *mut c_void, op_id: u64, hr: HRESULT, seq: u64) {
     track_ref(context).complete(op_id, hr, seq);
+    PROGRESS.fetch_add(1, Ordering::Relaxed);
     probe_wrong_thread();
 }
 
@@ -579,6 +629,7 @@ unsafe extern "system" fn on_complete(context: *mut c_void, op_id: u64, hr: HRES
 /// `context` must be a `Track` from [`Track::context`].
 unsafe extern "system" fn on_destroyed(context: *mut c_void, op_id: u64, hr: HRESULT, seq: u64) {
     track_ref(context).destroyed(op_id, hr, seq);
+    PROGRESS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// # Safety
@@ -1391,10 +1442,91 @@ fn handle_count() -> u32 {
     count
 }
 
+fn thread_count() -> u32 {
+    // SAFETY: Takes a snapshot of all threads.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    assert_ne!(snapshot, INVALID_HANDLE_VALUE, "CreateToolhelp32Snapshot");
+    // SAFETY: `snapshot` is a valid handle that nothing else owns.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    // SAFETY: `THREADENTRY32` is plain data; all-zero is valid.
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<THREADENTRY32>() as u32;
+    let me = std::process::id();
+    let mut count = 0;
+    // SAFETY: `entry.dwSize` is set and `entry` is writable.
+    let mut more = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) } != 0;
+    while more {
+        if entry.th32OwnerProcessID == me {
+            count += 1;
+        }
+        // SAFETY: As above.
+        more = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) } != 0;
+    }
+    count
+}
+
+fn private_bytes() -> usize {
+    // SAFETY: `PROCESS_MEMORY_COUNTERS_EX` is plain data; all-zero is valid.
+    let mut counters: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    // SAFETY: Queries the current process into `counters`, which is `size`
+    // bytes and begins with a `PROCESS_MEMORY_COUNTERS`.
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+            size,
+        )
+    };
+    assert_ne!(ok, 0, "K32GetProcessMemoryInfo");
+    counters.PrivateUsage
+}
+
+/// Resources of the test process when no worker exists.
+#[derive(Clone, Copy)]
+struct Usage {
+    handles: u32,
+    threads: u32,
+    private_bytes: usize,
+}
+
+impl Usage {
+    fn now() -> Self {
+        Self {
+            handles: handle_count(),
+            threads: thread_count(),
+            private_bytes: private_bytes(),
+        }
+    }
+
+    fn check_growth(&self, label: &str, base: &Self) {
+        if self.handles > base.handles + HANDLE_LEAK_SLACK {
+            violation(format!(
+                "{label}: handle count grew from {} to {}",
+                base.handles, self.handles
+            ));
+        }
+        if self.threads > base.threads + THREAD_LEAK_SLACK {
+            violation(format!(
+                "{label}: thread count grew from {} to {}",
+                base.threads, self.threads
+            ));
+        }
+        if self.private_bytes > base.private_bytes + MEMORY_LEAK_SLACK {
+            violation(format!(
+                "{label}: private memory grew from {} MiB to {} MiB",
+                base.private_bytes >> 20,
+                self.private_bytes >> 20
+            ));
+        }
+    }
+}
+
 /// Runs once every worker is destroyed: `quiesce` must succeed, every
-/// `mock_openvmm` must exit, the handle count must not grow, and no save may
-/// leave a staging directory behind.
-fn check_drained(label: &str, baseline: &mut Option<u32>, snapshot_dir: &Path) {
+/// `mock_openvmm` must exit, handles, threads, and memory must not grow, and
+/// no save may leave a staging directory behind. Returns whether `quiesce`
+/// succeeded.
+fn check_drained(label: &str, baseline: &mut Option<Usage>, snapshot_dir: &Path) -> bool {
     STATS.barriers.fetch_add(1, Ordering::Relaxed);
     for entry in std::fs::read_dir(snapshot_dir).expect("read snapshot directory") {
         let name = entry.expect("read snapshot entry").file_name();
@@ -1406,18 +1538,18 @@ fn check_drained(label: &str, baseline: &mut Option<u32>, snapshot_dir: &Path) {
         }
     }
     let deadline = Instant::now() + QUIESCE_DEADLINE;
-    loop {
+    let quiesced = loop {
         // SAFETY: `quiesce` takes no arguments.
         let hr = unsafe { (api().quiesce)() };
         if hr == S_OK {
-            break;
+            break true;
         }
         if hr != HR_BUSY || Instant::now() > deadline {
             violation(format!("{label}: quiesce returned {}", hr_name(hr)));
-            break;
+            break false;
         }
         std::thread::sleep(Duration::from_millis(10));
-    }
+    };
     let deadline = Instant::now() + PROCESS_EXIT_DEADLINE;
     let mut processes = mock_process_count();
     while processes != 0 && Instant::now() < deadline {
@@ -1429,17 +1561,18 @@ fn check_drained(label: &str, baseline: &mut Option<u32>, snapshot_dir: &Path) {
             "{label}: {processes} mock_openvmm processes still running"
         ));
     }
-    let handles = handle_count();
-    match *baseline {
-        None => *baseline = Some(handles),
-        Some(base) if handles > base + HANDLE_LEAK_SLACK => {
-            violation(format!(
-                "{label}: handle count grew from {base} to {handles}"
-            ));
-        }
-        Some(_) => {}
+    let usage = Usage::now();
+    match baseline {
+        None => *baseline = Some(usage),
+        Some(base) => usage.check_growth(label, base),
     }
-    println!("{label}: quiesced, handles={handles}");
+    println!(
+        "{label}: quiesced={quiesced}, handles={}, threads={}, private={} MiB",
+        usage.handles,
+        usage.threads,
+        usage.private_bytes >> 20
+    );
+    quiesced
 }
 
 fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -1464,7 +1597,7 @@ fn adapter_stress() {
 
     // SAFETY: Set before any thread of this test starts. Child processes
     // inherit the environment.
-    unsafe { std::env::set_var(FAULTS_ENV, "1") };
+    unsafe { std::env::set_var(FAULTS_ENV, seed.to_string()) };
     load_api();
 
     let log_dir = tempfile::Builder::new()
@@ -1506,6 +1639,7 @@ fn adapter_stress() {
         let start = Instant::now();
         let mut next_barrier = start + barrier_interval;
         let mut next_progress = start + PROGRESS_INTERVAL;
+        let mut watchdog = Watchdog::new();
         while start.elapsed() < duration {
             std::thread::sleep(Duration::from_millis(500));
             let now = Instant::now();
@@ -1513,6 +1647,7 @@ fn adapter_stress() {
             for track in &tracks {
                 track.check_stalls(now);
             }
+            watchdog.check(now);
             if now >= next_progress {
                 next_progress = now + PROGRESS_INTERVAL;
                 println!(
@@ -1531,12 +1666,20 @@ fn adapter_stress() {
                     for track in &tracks {
                         track.check_stalls(now);
                     }
+                    watchdog.check(now);
                 }
-                check_drained(
+                drop(tracks);
+                let quiesced = check_drained(
                     &format!("barrier at {}s", start.elapsed().as_secs()),
                     &mut baseline,
                     &snapshot_dir,
                 );
+                if quiesced {
+                    // No callback can arrive for a destroyed worker after
+                    // `quiesce` succeeds, so its context can be freed.
+                    shared.tracks.lock().retain(|track| !track.is_destroyed());
+                }
+                watchdog = Watchdog::new();
                 shared.drained.store(0, Ordering::Release);
                 shared.drain.store(false, Ordering::Release);
                 next_barrier = Instant::now() + barrier_interval;

@@ -6506,6 +6506,7 @@ dependencies = [
  "parking_lot",
  "tempfile",
  "test_with_tracing",
+ "unicycle",
  "unix_socket",
  "windows-sys 0.61.0",
 ]

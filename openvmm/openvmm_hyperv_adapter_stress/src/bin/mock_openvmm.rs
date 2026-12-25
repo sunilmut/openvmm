@@ -6,8 +6,20 @@
 //! Serves the `vmservice` TTRPC API on the `--rpc path=<socket>` socket and
 //! models VM state without running a guest. Creates a named-pipe server for
 //! each serial port that the adapter connects to as a client, such as COM2.
-//! When `OPENVMM_HYPERV_MOCK_FAULTS` is set, injects response delays, RPC
-//! errors, hung responses, guest-initiated halts, and process crashes.
+//!
+//! When `OPENVMM_HYPERV_MOCK_FAULTS` is set, injects:
+//!
+//! - Startup faults: exit before or right after listening, slow start, and
+//!   listening without ever serving.
+//! - Request faults: delays, error replies, dropped replies, hung requests,
+//!   and crashes before or after the request takes effect.
+//! - Channel faults: dropped RPC connections and crashes at random times.
+//! - Guest events: halts, resets, reset storms that can end in a halt, and
+//!   integration component connect/disconnect storms.
+//!
+//! A decimal value seeds the fault generator. Each mock mixes it with its
+//! socket path and prints the result to stderr, which the adapter writes to
+//! the worker log.
 
 #[cfg(windows)]
 fn main() {
@@ -19,6 +31,7 @@ fn main() {}
 
 #[cfg(windows)]
 mod windows {
+    use futures::FutureExt as _;
     use futures::StreamExt as _;
     use mesh::OneshotSender;
     use mesh_rpc::service::Code;
@@ -29,6 +42,7 @@ mod windows {
     use openvmm_ttrpc_vmservice as vmservice;
     use pal_async::DefaultDriver;
     use pal_async::DefaultPool;
+    use pal_async::socket::PolledSocket;
     use pal_async::task::Spawn as _;
     use pal_async::timer::PolledTimer;
     use parking_lot::Mutex;
@@ -36,9 +50,10 @@ mod windows {
     use std::collections::BTreeMap;
     use std::collections::HashMap;
     use std::path::Path;
+    use std::pin::pin;
     use std::sync::Arc;
     use std::time::Duration;
-    use std::time::SystemTime;
+    use unicycle::FuturesUnordered;
     use unix_socket::UnixListener;
     use vmservice::VmState;
     use vmservice::get_heartbeat_status_response::ApplicationState;
@@ -58,9 +73,12 @@ mod windows {
             eprintln!("usage: mock_openvmm --rpc path=<socket>,transport=ttrpc");
             std::process::exit(2);
         };
-        let faults = std::env::var_os(FAULTS_ENV).is_some();
-        let mut rng = Rng::new(seed());
+        let run_seed = std::env::var(FAULTS_ENV).ok();
+        let faults = run_seed.is_some();
+        let seed = seed(run_seed.as_deref(), &socket_path);
+        let mut rng = Rng::new(seed);
         if faults {
+            eprintln!("mock_openvmm: fault seed {seed:#018x}");
             // A worker that exits before it listens.
             if rng.chance(1, 100) {
                 std::process::exit(CRASH_EXIT_CODE);
@@ -77,6 +95,17 @@ mod windows {
                 std::process::exit(1);
             }
         };
+        if faults {
+            match rng.below(1000) {
+                // A worker that exits right after it starts listening.
+                0..5 => std::process::exit(CRASH_EXIT_CODE),
+                // A worker that accepts connections but never answers.
+                5..10 => loop {
+                    std::thread::park();
+                },
+                _ => {}
+            }
+        }
         DefaultPool::run_with(async |driver| serve(driver, listener, faults, rng).await);
     }
 
@@ -94,26 +123,44 @@ mod windows {
         None
     }
 
-    fn seed() -> u64 {
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos() as u64);
-        nanos ^ (u64::from(std::process::id()) << 32)
+    /// Mixes the run seed with the socket path, which holds a random nonce
+    /// for each launch, so every mock gets a different fault sequence.
+    fn seed(run_seed: Option<&str>, socket_path: &str) -> u64 {
+        let base = run_seed.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        // FNV-1a.
+        socket_path
+            .bytes()
+            .fold(base ^ 0xCBF2_9CE4_8422_2325, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01B3)
+            })
     }
 
-    async fn serve(driver: DefaultDriver, listener: UnixListener, faults: bool, rng: Rng) {
+    async fn serve(driver: DefaultDriver, listener: UnixListener, faults: bool, mut rng: Rng) {
         let mut server = mesh_rpc::Server::new();
         let mut requests = server.add_service::<vmservice::Vm>();
-        let (_cancel_send, cancel_recv) = mesh::oneshot();
         let server_driver = driver.clone();
+        let accept_rng = Rng::new(rng.next_u64());
         driver
             .spawn("rpc-server", async move {
-                if let Err(err) = server.run(&server_driver, listener, cancel_recv).await {
+                if let Err(err) =
+                    accept_connections(&server_driver, &server, listener, faults, accept_rng).await
+                {
                     eprintln!("mock_openvmm: RPC server failed: {err:#}");
                     std::process::exit(1);
                 }
             })
             .detach();
+        // A worker that crashes at a random time, whatever it is doing.
+        if faults && rng.chance(1, 100) {
+            let delay = rng.millis(1, 20_000);
+            let timer_driver = driver.clone();
+            driver
+                .spawn("background-crash", async move {
+                    PolledTimer::new(&timer_driver).sleep(delay).await;
+                    std::process::exit(CRASH_EXIT_CODE);
+                })
+                .detach();
+        }
 
         let mock = Arc::new(Mock {
             driver: driver.clone(),
@@ -142,12 +189,57 @@ mod windows {
         }
     }
 
+    /// Serves RPC connections. With faults, drops some connections at a
+    /// random time, which fails any request in flight on them.
+    async fn accept_connections(
+        driver: &DefaultDriver,
+        server: &mesh_rpc::Server,
+        listener: UnixListener,
+        faults: bool,
+        mut rng: Rng,
+    ) -> std::io::Result<()> {
+        let mut listener = PolledSocket::new(driver, listener)?;
+        let mut connections = FuturesUnordered::new();
+        loop {
+            let conn = futures::select! { // merge semantics
+                r = listener.accept().fuse() => r,
+                _ = connections.next() => continue,
+            };
+            let Ok(conn) = conn.and_then(|(conn, _)| PolledSocket::new(driver, conn)) else {
+                continue;
+            };
+            let drop_after = (faults && rng.chance(2, 100)).then(|| rng.millis(1, 10_000));
+            connections.push(async move {
+                let serve = pin!(server.serve_connection(conn));
+                let result = match drop_after {
+                    Some(delay) => {
+                        let mut timer = PolledTimer::new(driver);
+                        let sleep = pin!(timer.sleep(delay));
+                        match futures::future::select(serve, sleep).await {
+                            futures::future::Either::Left((result, _)) => result,
+                            futures::future::Either::Right(_) => {
+                                eprintln!("mock_openvmm: dropping RPC connection");
+                                Ok(())
+                            }
+                        }
+                    }
+                    None => serve.await,
+                };
+                if let Err(err) = result {
+                    eprintln!("mock_openvmm: RPC connection failed: {err:#}");
+                }
+            });
+        }
+    }
+
     enum Fault {
         None,
         Delay(Duration),
         Fail,
+        Drop,
         Hang,
         Crash,
+        CrashAfterDispatch,
     }
 
     struct Mock {
@@ -298,11 +390,21 @@ mod windows {
                     fail(request, Code::Internal, "injected failure");
                     return;
                 }
+                Fault::Drop => {
+                    // The server answers a dropped reply with an error.
+                    drop(request);
+                    return;
+                }
                 Fault::Hang => {
                     self.state.lock().hung.push(Box::new(request));
                     return;
                 }
                 Fault::Crash => std::process::exit(CRASH_EXIT_CODE),
+                Fault::CrashAfterDispatch => {
+                    // The request takes effect, but its reply is not sent.
+                    self.dispatch(request);
+                    std::process::exit(CRASH_EXIT_CODE);
+                }
             }
             self.dispatch(request);
         }
@@ -314,15 +416,21 @@ mod windows {
             let rng = &mut self.state.lock().rng;
             let roll = rng.below(10_000);
             if long_poll {
-                return if roll < 50 { Fault::Fail } else { Fault::None };
+                return match roll {
+                    0..50 => Fault::Fail,
+                    50..70 => Fault::Drop,
+                    _ => Fault::None,
+                };
             }
             match roll {
                 0..20 => Fault::Crash,
-                20..40 => Fault::Hang,
-                40..240 => Fault::Fail,
-                240..290 => Fault::Delay(rng.millis(1000, 3000)),
-                290..790 => Fault::Delay(rng.millis(20, 500)),
-                790..3790 => Fault::Delay(rng.millis(1, 20)),
+                20..30 => Fault::CrashAfterDispatch,
+                30..50 => Fault::Hang,
+                50..250 => Fault::Fail,
+                250..270 => Fault::Drop,
+                270..320 => Fault::Delay(rng.millis(1000, 3000)),
+                320..820 => Fault::Delay(rng.millis(20, 500)),
+                820..3820 => Fault::Delay(rng.millis(1, 20)),
                 _ => Fault::None,
             }
         }
@@ -370,12 +478,20 @@ mod windows {
                         state.transition(&[VmState::Paused, VmState::Running], VmState::Running);
                     if result.is_ok() {
                         self.boot_ics(&mut state);
-                        if self.faults && state.rng.chance(2, 100) {
-                            let delay = state.rng.millis(1, 1000);
-                            self.halt_after(delay, VmState::Halted);
-                        } else if self.faults && state.rng.chance(2, 100) {
-                            let delay = state.rng.millis(1, 1000);
-                            self.reset_after(delay);
+                        if self.faults {
+                            match state.rng.below(100) {
+                                0..2 => {
+                                    let delay = state.rng.millis(1, 1000);
+                                    self.halt_after(delay, VmState::Halted);
+                                }
+                                2..4 => {
+                                    let delay = state.rng.millis(1, 1000);
+                                    self.reset_after(delay);
+                                }
+                                4 => self.reset_storm(&mut state),
+                                5 => self.ic_storm(&mut state),
+                                _ => {}
+                            }
                         }
                     }
                     reply.send(result);
@@ -585,6 +701,59 @@ mod windows {
                     let mut state = this.state.lock();
                     if matches!(state.vm_state, VmState::Running | VmState::Paused) {
                         state.halt(to);
+                    }
+                })
+                .detach();
+        }
+
+        /// Simulates a guest that reboots many times in quick succession and
+        /// sometimes halts at the end.
+        fn reset_storm(self: &Arc<Self>, state: &mut MockState) {
+            let mut rng = Rng::new(state.rng.next_u64());
+            let this = self.clone();
+            self.driver
+                .spawn("reset-storm", async move {
+                    let mut timer = PolledTimer::new(&this.driver);
+                    for _ in 0..5 + rng.below(46) {
+                        timer.sleep(rng.millis(0, 5)).await;
+                        let mut state = this.state.lock();
+                        if !state.created || state.vm_state != VmState::Running {
+                            return;
+                        }
+                        state.guest_reset();
+                    }
+                    let mut state = this.state.lock();
+                    if state.created && state.vm_state == VmState::Running {
+                        if rng.chance(1, 4) {
+                            state.halt(VmState::Halted);
+                        } else {
+                            this.boot_ics(&mut state);
+                        }
+                    }
+                })
+                .detach();
+        }
+
+        /// Simulates integration components that connect and disconnect many
+        /// times in quick succession and end connected.
+        fn ic_storm(self: &Arc<Self>, state: &mut MockState) {
+            let mut rng = Rng::new(state.rng.next_u64());
+            let this = self.clone();
+            self.driver
+                .spawn("ic-storm", async move {
+                    let mut timer = PolledTimer::new(&this.driver);
+                    for _ in 0..5 + rng.below(46) {
+                        timer.sleep(rng.millis(0, 5)).await;
+                        let mut state = this.state.lock();
+                        if !state.created || state.vm_state != VmState::Running {
+                            return;
+                        }
+                        let connected = !state.ic_connected;
+                        state.set_ic_connected(connected);
+                    }
+                    let mut state = this.state.lock();
+                    if state.created && state.vm_state == VmState::Running {
+                        state.set_ic_connected(true);
                     }
                 })
                 .detach();

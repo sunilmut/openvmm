@@ -6,8 +6,8 @@
 
 use std::time::Duration;
 
-/// When set to any value, `mock_openvmm` injects response delays, RPC errors,
-/// hung responses, guest-initiated halts, and process crashes.
+/// When set, `mock_openvmm` injects startup, request, connection, and guest
+/// event faults. A decimal value seeds the fault generator.
 pub const FAULTS_ENV: &str = "OPENVMM_HYPERV_MOCK_FAULTS";
 
 /// Exit code of a `mock_openvmm` process that crashes on purpose.
