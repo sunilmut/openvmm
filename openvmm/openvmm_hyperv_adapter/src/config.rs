@@ -14,6 +14,7 @@
 //!   `openvmm_ttrpc_vmservice::CreateVmRequest` that the worker receives over
 //!   TTRPC with [`WorkerConfig::to_create_vm_request`].
 
+use crate::context::Adapter;
 use crate::hcs_schema;
 use crate::trace::VmTrace;
 use crate::win32;
@@ -714,14 +715,19 @@ fn nic_from_adapter(
 
 impl WorkerConfig {
     /// Builds a validated [`WorkerConfig`] by combining host-controlled launch
-    /// parameters with a UTF-8 Windows HCS `ComputeSystem` JSON document.
-    pub fn from_hcs_json(host: HostLaunchParams, hcs_json: &[u8]) -> Result<Self, ConfigError> {
+    /// parameters with a UTF-8 Windows HCS `ComputeSystem` JSON document. The
+    /// worker traces to `adapter`.
+    pub fn from_hcs_json(
+        adapter: &Arc<Adapter>,
+        host: HostLaunchParams,
+        hcs_json: &[u8],
+    ) -> Result<Self, ConfigError> {
         let doc = hcs_schema::parse_hcs_compute_system(hcs_json)?;
         let vm = doc
             .virtual_machine
             .ok_or(hcs_schema::HcsSchemaError::MissingVirtualMachine)?;
 
-        let config = Self::from_host_and_vm(host, vm)?;
+        let config = Self::from_host_and_vm(adapter, host, vm)?;
         config.validate()?;
         Ok(config)
     }
@@ -730,6 +736,7 @@ impl WorkerConfig {
     ///
     /// The result is not validated yet; the caller must call [`Self::validate`].
     fn from_host_and_vm(
+        adapter: &Arc<Adapter>,
         host: HostLaunchParams,
         vm: hcs_schema::HcsVirtualMachine,
     ) -> Result<Self, ConfigError> {
@@ -737,7 +744,7 @@ impl WorkerConfig {
         let (secure_boot_enabled, secure_boot_template) =
             secure_boot_from_chipset(vm.chipset.as_ref())?;
         validate_vm_id(&host.vm_id)?;
-        let trace = Arc::new(VmTrace::new(host.vm_id));
+        let trace = Arc::new(VmTrace::new(Arc::clone(adapter), host.vm_id));
         let smbios_system = vm
             .chipset
             .as_ref()

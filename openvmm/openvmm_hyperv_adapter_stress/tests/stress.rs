@@ -4,9 +4,9 @@
 //! Stress test for the Hyper-V adapter C ABI.
 //!
 //! Drives many workers backed by `mock_openvmm` with random operations,
-//! cancellations, and destroys, plus periodic drain-and-quiesce barriers.
-//! `mock_openvmm` injects delays, RPC errors, hangs, guest halts, and
-//! crashes. The test checks the ABI contract:
+//! cancellations, and destroys, plus periodic barriers that drain every
+//! worker and close the context. `mock_openvmm` injects delays, RPC errors,
+//! hangs, guest halts, and crashes. The test checks the ABI contract:
 //!
 //! - An accepted call invokes its callback exactly once. A rejected call
 //!   invokes none.
@@ -14,8 +14,9 @@
 //! - Sequence numbers are unique per worker, and successful operations
 //!   complete in submission order.
 //! - Operations and destroys finish within their deadlines.
-//! - `quiesce` succeeds once every worker is destroyed, and no worker
-//!   process or host handle leaks.
+//! - `close_context` fails while a worker is live or on a callback thread,
+//!   and succeeds once every worker is destroyed. No worker process or host
+//!   handle leaks.
 //!
 //! Run with `cargo test -p openvmm_hyperv_adapter_stress -- --ignored
 //! --nocapture`. `OPENVMM_HYPERV_STRESS_SECS` (default 10) sets the duration,
@@ -29,6 +30,7 @@
 use guid::Guid;
 use openvmm_hyperv_adapter::abi::OPENVMM_HYPERV_ABI_VERSION;
 use openvmm_hyperv_adapter::abi::OpenVmmHyperVApiV1;
+use openvmm_hyperv_adapter::abi::OpenVmmHyperVContext;
 use openvmm_hyperv_adapter::abi::OpenVmmHyperVCreateParams;
 use openvmm_hyperv_adapter::abi::OpenVmmHyperVEvent;
 use openvmm_hyperv_adapter::abi::OpenVmmHyperVEventKind;
@@ -42,6 +44,7 @@ use openvmm_hyperv_adapter_stress::CRASH_EXIT_CODE;
 use openvmm_hyperv_adapter_stress::FAULTS_ENV;
 use openvmm_hyperv_adapter_stress::Rng;
 use parking_lot::Mutex;
+use parking_lot::RwLock;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -94,7 +97,7 @@ const MIN_BARRIER_INTERVAL: Duration = Duration::from_secs(5);
 const OP_DEADLINE: Duration = Duration::from_secs(180);
 /// Destroy tears down (5 s), quits (2 s), and waits for exit (5 s).
 const DESTROY_DEADLINE: Duration = Duration::from_secs(30);
-const QUIESCE_DEADLINE: Duration = Duration::from_secs(30);
+const CLOSE_DEADLINE: Duration = Duration::from_secs(30);
 const PROCESS_EXIT_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_PENDING_OPS: usize = 8;
 const MAX_OPS_PER_WORKER: u64 = 80;
@@ -121,10 +124,25 @@ unsafe impl Send for Api {}
 // SAFETY: The table is immutable after `OpenVmmHyperVGetApi` fills it.
 unsafe impl Sync for Api {}
 
+/// The open context, or null after it is closed.
+struct Context(*mut OpenVmmHyperVContext);
+
+// SAFETY: The ABI allows a context on any thread.
+unsafe impl Send for Context {}
+// SAFETY: As above. `CONTEXT` orders `close_context` against other uses.
+unsafe impl Sync for Context {}
+
 static API: OnceLock<Api> = OnceLock::new();
+/// Like a host, take this lock shared to create a worker and exclusive to
+/// call `close_context`: no other call may use the context while
+/// `close_context` runs.
+static CONTEXT: RwLock<Context> = RwLock::new(Context(std::ptr::null_mut()));
 static VIOLATIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static VIOLATION_COUNT: AtomicUsize = AtomicUsize::new(0);
 static CALLBACKS: AtomicU64 = AtomicU64::new(0);
+/// Set when a wrong-thread probe is due, until a callback can take the
+/// context lock without blocking.
+static PROBE_PENDING: AtomicBool = AtomicBool::new(false);
 static STATS: Stats = Stats::new();
 
 fn api() -> &'static OpenVmmHyperVApiV1 {
@@ -210,7 +228,7 @@ impl Stats {
             "wrong-thread probes:    {}",
             load(&self.wrong_thread_probes)
         );
-        println!("quiesce barriers:       {}", load(&self.barriers));
+        println!("barriers:               {}", load(&self.barriers));
         println!("completions by operation and result:");
         for ((name, hr), count) in self.completions.lock().iter() {
             println!("  {name:<16} {:<16} {count}", hr_name(*hr));
@@ -485,18 +503,30 @@ fn track_ref<'a>(context: *mut c_void) -> &'a Track {
     unsafe { &*context.cast::<Track>() }
 }
 
-/// Calls `quiesce` from an adapter callback now and then. It must fail with
-/// `RPC_E_WRONG_THREAD`.
+/// Calls `close_context` from an adapter callback now and then. It must fail
+/// with `RPC_E_WRONG_THREAD`. A callback must not block, so a due probe waits
+/// for a callback that finds the context lock free.
 fn probe_wrong_thread() {
     if CALLBACKS
         .fetch_add(1, Ordering::Relaxed)
         .is_multiple_of(WRONG_THREAD_PROBE_INTERVAL)
     {
+        PROBE_PENDING.store(true, Ordering::Relaxed);
+    }
+    if !PROBE_PENDING.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(mut context) = CONTEXT.try_write() else {
+        return;
+    };
+    if PROBE_PENDING.swap(false, Ordering::Relaxed) {
         STATS.wrong_thread_probes.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: `quiesce` takes no arguments.
-        let hr = unsafe { (api().quiesce)() };
+        let hr = close_context(&mut context);
         if hr != RPC_E_WRONG_THREAD {
-            violation(format!("quiesce in a callback returned {}", hr_name(hr)));
+            violation(format!(
+                "close_context in a callback returned {}",
+                hr_name(hr)
+            ));
         }
     }
 }
@@ -644,9 +674,13 @@ impl Driver<'_> {
             on_event_context: track.context(),
         };
         let mut handle = std::ptr::null_mut();
-        // SAFETY: `params` and its strings are valid for the call, and
-        // `track` outlives every callback.
-        let hr = unsafe { (api().create_worker)(&params, &mut handle) };
+        let hr = {
+            let context = CONTEXT.read();
+            // SAFETY: The shared lock keeps the context open, `params` and
+            // its strings are valid for the call, and `track` outlives every
+            // callback.
+            unsafe { (api().create_worker)(context.0, &params, &mut handle) }
+        };
         STATS.workers_created.fetch_add(1, Ordering::Relaxed);
         if hr != S_OK || handle.is_null() {
             STATS.create_failures.fetch_add(1, Ordering::Relaxed);
@@ -741,11 +775,10 @@ impl Driver<'_> {
             24..27 => self.duplicate_handles(live),
             27 => self.probe_sync_rejections(live),
             28..30 => {
-                // SAFETY: `quiesce` takes no arguments.
-                let hr = unsafe { (api().quiesce)() };
+                let hr = close_context(&mut CONTEXT.write());
                 if hr != HR_BUSY {
                     violation(format!(
-                        "quiesce with live workers returned {}",
+                        "close_context with live workers returned {}",
                         hr_name(hr)
                     ));
                 }
@@ -909,6 +942,27 @@ impl Driver<'_> {
 }
 
 fn load_api() {
+    let mut table = MaybeUninit::<OpenVmmHyperVApiV1>::uninit();
+    // SAFETY: Writes the one field the adapter reads before filling the table.
+    unsafe {
+        std::ptr::addr_of_mut!((*table.as_mut_ptr()).struct_size)
+            .write(size_of::<OpenVmmHyperVApiV1>() as u32);
+    }
+    // SAFETY: `table` is valid for the call.
+    let hr = unsafe { OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, table.as_mut_ptr()) };
+    assert_eq!(hr, S_OK, "OpenVmmHyperVGetApi");
+    // SAFETY: The adapter filled the table.
+    let table = unsafe { table.assume_init() };
+    assert!(API.set(Api(table)).is_ok(), "API loaded twice");
+}
+
+/// Creates the context for the next workers. If the last context could not
+/// be closed, which is a reported violation, keeps using it.
+fn open_context() {
+    let mut context = CONTEXT.write();
+    if !context.0.is_null() {
+        return;
+    }
     let host = OpenVmmHyperVHostParams {
         struct_size: size_of::<OpenVmmHyperVHostParams>() as u32,
         trace_provider_id: PROVIDER_ID,
@@ -916,18 +970,22 @@ fn load_api() {
         trace_provider_name: PROVIDER_NAME.as_ptr(),
         trace_keyword: 0,
     };
-    let mut table = MaybeUninit::<OpenVmmHyperVApiV1>::uninit();
-    // SAFETY: Writes the one field the adapter reads before filling the table.
-    unsafe {
-        std::ptr::addr_of_mut!((*table.as_mut_ptr()).struct_size)
-            .write(size_of::<OpenVmmHyperVApiV1>() as u32);
+    // SAFETY: `host` and the output pointer are valid for the call.
+    let hr = unsafe { (api().create_context)(&host, &mut context.0) };
+    assert_eq!(hr, S_OK, "create_context");
+}
+
+/// Calls `close_context` under the exclusive lock. Clears the pointer when the
+/// context is freed, so a call that wrongly succeeds cannot lead to a use
+/// after free.
+fn close_context(context: &mut Context) -> HRESULT {
+    // SAFETY: The pointer is null or open, and the exclusive lock keeps every
+    // other call from using it.
+    let hr = unsafe { (api().close_context)(context.0) };
+    if hr == S_OK {
+        context.0 = std::ptr::null_mut();
     }
-    // SAFETY: `host` and `table` are valid for the call.
-    let hr = unsafe { OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, &host, table.as_mut_ptr()) };
-    assert_eq!(hr, S_OK, "OpenVmmHyperVGetApi");
-    // SAFETY: The adapter filled the table.
-    let table = unsafe { table.assume_init() };
-    assert!(API.set(Api(table)).is_ok(), "API loaded twice");
+    hr
 }
 
 fn mock_process_count() -> usize {
@@ -963,23 +1021,24 @@ fn handle_count() -> u32 {
     count
 }
 
-/// Runs once every worker is destroyed: `quiesce` must succeed, every
+/// Runs once every worker is destroyed: `close_context` must succeed, every
 /// `mock_openvmm` must exit, and the handle count must not grow.
 fn check_drained(label: &str, baseline: &mut Option<u32>) {
     STATS.barriers.fetch_add(1, Ordering::Relaxed);
-    let deadline = Instant::now() + QUIESCE_DEADLINE;
+    let deadline = Instant::now() + CLOSE_DEADLINE;
+    let mut context = CONTEXT.write();
     loop {
-        // SAFETY: `quiesce` takes no arguments.
-        let hr = unsafe { (api().quiesce)() };
+        let hr = close_context(&mut context);
         if hr == S_OK {
             break;
         }
         if hr != HR_BUSY || Instant::now() > deadline {
-            violation(format!("{label}: quiesce returned {}", hr_name(hr)));
+            violation(format!("{label}: close_context returned {}", hr_name(hr)));
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    drop(context);
     let deadline = Instant::now() + PROCESS_EXIT_DEADLINE;
     let mut processes = mock_process_count();
     while processes != 0 && Instant::now() < deadline {
@@ -1001,7 +1060,7 @@ fn check_drained(label: &str, baseline: &mut Option<u32>) {
         }
         Some(_) => {}
     }
-    println!("{label}: quiesced, handles={handles}");
+    println!("{label}: closed the context, handles={handles}");
 }
 
 fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -1028,6 +1087,7 @@ fn adapter_stress() {
     // inherit the environment.
     unsafe { std::env::set_var(FAULTS_ENV, "1") };
     load_api();
+    open_context();
 
     let log_dir = tempfile::Builder::new()
         .prefix("ovs")
@@ -1095,6 +1155,7 @@ fn adapter_stress() {
                     &format!("barrier at {}s", start.elapsed().as_secs()),
                     &mut baseline,
                 );
+                open_context();
                 shared.drained.store(0, Ordering::Release);
                 shared.drain.store(false, Ordering::Release);
                 next_barrier = Instant::now() + barrier_interval;

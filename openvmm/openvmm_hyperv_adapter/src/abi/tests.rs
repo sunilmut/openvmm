@@ -4,12 +4,17 @@
 //! Tests for the exported C ABI layout, validation, and callbacks.
 
 use super::*;
+use crate::context::test_context;
+use crate::context::test_trace;
 use crate::worker::test_support::MockServerHarness;
+use pal_async::task::Spawn as _;
 use std::ffi::OsStr;
 use std::mem::MaybeUninit;
 use std::mem::offset_of;
+use std::ptr::NonNull;
 use std::sync::mpsc;
 use std::time::Duration;
+use std::time::Instant;
 use test_with_tracing::test;
 use windows_sys::Win32::Foundation::ERROR_INVALID_STATE;
 
@@ -18,11 +23,11 @@ const HEADER_HOST_PARAMS_SIZE_ALIGN: [usize; 2] = [40, 8];
 const HEADER_HOST_PARAMS_OFFSETS: [usize; 5] = [0, 4, 20, 24, 32];
 const HEADER_CREATE_PARAMS_SIZE_ALIGN: [usize; 2] = [80, 8];
 const HEADER_CREATE_PARAMS_OFFSETS: [usize; 12] = [0, 8, 16, 24, 32, 40, 48, 52, 53, 56, 64, 72];
-const HEADER_API_V1_SIZE_ALIGN: [usize; 2] = [152, 8];
-const HEADER_API_V1_OFFSETS: [usize; 19] = [
-    0, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136,
+const HEADER_API_V1_SIZE_ALIGN: [usize; 2] = [160, 8];
+const HEADER_API_V1_OFFSETS: [usize; 20] = [
+    0, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144,
 ];
-const HEADER_API_V1_RESERVED_MODIFY_OFFSET: usize = 144;
+const HEADER_API_V1_RESERVED_MODIFY_OFFSET: usize = 152;
 const HEADER_EVENT_SIZE_ALIGN: [usize; 2] = [24, 8];
 const HEADER_EVENT_OFFSETS: [usize; 6] = [0, 4, 8, 16, 20, 21];
 const VALID_HCS_JSON: &[u8] = br#"{"SchemaVersion":{"Major":2,"Minor":5},"VirtualMachine":{"ComputeTopology":{"Memory":{"SizeInMB":1024},"Processor":{"Count":2}}}}"#;
@@ -91,28 +96,24 @@ impl HostParamsFixture {
     }
 }
 
-/// Calls `OpenVmmHyperVGetApi` and checks that it writes the table only when
-/// it succeeds.
+/// Calls `create_context` and checks that it returns a context only when it
+/// succeeds.
 ///
 /// # Safety
 ///
-/// `host_params` must meet the preconditions of `OpenVmmHyperVGetApi`.
-unsafe fn get_api(host_params: *const OpenVmmHyperVHostParams) -> HRESULT {
-    let mut storage = MaybeUninit::<OpenVmmHyperVApiV1>::uninit();
-    let api = storage.as_mut_ptr();
-    // SAFETY: `api` is writable storage for a table, the caller guarantees
-    // `host_params`, and the field read back is initialized.
-    unsafe {
-        ptr::addr_of_mut!((*api).struct_size).write(size_of::<OpenVmmHyperVApiV1>() as u32);
-        ptr::addr_of_mut!((*api).abi_version).write(UNWRITTEN_ABI_VERSION);
-        let hr = OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, host_params, api);
-        let expected = if hr == win32::HR_OK {
-            OPENVMM_HYPERV_ABI_VERSION
-        } else {
-            UNWRITTEN_ABI_VERSION
-        };
-        assert_eq!(ptr::addr_of!((*api).abi_version).read(), expected);
-        hr
+/// `host_params` must meet the preconditions of `create_context`.
+unsafe fn create_context(
+    host_params: *const OpenVmmHyperVHostParams,
+) -> Result<*mut OpenVmmHyperVContext, HRESULT> {
+    let mut context = NonNull::dangling().as_ptr();
+    // SAFETY: The caller guarantees `host_params`, and `context` is writable.
+    let hr = unsafe { abi_create_context(host_params, &mut context) };
+    if hr == win32::HR_OK {
+        assert!(!context.is_null());
+        Ok(context)
+    } else {
+        assert!(context.is_null());
+        Err(hr)
     }
 }
 
@@ -158,7 +159,7 @@ fn create_worker_error(params: *const OpenVmmHyperVCreateParams) -> CreateError 
     let mut worker = ptr::null_mut();
     // SAFETY: The caller passes null or a fixture that owns all parameter
     // strings and JSON bytes, and `worker` is writable.
-    let result = unsafe { create_worker(params, &mut worker) };
+    let result = unsafe { create_worker(&test_context(), params, &mut worker) };
     assert!(worker.is_null());
     match result {
         Ok(()) => panic!("create_worker accepted invalid parameters"),
@@ -245,6 +246,8 @@ fn assert_api_v1_offsets() {
     let offsets = [
         offset_of!(OpenVmmHyperVApiV1, struct_size),
         offset_of!(OpenVmmHyperVApiV1, abi_version),
+        offset_of!(OpenVmmHyperVApiV1, create_context),
+        offset_of!(OpenVmmHyperVApiV1, close_context),
         offset_of!(OpenVmmHyperVApiV1, create_worker),
         offset_of!(OpenVmmHyperVApiV1, initialize),
         offset_of!(OpenVmmHyperVApiV1, destroy_worker),
@@ -259,7 +262,6 @@ fn assert_api_v1_offsets() {
         offset_of!(OpenVmmHyperVApiV1, power_off),
         offset_of!(OpenVmmHyperVApiV1, cancel),
         offset_of!(OpenVmmHyperVApiV1, query_state),
-        offset_of!(OpenVmmHyperVApiV1, quiesce),
         offset_of!(OpenVmmHyperVApiV1, reserved_detach),
         offset_of!(OpenVmmHyperVApiV1, reserved_attach),
     ];
@@ -305,36 +307,29 @@ fn abi_layout_matches_c_header_contract() {
 // Expected: Invalid inputs are rejected; a valid table is fully initialized.
 #[test]
 fn get_api_validates_version_and_struct_size() {
-    let host = HostParamsFixture::new();
-    let host_params = host.params();
     let mut api = MaybeUninit::<OpenVmmHyperVApiV1>::uninit();
     // SAFETY: Passing null explicitly to verify E_POINTER validation.
-    let null_hrs = unsafe {
-        [
-            OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, &host_params, ptr::null_mut()),
-            OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, ptr::null(), api.as_mut_ptr()),
-        ]
-    };
-    assert_eq!(null_hrs, [win32::HR_POINTER; 2]);
+    let hr = unsafe { OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, ptr::null_mut()) };
+    assert_eq!(hr, win32::HR_POINTER);
 
     // SAFETY: The API reads this initialized field, and the final call writes
     // the complete table before `assume_init`.
     unsafe {
         ptr::addr_of_mut!((*api.as_mut_ptr()).struct_size).write(TOO_SMALL_API_SIZE);
         assert_eq!(
-            OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, &host_params, api.as_mut_ptr()),
+            OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, api.as_mut_ptr()),
             win32::HR_INVALIDARG
         );
 
         ptr::addr_of_mut!((*api.as_mut_ptr()).struct_size)
             .write(size_of::<OpenVmmHyperVApiV1>() as u32);
         assert_eq!(
-            OpenVmmHyperVGetApi(UNSUPPORTED_ABI_VERSION, &host_params, api.as_mut_ptr()),
+            OpenVmmHyperVGetApi(UNSUPPORTED_ABI_VERSION, api.as_mut_ptr()),
             win32::HR_NOINTERFACE
         );
 
         assert_eq!(
-            OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, &host_params, api.as_mut_ptr()),
+            OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, api.as_mut_ptr()),
             win32::HR_OK
         );
         let initialized = api.assume_init();
@@ -349,6 +344,35 @@ fn get_api_validates_version_and_struct_size() {
     }
 }
 
+// Test: A host built for the signature that also took host parameters calls
+// `OpenVmmHyperVGetApi`. The host parameters arrive as the table.
+// Expected: The size check reports `HR_INVALIDARG`, and the host parameters
+// are unchanged.
+#[test]
+fn get_api_rejects_host_params_passed_as_table() {
+    let host = HostParamsFixture::new();
+    let mut params = host.params();
+    // SAFETY: `params` is aligned for a table, and the call reads only its
+    // `struct_size` field before it fails.
+    let hr = unsafe {
+        OpenVmmHyperVGetApi(
+            OPENVMM_HYPERV_ABI_VERSION,
+            ptr::from_mut(&mut params).cast(),
+        )
+    };
+    assert_eq!(hr, win32::HR_INVALIDARG);
+    let fields = |p: &OpenVmmHyperVHostParams| {
+        (
+            p.struct_size,
+            p.trace_provider_id,
+            p.reserved,
+            p.trace_provider_name,
+            p.trace_keyword,
+        )
+    };
+    assert_eq!(fields(&params), fields(&host.params()));
+}
+
 // Test: API lookup with a caller table that is larger than the V1 table.
 // Expected: The call fills the V1 table, sets `struct_size` to the V1 size,
 // and does not write past the V1 table.
@@ -360,8 +384,6 @@ fn get_api_fills_v1_into_larger_table() {
         tail: [u8; EXTRA_STRUCT_SIZE_BYTES as usize],
     }
 
-    let host = HostParamsFixture::new();
-    let host_params = host.params();
     let mut table = LargerTable {
         api: MaybeUninit::uninit(),
         tail: [TABLE_TAIL_BYTE; EXTRA_STRUCT_SIZE_BYTES as usize],
@@ -375,7 +397,7 @@ fn get_api_fills_v1_into_larger_table() {
             .write(size_of::<OpenVmmHyperVApiV1>() as u32 + EXTRA_STRUCT_SIZE_BYTES);
         ptr::addr_of_mut!((*api).abi_version).write(UNWRITTEN_ABI_VERSION);
         assert_eq!(
-            OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, &host_params, api),
+            OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, api),
             win32::HR_OK
         );
         assert_eq!(
@@ -393,11 +415,27 @@ fn get_api_fills_v1_into_larger_table() {
     );
 }
 
-// Test: API lookup with invalid host parameters, including the function table
-// that a caller built for the two-parameter signature passes.
-// Expected: Each call reports `HR_INVALIDARG` and does not write the table.
+// Test: Context functions called with null pointers.
+// Expected: Each call reports `HR_POINTER`, and `create_context` clears a
+// valid output pointer.
 #[test]
-fn get_api_rejects_invalid_host_params() {
+fn context_functions_reject_null_pointers() {
+    let host = HostParamsFixture::new();
+    // SAFETY: Null pointers deliberately exercise FFI validation.
+    unsafe {
+        assert_eq!(
+            abi_create_context(&host.params(), ptr::null_mut()),
+            win32::HR_POINTER
+        );
+        assert_eq!(create_context(ptr::null()), Err(win32::HR_POINTER));
+        assert_eq!(abi_close_context(ptr::null_mut()), win32::HR_POINTER);
+    }
+}
+
+// Test: Creating a context with invalid host parameters.
+// Expected: Each call reports `HR_INVALIDARG` and returns no context.
+#[test]
+fn create_context_rejects_invalid_host_params() {
     let host = HostParamsFixture::new();
     let mut too_long = vec![b'a'; trace::MAX_PROVIDER_NAME_BYTES + 1];
     too_long.push(0);
@@ -426,69 +464,114 @@ fn get_api_rejects_invalid_host_params() {
     }));
     for params in &cases {
         // SAFETY: Each name is null or NUL-terminated and outlives the call.
-        assert_eq!(unsafe { get_api(params) }, win32::HR_INVALIDARG);
+        let result = unsafe { create_context(params) };
+        assert_eq!(result, Err(win32::HR_INVALIDARG));
     }
-
-    let table = api_v1_table(size_of::<OpenVmmHyperVApiV1>() as u32);
-    // SAFETY: `table` is readable, aligned, and larger than the host
-    // parameters, and its `struct_size` does not match them.
-    let hr = unsafe { get_api(ptr::from_ref(&table).cast()) };
-    assert_eq!(hr, win32::HR_INVALIDARG);
 }
 
-// Test: API lookup after an earlier lookup set the ETW provider.
-// Expected: The same provider succeeds again. A different GUID, name, or
-// keyword reports `ERROR_ALREADY_INITIALIZED` and does not write the table.
+// Test: Two contexts with different ETW providers are open at the same time.
+// Expected: Both are created, and each closes with `S_OK`.
 #[test]
-fn get_api_keeps_the_first_provider() {
+fn contexts_use_independent_providers() {
     let host = HostParamsFixture::new();
-    // SAFETY: The fixture owns the NUL-terminated provider name.
-    unsafe {
-        assert_eq!(get_api(&host.params()), win32::HR_OK);
-        assert_eq!(get_api(&host.params()), win32::HR_OK);
-    }
-
     let mut other_id = host.provider.id;
     other_id.data1 ^= 1;
     let other_name = b"OpenVmm.HyperVAdapter.Other\0";
-    let others = [
-        OpenVmmHyperVHostParams {
-            trace_provider_id: other_id,
-            ..host.params()
-        },
-        OpenVmmHyperVHostParams {
-            trace_provider_name: other_name.as_ptr().cast(),
-            ..host.params()
-        },
-        OpenVmmHyperVHostParams {
-            trace_keyword: host.provider.keyword << 1,
-            ..host.params()
-        },
-    ];
-    for params in &others {
-        // SAFETY: Each name is NUL-terminated and outlives the call.
-        let hr = unsafe { get_api(params) };
-        assert_eq!(hr, win32::hr_from_win32(ERROR_ALREADY_INITIALIZED));
+    let other = OpenVmmHyperVHostParams {
+        trace_provider_id: other_id,
+        trace_provider_name: other_name.as_ptr().cast(),
+        trace_keyword: host.provider.keyword << 1,
+        ..host.params()
+    };
+    // SAFETY: Each name is NUL-terminated and outlives the calls. Each context
+    // is closed once and not used afterwards.
+    unsafe {
+        let first = create_context(&host.params()).expect("first context");
+        let second = create_context(&other).expect("second context");
+        assert_ne!(first, second);
+        assert_eq!(abi_close_context(first), win32::HR_OK);
+        assert_eq!(abi_close_context(second), win32::HR_OK);
     }
 }
 
-// Test: Creating a worker with null parameters or output storage.
-// Expected: The call reports `HR_POINTER`, clears no invalid storage, and
-// reports the null-parameter error when the output pointer is valid.
+const CLOSE_TEST_PROCESS_ID: u32 = 4848;
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
+const CLOSE_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+// Test: Closing the context of a live worker from the worker's IOCP thread and
+// from another thread, then again after the worker is destroyed.
+// Expected: `RPC_E_WRONG_THREAD` on the IOCP thread and `ERROR_BUSY` on the
+// other thread while the worker lives; `S_OK` once its thread has exited.
+#[test]
+fn close_context_waits_for_its_workers() {
+    let mut harness = MockServerHarness::start(CLOSE_TEST_PROCESS_ID, true);
+    // The test holds this reference in place of the host.
+    let adapter = Arc::clone(harness.worker().trace().adapter());
+    let context = Arc::into_raw(adapter)
+        .cast_mut()
+        .cast::<OpenVmmHyperVContext>();
+    let address = context as usize;
+    let (tx, rx) = mpsc::channel();
+    harness
+        .worker()
+        .driver()
+        .spawn("test-close-on-runtime-thread", async move {
+            // SAFETY: The test keeps the context alive, and this close fails.
+            let hr = unsafe { abi_close_context(address as *mut OpenVmmHyperVContext) };
+            let _ = tx.send(hr);
+        })
+        .detach();
+    assert_eq!(rx.recv_timeout(WAIT).expect("close"), RPC_E_WRONG_THREAD);
+    // SAFETY: The worker keeps its thread running, so this close fails.
+    let hr = unsafe { abi_close_context(context) };
+    assert_eq!(hr, win32::hr_from_win32(ERROR_BUSY));
+
+    harness.destroy_worker();
+    let deadline = Instant::now() + CLOSE_TIMEOUT;
+    loop {
+        // SAFETY: The context stays valid until a close succeeds.
+        let hr = unsafe { abi_close_context(context) };
+        if hr == win32::HR_OK {
+            break;
+        }
+        assert_eq!(hr, win32::hr_from_win32(ERROR_BUSY));
+        assert!(Instant::now() < deadline, "the context stayed busy");
+        std::thread::sleep(CLOSE_RETRY_DELAY);
+    }
+    harness.shutdown_server();
+}
+
+// Test: Creating a worker with a null context, parameters, or output storage.
+// Expected: The call reports `HR_POINTER`, clears a valid output pointer, and
+// reports the null-parameter error when the output pointer is valid. The
+// failed calls leave the context free to close.
 #[test]
 fn abi_create_worker_rejects_null_parameters() {
-    let mut worker = ptr::null_mut();
-    assert_eq!(
-        // SAFETY: Null pointers deliberately exercise FFI validation.
-        unsafe { abi_create_worker(ptr::null(), ptr::null_mut()) },
-        win32::HR_POINTER
-    );
-    assert_eq!(
-        // SAFETY: `worker` is valid writable output storage.
-        unsafe { abi_create_worker(ptr::null(), &mut worker) },
-        win32::HR_POINTER
-    );
-    assert!(worker.is_null());
+    let host = HostParamsFixture::new();
+    let fixture = CreateParamsFixture::new();
+    let params = fixture.params();
+    // SAFETY: Null pointers deliberately exercise FFI validation. The fixtures
+    // own every string, and `worker` is valid writable output storage.
+    unsafe {
+        let context = create_context(&host.params()).expect("context");
+        let mut worker = NonNull::dangling().as_ptr();
+        assert_eq!(
+            abi_create_worker(ptr::null_mut(), &params, &mut worker),
+            win32::HR_POINTER
+        );
+        assert!(worker.is_null());
+        assert_eq!(
+            abi_create_worker(context, ptr::null(), ptr::null_mut()),
+            win32::HR_POINTER
+        );
+        worker = NonNull::dangling().as_ptr();
+        assert_eq!(
+            abi_create_worker(context, ptr::null(), &mut worker),
+            win32::HR_POINTER
+        );
+        assert!(worker.is_null());
+        assert_eq!(abi_close_context(context), win32::HR_OK);
+    }
     let err = create_worker_error(ptr::null());
     let message = ErrorChain(&err.kind).to_string();
     assert_eq!(err.hr(), win32::HR_POINTER);
@@ -798,7 +881,7 @@ fn abi_null_worker_operation_guards() {
 // Expected: It returns `HR_UNEXPECTED` instead of unwinding into the caller.
 #[test]
 fn ffi_try_catches_panics_and_returns_e_unexpected() {
-    let hr = ffi_try_hr(|| {
+    let hr = ffi_try_hr(None, || {
         panic!("{PANIC_TEST_MESSAGE}");
     });
     assert_eq!(hr, win32::HR_UNEXPECTED);
@@ -976,7 +1059,7 @@ fn abi_cancel_reports_e_abort_and_destroy_completes_last() {
 #[test]
 fn abi_guest_halt_is_forwarded_as_c_event() {
     let calls = Calls::new();
-    let on_event = c_event_forwarder(record_event, calls.ctx());
+    let on_event = c_event_forwarder(test_trace("test"), record_event, calls.ctx());
     let mut harness = MockServerHarness::start_with_options(
         GUEST_HALT_TEST_PROCESS_ID,
         true,
@@ -1001,6 +1084,7 @@ fn abi_guest_halt_is_forwarded_as_c_event() {
 fn dropped_completion_reports_e_abort_once() {
     let calls = Calls::new();
     drop(CCompletion::new(
+        test_trace(""),
         record_done,
         calls.ctx(),
         DROPPED_OPERATION_ID,
@@ -1010,8 +1094,13 @@ fn dropped_completion_reports_e_abort_once() {
         (done.id, done.hr, done.sequence),
         (DROPPED_OPERATION_ID, E_ABORT, 0)
     );
-    CCompletion::new(record_done, calls.ctx(), COMPLETED_OPERATION_ID)
-        .complete(Ok(TEST_COMPLETION_SEQUENCE));
+    CCompletion::new(
+        test_trace(""),
+        record_done,
+        calls.ctx(),
+        COMPLETED_OPERATION_ID,
+    )
+    .complete(Ok(TEST_COMPLETION_SEQUENCE));
     let done = calls.done();
     assert_eq!(
         (done.id, done.hr, done.sequence),
@@ -1046,7 +1135,7 @@ fn record_or_panic(context: usize) -> impl Fn(Result<u64, HRESULT>) + Send + 'st
 fn host_callback_reports_each_outcome_once() {
     let calls = Calls::new();
     let context = calls.ctx() as usize;
-    let trace = Arc::new(VmTrace::new(String::new()));
+    let trace = test_trace("");
     let callback = || HostCallback::new(Arc::clone(&trace), record_or_panic(context));
     for (outcome, expected) in [
         (Some(PANIC_SEQUENCE), (win32::HR_UNEXPECTED, 0)),
