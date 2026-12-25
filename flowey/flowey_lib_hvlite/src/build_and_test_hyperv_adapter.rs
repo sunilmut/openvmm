@@ -100,20 +100,18 @@ impl SimpleFlowNode for Node {
                     let openvmm_repo_path = rt.read(openvmm_repo_path);
                     let HyperVAdapterOutput::WindowsDynamicLib {
                         dll,
-                        dll_lib,
+                        dll_lib: _,
                         pdb: _,
                     } = rt.read(built_adapter);
-                    let crate_path =
-                        openvmm_repo_path.join("openvmm/openvmm_hyperv_adapter");
+                    let crate_path = openvmm_repo_path.join("openvmm/openvmm_hyperv_adapter");
                     let c_consumer = crate_path.join("examples/abi_consumer.c");
                     let include_dir = crate_path.join("include");
 
                     fs_err::copy(dll, "openvmm_hyperv_adapter.dll")?;
-                    fs_err::copy(dll_lib, "openvmm_hyperv_adapter.dll.lib")?;
 
                     flowey::shell_cmd!(
                         rt,
-                        "clang {c_consumer} -I {include_dir} -o openvmm_hyperv_adapter_abi_test.exe -l openvmm_hyperv_adapter.dll"
+                        "clang {c_consumer} -I {include_dir} -o openvmm_hyperv_adapter_abi_test.exe"
                     )
                     .run()?;
                     flowey::shell_cmd!(rt, "./openvmm_hyperv_adapter_abi_test.exe").run()?;
