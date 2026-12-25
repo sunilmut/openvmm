@@ -47,6 +47,7 @@ const INVALID_VM_ID: &str = r"..\escape";
 const AUTO_PIPE_MODE: u8 = 0;
 const INVALID_PIPE_MODE: u8 = 3;
 const EXTRA_STRUCT_SIZE_BYTES: u32 = 8;
+const TABLE_TAIL_BYTE: u8 = 0xA5;
 const CANCEL_TEST_PROCESS_ID: u32 = 4545;
 const GUEST_HALT_TEST_PROCESS_ID: u32 = 4646;
 const DROPPED_OPERATION_ID: u64 = 42;
@@ -341,6 +342,50 @@ fn get_api_validates_version_and_struct_size() {
             size_of::<OpenVmmHyperVApiV1>() as u32
         );
     }
+}
+
+// Test: API lookup with a caller table that is larger than the V1 table.
+// Expected: The call fills the V1 table, sets `struct_size` to the V1 size,
+// and does not write past the V1 table.
+#[test]
+fn get_api_fills_v1_into_larger_table() {
+    #[repr(C)]
+    struct LargerTable {
+        api: MaybeUninit<OpenVmmHyperVApiV1>,
+        tail: [u8; EXTRA_STRUCT_SIZE_BYTES as usize],
+    }
+
+    let host = HostParamsFixture::new();
+    let host_params = host.params();
+    let mut table = LargerTable {
+        api: MaybeUninit::uninit(),
+        tail: [TABLE_TAIL_BYTE; EXTRA_STRUCT_SIZE_BYTES as usize],
+    };
+    let api = table.api.as_mut_ptr();
+    // SAFETY: `api` points to writable storage larger than the V1 table, and
+    // its `struct_size` field is initialized before the call. The fields read
+    // back are initialized by the successful call.
+    unsafe {
+        ptr::addr_of_mut!((*api).struct_size)
+            .write(size_of::<OpenVmmHyperVApiV1>() as u32 + EXTRA_STRUCT_SIZE_BYTES);
+        ptr::addr_of_mut!((*api).abi_version).write(UNWRITTEN_ABI_VERSION);
+        assert_eq!(
+            OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION, &host_params, api),
+            win32::HR_OK
+        );
+        assert_eq!(
+            ptr::addr_of!((*api).struct_size).read(),
+            size_of::<OpenVmmHyperVApiV1>() as u32
+        );
+        assert_eq!(
+            ptr::addr_of!((*api).abi_version).read(),
+            OPENVMM_HYPERV_ABI_VERSION
+        );
+    }
+    assert_eq!(
+        table.tail,
+        [TABLE_TAIL_BYTE; EXTRA_STRUCT_SIZE_BYTES as usize]
+    );
 }
 
 // Test: API lookup with invalid host parameters, including the function table

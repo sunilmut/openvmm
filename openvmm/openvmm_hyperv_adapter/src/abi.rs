@@ -228,7 +228,9 @@ pub struct OpenVmmHyperVCreateParams {
 /// reason for each failure to the host's ETW provider.
 #[repr(C)]
 pub struct OpenVmmHyperVApiV1 {
-    /// Must equal `size_of::<OpenVmmHyperVApiV1>() as u32`.
+    /// Set by the caller to the size of its table, at least
+    /// `size_of::<OpenVmmHyperVApiV1>() as u32`. The adapter fills the V1
+    /// table and sets this field to the V1 size.
     pub struct_size: u32,
     /// Populated with [`OPENVMM_HYPERV_ABI_VERSION`].
     pub abi_version: u32,
