@@ -623,6 +623,7 @@ struct SpawnedWorker {
 struct ActorStart {
     process_id: u32,
     process_handle: OwnedHandle,
+    job_handle: Option<OwnedHandle>,
     driver: DefaultDriver,
     init: ActorInit,
     log_suffix: String,
@@ -638,7 +639,6 @@ struct ActorBuildResources {
 }
 
 struct ActorComponents {
-    job_handle: Option<OwnedHandle>,
     trace: Arc<VmTrace>,
     req_tx: mesh::Sender<WorkerRpc>,
     control_tx: mesh::Sender<WorkerControl>,
@@ -968,12 +968,21 @@ fn build_actor_start(
         switch_ports: Vec::with_capacity(config.nics.len()),
         dir_guard: Some(paths.dir_guard),
     };
+    // The host can hold the job independently of the adapter to keep the
+    // worker contained, so fail the launch if the job cannot be duplicated.
+    let host_job_handle = init_guard
+        .job_handle
+        .as_ref()
+        .map(|job| win32::duplicate_handle_owned(job.as_handle()))
+        .transpose()
+        .context("DuplicateHandle failed for worker job")?;
     create_switch_ports(config, &mut init_guard)?;
     let (process_wait, job_handle, switch_ports, runtime_dir, socket_path) = init_guard.disarm();
 
     Ok(ActorStart {
         process_id: spawned.process_id,
         process_handle: spawned.process_handle,
+        job_handle: host_job_handle,
         init: ActorInit {
             client: build_rpc_client(&spawned.driver, &socket_path),
             process_wait,
@@ -1109,7 +1118,6 @@ fn create_actor_components(
     let (req_tx, req_rx) = mesh::channel();
     let (control_tx, control_rx) = mesh::channel();
     let (event_tx, event_task) = create_event_forwarder(driver, on_event, name_suffix);
-    let job_handle = duplicate_job_handle(&init);
     let actor = build_worker_actor(
         init,
         name_suffix,
@@ -1125,7 +1133,6 @@ fn create_actor_components(
     let actor_task = driver.spawn(format!("openvmm-worker-{name_suffix}"), actor.run());
 
     ActorComponents {
-        job_handle,
         trace,
         req_tx,
         control_tx,
@@ -1134,13 +1141,6 @@ fn create_actor_components(
         actor_task,
         event_task,
     }
-}
-
-fn duplicate_job_handle(init: &ActorInit) -> Option<OwnedHandle> {
-    // The host can hold the job independently of the adapter to keep the worker contained.
-    init.job
-        .as_ref()
-        .and_then(|job| win32::duplicate_handle_owned(job.as_handle()).ok())
 }
 
 impl OpenVmmWorker {
@@ -1161,6 +1161,7 @@ impl OpenVmmWorker {
         Ok(Self::start_actor(
             start.process_id,
             Some(start.process_handle),
+            start.job_handle,
             start.driver,
             start.init,
             config.on_event,
@@ -1171,6 +1172,7 @@ impl OpenVmmWorker {
     fn start_actor(
         process_id: u32,
         process_handle: Option<OwnedHandle>,
+        job_handle: Option<OwnedHandle>,
         driver: DefaultDriver,
         init: ActorInit,
         on_event: Option<WorkerEventCallback>,
@@ -1180,7 +1182,7 @@ impl OpenVmmWorker {
         build_openvmm_worker(
             process_id,
             process_handle,
-            components.job_handle,
+            job_handle,
             components.trace,
             components.req_tx,
             components.control_tx,
@@ -1212,6 +1214,7 @@ impl OpenVmmWorker {
     ) -> Self {
         Self::start_actor(
             process_id,
+            None,
             None,
             driver,
             ActorInit {
