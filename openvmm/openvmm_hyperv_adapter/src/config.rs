@@ -18,16 +18,17 @@ use crate::hcs_schema;
 use crate::trace::VmTrace;
 use crate::win32;
 use crate::worker::WorkerEventCallback;
-use anyhow::Context as _;
-use anyhow::bail;
 use guid::Guid;
 use openvmm_ttrpc_vmservice as vmservice;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::io;
+use std::num::ParseIntError;
 use std::os::windows::io::OwnedHandle;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use thiserror::Error;
 
 /// Default guest memory size in MiB when omitted or `0` in HCS JSON.
 pub const DEFAULT_MEMORY_MB: u64 = 1024;
@@ -47,19 +48,222 @@ const SB_TEMPLATE_MICROSOFT_UEFI_CA: Guid = guid::guid!("272e7447-90a4-4563-a4b9
 const SB_TEMPLATE_OPEN_SOURCE_SHIELDED_VM: Guid =
     guid::guid!("4292ae2b-ee2c-42b5-a969-dd8f8689f6f3");
 
+/// Error from [`validate_vm_id`].
+#[derive(Debug, Error)]
+pub enum VmIdError {
+    /// The ID is empty or longer than the limit.
+    #[error("vm_id must be between 1 and {MAX_VM_ID_LEN} ASCII characters")]
+    Length,
+    /// The ID contains a character other than ASCII alphanumeric or `-`.
+    #[error("vm_id contains disallowed characters (only ASCII alphanumeric and '-' allowed)")]
+    Characters,
+}
+
+/// Error from parsing a GUID string.
+#[derive(Debug, Error)]
+pub enum GuidError {
+    /// The string is not a plain or braced GUID.
+    #[error("invalid GUID string '{0}'")]
+    Malformed(String),
+    /// The GUID is all-zero where a real ID is required.
+    #[error("GUID must not be all-zero")]
+    Zero,
+}
+
+/// Error from [`normalize_mac_address`].
+#[derive(Debug, Error)]
+pub enum MacAddressError {
+    /// The address has the wrong length.
+    #[error("MAC address must be 12 hex characters or 17 characters (XX-XX-XX-XX-XX-XX)")]
+    Length,
+    /// The address contains a non-ASCII character.
+    #[error("MAC address must contain only ASCII characters")]
+    NonAscii,
+    /// The first separator is not `-` or `:`.
+    #[error("MAC address separator must be '-' or ':'")]
+    Separator,
+    /// A later separator differs from the first one.
+    #[error("MAC address mixes separators at position {0}")]
+    MixedSeparators(usize),
+    /// An octet is not two hex digits.
+    #[error("MAC address contains non-hex byte '{0}'")]
+    NonHex(String),
+    /// The address is all-zero or broadcast.
+    #[error("MAC address must not be all-zero or broadcast")]
+    Reserved,
+}
+
+/// Error from [`detect_disk_type`].
+#[derive(Debug, Error)]
+#[error("unsupported disk image extension {0:?} (expected .vhd or .vhdx)")]
+pub struct UnsupportedDiskType(String);
+
+/// Error from converting a raw value to [`GuestPowerOp`].
+#[derive(Debug, Error)]
+#[error("invalid GuestPowerOp value {0} (expected 1..=3)")]
+pub struct InvalidGuestPowerOp(pub u32);
+
+/// Error from building or validating a [`WorkerConfig`].
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    /// The HCS document cannot be parsed.
+    #[error(transparent)]
+    HcsSchema(#[from] hcs_schema::HcsSchemaError),
+    /// The VM ID is not usable in file, pipe, and socket names.
+    #[error(transparent)]
+    VmId(#[from] VmIdError),
+    /// `Chipset.Uefi.SecureBootTemplateId` is not a GUID.
+    #[error("invalid Chipset.Uefi.SecureBootTemplateId")]
+    SecureBootTemplateId(#[source] GuidError),
+    /// `Chipset.Uefi.SecureBootTemplateId` names an unknown template.
+    #[error("unsupported UEFI SecureBootTemplateId '{0}'")]
+    UnsupportedSecureBootTemplate(Guid),
+    /// A SCSI attachment key is not a LUN number.
+    #[error("invalid SCSI LUN key '{lun}' on controller '{controller}'")]
+    ScsiLunKey {
+        /// Controller key.
+        controller: String,
+        /// Attachment key.
+        lun: String,
+        /// Parse failure.
+        #[source]
+        source: ParseIntError,
+    },
+    /// No free SCSI controller index is left.
+    #[error("too many SCSI controllers")]
+    TooManyScsiControllers,
+    /// The document has more disks than the limit.
+    #[error("SCSI disk count exceeds maximum supported ({MAX_SCSI_DISKS})")]
+    TooManyScsiDisks,
+    /// The document has more NICs than the limit.
+    #[error("NIC count exceeds maximum supported ({MAX_NIC_COUNT})")]
+    TooManyNics,
+    /// A network adapter GUID field is malformed.
+    #[error("invalid NetworkAdapters['{key}'].{field}")]
+    NicGuid {
+        /// Adapter key.
+        key: String,
+        /// Field name.
+        field: &'static str,
+        /// Parse failure.
+        #[source]
+        source: GuidError,
+    },
+    /// A connected network adapter has no MAC address.
+    #[error("NetworkAdapters['{0}'] is connected but missing MacAddress")]
+    NicMissingMac(String),
+    /// A network adapter MAC address is malformed.
+    #[error("invalid NetworkAdapters['{key}'].MacAddress")]
+    NicMac {
+        /// Adapter key.
+        key: String,
+        /// Parse failure.
+        #[source]
+        source: MacAddressError,
+    },
+    /// `openvmm_path` is empty.
+    #[error("openvmm_path must not be empty")]
+    EmptyOpenVmmPath,
+    /// `openvmm_path` is relative.
+    #[error("openvmm_path must be absolute")]
+    RelativeOpenVmmPath,
+    /// `firmware_path` is empty.
+    #[error("firmware_path must not be empty")]
+    EmptyFirmwarePath,
+    /// `firmware_path` is not UTF-8.
+    #[error("firmware_path is not valid UTF-8")]
+    FirmwarePathNotUtf8,
+    /// `log_directory` is empty.
+    #[error("log_directory must not be empty")]
+    EmptyLogDirectory,
+    /// `log_directory` is not UTF-8.
+    #[error("log_directory must be valid UTF-8")]
+    LogDirectoryNotUtf8,
+    /// `log_directory` contains a comma.
+    #[error("log_directory must not contain ','")]
+    LogDirectoryComma,
+    /// `com1_pipe_path` is not a valid named pipe path.
+    #[error("invalid com1_pipe_path")]
+    Com1Pipe(#[source] io::Error),
+    /// `com1_pipe_path` is not UTF-8.
+    #[error("com1_pipe_path is not valid UTF-8")]
+    Com1PipeNotUtf8,
+    /// `memory_mb` is zero.
+    #[error("memory_mb must be greater than zero")]
+    ZeroMemory,
+    /// `processor_count` is zero.
+    #[error("processor_count must be greater than zero")]
+    ZeroProcessors,
+    /// A SCSI disk image has an unsupported extension.
+    #[error("invalid scsi_disks[{idx}].host_path")]
+    ScsiDiskType {
+        /// Disk index.
+        idx: usize,
+        /// Detection failure.
+        #[source]
+        source: UnsupportedDiskType,
+    },
+    /// A SCSI disk path is not UTF-8.
+    #[error("scsi disk host_path is not valid UTF-8")]
+    ScsiDiskPathNotUtf8,
+    /// Two SCSI disks use the same slot.
+    #[error("duplicate SCSI attachment at controller={controller} lun={lun}")]
+    DuplicateScsiSlot {
+        /// Controller index.
+        controller: u32,
+        /// Logical unit number.
+        lun: u32,
+    },
+    /// A NIC GUID is all-zero.
+    #[error("nics[{idx}].{field} must not be all-zero GUID")]
+    ZeroNicGuid {
+        /// NIC index.
+        idx: usize,
+        /// Field name.
+        field: &'static str,
+    },
+    /// Two NICs use the same instance ID.
+    #[error("duplicate nics[{idx}].nic_id '{nic_id}'")]
+    DuplicateNicId {
+        /// NIC index.
+        idx: usize,
+        /// Repeated ID.
+        nic_id: Guid,
+    },
+    /// Two NICs use the same VMSwitch port.
+    #[error("duplicate VMSwitch port ({switch_id}, {port_id}) at nics[{idx}]")]
+    DuplicateSwitchPort {
+        /// NIC index.
+        idx: usize,
+        /// VMSwitch GUID.
+        switch_id: Guid,
+        /// Port GUID.
+        port_id: Guid,
+    },
+    /// A NIC MAC address is malformed.
+    #[error("invalid nics[{idx}].mac_address")]
+    NicMacAddress {
+        /// NIC index.
+        idx: usize,
+        /// Parse failure.
+        #[source]
+        source: MacAddressError,
+    },
+}
+
 /// Validates that `vm_id` is safe for use in socket, pipe, and log file names.
 ///
 /// Only ASCII alphanumeric characters and hyphens (`-`) are permitted so
 /// caller-supplied IDs cannot traverse outside `log_directory`.
-pub fn validate_vm_id(vm_id: &str) -> anyhow::Result<()> {
+pub fn validate_vm_id(vm_id: &str) -> Result<(), VmIdError> {
     if vm_id.is_empty() || vm_id.len() > MAX_VM_ID_LEN {
-        bail!("vm_id must be between 1 and {MAX_VM_ID_LEN} ASCII characters");
+        return Err(VmIdError::Length);
     }
     if !vm_id
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     {
-        bail!("vm_id contains disallowed characters (only ASCII alphanumeric and '-' allowed)");
+        return Err(VmIdError::Characters);
     }
     Ok(())
 }
@@ -102,14 +306,14 @@ pub enum GuestPowerOp {
 }
 
 impl TryFrom<u32> for GuestPowerOp {
-    type Error = anyhow::Error;
+    type Error = InvalidGuestPowerOp;
 
     fn try_from(raw: u32) -> Result<Self, Self::Error> {
         match raw {
             1 => Ok(Self::PowerOff),
             2 => Ok(Self::Reboot),
             3 => Ok(Self::Hibernate),
-            other => bail!("invalid GuestPowerOp value {other} (expected 1..=3)"),
+            other => Err(InvalidGuestPowerOp(other)),
         }
     }
 }
@@ -266,7 +470,7 @@ fn topology_from_hcs(topology: Option<&hcs_schema::HcsComputeTopology>) -> (u64,
 /// error, so a VM never starts with a weaker policy than the host asked for.
 fn secure_boot_from_chipset(
     chipset: Option<&hcs_schema::HcsChipset>,
-) -> anyhow::Result<(bool, SecureBootTemplate)> {
+) -> Result<(bool, SecureBootTemplate), ConfigError> {
     let template_id = chipset
         .and_then(|c| c.uefi.as_ref())
         .and_then(|u| u.secure_boot_template_id.as_deref());
@@ -274,7 +478,7 @@ fn secure_boot_from_chipset(
         return Ok((false, SecureBootTemplate::None));
     };
 
-    let parsed = parse_guid_allow_zero(raw).context("invalid Chipset.Uefi.SecureBootTemplateId")?;
+    let parsed = parse_guid_allow_zero(raw).map_err(ConfigError::SecureBootTemplateId)?;
     if parsed == Guid::ZERO {
         Ok((false, SecureBootTemplate::None))
     } else if parsed == SB_TEMPLATE_MICROSOFT_WINDOWS {
@@ -284,7 +488,7 @@ fn secure_boot_from_chipset(
     {
         Ok((true, SecureBootTemplate::MicrosoftUefiCertificateAuthority))
     } else {
-        bail!("unsupported UEFI SecureBootTemplateId '{parsed}'");
+        Err(ConfigError::UnsupportedSecureBootTemplate(parsed))
     }
 }
 
@@ -348,7 +552,7 @@ fn com1_pipe_from_hcs(devices: &hcs_schema::HcsDevices) -> Option<PathBuf> {
 fn scsi_disks_from_hcs(
     trace: &VmTrace,
     controllers: BTreeMap<String, hcs_schema::HcsScsiController>,
-) -> anyhow::Result<Vec<ScsiDiskConfig>> {
+) -> Result<Vec<ScsiDiskConfig>, ConfigError> {
     let numeric_indexes: HashSet<u32> = controllers
         .keys()
         .filter_map(|key| key.parse().ok())
@@ -363,15 +567,17 @@ fn scsi_disks_from_hcs(
         };
 
         for (lun_key, attachment) in ctrl.attachments {
-            let lun: u32 = lun_key.parse().with_context(|| {
-                format!("invalid SCSI LUN key '{lun_key}' on controller '{ctrl_key}'")
+            let lun: u32 = lun_key.parse().map_err(|source| ConfigError::ScsiLunKey {
+                controller: ctrl_key.clone(),
+                lun: lun_key.clone(),
+                source,
             })?;
             let Some(disk) = scsi_disk_from_attachment(trace, controller, lun, attachment) else {
                 continue;
             };
 
             if disks.len() >= MAX_SCSI_DISKS {
-                bail!("SCSI disk count exceeds maximum supported ({MAX_SCSI_DISKS})");
+                return Err(ConfigError::TooManyScsiDisks);
             }
             disks.push(disk);
         }
@@ -386,17 +592,17 @@ fn scsi_disks_from_hcs(
 fn take_free_controller_index(
     used: &HashSet<u32>,
     next_free_index: &mut u32,
-) -> anyhow::Result<u32> {
+) -> Result<u32, ConfigError> {
     while used.contains(next_free_index) {
         *next_free_index = next_free_index
             .checked_add(1)
-            .context("too many SCSI controllers")?;
+            .ok_or(ConfigError::TooManyScsiControllers)?;
     }
 
     let assigned = *next_free_index;
     *next_free_index = assigned
         .checked_add(1)
-        .context("too many SCSI controllers")?;
+        .ok_or(ConfigError::TooManyScsiControllers)?;
     Ok(assigned)
 }
 
@@ -433,7 +639,7 @@ fn scsi_disk_from_attachment(
 /// Converts the connected HCS network adapters into VMSwitch NICs.
 fn nics_from_hcs(
     adapters: BTreeMap<String, hcs_schema::HcsNetworkAdapter>,
-) -> anyhow::Result<Vec<NicConfig>> {
+) -> Result<Vec<NicConfig>, ConfigError> {
     let mut nics = Vec::new();
 
     for (key, adapter) in adapters {
@@ -442,7 +648,7 @@ fn nics_from_hcs(
         };
 
         if nics.len() >= MAX_NIC_COUNT {
-            bail!("NIC count exceeds maximum supported ({MAX_NIC_COUNT})");
+            return Err(ConfigError::TooManyNics);
         }
         nics.push(nic);
     }
@@ -458,7 +664,7 @@ fn nics_from_hcs(
 fn nic_from_adapter(
     key: &str,
     adapter: hcs_schema::HcsNetworkAdapter,
-) -> anyhow::Result<Option<NicConfig>> {
+) -> Result<Option<NicConfig>, ConfigError> {
     if adapter.is_connected == Some(false) {
         return Ok(None);
     }
@@ -469,24 +675,28 @@ fn nic_from_adapter(
         return Ok(None);
     };
 
-    let switch_id = parse_guid_allow_zero(switch_raw)
-        .with_context(|| format!("invalid NetworkAdapters['{key}'].SwitchId"))?;
-    let port_id = parse_guid_allow_zero(port_raw)
-        .with_context(|| format!("invalid NetworkAdapters['{key}'].PortId"))?;
+    let nic_guid = |field: &'static str, source: GuidError| ConfigError::NicGuid {
+        key: key.to_owned(),
+        field,
+        source,
+    };
+    let switch_id = parse_guid_allow_zero(switch_raw).map_err(|e| nic_guid("SwitchId", e))?;
+    let port_id = parse_guid_allow_zero(port_raw).map_err(|e| nic_guid("PortId", e))?;
     if switch_id == Guid::ZERO || port_id == Guid::ZERO {
         return Ok(None);
     }
 
     let Some(mac_raw) = trimmed(adapter.mac_address.as_deref()) else {
-        bail!("NetworkAdapters['{key}'] is connected but missing MacAddress");
+        return Err(ConfigError::NicMissingMac(key.to_owned()));
     };
-    let mac_address = normalize_mac_address(mac_raw)
-        .with_context(|| format!("invalid NetworkAdapters['{key}'].MacAddress"))?;
+    let mac_address = normalize_mac_address(mac_raw).map_err(|source| ConfigError::NicMac {
+        key: key.to_owned(),
+        source,
+    })?;
 
     // `InstanceId` is optional; the adapter key is the fallback.
     let nic_id_raw = trimmed(adapter.instance_id.as_deref()).unwrap_or(key);
-    let nic_id = parse_non_zero_guid(nic_id_raw)
-        .with_context(|| format!("invalid NetworkAdapters['{key}'].InstanceId"))?;
+    let nic_id = parse_non_zero_guid(nic_id_raw).map_err(|e| nic_guid("InstanceId", e))?;
 
     Ok(Some(NicConfig {
         nic_id,
@@ -499,11 +709,11 @@ fn nic_from_adapter(
 impl WorkerConfig {
     /// Builds a validated [`WorkerConfig`] by combining host-controlled launch
     /// parameters with a UTF-8 Windows HCS `ComputeSystem` JSON document.
-    pub fn from_hcs_json(host: HostLaunchParams, hcs_json: &[u8]) -> anyhow::Result<Self> {
+    pub fn from_hcs_json(host: HostLaunchParams, hcs_json: &[u8]) -> Result<Self, ConfigError> {
         let doc = hcs_schema::parse_hcs_compute_system(hcs_json)?;
         let vm = doc
             .virtual_machine
-            .context("HCS ComputeSystem JSON missing VirtualMachine")?;
+            .ok_or(hcs_schema::HcsSchemaError::MissingVirtualMachine)?;
 
         let config = Self::from_host_and_vm(host, vm)?;
         config.validate()?;
@@ -516,7 +726,7 @@ impl WorkerConfig {
     fn from_host_and_vm(
         host: HostLaunchParams,
         vm: hcs_schema::HcsVirtualMachine,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, ConfigError> {
         let (memory_mb, processor_count) = topology_from_hcs(vm.compute_topology.as_ref());
         let (secure_boot_enabled, secure_boot_template) =
             secure_boot_from_chipset(vm.chipset.as_ref())?;
@@ -554,30 +764,30 @@ impl WorkerConfig {
     }
 
     /// Validates required paths and parameters before launching a worker.
-    pub fn validate(&self) -> anyhow::Result<()> {
+    pub fn validate(&self) -> Result<(), ConfigError> {
         if self.openvmm_path.as_os_str().is_empty() {
-            bail!("openvmm_path must not be empty");
+            return Err(ConfigError::EmptyOpenVmmPath);
         }
         if !self.openvmm_path.is_absolute() {
-            bail!("openvmm_path must be absolute");
+            return Err(ConfigError::RelativeOpenVmmPath);
         }
         if self.firmware_path.as_os_str().is_empty() {
-            bail!("firmware_path must not be empty");
+            return Err(ConfigError::EmptyFirmwarePath);
         }
         if self.log_directory.as_os_str().is_empty() {
-            bail!("log_directory must not be empty");
+            return Err(ConfigError::EmptyLogDirectory);
         }
         self.validate_log_directory()?;
 
         self.validate_scsi_disks()?;
         if let Some(com1) = &self.com1_pipe_path {
-            win32::validate_named_pipe_path(com1).context("invalid com1_pipe_path")?;
+            win32::validate_named_pipe_path(com1).map_err(ConfigError::Com1Pipe)?;
         }
         if self.memory_mb == 0 {
-            bail!("memory_mb must be greater than zero");
+            return Err(ConfigError::ZeroMemory);
         }
         if self.processor_count == 0 {
-            bail!("processor_count must be greater than zero");
+            return Err(ConfigError::ZeroProcessors);
         }
 
         self.validate_nics()
@@ -590,19 +800,19 @@ impl WorkerConfig {
     /// argument at every comma and has no escape syntax, so a comma would
     /// inject extra `--rpc` options. A path that is not UTF-8 cannot be
     /// passed unchanged.
-    fn validate_log_directory(&self) -> anyhow::Result<()> {
+    fn validate_log_directory(&self) -> Result<(), ConfigError> {
         let Some(dir) = self.log_directory.to_str() else {
-            bail!("log_directory must be valid UTF-8");
+            return Err(ConfigError::LogDirectoryNotUtf8);
         };
         if dir.contains(',') {
-            bail!("log_directory must not contain ','");
+            return Err(ConfigError::LogDirectoryComma);
         }
 
         Ok(())
     }
 
     /// Rejects unsupported image types and two disks in one `(controller, lun)` slot.
-    fn validate_scsi_disks(&self) -> anyhow::Result<()> {
+    fn validate_scsi_disks(&self) -> Result<(), ConfigError> {
         // TODO: match the OpenVMM server's SCSI support. The server builds one
         // controller, ignores `controller`, and accepts only 8-bit LUNs, so
         // disks at the same LUN on different controllers collide there.
@@ -610,13 +820,12 @@ impl WorkerConfig {
 
         for (idx, disk) in self.scsi_disks.iter().enumerate() {
             detect_disk_type(&disk.host_path)
-                .with_context(|| format!("invalid scsi_disks[{idx}].host_path"))?;
+                .map_err(|source| ConfigError::ScsiDiskType { idx, source })?;
             if !seen_luns.insert((disk.controller, disk.lun)) {
-                bail!(
-                    "duplicate SCSI attachment at controller={} lun={}",
-                    disk.controller,
-                    disk.lun
-                );
+                return Err(ConfigError::DuplicateScsiSlot {
+                    controller: disk.controller,
+                    lun: disk.lun,
+                });
             }
         }
 
@@ -625,7 +834,7 @@ impl WorkerConfig {
 
     /// Rejects all-zero GUIDs, repeated NIC IDs, repeated VMSwitch ports, and
     /// malformed MAC addresses.
-    fn validate_nics(&self) -> anyhow::Result<()> {
+    fn validate_nics(&self) -> Result<(), ConfigError> {
         let mut seen_nic_ids = HashSet::with_capacity(self.nics.len());
         let mut seen_switch_ports = HashSet::with_capacity(self.nics.len());
 
@@ -637,22 +846,25 @@ impl WorkerConfig {
             ];
             for (field, guid) in guids {
                 if guid == Guid::ZERO {
-                    bail!("nics[{idx}].{field} must not be all-zero GUID");
+                    return Err(ConfigError::ZeroNicGuid { idx, field });
                 }
             }
 
             if !seen_nic_ids.insert(nic.nic_id) {
-                bail!("duplicate nics[{idx}].nic_id '{}'", nic.nic_id);
+                return Err(ConfigError::DuplicateNicId {
+                    idx,
+                    nic_id: nic.nic_id,
+                });
             }
             if !seen_switch_ports.insert((nic.switch_id, nic.port_id)) {
-                bail!(
-                    "duplicate VMSwitch port ({}, {}) at nics[{idx}]",
-                    nic.switch_id,
-                    nic.port_id
-                );
+                return Err(ConfigError::DuplicateSwitchPort {
+                    idx,
+                    switch_id: nic.switch_id,
+                    port_id: nic.port_id,
+                });
             }
             normalize_mac_address(&nic.mac_address)
-                .with_context(|| format!("invalid nics[{idx}].mac_address"))?;
+                .map_err(|source| ConfigError::NicMacAddress { idx, source })?;
         }
 
         Ok(())
@@ -668,7 +880,7 @@ impl WorkerConfig {
         &self,
         com2_pipe_path: &str,
         com1_connect: bool,
-    ) -> anyhow::Result<vmservice::CreateVmRequest> {
+    ) -> Result<vmservice::CreateVmRequest, ConfigError> {
         self.validate()?;
 
         Ok(vmservice::CreateVmRequest {
@@ -682,9 +894,9 @@ impl WorkerConfig {
         &self,
         com2_pipe_path: &str,
         com1_connect: bool,
-    ) -> anyhow::Result<vmservice::VmConfig> {
+    ) -> Result<vmservice::VmConfig, ConfigError> {
         let firmware_path =
-            path_to_utf8(&self.firmware_path).context("firmware_path is not valid UTF-8")?;
+            path_to_utf8(&self.firmware_path).ok_or(ConfigError::FirmwarePathNotUtf8)?;
 
         Ok(vmservice::VmConfig {
             memory_config: Some(vmservice::MemoryConfig {
@@ -709,7 +921,7 @@ impl WorkerConfig {
     }
 
     /// Builds the SCSI and NIC configuration, or `None` when the VM has neither.
-    fn devices_config(&self) -> anyhow::Result<Option<vmservice::DevicesConfig>> {
+    fn devices_config(&self) -> Result<Option<vmservice::DevicesConfig>, ConfigError> {
         let scsi_disks = self.scsi_disk_requests()?;
         let nic_config = self.nic_requests()?;
 
@@ -724,16 +936,19 @@ impl WorkerConfig {
     }
 
     /// Builds the TTRPC SCSI disks, detecting each image's disk type.
-    fn scsi_disk_requests(&self) -> anyhow::Result<Vec<vmservice::ScsiDisk>> {
+    fn scsi_disk_requests(&self) -> Result<Vec<vmservice::ScsiDisk>, ConfigError> {
         self.scsi_disks
             .iter()
-            .map(|disk| {
+            .enumerate()
+            .map(|(idx, disk)| {
                 Ok(vmservice::ScsiDisk {
                     controller: disk.controller,
                     lun: disk.lun,
                     host_path: path_to_utf8(&disk.host_path)
-                        .context("scsi disk host_path is not valid UTF-8")?,
-                    r#type: detect_disk_type(&disk.host_path)? as i32,
+                        .ok_or(ConfigError::ScsiDiskPathNotUtf8)?,
+                    r#type: detect_disk_type(&disk.host_path)
+                        .map_err(|source| ConfigError::ScsiDiskType { idx, source })?
+                        as i32,
                     read_only: disk.read_only,
                 })
             })
@@ -741,13 +956,15 @@ impl WorkerConfig {
     }
 
     /// Builds the TTRPC NICs, each backed by a VMSwitch DirectIO port.
-    fn nic_requests(&self) -> anyhow::Result<Vec<vmservice::NicConfig>> {
+    fn nic_requests(&self) -> Result<Vec<vmservice::NicConfig>, ConfigError> {
         self.nics
             .iter()
-            .map(|nic| {
+            .enumerate()
+            .map(|(idx, nic)| {
                 Ok(vmservice::NicConfig {
                     nic_id: nic.nic_id.to_string(),
-                    mac_address: normalize_mac_address(&nic.mac_address)?,
+                    mac_address: normalize_mac_address(&nic.mac_address)
+                        .map_err(|source| ConfigError::NicMacAddress { idx, source })?,
                     legacy_switch_id: String::new(),
                     nic_name: String::new(),
                     backend: Some(vmservice::nic_config::Backend::Dio(vmservice::DioBackend {
@@ -765,7 +982,7 @@ impl WorkerConfig {
         &self,
         com2_pipe_path: &str,
         com1_connect: bool,
-    ) -> anyhow::Result<Option<vmservice::SerialConfig>> {
+    ) -> Result<Option<vmservice::SerialConfig>, ConfigError> {
         // TODO: pass a Windows security descriptor for each pipe server that
         // `openvmm.exe` creates, once `SerialConfig` supports one. Until then
         // the COM1 and COM2 pipes get the default named-pipe DACL instead of
@@ -775,7 +992,7 @@ impl WorkerConfig {
         if let Some(com1) = &self.com1_pipe_path {
             ports.push(vmservice::serial_config::Config {
                 port: 0,
-                socket_path: path_to_utf8(com1).context("com1_pipe_path is not valid UTF-8")?,
+                socket_path: path_to_utf8(com1).ok_or(ConfigError::Com1PipeNotUtf8)?,
                 connect: com1_connect,
             });
         }
@@ -837,7 +1054,7 @@ impl WorkerConfig {
 }
 
 /// Parses a plain or braced GUID string, accepting the all-zero GUID.
-fn parse_guid_allow_zero(value: &str) -> anyhow::Result<Guid> {
+fn parse_guid_allow_zero(value: &str) -> Result<Guid, GuidError> {
     let unbraced = value
         .strip_prefix('{')
         .and_then(|s| s.strip_suffix('}'))
@@ -845,15 +1062,15 @@ fn parse_guid_allow_zero(value: &str) -> anyhow::Result<Guid> {
 
     unbraced
         .parse()
-        .map_err(|_| anyhow::anyhow!("invalid GUID string '{value}'"))
+        .map_err(|_| GuidError::Malformed(value.to_owned()))
 }
 
 /// Parses a canonical plain or braced GUID string
 /// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`), rejecting the all-zero GUID.
-pub fn parse_non_zero_guid(value: &str) -> anyhow::Result<Guid> {
+pub fn parse_non_zero_guid(value: &str) -> Result<Guid, GuidError> {
     let parsed = parse_guid_allow_zero(value)?;
     if parsed == Guid::ZERO {
-        bail!("GUID must not be all-zero");
+        return Err(GuidError::Zero);
     }
     Ok(parsed)
 }
@@ -862,11 +1079,11 @@ pub fn parse_non_zero_guid(value: &str) -> anyhow::Result<Guid> {
 /// `XX:XX:XX:XX:XX:XX`, or 12 raw hex characters `XXXXXXXXXXXX`) into
 /// canonical uppercase hyphen-separated form, rejecting mixed separators,
 /// all-zero, and broadcast addresses.
-pub fn normalize_mac_address(value: &str) -> anyhow::Result<String> {
+pub fn normalize_mac_address(value: &str) -> Result<String, MacAddressError> {
     let octets = parse_mac_octets(value)?;
 
     if octets == [0u8; 6] || octets == [0xFFu8; 6] {
-        bail!("MAC address must not be all-zero or broadcast");
+        return Err(MacAddressError::Reserved);
     }
 
     Ok(octets.map(|octet| format!("{octet:02X}")).join("-"))
@@ -876,21 +1093,21 @@ pub fn normalize_mac_address(value: &str) -> anyhow::Result<String> {
 ///
 /// The input is checked to be ASCII first, so slicing it at fixed byte offsets
 /// cannot split a multi-byte character.
-fn parse_mac_octets(value: &str) -> anyhow::Result<[u8; 6]> {
+fn parse_mac_octets(value: &str) -> Result<[u8; 6], MacAddressError> {
     let bytes = value.as_bytes();
 
     // Octets start every 2 bytes without separators and every 3 bytes with them.
     let stride = match bytes.len() {
         12 => 2,
         17 => 3,
-        _ => bail!("MAC address must be 12 hex characters or 17 characters (XX-XX-XX-XX-XX-XX)"),
+        _ => return Err(MacAddressError::Length),
     };
     if !value.is_ascii() {
-        bail!("MAC address must contain only ASCII characters");
+        return Err(MacAddressError::NonAscii);
     }
     let separator = (stride == 3).then(|| bytes[2]);
     if matches!(separator, Some(sep) if sep != b'-' && sep != b':') {
-        bail!("MAC address separator must be '-' or ':'");
+        return Err(MacAddressError::Separator);
     }
 
     let mut octets = [0u8; 6];
@@ -898,7 +1115,7 @@ fn parse_mac_octets(value: &str) -> anyhow::Result<[u8; 6]> {
         let start = idx * stride;
         if let Some(sep) = separator {
             if idx < 5 && bytes[start + 2] != sep {
-                bail!("MAC address mixes separators at position {}", start + 2);
+                return Err(MacAddressError::MixedSeparators(start + 2));
             }
         }
         *octet = parse_hex_octet(&value[start..start + 2])?;
@@ -911,31 +1128,26 @@ fn parse_mac_octets(value: &str) -> anyhow::Result<[u8; 6]> {
 ///
 /// `u8::from_str_radix` also accepts a leading `+`, so the digits are checked
 /// separately.
-fn parse_hex_octet(pair: &str) -> anyhow::Result<u8> {
+fn parse_hex_octet(pair: &str) -> Result<u8, MacAddressError> {
     match u8::from_str_radix(pair, 16) {
         Ok(octet) if pair.bytes().all(|b| b.is_ascii_hexdigit()) => Ok(octet),
-        _ => bail!("MAC address contains non-hex byte '{pair}'"),
+        _ => Err(MacAddressError::NonHex(pair.to_owned())),
     }
 }
 
 /// Detects the `vmservice::DiskType` from a supported disk image extension
 /// (`.vhd` or `.vhdx`), rejecting unsupported file types.
-pub fn detect_disk_type(path: &Path) -> anyhow::Result<vmservice::DiskType> {
+pub fn detect_disk_type(path: &Path) -> Result<vmservice::DiskType, UnsupportedDiskType> {
     match path.extension().and_then(|ext| ext.to_str()) {
         Some(ext) if ext.eq_ignore_ascii_case("vhdx") => Ok(vmservice::DiskType::ScsiDiskTypeVhdx),
         Some(ext) if ext.eq_ignore_ascii_case("vhd") => Ok(vmservice::DiskType::ScsiDiskTypeVhd1),
-        other => bail!(
-            "unsupported disk image extension {:?} (expected .vhd or .vhdx)",
-            other.unwrap_or("<none>")
-        ),
+        other => Err(UnsupportedDiskType(other.unwrap_or("<none>").to_owned())),
     }
 }
 
 /// Converts a path to UTF-8, because the TTRPC messages carry paths as strings.
-fn path_to_utf8(path: &Path) -> anyhow::Result<String> {
-    path.to_str()
-        .map(str::to_owned)
-        .context("path contains non-UTF-8 characters")
+fn path_to_utf8(path: &Path) -> Option<String> {
+    path.to_str().map(str::to_owned)
 }
 
 #[cfg(test)]

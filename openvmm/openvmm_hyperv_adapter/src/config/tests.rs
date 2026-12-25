@@ -4,6 +4,7 @@
 //! Tests for HCS JSON parsing, config validation, and TTRPC request building.
 
 use super::*;
+use crate::error::ErrorChain;
 use serde_json::Value;
 use serde_json::json;
 use std::ffi::OsString;
@@ -125,12 +126,12 @@ fn hcs_document(vm: Value) -> Vec<u8> {
 }
 
 /// Parses `vm` with the sample host parameters.
-fn parse(vm: Value) -> anyhow::Result<WorkerConfig> {
+fn parse(vm: Value) -> Result<WorkerConfig, ConfigError> {
     WorkerConfig::from_hcs_json(sample_host(), &hcs_document(vm))
 }
 
 /// Parses the sample VM with the given host parameters.
-fn parse_with_host(host: HostLaunchParams) -> anyhow::Result<WorkerConfig> {
+fn parse_with_host(host: HostLaunchParams) -> Result<WorkerConfig, ConfigError> {
     WorkerConfig::from_hcs_json(host, &hcs_document(sample_vm()))
 }
 
@@ -146,10 +147,10 @@ fn translate(vm: Value, com1_connect: bool) -> vmservice::VmConfig {
 
 /// Asserts that `result` failed and that its error chain contains `expected`.
 #[track_caller]
-fn assert_error_contains<T>(result: anyhow::Result<T>, expected: &str) {
+fn assert_error_contains<T, E: std::error::Error + 'static>(result: Result<T, E>, expected: &str) {
     let message = match result {
         Ok(_) => panic!("expected an error containing {expected:?}, got success"),
-        Err(err) => format!("{err:#}"),
+        Err(err) => ErrorChain(&err).to_string(),
     };
 
     assert!(

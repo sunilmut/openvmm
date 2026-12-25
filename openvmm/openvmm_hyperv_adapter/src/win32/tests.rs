@@ -349,15 +349,34 @@ fn hr_from_win32_passes_existing_hresults_through() {
     assert_eq!(hr_from_win32(HR_FAIL as u32), HR_FAIL);
 }
 
-// Test: `hr_from_error` is given an OS error that is wrapped in two layers of
-// context.
+/// An error that wraps an optional source, like the adapter's error enums.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+struct Layer {
+    message: &'static str,
+    #[source]
+    source: Option<Box<dyn std::error::Error + Send + Sync>>,
+}
+
+impl Layer {
+    fn wrap(message: &'static str, source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self {
+            message,
+            source: Some(Box::new(source)),
+        }
+    }
+}
+
+// Test: `hr_from_error` is given an OS error that is wrapped in two error
+// layers.
 // Expected: The `HRESULT` of the OS error is returned.
 #[test]
-fn hr_from_error_finds_an_os_error_inside_context_layers() {
+fn hr_from_error_finds_an_os_error_inside_source_layers() {
     let os_error = io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND as i32);
-    let err = anyhow::Error::new(os_error)
-        .context("opening the log")
-        .context("starting the worker");
+    let err = Layer::wrap(
+        "starting the worker",
+        Layer::wrap("opening the log", os_error),
+    );
 
     assert_eq!(hr_from_error(&err), HR_FILE_NOT_FOUND);
 }
@@ -367,8 +386,11 @@ fn hr_from_error_finds_an_os_error_inside_context_layers() {
 // Expected: Both map to `E_FAIL`.
 #[test]
 fn hr_from_error_falls_back_to_e_fail_without_an_os_error() {
-    let plain = anyhow::anyhow!("no OS error here");
-    let io_without_code = anyhow::Error::new(io::Error::other("not an OS error"));
+    let plain = Layer {
+        message: "no OS error here",
+        source: None,
+    };
+    let io_without_code = Layer::wrap("wrapper", io::Error::other("not an OS error"));
 
     assert_eq!(hr_from_error(&plain), HR_FAIL);
     assert_eq!(hr_from_error(&io_without_code), HR_FAIL);
