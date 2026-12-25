@@ -16,10 +16,9 @@
 //! The DTOs only describe the document. The `config` module turns them into
 //! the worker configuration.
 
-use anyhow::Context as _;
-use anyhow::bail;
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use thiserror::Error;
 
 /// Maximum accepted HCS JSON payload size (4 MiB).
 pub const MAX_HCS_JSON_BYTES: usize = 4 * 1024 * 1024;
@@ -201,38 +200,60 @@ pub struct HcsNetworkAdapter {
     pub is_connected: Option<bool>,
 }
 
+/// Error from [`parse_hcs_compute_system`].
+#[derive(Debug, Error)]
+pub enum HcsSchemaError {
+    /// The payload is empty.
+    #[error("vm_config_json must not be empty")]
+    Empty,
+    /// The payload is larger than [`MAX_HCS_JSON_BYTES`].
+    #[error("vm_config_json size ({0} bytes) exceeds maximum allowed ({MAX_HCS_JSON_BYTES} bytes)")]
+    TooLarge(usize),
+    /// The payload is not a valid `ComputeSystem` JSON document.
+    #[error("failed to parse HCS ComputeSystem JSON")]
+    Parse(#[source] serde_json::Error),
+    /// The document declares a schema major version other than 2.
+    #[error(
+        "unsupported HCS SchemaVersion {major}.{minor} (expected major version {HCS_SCHEMA_MAJOR})"
+    )]
+    UnsupportedVersion {
+        /// Declared major version.
+        major: u32,
+        /// Declared minor version.
+        minor: u32,
+    },
+    /// The document has no `VirtualMachine` object.
+    #[error("HCS ComputeSystem JSON is missing required 'VirtualMachine' object")]
+    MissingVirtualMachine,
+}
+
 /// Parses and validates a Windows HCS `ComputeSystem` JSON payload.
 ///
 /// The payload must be non-empty and at most [`MAX_HCS_JSON_BYTES`] bytes, and
 /// a leading UTF-8 byte order mark is skipped. A `SchemaVersion` is optional,
 /// but a present one must have major version 2. The document must contain a
 /// `VirtualMachine` object.
-pub fn parse_hcs_compute_system(json_bytes: &[u8]) -> anyhow::Result<HcsComputeSystem> {
+pub fn parse_hcs_compute_system(json_bytes: &[u8]) -> Result<HcsComputeSystem, HcsSchemaError> {
     if json_bytes.is_empty() {
-        bail!("vm_config_json must not be empty");
+        return Err(HcsSchemaError::Empty);
     }
     if json_bytes.len() > MAX_HCS_JSON_BYTES {
-        bail!(
-            "vm_config_json size ({} bytes) exceeds maximum allowed ({MAX_HCS_JSON_BYTES} bytes)",
-            json_bytes.len()
-        );
+        return Err(HcsSchemaError::TooLarge(json_bytes.len()));
     }
 
     let json = json_bytes.strip_prefix(&UTF8_BOM).unwrap_or(json_bytes);
-    let doc: HcsComputeSystem =
-        serde_json::from_slice(json).context("failed to parse HCS ComputeSystem JSON")?;
+    let doc: HcsComputeSystem = serde_json::from_slice(json).map_err(HcsSchemaError::Parse)?;
 
     if let Some(version) = &doc.schema_version {
         if version.major != HCS_SCHEMA_MAJOR {
-            bail!(
-                "unsupported HCS SchemaVersion {}.{} (expected major version {HCS_SCHEMA_MAJOR})",
-                version.major,
-                version.minor
-            );
+            return Err(HcsSchemaError::UnsupportedVersion {
+                major: version.major,
+                minor: version.minor,
+            });
         }
     }
     if doc.virtual_machine.is_none() {
-        bail!("HCS ComputeSystem JSON is missing required 'VirtualMachine' object");
+        return Err(HcsSchemaError::MissingVirtualMachine);
     }
 
     Ok(doc)
