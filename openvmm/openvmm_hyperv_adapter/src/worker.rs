@@ -1370,6 +1370,7 @@ fn build_worker_actor(
         ic_generation: 0,
         ic_cache: resources.ic_cache,
         save_torn_down: None,
+        abandoned_staging: Arc::default(),
         com2: init.com2,
         com2_task: None,
         wait_vm: None,
@@ -1807,6 +1808,9 @@ struct WorkerActor {
     ic_cache: Arc<IcStatusCache>,
     /// Set when SaveVM has torn down the VM, even if snapshot commit fails.
     save_torn_down: Option<Arc<AtomicBool>>,
+    /// Staging directories of failed or abandoned saves, removed again once
+    /// `openvmm.exe` has exited.
+    abandoned_staging: Arc<Mutex<Vec<PathBuf>>>,
     in_flight: Option<InFlight>,
     /// Cancel requests for operations that are still queued.
     cancelled: BTreeSet<OpId>,
@@ -2007,6 +2011,7 @@ impl WorkerActor {
                     self.vm_sid.clone(),
                     self.trace.clone(),
                     torn_down,
+                    Arc::clone(&self.abandoned_staging),
                 ))
             }
         })
@@ -2403,6 +2408,10 @@ impl WorkerActor {
         self.job.take();
         // Release kernel switch ports only after `openvmm.exe` has exited.
         self.switch_ports.clear();
+        // Nothing can recreate an abandoned save staging directory now.
+        for path in self.abandoned_staging.lock().drain(..) {
+            let _ = std::fs::remove_dir_all(path);
+        }
 
         if let Some(com2_task) = self.com2_task.take() {
             com2_task.cancel().await;
@@ -2519,6 +2528,7 @@ async fn save_vm(
     vm_sid: Option<String>,
     trace: Arc<VmTrace>,
     torn_down: Arc<AtomicBool>,
+    abandoned: Arc<Mutex<Vec<PathBuf>>>,
 ) -> Result<(), OpFailure> {
     win32::reject_reparse_point(&destination_dir).map_err(SaveError::DestinationReparsePoint)?;
     let parent = destination_dir
@@ -2539,6 +2549,11 @@ async fn save_vm(
             source,
         }
     })?;
+    let staging = SaveStaging {
+        path: staging_parent.clone(),
+        abandoned,
+        committed: false,
+    };
 
     let staging_snap = staging_parent.join("snap");
     let res = async {
@@ -2586,15 +2601,42 @@ async fn save_vm(
     .await;
 
     if res.is_ok() {
-        let _ = std::fs::remove_dir(&staging_parent);
+        staging.commit();
         trace.info(format_args!(
             "Save committed cleanly to '{}'",
             destination_dir.display()
         ));
-    } else {
-        let _ = std::fs::remove_dir_all(&staging_parent);
     }
     res
+}
+
+/// Removes a save staging directory unless the snapshot was committed,
+/// including when the save future is dropped by cancellation, timeout, or
+/// destroy. A SaveVM still running in `openvmm.exe` can recreate the directory
+/// after that, so its path is also recorded in `abandoned` for a final sweep
+/// once the process has exited.
+struct SaveStaging {
+    path: PathBuf,
+    abandoned: Arc<Mutex<Vec<PathBuf>>>,
+    committed: bool,
+}
+
+impl SaveStaging {
+    /// Removes the staging directory, which is empty once the snapshot has
+    /// been renamed into place.
+    fn commit(mut self) {
+        self.committed = true;
+        let _ = std::fs::remove_dir(&self.path);
+    }
+}
+
+impl Drop for SaveStaging {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_dir_all(&self.path);
+            self.abandoned.lock().push(std::mem::take(&mut self.path));
+        }
+    }
 }
 
 async fn guest_shutdown(

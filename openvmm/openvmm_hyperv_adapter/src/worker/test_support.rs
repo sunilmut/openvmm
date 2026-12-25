@@ -25,6 +25,8 @@ struct MockCounters {
     wait_calls: Arc<AtomicUsize>,
     teardown_calls: Arc<AtomicUsize>,
     quit_calls: Arc<AtomicUsize>,
+    /// Destinations of `SaveVm` requests, which are never answered.
+    save_dirs: Arc<Mutex<Vec<String>>>,
 }
 
 impl MockCounters {
@@ -34,6 +36,7 @@ impl MockCounters {
             wait_calls: Arc::new(AtomicUsize::new(0)),
             teardown_calls: Arc::new(AtomicUsize::new(0)),
             quit_calls: Arc::new(AtomicUsize::new(0)),
+            save_dirs: Arc::default(),
         }
     }
 }
@@ -50,6 +53,8 @@ struct MockHandlerState {
     halted: bool,
     pending_wait: Option<mesh::OneshotSender<Result<(), mesh_rpc::service::Status>>>,
     hung: Vec<mesh::OneshotSender<Result<(), mesh_rpc::service::Status>>>,
+    hung_saves:
+        Vec<mesh::OneshotSender<Result<vmservice::SaveVmResponse, mesh_rpc::service::Status>>>,
 }
 
 impl MockHandlerState {
@@ -61,6 +66,7 @@ impl MockHandlerState {
             halted: false,
             pending_wait: None,
             hung: Vec::new(),
+            hung_saves: Vec::new(),
         }
     }
 
@@ -100,6 +106,10 @@ impl MockHandlerState {
                 self.counters.quit_calls.fetch_add(1, Ordering::SeqCst);
                 resp.send(Ok(()));
                 return false;
+            }
+            vmservice::Vm::SaveVm(req, resp) => {
+                self.counters.save_dirs.lock().push(req.destination_dir);
+                self.hung_saves.push(resp);
             }
             _ => {}
         }
@@ -289,6 +299,7 @@ pub(crate) struct MockServerHarness {
     pub wait_calls: Arc<AtomicUsize>,
     pub teardown_calls: Arc<AtomicUsize>,
     pub quit_calls: Arc<AtomicUsize>,
+    pub save_dirs: Arc<Mutex<Vec<String>>>,
     server: MockServerTasks,
     _tempdir: tempfile::TempDir,
 }
@@ -345,6 +356,7 @@ impl MockServerHarness {
             wait_calls: server.counters.wait_calls,
             teardown_calls: server.counters.teardown_calls,
             quit_calls: server.counters.quit_calls,
+            save_dirs: server.counters.save_dirs,
             server: server.tasks,
             _tempdir: tempdir,
         }

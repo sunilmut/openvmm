@@ -545,6 +545,53 @@ fn assert_abort(result: Result<OpCompletion, OpError>) {
     assert_eq!(err.hr(), E_ABORT);
 }
 
+// Test: A save cancelled while SaveVM is in flight leaves no staging
+// directory, even when openvmm.exe writes the snapshot after the cancel.
+// Expected: E_ABORT with the staging directory removed; destroy removes the
+// late copy.
+#[test]
+fn cancelled_save_removes_staging_directory() {
+    let mut harness = test_support::MockServerHarness::start(9192, true);
+    let parent = tempfile::tempdir().expect("tempdir");
+    let entries = || {
+        std::fs::read_dir(parent.path())
+            .expect("read parent")
+            .count()
+    };
+    let staging_snap = block_on(async {
+        let worker = harness.worker();
+        let (save_id, save) = worker.submit(WorkerOp::Save {
+            destination_dir: parent.path().join("snapshot"),
+        });
+        let staging_snap = wait_for_save_call(&harness);
+        worker.cancel(save_id);
+        assert_abort(save.await);
+        staging_snap
+    });
+    assert_eq!(entries(), 0, "cancel left the staging directory");
+
+    // openvmm.exe finishes the abandoned SaveVM.
+    std::fs::create_dir_all(&staging_snap).expect("recreate staging");
+    std::fs::write(staging_snap.join("manifest.bin"), b"late").expect("write manifest");
+    harness.destroy_worker();
+    assert_eq!(entries(), 0, "destroy left the late staging directory");
+    harness.shutdown_server();
+}
+
+fn wait_for_save_call(harness: &test_support::MockServerHarness) -> PathBuf {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(dir) = harness.save_dirs.lock().first() {
+            return PathBuf::from(dir);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker did not send SaveVM"
+        );
+        std::thread::yield_now();
+    }
+}
+
 // Test: Runtime and COM2 nonces are random hexadecimal strings.
 // Expected: Two runtime nonces differ, and the socket path fits Win32 limits.
 #[test]
