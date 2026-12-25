@@ -7,6 +7,7 @@ use super::*;
 use futures::Stream;
 use futures::executor::block_on;
 use pal_async::DefaultPool;
+use pal_async::task::Spawn as _;
 use std::sync::atomic::AtomicUsize;
 use std::thread::JoinHandle;
 use unix_socket::UnixListener;
