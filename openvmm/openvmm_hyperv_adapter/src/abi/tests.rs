@@ -692,6 +692,19 @@ fn abi_null_worker_and_callback_guards() {
     calls.assert_idle();
 }
 
+// Test: `write_handle` with a null output pointer.
+// Expected: It returns `HR_POINTER` and does not duplicate a handle.
+#[test]
+fn write_handle_checks_output_before_duplicating() {
+    // SAFETY: `write_handle` accepts a null output pointer.
+    let hr = unsafe {
+        write_handle(ptr::null_mut(), || {
+            panic!("duplicated a handle for a null output pointer")
+        })
+    };
+    assert_eq!(hr, win32::HR_POINTER);
+}
+
 // Test: ABI operations reject a null worker before accepting callbacks.
 // Expected: Each operation returns `HR_POINTER` and invokes no callback.
 #[test]

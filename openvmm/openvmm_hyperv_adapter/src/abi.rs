@@ -37,7 +37,6 @@ use std::ffi::c_char;
 use std::ffi::c_void;
 use std::fmt::Display;
 use std::os::windows::ffi::OsStringExt as _;
-use std::os::windows::io::FromRawHandle as _;
 use std::os::windows::io::OwnedHandle;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
@@ -934,7 +933,7 @@ unsafe extern "system" fn abi_duplicate_process_handle(
             return win32::HR_POINTER;
         };
         // SAFETY: Guaranteed by the caller.
-        unsafe { write_handle(process_handle, abi.worker.duplicate_process_handle()) }
+        unsafe { write_handle(process_handle, || abi.worker.duplicate_process_handle()) }
     })
 }
 
@@ -952,22 +951,24 @@ unsafe extern "system" fn abi_duplicate_job_handle(
             return win32::HR_POINTER;
         };
         // SAFETY: Guaranteed by the caller.
-        unsafe { write_handle(job_handle, abi.worker.duplicate_job_handle()) }
+        unsafe { write_handle(job_handle, || abi.worker.duplicate_job_handle()) }
     })
 }
 
+/// Writes the handle from `duplicate` to `out`. Checks `out` first, so a null
+/// pointer duplicates nothing.
+///
 /// # Safety
 ///
 /// `out` must be null or writable.
-unsafe fn write_handle(out: *mut HANDLE, handle: anyhow::Result<HANDLE>) -> HRESULT {
+unsafe fn write_handle(
+    out: *mut HANDLE,
+    duplicate: impl FnOnce() -> anyhow::Result<HANDLE>,
+) -> HRESULT {
     if out.is_null() {
-        if let Ok(handle) = handle {
-            // SAFETY: `handle` was just duplicated and is owned here.
-            drop(unsafe { OwnedHandle::from_raw_handle(handle) });
-        }
         return win32::HR_POINTER;
     }
-    match handle {
+    match duplicate() {
         Ok(handle) => {
             // SAFETY: `out` is non-null and writable.
             unsafe { *out = handle };
