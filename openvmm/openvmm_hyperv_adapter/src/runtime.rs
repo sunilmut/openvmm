@@ -5,7 +5,6 @@
 
 use crate::trace::VmTrace;
 use crate::win32;
-use crossbeam_utils::atomic::AtomicCell;
 use futures::AsyncReadExt as _;
 use futures::FutureExt as _;
 use pal_async::DefaultDriver;
@@ -14,6 +13,7 @@ use pal_async::pipe::PolledPipe;
 use pal_async::task::Spawn as _;
 use pal_async::task::Task;
 use pal_async::timer::PolledTimer;
+use parking_lot::Mutex;
 use std::any::Any;
 use std::cell::Cell;
 use std::fs::OpenOptions;
@@ -45,9 +45,9 @@ thread_local! {
 // Count threads until join returns, not just until the pool stops. The DLL
 // must stay loaded through thread exit even if two callers race to quiesce.
 static UNJOINED: AtomicUsize = AtomicUsize::new(0);
-type RetiredThread = Option<Box<JoinHandle<()>>>;
-static RETIRED: AtomicCell<RetiredThread> = AtomicCell::new(None);
-const _: () = assert!(AtomicCell::<RetiredThread>::is_lock_free());
+// Take the handle under the lock and join after releasing it. The thread
+// being joined may itself be waiting for this lock.
+static RETIRED: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
 /// Each VM has its own pool. The driver and its outstanding tasks keep the
 /// scheduler alive until the last callback returns.
@@ -85,11 +85,12 @@ struct RetireOnExit(mpsc::Receiver<JoinHandle<()>>);
 impl Drop for RetireOnExit {
     fn drop(&mut self) {
         let thread = self.0.recv().expect("creator sends the join handle");
-        join_retired(RETIRED.swap(Some(Box::new(thread))));
+        let previous = RETIRED.lock().replace(thread);
+        join_retired(previous);
     }
 }
 
-fn join_retired(thread: RetiredThread) {
+fn join_retired(thread: Option<JoinHandle<()>>) {
     if let Some(thread) = thread {
         if thread.join().is_err() {
             VmTrace::new(String::new()).error("IOCP thread exited with a panic");
@@ -115,7 +116,8 @@ pub(crate) fn quiesce() -> Result<(), QuiesceError> {
     if ON_RUNTIME_THREAD.get() {
         return Err(QuiesceError::OnRuntimeThread);
     }
-    join_retired(RETIRED.take());
+    let retired = RETIRED.lock().take();
+    join_retired(retired);
     if UNJOINED.load(Ordering::Acquire) != 0 {
         return Err(QuiesceError::Busy);
     }

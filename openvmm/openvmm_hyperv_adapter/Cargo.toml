@@ -19,7 +19,6 @@ mesh_rpc.workspace = true
 pal.workspace = true
 pal_async.workspace = true
 
-crossbeam-utils.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 parking_lot.workspace = true
