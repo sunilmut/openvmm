@@ -287,7 +287,9 @@ typedef struct OpenVmmHyperVApiV1 {
     // Joins the adapter's runtime threads once no worker or callback is
     // outstanding. Returns S_OK when the DLL may be unloaded,
     // HRESULT_FROM_WIN32(ERROR_BUSY) while work is outstanding, and
-    // RPC_E_WRONG_THREAD when called from an adapter callback.
+    // RPC_E_WRONG_THREAD when called from an adapter callback. Several
+    // threads may call it at once; each gets S_OK only after every runtime
+    // thread has exited and been joined.
     HRESULT(WINAPI* quiesce)(void);
 
     // Reserved for future detach, attach, and modify operations; NULL.
