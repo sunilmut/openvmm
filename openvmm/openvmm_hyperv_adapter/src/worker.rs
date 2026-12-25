@@ -15,7 +15,7 @@
 //! - Async COM2 capture uses `pal_async::pipe::PolledPipe` and `PolledTimer`
 //!   without an extra thread; `openvmm.exe` stderr goes straight to an
 //!   inherited log file handle.
-//! - Async child exit waiting uses `pal_async::wait::PolledWait<OwnedHandle>`
+//! - Async child exit waiting uses `pal_async::wait::PolledWait<Process>`
 //!   and `PolledTimer` with zero sleep-polling loops.
 //! - Teardown is explicit: [`OpenVmmWorker::destroy`] stops the actor, tears
 //!   down the VM, and waits for every per-VM task, after which no callback
@@ -41,6 +41,7 @@ use mesh_rpc::Client;
 use mesh_rpc::client::ClientBuilder;
 use mesh_rpc::client::UnixDialier;
 use openvmm_ttrpc_vmservice as vmservice;
+use pal::windows::Process;
 use pal::windows::job::Job;
 use pal_async::DefaultDriver;
 use pal_async::task::Task;
@@ -648,7 +649,7 @@ impl Drop for RuntimeDirGuard {
 /// child exits), and removes its per-VM runtime directory if initialization
 /// fails or its future is cancelled before ownership moves into the actor task.
 struct ChildInitGuard {
-    process_wait: Option<PolledWait<OwnedHandle>>,
+    process_wait: Option<PolledWait<Process>>,
     job_handle: Option<Job>,
     switch_ports: Vec<vmswitch::kernel::SwitchPort>,
     dir_guard: Option<RuntimeDirGuard>,
@@ -658,7 +659,7 @@ impl ChildInitGuard {
     fn disarm(
         mut self,
     ) -> (
-        Option<PolledWait<OwnedHandle>>,
+        Option<PolledWait<Process>>,
         Option<Job>,
         Vec<vmswitch::kernel::SwitchPort>,
         PathBuf,
@@ -682,7 +683,7 @@ impl ChildInitGuard {
 impl Drop for ChildInitGuard {
     fn drop(&mut self) {
         if let Some(wait) = self.process_wait.take() {
-            let _ = win32::terminate_process(wait.get().as_handle(), 1);
+            let _ = wait.get().kill(1);
             drop(wait);
             self.job_handle.take();
             // Release kernel VMSwitch DIO ports only after terminating child/job.
@@ -713,7 +714,7 @@ struct SpawnedWorker {
     process_id: u32,
     process_handle: OwnedHandle,
     job_handle: Job,
-    process_wait: PolledWait<OwnedHandle>,
+    process_wait: PolledWait<Process>,
     driver: DefaultDriver,
 }
 
@@ -964,8 +965,8 @@ fn launch_worker_process(
     config
         .trace
         .info(format_args!("Launched openvmm.exe PID={process_id}"));
-    let process_wait =
-        PolledWait::new(&driver, spawned.process_handle).map_err(LaunchError::ProcessWait)?;
+    let process_wait = PolledWait::new(&driver, Process::from(spawned.process_handle))
+        .map_err(LaunchError::ProcessWait)?;
     Ok(SpawnedWorker {
         process_id,
         process_handle,
@@ -1399,7 +1400,7 @@ struct Com2Capture {
 
 struct ActorInit {
     client: Client,
-    process_wait: Option<PolledWait<OwnedHandle>>,
+    process_wait: Option<PolledWait<Process>>,
     job: Option<Job>,
     switch_ports: Vec<vmswitch::kernel::SwitchPort>,
     /// `None` when the VM already exists (test connections).
@@ -1432,7 +1433,7 @@ enum Wake {
 struct WorkerActor {
     driver: DefaultDriver,
     client: Arc<Client>,
-    process_wait: Option<PolledWait<OwnedHandle>>,
+    process_wait: Option<PolledWait<Process>>,
     job: Option<Job>,
     switch_ports: Vec<vmswitch::kernel::SwitchPort>,
     create_req: Option<vmservice::CreateVmRequest>,
@@ -2158,7 +2159,7 @@ fn build_rpc_client(driver: &DefaultDriver, socket_path: &Path) -> Client {
 
 async fn wait_or_kill_process_async(
     driver: &DefaultDriver,
-    mut process_wait: PolledWait<OwnedHandle>,
+    mut process_wait: PolledWait<Process>,
     timeout: Duration,
     trace: &VmTrace,
 ) {
@@ -2174,10 +2175,10 @@ async fn wait_or_kill_process_async(
     if timed_out {
         trace.warn("openvmm.exe did not exit within timeout; killing");
 
-        // TODO: log a `terminate_process` failure and bound the wait below.
+        // TODO: log a `Process::kill` failure and bound the wait below.
         // If termination fails, this wait has no timeout and can block the
         // actor indefinitely.
-        let _ = win32::terminate_process(process_wait.get().as_handle(), 1);
+        let _ = process_wait.get().kill(1);
         let _ = process_wait.wait().await;
     }
 }
