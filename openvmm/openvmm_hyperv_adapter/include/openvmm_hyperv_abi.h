@@ -129,7 +129,7 @@ typedef void(WINAPI* OpenVmmHyperVOnEventFn)(
 
 // Completion of an accepted asynchronous operation; invoked exactly once.
 // `sequence` orders the completion against other completions and events of
-// the same worker (0 on failure).
+// the same worker (0 on failure and for `destroyWorker`).
 typedef void(WINAPI* OpenVmmHyperVOnCompleteFn)(
     void* context,
     uint64_t operationId,
@@ -221,13 +221,15 @@ typedef struct OpenVmmHyperVApiV1 {
     OpenVmmHyperVOpFn initialize;
 
     // Destroys the worker. The handle is invalid once the call returns. The
-    // completion (operation ID 0) runs after every other callback for this
-    // worker, and no callback for it runs afterwards.
+    // completion (operation ID 0, sequence 0) runs after every other callback
+    // for this worker, and no callback for it runs afterwards.
     HRESULT(WINAPI* destroyWorker)(
         OpenVmmHyperVWorker* worker,
         OpenVmmHyperVOnCompleteFn onComplete,
         void* context);
 
+    // Each returns a new handle that the caller owns and closes with
+    // `CloseHandle`.
     HRESULT(WINAPI* duplicateProcessHandle)(
         const OpenVmmHyperVWorker* worker,
         HANDLE* processHandle);

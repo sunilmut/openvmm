@@ -1,8 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-// Small C consumer smoke test for the public Hyper-V adapter ABI. Build it
-// against the adapter DLL import library and run it beside the DLL.
+// Small C consumer smoke test for the public Hyper-V adapter ABI. It loads
+// the adapter the way a host does; run it beside the DLL.
 
 #include "openvmm_hyperv_abi.h"
 
@@ -22,27 +22,36 @@ static const GUID ExampleProviderId = {
     0xf3031e4b, 0x2be6, 0x493e, {0x81, 0x75, 0x3e, 0x2c, 0x1e, 0xc0, 0x85, 0xb1}};
 
 int main(void) {
+    HMODULE module = NULL;
+    OpenVmmHyperVGetApiFn getApi = NULL;
     OpenVmmHyperVHostParams host = {0};
     OpenVmmHyperVApiV1 api = {0};
     OpenVmmHyperVCreateParams params = {0};
     OpenVmmHyperVWorker* worker = NULL;
+
+    module = LoadLibraryExW(
+        L"openvmm_hyperv_adapter.dll", NULL, LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
+    CHECK(module != NULL);
+    getApi = (OpenVmmHyperVGetApiFn)GetProcAddress(
+        module, OPENVMM_HYPERV_GET_API_EXPORT_NAME);
+    CHECK(getApi != NULL);
 
     host.structSize = (uint32_t)sizeof(host);
     host.traceProviderId = ExampleProviderId;
     host.traceProviderName = "OpenVmm.HyperVAdapter.Example";
     host.traceKeyword = 0x1;
 
-    CHECK(OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION_1, &host, NULL) == E_POINTER);
-    CHECK(OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION_1, NULL, &api) == E_POINTER);
+    CHECK(getApi(OPENVMM_HYPERV_ABI_VERSION_1, &host, NULL) == E_POINTER);
+    CHECK(getApi(OPENVMM_HYPERV_ABI_VERSION_1, NULL, &api) == E_POINTER);
 
     api.structSize = (uint32_t)sizeof(api);
-    CHECK(OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION_1 + 1, &host, &api) == E_NOINTERFACE);
+    CHECK(getApi(OPENVMM_HYPERV_ABI_VERSION_1 + 1, &host, &api) == E_NOINTERFACE);
 
     api.structSize = (uint32_t)(sizeof(api) - sizeof(void*));
-    CHECK(OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION_1, &host, &api) == E_INVALIDARG);
+    CHECK(getApi(OPENVMM_HYPERV_ABI_VERSION_1, &host, &api) == E_INVALIDARG);
 
     api.structSize = (uint32_t)sizeof(api);
-    CHECK(OpenVmmHyperVGetApi(OPENVMM_HYPERV_ABI_VERSION_1, &host, &api) == S_OK);
+    CHECK(getApi(OPENVMM_HYPERV_ABI_VERSION_1, &host, &api) == S_OK);
     CHECK(api.structSize == sizeof(api));
     CHECK(api.abiVersion == OPENVMM_HYPERV_ABI_VERSION_1);
     CHECK(api.createWorker != NULL);
@@ -83,6 +92,10 @@ int main(void) {
     worker = (OpenVmmHyperVWorker*)(uintptr_t)1;
     CHECK(api.createWorker(&params, &worker) == E_INVALIDARG);
     CHECK(worker == NULL);
+
+    // Unload only after `quiesce` succeeds.
+    CHECK(api.quiesce() == S_OK);
+    CHECK(FreeLibrary(module));
 
     return 0;
 }
