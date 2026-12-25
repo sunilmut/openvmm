@@ -15,10 +15,12 @@
 //!   creation, and reparse-point rejection.
 //! - Launching the `openvmm.exe` worker in a Job Object with process
 //!   mitigations.
+//! - Thread IDs, so that a context can recognize its own runtime threads.
 
 // UNSAFETY: Calling Windows C APIs not wrapped directly by `pal::windows`
 // (`WaitNamedPipeW`, `SetNamedSecurityInfoW`, `GetSecurityDescriptorDacl`,
-// `DuplicateTokenEx`, `AdjustTokenPrivileges`, `GetExitCodeProcess`).
+// `DuplicateTokenEx`, `AdjustTokenPrivileges`, `GetExitCodeProcess`,
+// `GetCurrentThreadId`, `GetThreadId`).
 #![expect(unsafe_code)]
 
 use pal::windows::BorrowedHandleExt as _;
@@ -84,7 +86,9 @@ use windows_sys::Win32::Storage::FileSystem::SECURITY_ANONYMOUS;
 use windows_sys::Win32::Storage::FileSystem::SECURITY_SQOS_PRESENT;
 use windows_sys::Win32::System::Pipes::NMPWAIT_NOWAIT;
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+use windows_sys::Win32::System::Threading::GetThreadId;
 use windows_sys::core::HRESULT;
 
 /// Windows `S_OK`.
@@ -596,6 +600,20 @@ pub fn try_get_exit_code(process: BorrowedHandle<'_>) -> io::Result<Option<u32>>
     } else {
         Ok(Some(code))
     }
+}
+
+/// Returns the ID of the calling thread.
+pub fn current_thread_id() -> u32 {
+    // SAFETY: `GetCurrentThreadId` has no preconditions.
+    unsafe { GetCurrentThreadId() }
+}
+
+/// Returns the ID of `thread`. The handle needs
+/// `THREAD_QUERY_LIMITED_INFORMATION` access, which a handle from
+/// `std::thread::Builder::spawn` has.
+pub fn thread_id(thread: BorrowedHandle<'_>) -> u32 {
+    // SAFETY: `thread` is a valid borrowed thread handle.
+    unsafe { GetThreadId(thread.as_raw_handle() as HANDLE) }
 }
 
 /// Encodes an `OsStr` as a NUL-terminated UTF-16 vector.

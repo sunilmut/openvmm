@@ -24,8 +24,9 @@ static const GUID ExampleProviderId = {
 int main(void) {
     HMODULE module = NULL;
     OpenVmmHyperVGetApiFn getApi = NULL;
-    OpenVmmHyperVHostParams host = {0};
     OpenVmmHyperVApiV1 api = {0};
+    OpenVmmHyperVHostParams host = {0};
+    OpenVmmHyperVContext* context = NULL;
     OpenVmmHyperVCreateParams params = {0};
     OpenVmmHyperVWorker* worker = NULL;
 
@@ -36,24 +37,20 @@ int main(void) {
         module, OPENVMM_HYPERV_GET_API_EXPORT_NAME);
     CHECK(getApi != NULL);
 
-    host.structSize = (uint32_t)sizeof(host);
-    host.traceProviderId = ExampleProviderId;
-    host.traceProviderName = "OpenVmm.HyperVAdapter.Example";
-    host.traceKeyword = 0x1;
-
-    CHECK(getApi(OPENVMM_HYPERV_ABI_VERSION_1, &host, NULL) == E_POINTER);
-    CHECK(getApi(OPENVMM_HYPERV_ABI_VERSION_1, NULL, &api) == E_POINTER);
+    CHECK(getApi(OPENVMM_HYPERV_ABI_VERSION_1, NULL) == E_POINTER);
 
     api.structSize = (uint32_t)sizeof(api);
-    CHECK(getApi(OPENVMM_HYPERV_ABI_VERSION_1 + 1, &host, &api) == E_NOINTERFACE);
+    CHECK(getApi(OPENVMM_HYPERV_ABI_VERSION_1 + 1, &api) == E_NOINTERFACE);
 
     api.structSize = (uint32_t)(sizeof(api) - sizeof(void*));
-    CHECK(getApi(OPENVMM_HYPERV_ABI_VERSION_1, &host, &api) == E_INVALIDARG);
+    CHECK(getApi(OPENVMM_HYPERV_ABI_VERSION_1, &api) == E_INVALIDARG);
 
     api.structSize = (uint32_t)sizeof(api);
-    CHECK(getApi(OPENVMM_HYPERV_ABI_VERSION_1, &host, &api) == S_OK);
+    CHECK(getApi(OPENVMM_HYPERV_ABI_VERSION_1, &api) == S_OK);
     CHECK(api.structSize == sizeof(api));
     CHECK(api.abiVersion == OPENVMM_HYPERV_ABI_VERSION_1);
+    CHECK(api.createContext != NULL);
+    CHECK(api.closeContext != NULL);
     CHECK(api.createWorker != NULL);
     CHECK(api.initialize != NULL);
     CHECK(api.destroyWorker != NULL);
@@ -68,23 +65,39 @@ int main(void) {
     CHECK(api.powerOff != NULL);
     CHECK(api.cancel != NULL);
     CHECK(api.queryState != NULL);
-    CHECK(api.quiesce != NULL);
     CHECK(api.reservedDetach == NULL);
     CHECK(api.reservedAttach == NULL);
     CHECK(api.reservedModify == NULL);
+
+    host.structSize = (uint32_t)sizeof(host);
+    host.traceProviderId = ExampleProviderId;
+    host.traceProviderName = "OpenVmm.HyperVAdapter.Example";
+    host.traceKeyword = 0x1;
+    CHECK(api.createContext(&host, NULL) == E_POINTER);
+
+    context = (OpenVmmHyperVContext*)(uintptr_t)1;
+    CHECK(api.createContext(NULL, &context) == E_POINTER);
+    CHECK(context == NULL);
+
+    CHECK(api.createContext(&host, &context) == S_OK);
+    CHECK(context != NULL);
 
     params.structSize = (uint32_t)sizeof(params);
     params.vmConfigJson = "{}";
     params.vmConfigJsonBytes = 1;
     params.com1PipeMode = (uint8_t)OpenVmmHyperVSerialPipeMode_Auto;
-    CHECK(api.createWorker(&params, NULL) == E_POINTER);
+    CHECK(api.createWorker(context, &params, NULL) == E_POINTER);
 
     worker = (OpenVmmHyperVWorker*)(uintptr_t)1;
-    CHECK(api.createWorker(&params, &worker) == E_INVALIDARG);
+    CHECK(api.createWorker(NULL, &params, &worker) == E_POINTER);
     CHECK(worker == NULL);
 
-    // Unload only after `quiesce` succeeds.
-    CHECK(api.quiesce() == S_OK);
+    worker = (OpenVmmHyperVWorker*)(uintptr_t)1;
+    CHECK(api.createWorker(context, &params, &worker) == E_INVALIDARG);
+    CHECK(worker == NULL);
+
+    // Unload only after every context is closed.
+    CHECK(api.closeContext(context) == S_OK);
     CHECK(FreeLibrary(module));
 
     return 0;

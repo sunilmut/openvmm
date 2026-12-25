@@ -10,6 +10,7 @@ use futures::executor::block_on;
 use pal_async::DefaultPool;
 use pal_async::task::Spawn as _;
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::task::Context;
 use test_with_tracing::test;
 use unix_socket::UnixListener;
@@ -179,6 +180,27 @@ fn unknown_vm_state_value_is_rejected() {
         err.to_string(),
         format!("PropertiesVM returned unknown VM state: {}", i32::MAX)
     );
+}
+
+const LOG_TEST_DIRECTORY: &str = r"C:\logs";
+const LOG_TEST_VM_ID: &str = "11111111-2222-3333-4444-555555555555";
+
+// Test: Two launches of the same VM build their log paths.
+// Expected: Each launch gets its own worker log in the log directory, and
+// each log name contains the VM ID.
+#[test]
+fn each_launch_gets_its_own_worker_log() {
+    let directory = Path::new(LOG_TEST_DIRECTORY);
+    let [first, second] = [(); 2].map(|()| {
+        let nonce = generate_nonce_hex().expect("nonce");
+        build_log_paths(directory, LOG_TEST_VM_ID, &nonce).worker_log_path
+    });
+    assert_ne!(first, second);
+    for path in [first, second] {
+        assert_eq!(path.parent(), Some(directory));
+        let name = path.file_name().and_then(OsStr::to_str).expect("name");
+        assert!(name.contains(LOG_TEST_VM_ID), "{name}");
+    }
 }
 
 // Test: The client retries connection attempts while the server is starting.

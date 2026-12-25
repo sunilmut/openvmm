@@ -15,10 +15,11 @@ use crate::config::GuestPowerOp;
 use crate::config::HostLaunchParams;
 use crate::config::SerialPipeMode;
 use crate::config::WorkerConfig;
+use crate::context::Adapter;
 use crate::error::ErrorChain;
 use crate::hcs_schema::MAX_HCS_JSON_BYTES;
 use crate::runtime;
-use crate::runtime::QuiesceError;
+use crate::runtime::CloseError;
 use crate::trace;
 use crate::trace::HostProvider;
 use crate::trace::VmTrace;
@@ -39,6 +40,7 @@ use std::ffi::c_char;
 use std::ffi::c_void;
 use std::io;
 use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 use std::os::windows::ffi::OsStringExt as _;
 use std::os::windows::io::OwnedHandle;
 use std::panic::AssertUnwindSafe;
@@ -47,7 +49,6 @@ use std::ptr;
 use std::sync::Arc;
 use thiserror::Error;
 use windows_sys::Win32::Foundation::E_ABORT;
-use windows_sys::Win32::Foundation::ERROR_ALREADY_INITIALIZED;
 use windows_sys::Win32::Foundation::ERROR_BUSY;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::RPC_E_WRONG_THREAD;
@@ -59,26 +60,50 @@ pub const OPENVMM_HYPERV_ABI_VERSION: u32 = 1;
 /// Maximum UTF-16 code units scanned when reading a caller-supplied string.
 const MAX_WIDE_STRING_CHARS: usize = 32_768;
 
-fn ffi_try_hr<F>(f: F) -> HRESULT
+/// Runs `f` and returns `E_UNEXPECTED` if it panics. The panic goes to `trace`.
+/// A function without a context has no provider to report it to.
+fn ffi_try_hr<F>(trace: Option<&VmTrace>, f: F) -> HRESULT
 where
     F: FnOnce() -> HRESULT,
 {
     match std::panic::catch_unwind(AssertUnwindSafe(f)) {
         Ok(hr) => hr,
         Err(payload) => {
-            VmTrace::new(String::new()).error(runtime::panic_payload_to_string(payload));
+            if let Some(trace) = trace {
+                trace.error(runtime::panic_payload_to_string(payload));
+            }
             win32::HR_UNEXPECTED
         }
     }
 }
 
-fn ffi_try_void<F>(f: F)
+fn ffi_try_void<F>(trace: &VmTrace, f: F)
 where
     F: FnOnce(),
 {
     if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(f)) {
-        VmTrace::new(String::new()).error(runtime::panic_payload_to_string(payload));
+        trace.error(runtime::panic_payload_to_string(payload));
     }
+}
+
+/// Runs `f` with the worker, or returns `E_POINTER` if the handle is null. A
+/// panic in `f` goes to the worker's trace.
+fn ffi_try_worker(abi: Option<&AbiWorker>, f: impl FnOnce(&AbiWorker) -> HRESULT) -> HRESULT {
+    let Some(abi) = abi else {
+        return win32::HR_POINTER;
+    };
+    ffi_try_hr(Some(abi.worker.trace().as_ref()), || f(abi))
+}
+
+/// Opaque handle to an adapter context, returned by
+/// [`OpenVmmHyperVApiV1::create_context`].
+///
+/// A context registers the host's ETW provider and tracks the runtime threads
+/// of the workers created from it. The adapter has no other state, so the host
+/// may unload the DLL once every context is closed.
+#[repr(C)]
+pub struct OpenVmmHyperVContext {
+    _private: [u8; 0],
 }
 
 /// Opaque handle representing a Rust `OpenVmmWorker` instance across FFI.
@@ -156,8 +181,8 @@ pub struct OpenVmmHyperVEvent {
 ///
 /// Runs on the worker's IOCP thread. `event` is valid only for the
 /// duration of the call. Implementations must be thread-safe and
-/// non-blocking, and must not call `quiesce` or unload the adapter. Never runs
-/// after the worker's `destroy_worker` completion has been invoked.
+/// non-blocking, and must not call `close_context` or unload the adapter.
+/// Never runs after the worker's `destroy_worker` completion has been invoked.
 pub type OpenVmmHyperVOnEventFn =
     unsafe extern "system" fn(context: *mut c_void, event: *const OpenVmmHyperVEvent);
 
@@ -228,9 +253,27 @@ pub struct OpenVmmHyperVApiV1 {
     pub struct_size: u32,
     /// Populated with [`OPENVMM_HYPERV_ABI_VERSION`].
     pub abi_version: u32,
+    /// Creates an adapter context that writes to the host's ETW provider in
+    /// `host_params`. The host creates workers from the context and closes it
+    /// with `close_context` before it unloads the DLL. Contexts are
+    /// independent and may use different providers. On failure, writes null
+    /// to `*context` when `context` is non-null.
+    pub create_context: unsafe extern "system" fn(
+        host_params: *const OpenVmmHyperVHostParams,
+        context: *mut *mut OpenVmmHyperVContext,
+    ) -> HRESULT,
+    /// Joins the context's runtime threads and frees the context. Returns
+    /// `S_OK` when the context is freed, `HRESULT_FROM_WIN32(ERROR_BUSY)`
+    /// while a worker or callback of the context is outstanding, and
+    /// `RPC_E_WRONG_THREAD` when called from an adapter callback. Any failure
+    /// leaves the context valid, so the host can retry. While this function
+    /// runs, and after it returns `S_OK`, the host must not pass the context
+    /// to any function.
+    pub close_context: unsafe extern "system" fn(context: *mut OpenVmmHyperVContext) -> HRESULT,
     /// Spawns `openvmm.exe` and returns the worker handle. Does not wait for
     /// the VM; call `initialize` next.
     pub create_worker: unsafe extern "system" fn(
+        context: *mut OpenVmmHyperVContext,
         params: *const OpenVmmHyperVCreateParams,
         worker: *mut *mut OpenVmmHyperVWorker,
     ) -> HRESULT,
@@ -307,13 +350,6 @@ pub struct OpenVmmHyperVApiV1 {
         on_state: Option<OpenVmmHyperVOnStateFn>,
         context: *mut c_void,
     ) -> HRESULT,
-    /// Joins the adapter's runtime threads once no worker or callback is
-    /// outstanding. Returns `S_OK` when the DLL may be unloaded,
-    /// `HRESULT_FROM_WIN32(ERROR_BUSY)` while work is outstanding, and
-    /// `RPC_E_WRONG_THREAD` when called from an adapter callback. Several
-    /// threads may call it at once; each gets `S_OK` only after every runtime
-    /// thread has exited and been joined.
-    pub quiesce: unsafe extern "system" fn() -> HRESULT,
     /// Reserved for a future worker detach operation; null.
     pub reserved_detach: *const c_void,
     /// Reserved for a future worker attach operation; null.
@@ -330,9 +366,10 @@ pub type OpenVmmHyperVOpFn = unsafe extern "system" fn(
     operation_id: *mut u64,
 ) -> HRESULT;
 
-/// Host information passed to [`OpenVmmHyperVGetApi`].
+/// Host information passed to [`OpenVmmHyperVApiV1::create_context`].
 ///
-/// The adapter writes its TraceLogging events to the host's ETW provider.
+/// The adapter writes the context's TraceLogging events to the host's ETW
+/// provider.
 #[repr(C)]
 pub struct OpenVmmHyperVHostParams {
     /// Must equal `size_of::<OpenVmmHyperVHostParams>() as u32`.
@@ -351,16 +388,10 @@ pub struct OpenVmmHyperVHostParams {
 /// Primary DLL entry point returning the versioned [`OpenVmmHyperVApiV1`] table.
 ///
 /// The host finds this export with `GetProcAddress` and calls it before any
-/// other adapter function. The first successful call sets the ETW provider in
-/// `host_params` for the life of the DLL. A later call with the same provider
-/// succeeds; a call with a different provider fails with
-/// `HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED)` and does not write `api`.
+/// other adapter function. The call has no side effects other than writing
+/// `api`; the host then calls `create_context`.
 ///
 /// # Safety
-///
-/// `host_params` must point to a properly aligned, readable
-/// [`OpenVmmHyperVHostParams`] whose `trace_provider_name` is null or points
-/// to a NUL-terminated string.
 ///
 /// `api` must point to properly aligned writable storage for an
 /// [`OpenVmmHyperVApiV1`]. Its `struct_size` field must be initialized and
@@ -368,43 +399,24 @@ pub struct OpenVmmHyperVHostParams {
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn OpenVmmHyperVGetApi(
     requested_abi_version: u32,
-    host_params: *const OpenVmmHyperVHostParams,
     api: *mut OpenVmmHyperVApiV1,
 ) -> HRESULT {
-    ffi_try_hr(|| {
-        if host_params.is_null() || api.is_null() {
+    ffi_try_hr(None, || {
+        if api.is_null() {
             return win32::HR_POINTER;
         }
         if requested_abi_version != OPENVMM_HYPERV_ABI_VERSION {
             return win32::HR_NOINTERFACE;
         }
 
-        // Validate `host_params` before reading `api`. A caller built for the
-        // earlier two-parameter signature passes its function table as
-        // `host_params`, and the table's `struct_size` does not match.
-        // SAFETY: The caller guarantees that `host_params` is aligned and
-        // readable.
-        let host = match unsafe { read_host_params(host_params) } {
-            Ok(host) => host,
-            Err(hr) => return hr,
-        };
-
+        // The size check also rejects a host built for a signature that
+        // passed `OpenVmmHyperVHostParams` here; that structure is smaller.
         // SAFETY: The caller guarantees that `api` is aligned and that its
         // `struct_size` field is initialized and readable.
         let struct_size = unsafe { ptr::addr_of!((*api).struct_size).read() };
         let expected_size = size_of::<OpenVmmHyperVApiV1>() as u32;
         if struct_size < expected_size {
             return win32::HR_INVALIDARG;
-        }
-
-        if trace::set_host_provider(&host).is_err() {
-            // This event goes to the provider set by the first call.
-            VmTrace::new(String::new()).warn(format_args!(
-                "OpenVmmHyperVGetApi rejected ETW provider {} {{{}}} with keyword \
-                 {:#x}: the adapter already uses a different provider",
-                host.name, host.id, host.keyword
-            ));
-            return win32::hr_from_win32(ERROR_ALREADY_INITIALIZED);
         }
 
         let table = api_v1_table(expected_size);
@@ -421,6 +433,8 @@ fn api_v1_table(struct_size: u32) -> OpenVmmHyperVApiV1 {
     OpenVmmHyperVApiV1 {
         struct_size,
         abi_version: OPENVMM_HYPERV_ABI_VERSION,
+        create_context: abi_create_context,
+        close_context: abi_close_context,
         create_worker: abi_create_worker,
         initialize: abi_initialize,
         destroy_worker: abi_destroy_worker,
@@ -435,7 +449,6 @@ fn api_v1_table(struct_size: u32) -> OpenVmmHyperVApiV1 {
         power_off: abi_power_off,
         cancel: abi_cancel,
         query_state: abi_query_state,
-        quiesce: abi_quiesce,
         reserved_detach: ptr::null(),
         reserved_attach: ptr::null(),
         reserved_modify: ptr::null(),
@@ -444,16 +457,121 @@ fn api_v1_table(struct_size: u32) -> OpenVmmHyperVApiV1 {
 
 /// # Safety
 ///
+/// `host_params` must be null or point to a properly aligned, readable
+/// [`OpenVmmHyperVHostParams`] whose `trace_provider_name` is null or points
+/// to a NUL-terminated string. `context` must be null or writable.
+unsafe extern "system" fn abi_create_context(
+    host_params: *const OpenVmmHyperVHostParams,
+    context: *mut *mut OpenVmmHyperVContext,
+) -> HRESULT {
+    ffi_try_hr(None, || {
+        if context.is_null() {
+            return win32::HR_POINTER;
+        }
+        // SAFETY: `context` is non-null and the caller guarantees that it is
+        // writable.
+        unsafe {
+            *context = ptr::null_mut();
+        }
+        if host_params.is_null() {
+            return win32::HR_POINTER;
+        }
+        // SAFETY: The caller guarantees that `host_params` is aligned and
+        // readable.
+        let host = match unsafe { read_host_params(host_params) } {
+            Ok(host) => host,
+            Err(hr) => return hr,
+        };
+        let adapter = Adapter::new(&host);
+        // SAFETY: As above. The host owns the reference until
+        // `close_context` frees it.
+        unsafe {
+            *context = Arc::into_raw(adapter).cast_mut().cast();
+        }
+        win32::HR_OK
+    })
+}
+
+/// # Safety
+///
+/// `context` must be null or a live context returned by `create_context` that
+/// no other thread passes to an adapter function during this call.
+unsafe extern "system" fn abi_close_context(context: *mut OpenVmmHyperVContext) -> HRESULT {
+    ffi_try_hr(None, || {
+        if context.is_null() {
+            return win32::HR_POINTER;
+        }
+        // SAFETY: The pointer came from `Arc::into_raw` in
+        // `abi_create_context`, and the host still owns that reference. The
+        // `ManuallyDrop` keeps the reference unless the close succeeds.
+        let adapter = ManuallyDrop::new(unsafe { Arc::from_raw(context.cast::<Adapter>()) });
+        match runtime::join_stopped(&adapter) {
+            Ok(()) => {}
+            Err(CloseError::Busy) => return win32::hr_from_win32(ERROR_BUSY),
+            Err(CloseError::OnRuntimeThread) => return RPC_E_WRONG_THREAD,
+        }
+        // The threads have stopped, so only the host should still hold a
+        // reference. Keep the context if another reference exists.
+        match Arc::try_unwrap(ManuallyDrop::into_inner(adapter)) {
+            Ok(adapter) => {
+                drop(adapter);
+                win32::HR_OK
+            }
+            Err(adapter) => {
+                // Give the host's reference back.
+                let _ = Arc::into_raw(adapter);
+                win32::hr_from_win32(ERROR_BUSY)
+            }
+        }
+    })
+}
+
+/// Clones the host's reference to `context`.
+///
+/// # Safety
+///
+/// `context` must be null or a live context returned by `create_context`.
+unsafe fn clone_context(context: *mut OpenVmmHyperVContext) -> Option<Arc<Adapter>> {
+    if context.is_null() {
+        return None;
+    }
+    let context = context.cast_const().cast::<Adapter>();
+    // SAFETY: The pointer came from `Arc::into_raw`, and the host's reference
+    // keeps it alive for this call. The new reference is owned by the result.
+    unsafe {
+        Arc::increment_strong_count(context);
+        Some(Arc::from_raw(context))
+    }
+}
+
+/// # Safety
+///
+/// `context` must be null or a live context returned by `create_context`.
 /// `params` must point to a valid [`OpenVmmHyperVCreateParams`] whose non-null
 /// string pointers are NUL-terminated UTF-16, and `worker` must be writable.
 unsafe extern "system" fn abi_create_worker(
+    context: *mut OpenVmmHyperVContext,
     params: *const OpenVmmHyperVCreateParams,
     worker: *mut *mut OpenVmmHyperVWorker,
 ) -> HRESULT {
     // SAFETY: Forwarded under the same contract.
-    ffi_try_hr(|| match unsafe { create_worker(params, worker) } {
-        Ok(()) => win32::HR_OK,
-        Err(err) => err.trace(),
+    let Some(adapter) = (unsafe { clone_context(context) }) else {
+        if !worker.is_null() {
+            // SAFETY: `worker` is non-null and the caller guarantees that it
+            // is writable.
+            unsafe {
+                *worker = ptr::null_mut();
+            }
+        }
+        return win32::HR_POINTER;
+    };
+    let trace = adapter.trace();
+    ffi_try_hr(Some(&trace), || {
+        // SAFETY: Forwarded under the same contract.
+        match unsafe { create_worker(&adapter, params, worker) } {
+            Ok(()) => win32::HR_OK,
+            Err(err) => err.trace(&trace),
+        }
     })
 }
 
@@ -507,8 +625,9 @@ impl CreateError {
     }
 
     /// Writes the failure to the host's ETW provider and returns its
-    /// `HRESULT`. Without a VM trace, the event has an empty `VmId`.
-    fn trace(self) -> HRESULT {
+    /// `HRESULT`. Without a VM trace, the event goes to `fallback`, whose
+    /// `VmId` is empty.
+    fn trace(self, fallback: &VmTrace) -> HRESULT {
         let hr = self.hr();
         let message = format!(
             "createWorker failed with HRESULT {:#010x}: {}",
@@ -517,7 +636,7 @@ impl CreateError {
         );
         match self.trace {
             Some(trace) => trace.error(message),
-            None => VmTrace::new(String::new()).error(message),
+            None => fallback.error(message),
         }
         hr
     }
@@ -527,6 +646,7 @@ impl CreateError {
 ///
 /// Same contract as [`abi_create_worker`].
 unsafe fn create_worker(
+    adapter: &Arc<Adapter>,
     params: *const OpenVmmHyperVCreateParams,
     worker: *mut *mut OpenVmmHyperVWorker,
 ) -> Result<(), CreateError> {
@@ -540,7 +660,7 @@ unsafe fn create_worker(
     // SAFETY: The FFI caller guarantees that the parameter struct and all
     // referenced input buffers remain readable for this call.
     let params = unsafe { validate_create_params(params) }?;
-    let config = build_worker_config(params)?;
+    let config = build_worker_config(adapter, params)?;
 
     // SAFETY: `worker` was checked for null and cleared above.
     unsafe { launch_abi_worker(config, worker) }
@@ -673,16 +793,19 @@ unsafe fn duplicate_worker_token(handle: HANDLE) -> Result<Option<OwnedHandle>, 
         .map_err(CreateErrorKind::DuplicateToken)
 }
 
-fn build_worker_config(params: ValidatedCreateParams<'_>) -> Result<WorkerConfig, CreateErrorKind> {
+fn build_worker_config(
+    adapter: &Arc<Adapter>,
+    params: ValidatedCreateParams<'_>,
+) -> Result<WorkerConfig, CreateErrorKind> {
     // SAFETY: All pointer validity requirements come from the C ABI contract.
     let paths = unsafe { read_create_worker_paths(params.params) }?;
     // SAFETY: The ABI caller guarantees that this is a live access-token handle.
     let worker_process_token =
         unsafe { duplicate_worker_token(params.params.worker_process_token) }?;
-    let on_event = params
-        .params
-        .on_event
-        .map(|callback| c_event_forwarder(callback, params.params.on_event_context));
+    let on_event = params.params.on_event.map(|callback| {
+        let trace = Arc::new(VmTrace::new(Arc::clone(adapter), paths.vm_id.clone()));
+        c_event_forwarder(trace, callback, params.params.on_event_context)
+    });
     let host = HostLaunchParams {
         vm_id: paths.vm_id,
         openvmm_path: paths.openvmm_path,
@@ -693,7 +816,11 @@ fn build_worker_config(params: ValidatedCreateParams<'_>) -> Result<WorkerConfig
         on_event,
     };
 
-    Ok(WorkerConfig::from_hcs_json(host, params.vm_config_json)?)
+    Ok(WorkerConfig::from_hcs_json(
+        adapter,
+        host,
+        params.vm_config_json,
+    )?)
 }
 
 /// # Safety
@@ -717,8 +844,10 @@ unsafe fn launch_abi_worker(
     Ok(())
 }
 
-/// Adapts a C event callback to a [`WorkerEventCallback`].
+/// Adapts a C event callback to a [`WorkerEventCallback`]. A panic in the
+/// callback goes to `trace`.
 fn c_event_forwarder(
+    trace: Arc<VmTrace>,
     callback: OpenVmmHyperVOnEventFn,
     context: *mut c_void,
 ) -> WorkerEventCallback {
@@ -738,7 +867,7 @@ fn c_event_forwarder(
             has_exit_code: exit_code.is_some().into(),
             reserved: [0; 3],
         };
-        ffi_try_void(|| {
+        ffi_try_void(&trace, || {
             // SAFETY: The caller of `create_worker` guarantees that `on_event`
             // is thread-safe and that `context` remains valid until the
             // `destroy_worker` completion, which runs after the event task
@@ -772,6 +901,7 @@ impl AbiWorker {
 /// completing (for example if its task never runs) reports `E_ABORT`, so the
 /// callback runs exactly once.
 struct CCompletion {
+    trace: Arc<VmTrace>,
     callback: OpenVmmHyperVOnCompleteFn,
     context: usize,
     operation_id: u64,
@@ -779,8 +909,14 @@ struct CCompletion {
 }
 
 impl CCompletion {
-    fn new(callback: OpenVmmHyperVOnCompleteFn, context: *mut c_void, operation_id: u64) -> Self {
+    fn new(
+        trace: Arc<VmTrace>,
+        callback: OpenVmmHyperVOnCompleteFn,
+        context: *mut c_void,
+        operation_id: u64,
+    ) -> Self {
         Self {
+            trace,
             callback,
             context: context as usize,
             operation_id,
@@ -799,7 +935,7 @@ impl CCompletion {
     }
 
     fn invoke(&self, hr: HRESULT, sequence: u64) {
-        ffi_try_void(|| {
+        ffi_try_void(&self.trace, || {
             // SAFETY: The caller of the accepting function guarantees that
             // `callback` is thread-safe and that `context` stays valid until
             // the callback runs.
@@ -814,7 +950,7 @@ impl Drop for CCompletion {
     fn drop(&mut self) {
         if self.pending {
             self.pending = false;
-            VmTrace::new(String::new()).error(format_args!(
+            self.trace.error(format_args!(
                 "operation {} abandoned before completion",
                 self.operation_id
             ));
@@ -857,7 +993,7 @@ impl<T, D: Fn(Result<T, HRESULT>)> HostCallback<T, D> {
     }
 
     fn fail(&self, hr: HRESULT) {
-        ffi_try_void(|| (self.deliver)(Err(hr)));
+        ffi_try_void(&self.trace, || (self.deliver)(Err(hr)));
     }
 }
 
@@ -884,19 +1020,14 @@ unsafe fn worker_ref<'a>(worker: *const OpenVmmHyperVWorker) -> Option<&'a AbiWo
 ///
 /// # Safety
 ///
-/// `worker` must be null or a live handle, and `operation_id` must be null or
-/// writable.
+/// `operation_id` must be null or writable.
 unsafe fn submit_op(
-    worker: *mut OpenVmmHyperVWorker,
+    abi: &AbiWorker,
     op: WorkerOp,
     on_complete: Option<OpenVmmHyperVOnCompleteFn>,
     context: *mut c_void,
     operation_id: *mut u64,
 ) -> HRESULT {
-    // SAFETY: Guaranteed by the caller.
-    let Some(abi) = (unsafe { worker_ref(worker) }) else {
-        return win32::HR_POINTER;
-    };
     let Some(callback) = on_complete else {
         return win32::HR_POINTER;
     };
@@ -909,11 +1040,12 @@ unsafe fn submit_op(
     unsafe {
         *operation_id = id;
     }
-    let completion = CCompletion::new(callback, context, id);
+    let trace = Arc::clone(abi.worker.trace());
+    let completion = CCompletion::new(Arc::clone(&trace), callback, context, id);
     let guard = abi.forwarders.clone();
     runtime::spawn_contained(
         abi.worker.driver(),
-        Arc::clone(abi.worker.trace()),
+        trace,
         format!("openvmm-op-{id}"),
         async move {
             completion.complete(pending.await.map(|c| c.sequence));
@@ -934,15 +1066,19 @@ unsafe extern "system" fn abi_initialize(
     context: *mut c_void,
     operation_id: *mut u64,
 ) -> HRESULT {
-    // SAFETY: Forwarded under the same contract.
-    ffi_try_hr(|| unsafe {
-        submit_op(
-            worker,
-            WorkerOp::Initialize,
-            on_complete,
-            context,
-            operation_id,
-        )
+    // SAFETY: Guaranteed by the caller.
+    let abi = unsafe { worker_ref(worker) };
+    ffi_try_worker(abi, |abi| {
+        // SAFETY: Forwarded under the same contract.
+        unsafe {
+            submit_op(
+                abi,
+                WorkerOp::Initialize,
+                on_complete,
+                context,
+                operation_id,
+            )
+        }
     })
 }
 
@@ -955,10 +1091,13 @@ unsafe extern "system" fn abi_destroy_worker(
     on_complete: Option<OpenVmmHyperVOnCompleteFn>,
     context: *mut c_void,
 ) -> HRESULT {
-    ffi_try_hr(|| {
-        if worker.is_null() {
-            return win32::HR_POINTER;
-        }
+    // SAFETY: Guaranteed by the caller.
+    let Some(abi) = (unsafe { worker_ref(worker) }) else {
+        return win32::HR_POINTER;
+    };
+    // Clone the trace first. The closure frees the worker.
+    let trace = Arc::clone(abi.worker.trace());
+    ffi_try_hr(Some(trace.as_ref()), || {
         let Some(callback) = on_complete else {
             return win32::HR_POINTER;
         };
@@ -971,11 +1110,10 @@ unsafe extern "system" fn abi_destroy_worker(
             mut forwarders_done,
         } = *abi;
         let driver = worker.driver().clone();
-        let trace = Arc::clone(worker.trace());
         let destroyed = worker.destroy();
         drop(forwarders);
-        let completion = CCompletion::new(callback, context, 0);
-        runtime::spawn_contained(&driver, trace, "openvmm-destroy", async move {
+        let completion = CCompletion::new(Arc::clone(&trace), callback, context, 0);
+        runtime::spawn_contained(&driver, Arc::clone(&trace), "openvmm-destroy", async move {
             destroyed.await;
             // The actor has completed every operation, so each forwarding
             // task finishes and drops its sender.
@@ -995,11 +1133,9 @@ unsafe extern "system" fn abi_duplicate_process_handle(
     worker: *const OpenVmmHyperVWorker,
     process_handle: *mut HANDLE,
 ) -> HRESULT {
-    ffi_try_hr(|| {
-        // SAFETY: Guaranteed by the caller.
-        let Some(abi) = (unsafe { worker_ref(worker) }) else {
-            return win32::HR_POINTER;
-        };
+    // SAFETY: Guaranteed by the caller.
+    let abi = unsafe { worker_ref(worker) };
+    ffi_try_worker(abi, |abi| {
         // SAFETY: Guaranteed by the caller.
         unsafe { write_handle(process_handle, || abi.worker.duplicate_process_handle()) }
     })
@@ -1013,11 +1149,9 @@ unsafe extern "system" fn abi_duplicate_job_handle(
     worker: *const OpenVmmHyperVWorker,
     job_handle: *mut HANDLE,
 ) -> HRESULT {
-    ffi_try_hr(|| {
-        // SAFETY: Guaranteed by the caller.
-        let Some(abi) = (unsafe { worker_ref(worker) }) else {
-            return win32::HR_POINTER;
-        };
+    // SAFETY: Guaranteed by the caller.
+    let abi = unsafe { worker_ref(worker) };
+    ffi_try_worker(abi, |abi| {
         // SAFETY: Guaranteed by the caller.
         unsafe { write_handle(job_handle, || abi.worker.duplicate_job_handle()) }
     })
@@ -1058,11 +1192,9 @@ unsafe extern "system" fn abi_get_process_id(
     worker: *const OpenVmmHyperVWorker,
     process_id: *mut u32,
 ) -> HRESULT {
-    ffi_try_hr(|| {
-        // SAFETY: Guaranteed by the caller.
-        let Some(abi) = (unsafe { worker_ref(worker) }) else {
-            return win32::HR_POINTER;
-        };
+    // SAFETY: Guaranteed by the caller.
+    let abi = unsafe { worker_ref(worker) };
+    ffi_try_worker(abi, |abi| {
         if process_id.is_null() {
             return win32::HR_POINTER;
         }
@@ -1086,8 +1218,12 @@ macro_rules! simple_op {
             context: *mut c_void,
             operation_id: *mut u64,
         ) -> HRESULT {
-            // SAFETY: Forwarded under the same contract.
-            ffi_try_hr(|| unsafe { submit_op(worker, $op, on_complete, context, operation_id) })
+            // SAFETY: Guaranteed by the caller.
+            let abi = unsafe { worker_ref(worker) };
+            ffi_try_worker(abi, |abi| {
+                // SAFETY: Forwarded under the same contract.
+                unsafe { submit_op(abi, $op, on_complete, context, operation_id) }
+            })
         }
     };
 }
@@ -1109,8 +1245,12 @@ unsafe extern "system" fn abi_shutdown(
     operation_id: *mut u64,
 ) -> HRESULT {
     let op = WorkerOp::Shutdown { force: force != 0 };
-    // SAFETY: Forwarded under the same contract.
-    ffi_try_hr(|| unsafe { submit_op(worker, op, on_complete, context, operation_id) })
+    // SAFETY: Guaranteed by the caller.
+    let abi = unsafe { worker_ref(worker) };
+    ffi_try_worker(abi, |abi| {
+        // SAFETY: Forwarded under the same contract.
+        unsafe { submit_op(abi, op, on_complete, context, operation_id) }
+    })
 }
 
 /// # Safety
@@ -1125,7 +1265,9 @@ unsafe extern "system" fn abi_guest_shutdown(
     context: *mut c_void,
     operation_id: *mut u64,
 ) -> HRESULT {
-    ffi_try_hr(|| {
+    // SAFETY: Guaranteed by the caller.
+    let abi = unsafe { worker_ref(worker) };
+    ffi_try_worker(abi, |abi| {
         let Ok(operation) = GuestPowerOp::try_from(operation) else {
             return win32::HR_INVALIDARG;
         };
@@ -1134,7 +1276,7 @@ unsafe extern "system" fn abi_guest_shutdown(
             force: force != 0,
         };
         // SAFETY: Forwarded under the same contract.
-        unsafe { submit_op(worker, op, on_complete, context, operation_id) }
+        unsafe { submit_op(abi, op, on_complete, context, operation_id) }
     })
 }
 
@@ -1145,11 +1287,9 @@ unsafe extern "system" fn abi_cancel(
     worker: *mut OpenVmmHyperVWorker,
     operation_id: u64,
 ) -> HRESULT {
-    ffi_try_hr(|| {
-        // SAFETY: Guaranteed by the caller.
-        let Some(abi) = (unsafe { worker_ref(worker) }) else {
-            return win32::HR_POINTER;
-        };
+    // SAFETY: Guaranteed by the caller.
+    let abi = unsafe { worker_ref(worker) };
+    ffi_try_worker(abi, |abi| {
         abi.worker.cancel(operation_id);
         win32::HR_OK
     })
@@ -1163,11 +1303,9 @@ unsafe extern "system" fn abi_query_state(
     on_state: Option<OpenVmmHyperVOnStateFn>,
     context: *mut c_void,
 ) -> HRESULT {
-    ffi_try_hr(|| {
-        // SAFETY: Guaranteed by the caller.
-        let Some(abi) = (unsafe { worker_ref(worker) }) else {
-            return win32::HR_POINTER;
-        };
+    // SAFETY: Guaranteed by the caller.
+    let abi = unsafe { worker_ref(worker) };
+    ffi_try_worker(abi, |abi| {
         let Some(callback) = on_state else {
             return win32::HR_POINTER;
         };
@@ -1214,17 +1352,6 @@ fn spawn_query_state_forwarder(abi: &AbiWorker, callback: OpenVmmHyperVOnStateFn
         // thread-safe and `context` stays valid until the callback.
         unsafe { callback(context as *mut c_void, hr, state) }
     });
-}
-
-/// # Safety
-///
-/// Always safe to call; `unsafe` only to match the function table type.
-unsafe extern "system" fn abi_quiesce() -> HRESULT {
-    ffi_try_hr(|| match runtime::quiesce() {
-        Ok(()) => win32::HR_OK,
-        Err(QuiesceError::Busy) => win32::hr_from_win32(ERROR_BUSY),
-        Err(QuiesceError::OnRuntimeThread) => RPC_E_WRONG_THREAD,
-    })
 }
 
 /// Reads a bounded optional NUL-terminated UTF-16 string into an `OsString`.
