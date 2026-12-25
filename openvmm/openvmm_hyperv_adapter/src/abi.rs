@@ -172,8 +172,8 @@ pub type OpenVmmHyperVOnEventFn =
 /// once per accepted call.
 ///
 /// `sequence` orders the completion against other completions and events of
-/// the same worker (zero on failure). The same threading rules as
-/// [`OpenVmmHyperVOnEventFn`] apply.
+/// the same worker (zero on failure and for `destroy_worker`). The same
+/// threading rules as [`OpenVmmHyperVOnEventFn`] apply.
 pub type OpenVmmHyperVOnCompleteFn = unsafe extern "system" fn(
     context: *mut c_void,
     operation_id: u64,
@@ -242,20 +242,22 @@ pub struct OpenVmmHyperVApiV1 {
     /// Connects to `openvmm.exe` and creates the VM paused (async).
     pub initialize: OpenVmmHyperVOpFn,
     /// Destroys the worker (async). The handle is invalid once the call
-    /// returns. The completion runs after every other callback for this
-    /// worker, and no callback for it runs afterwards.
+    /// returns. The completion (operation ID 0, sequence 0) runs after every
+    /// other callback for this worker, and no callback for it runs afterwards.
     pub destroy_worker: unsafe extern "system" fn(
         worker: *mut OpenVmmHyperVWorker,
         on_complete: Option<OpenVmmHyperVOnCompleteFn>,
         context: *mut c_void,
     ) -> HRESULT,
     /// Duplicates the worker's OS process handle into the calling process.
+    /// The caller owns the new handle and closes it with `CloseHandle`.
     pub duplicate_process_handle: unsafe extern "system" fn(
         worker: *const OpenVmmHyperVWorker,
         process_handle: *mut HANDLE,
     ) -> HRESULT,
     /// Duplicates the worker's job object handle into the calling process.
-    /// The job kills `openvmm.exe` when its last handle closes.
+    /// The caller owns the new handle and closes it with `CloseHandle`. The
+    /// job kills `openvmm.exe` when its last handle closes.
     pub duplicate_job_handle: unsafe extern "system" fn(
         worker: *const OpenVmmHyperVWorker,
         job_handle: *mut HANDLE,
@@ -313,7 +315,9 @@ pub struct OpenVmmHyperVApiV1 {
     /// Joins the adapter's runtime threads once no worker or callback is
     /// outstanding. Returns `S_OK` when the DLL may be unloaded,
     /// `HRESULT_FROM_WIN32(ERROR_BUSY)` while work is outstanding, and
-    /// `RPC_E_WRONG_THREAD` when called from an adapter callback.
+    /// `RPC_E_WRONG_THREAD` when called from an adapter callback. Several
+    /// threads may call it at once; each gets `S_OK` only after every runtime
+    /// thread has exited and been joined.
     pub quiesce: unsafe extern "system" fn() -> HRESULT,
     /// Reserved for a future worker detach operation; null.
     pub reserved_detach: *const c_void,
