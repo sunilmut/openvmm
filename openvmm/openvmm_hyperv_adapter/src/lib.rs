@@ -7,12 +7,14 @@
 //! as `vmms.exe` or `vmcompute.exe`. Manages per-VM out-of-process
 //! `openvmm.exe` workers over Win32 `AF_UNIX` TTRPC
 //! (`openvmm_ttrpc_vmservice`), COM1/COM2 named pipes, and worker log
-//! isolation.
+//! isolation. All state lives in host-owned contexts, so the host can unload
+//! the DLL after it closes them.
 
 #![cfg(windows)]
 
 pub mod abi;
 mod config;
+mod context;
 mod error;
 mod hcs_schema;
 mod runtime;

@@ -49,9 +49,10 @@ Process and identity boundaries (per VM):
 In the steps below, `api.<name>` denotes a function pointer in the adapter's
 v1 API table that the host invokes.
 
-1. **Configure:** The host loads the DLL and calls `OpenVmmHyperVGetApi`
-   with its ETW provider to get the adapter's v1 API table (`api`); see
-   [Load](#load). It then invokes `api.createWorker` with HCS
+1. **Configure:** The host loads the DLL, calls `OpenVmmHyperVGetApi` to
+   get the adapter's v1 API table (`api`), and invokes `api.createContext`
+   with its ETW provider; see [Load](#load). It then invokes
+   `api.createWorker` with the context, HCS
    `Schema::ComputeSystem` JSON plus host-controlled paths and an optional
    per-VM worker token. The adapter validates and translates these inputs
    into a worker configuration and a TTRPC `CreateVmRequest`.
@@ -76,8 +77,9 @@ v1 API table that the host invokes.
    `api.createWorker` succeeds, the host owns the worker even if
    `api.initialize` fails: it must invoke `api.destroyWorker` and wait for its
    completion, which follows all other operations and event callbacks. After
-   destroying all workers, the host invokes `api.quiesce` and may unload the
-   DLL only when it returns `S_OK`; see [Unload](#unload).
+   destroying all workers, the host invokes `api.closeContext` and may unload
+   the DLL only when it returns `S_OK` for every context; see
+   [Unload](#unload).
 
 Accepted asynchronous operations invoke their completion callback exactly
 once, possibly before the call returns; rejected calls invoke none. Callback
@@ -91,18 +93,20 @@ The DLL has one entry point, `OpenVmmHyperVGetApi`, which returns a table of
 all other adapter functions. The host loads the DLL by fully qualified path
 or from a restricted search location, so that the DLL search order cannot
 load a different copy. It then calls `OpenVmmHyperVGetApi` with the ABI
-version, its ETW provider, and a table for the adapter to fill.
+version and a table for the adapter to fill. The call fills the table only
+if every argument is valid, and has no other effect.
 
-The call fills the table only if every argument is valid. The first
-successful call sets the ETW provider until the DLL is unloaded, and a
-later call with a different provider fails. The call starts no threads;
-each `api.createWorker` call starts the thread for its VM.
+The host then invokes `api.createContext` with its ETW provider. A context
+holds the registered provider and the runtime threads of the workers created
+from it. The adapter's code keeps no state outside its contexts, so contexts
+are independent and may use different providers. `api.createContext` starts
+no threads; each `api.createWorker` call starts the thread for its VM.
 
-`vmms.exe` loads one adapter per process and shares it among all VMs. It
-loads a bare file name only from System32 and otherwise requires a fully
-qualified path. It fails the load if the returned table has another ABI
-version or lacks a function that it requires. A changed path takes effect
-only when `vmms.exe` next loads the adapter.
+`vmms.exe` loads one adapter per process, creates one context, and shares it
+among all VMs. It loads a bare file name only from System32 and otherwise
+requires a fully qualified path. It fails the load if the returned table has
+another ABI version or lacks a function that it requires. A changed path
+takes effect only when `vmms.exe` next loads the adapter.
 
 ## Unload
 
@@ -111,26 +115,28 @@ code. To unload, the host:
 
 1. Invokes `api.destroyWorker` for each worker and waits for its completion,
    which is the worker's last callback.
-2. Invokes `api.quiesce` from a thread that is not running an adapter
-   callback, because an adapter thread cannot wait for itself to exit.
-3. Unloads the DLL only if `api.quiesce` succeeds.
+2. Invokes `api.closeContext` for each context from a thread that is not
+   running an adapter callback, because an adapter thread cannot wait for
+   itself to exit.
+3. Unloads the DLL only after `api.closeContext` succeeds for every context.
 
 A VM's IOCP thread (see [Queue model](#queue-model)) can still be running
 after the `destroyWorker` completion returns. Each exiting thread joins the
-thread that exited before it, and `api.quiesce` joins the last one.
-`api.quiesce` succeeds only when every adapter thread has exited and been
-joined. Until then it reports that the adapter is busy, and the host can
-call it again later. The result applies only at the time of the call: a
-host that creates a worker afterward must call `api.quiesce` again before
-unloading.
+thread of the same context that exited before it, and `api.closeContext`
+joins the last one. `api.closeContext` succeeds only when every thread of the
+context has exited and been joined, and then frees the context. Until then
+it reports that the context is busy and leaves the context valid, so the host
+can call it again later. While `api.closeContext` runs, and after it
+succeeds, the host must not pass the context to any function.
 
 `vmms.exe` can release its last adapter reference on an adapter callback
-thread, so it schedules the unload on a timer. The timer calls
-`api.quiesce` with no lock held, retries with a growing delay while the
-adapter is busy, and unloads the DLL once it succeeds. If a VM starts
-before the timer runs, `vmms.exe` reuses the adapter and cancels the
-unload. If the timer cannot be created or `api.quiesce` fails for another
-reason, the DLL stays loaded.
+thread, so it schedules the unload on a timer. The timer holds a lock while
+it calls `api.closeContext`, and a VM start takes the same lock before it
+reuses the adapter, so no `api.createWorker` call overlaps the close. The
+timer retries with a growing delay while the context is busy and unloads the
+DLL once the close succeeds. If a VM starts before the timer runs,
+`vmms.exe` reuses the adapter and cancels the unload. If the timer cannot be
+created or `api.closeContext` fails for another reason, the DLL stays loaded.
 
 ## Queue model
 
@@ -207,8 +213,7 @@ callbacks have no sequence field.
 ## Locking and synchronization
 
 The adapter holds no lock across a blocking call, an RPC, or a host
-callback. Apart from a one-time wait while the ETW provider is set, it has
-no process-wide lock, and VMs share no IOCP or driver.
+callback. It has no process-wide lock, and VMs share no IOCP or driver.
 
 - **Per-VM submission lock:** A short lock assigns each queued operation its
   ID and posts it to the actor's queue, so IDs follow queue order. The actor
@@ -216,12 +221,14 @@ no process-wide lock, and VMs share no IOCP or driver.
   finished.
 - **Actor state:** Each VM's actor task owns its state, so the state needs
   no lock. Other code reaches the actor only through its queues.
-- **Process-wide state:** The thread tracking for `api.quiesce` and the
-  launch number in log file names use atomic variables.
+- **Context state:** A short per-context lock guards the context's thread
+  tracking for `api.closeContext`. Worker log names use a random value for
+  each launch, so no counter is shared.
 
 The adapter invokes host callbacks on its IOCP threads with no adapter lock
-held. Callbacks must be thread-safe and must not block, call `api.quiesce`,
-or unload the DLL. Callbacks for different VMs can run at the same time.
+held. Callbacks must be thread-safe and must not block, call
+`api.closeContext`, or unload the DLL. Callbacks for different VMs can run
+at the same time.
 
 Libraries such as `mesh` and `pal_async`, and Windows, synchronize their
 own internal state.
@@ -243,23 +250,27 @@ two log files for each worker.
 
 - **Events:** The adapter writes TraceLogging events named `OpenVmmAdapter`,
   with `VmId` and `Message` fields, to the ETW provider and keyword that the
-  host passes to `OpenVmmHyperVGetApi`. To capture them, enable that
+  host passes to `api.createContext`. To capture them, enable that
   provider at informational level or higher and filter on `VmId`.
   `vmms.exe` passes its `Microsoft.Windows.HyperV.Management` provider.
 - **Failures:** The ABI returns only an `HRESULT`. Each failed
   `api.createWorker` call, operation, or query also writes an error event
   that gives the reason. Argument checks that fail before any work starts
   write no event. An event written where the VM ID is not known, such as
-  for a caught panic, has an empty `VmId`.
-- **Registration:** Each worker registers the provider and releases it
-  before the DLL can be unloaded. The DLL installs no `tracing` subscriber,
-  so `tracing` output from the libraries it uses is discarded.
+  for a panic caught in `api.createWorker`, has an empty `VmId`. A panic
+  caught in `OpenVmmHyperVGetApi`, `api.createContext`, or
+  `api.closeContext` writes no event.
+- **Registration:** Each context registers the provider when it is created
+  and releases it when `api.closeContext` succeeds. The DLL installs no
+  `tracing` subscriber, so `tracing` output from the libraries it uses is
+  discarded.
 - **Log files:** The adapter writes these to the log directory that the
   host passes to `api.createWorker`:
   - `com2-<VmId>.log`: the guest's COM2 output from the latest launch, up
     to a size cap.
-  - `openvmm-<VmId>-<n>.log`: the worker's stderr output. `<n>` restarts
-    when the DLL is reloaded, so a new launch can overwrite an earlier log.
+  - `openvmm-<VmId>-<nonce>.log`: the worker's stderr output. `<nonce>` is
+    the random value that also names the launch's `run\<nonce>\` directory,
+    so a later launch does not overwrite the log.
 - **Threads:** Each VM's IOCP thread is named `openvmm-hyperv-<VmId>`.
 
 ## Security and isolation
@@ -291,6 +302,8 @@ two log files for each worker.
   HCS JSON types, validation, and TTRPC request translation.
 - [src/worker.rs](src/worker.rs): per-VM actor, process lifecycle, and VMSwitch
   port ownership.
+- [src/context.rs](src/context.rs): the context that `api.createContext`
+  returns, which owns the registered ETW provider and tracks IOCP threads.
 - [src/runtime.rs](src/runtime.rs), [src/trace.rs](src/trace.rs), and
   [src/win32.rs](src/win32.rs): per-VM async runtime, console capture,
   ETW diagnostics, process launch, and Windows security helpers.

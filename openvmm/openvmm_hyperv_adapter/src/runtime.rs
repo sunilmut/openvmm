@@ -1,8 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Per-VM IOCP threads, DLL quiescence and bounded COM2 capture.
+//! Per-VM IOCP threads, context close and bounded COM2 capture.
 
+use crate::context::Adapter;
 use crate::trace::VmTrace;
 use crate::win32;
 use futures::AsyncReadExt as _;
@@ -15,18 +16,16 @@ use pal_async::task::Task;
 use pal_async::timer::PolledTimer;
 use parking_lot::Mutex;
 use std::any::Any;
-use std::cell::Cell;
 use std::fs::OpenOptions;
 use std::future::Future;
 use std::io;
 use std::io::Write as _;
 use std::os::windows::fs::OpenOptionsExt as _;
+use std::os::windows::io::AsHandle as _;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -37,17 +36,26 @@ const COM2_PIPE_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// Maximum bytes written to a per-VM COM2 capture log before discarding output.
 pub(crate) const MAX_COM2_LOG_BYTES: u64 = 4 * 1024 * 1024;
 
-thread_local! {
-    /// A callback cannot quiesce the DLL from its own pool.
-    static ON_RUNTIME_THREAD: Cell<bool> = const { Cell::new(false) };
+/// Tracks a context's IOCP threads, so that `closeContext` can tell when none
+/// is left.
+#[derive(Default)]
+pub(crate) struct RuntimeTracker {
+    state: Mutex<TrackerState>,
 }
 
-// Count threads until join returns, not just until the pool stops. The DLL
-// must stay loaded through thread exit even if two callers race to quiesce.
-static UNJOINED: AtomicUsize = AtomicUsize::new(0);
-// Take the handle under the lock and join after releasing it. The thread
-// being joined may itself be waiting for this lock.
-static RETIRED: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+#[derive(Default)]
+struct TrackerState {
+    /// IDs of the threads whose pools can still run callbacks. A callback
+    /// cannot close its own context.
+    running: Vec<u32>,
+    /// Count threads until join returns, not just until the pool stops. The
+    /// DLL must stay loaded through thread exit even if two callers race to
+    /// close the context.
+    unjoined: usize,
+    /// Take the handle under the lock and join after releasing it. The thread
+    /// being joined may itself be waiting for this lock.
+    retired: Option<JoinHandle<()>>,
+}
 
 /// Each VM has its own pool. The driver and its outstanding tasks keep the
 /// scheduler alive until the last callback returns.
@@ -56,70 +64,95 @@ pub(crate) fn start_vm_driver(trace: Arc<VmTrace>) -> io::Result<DefaultDriver> 
     let driver = pool.driver();
     let (tx, rx) = mpsc::channel();
     let builder = std::thread::Builder::new().name(format!("openvmm-hyperv-{}", trace.vm_id));
-    UNJOINED.fetch_add(1, Ordering::Relaxed);
+    let adapter = Arc::clone(trace.adapter());
+    adapter.runtime.state.lock().unjoined += 1;
     let thread = builder
         .spawn(move || {
-            let _retire = RetireOnExit(rx);
-            ON_RUNTIME_THREAD.set(true);
+            // Create the guard on the new thread. If `spawn` fails, the
+            // closure is dropped without running, and nothing waits for a
+            // join handle.
+            let retire = RetireOnExit { trace, rx };
             // A task started without `spawn_contained` can still panic, which
             // ends the pool. Report it while this VM's trace is at hand.
             if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| pool.run())) {
-                trace.error(format_args!(
+                retire.trace.error(format_args!(
                     "IOCP thread panicked: {}",
                     panic_payload_to_string(payload)
                 ));
             }
         })
         .inspect_err(|_| {
-            UNJOINED.fetch_sub(1, Ordering::Release);
+            adapter.runtime.state.lock().unjoined -= 1;
         })?;
+    // Record the thread before it can run a callback. Its pool runs only
+    // tasks spawned on `driver`, which this function has not returned yet.
+    adapter
+        .runtime
+        .state
+        .lock()
+        .running
+        .push(win32::thread_id(thread.as_handle()));
     tx.send(thread).expect("pool retains its join receiver");
     Ok(driver)
 }
 
 // A thread cannot join itself. Once its pool has stopped, leave its handle
-// for the next exiting thread or quiesce. This bounds retained handles even
-// when another VM keeps the DLL loaded indefinitely.
-struct RetireOnExit(mpsc::Receiver<JoinHandle<()>>);
+// for the next exiting thread or `closeContext`. This bounds retained handles
+// even when another VM keeps the context open indefinitely.
+struct RetireOnExit {
+    trace: Arc<VmTrace>,
+    rx: mpsc::Receiver<JoinHandle<()>>,
+}
 
 impl Drop for RetireOnExit {
     fn drop(&mut self) {
-        let thread = self.0.recv().expect("creator sends the join handle");
-        let previous = RETIRED.lock().replace(thread);
-        join_retired(previous);
+        let thread = self.rx.recv().expect("creator sends the join handle");
+        let adapter = self.trace.adapter();
+        let previous = {
+            let mut state = adapter.runtime.state.lock();
+            // Remove the ID while this thread still runs, so that a new
+            // thread cannot reuse it first.
+            let current = win32::current_thread_id();
+            state.running.retain(|&id| id != current);
+            state.retired.replace(thread)
+        };
+        join_retired(adapter, previous);
     }
 }
 
-fn join_retired(thread: Option<JoinHandle<()>>) {
+fn join_retired(adapter: &Arc<Adapter>, thread: Option<JoinHandle<()>>) {
     if let Some(thread) = thread {
         if thread.join().is_err() {
-            VmTrace::new(String::new()).error("IOCP thread exited with a panic");
+            adapter.trace().error("IOCP thread exited with a panic");
         }
-        UNJOINED.fetch_sub(1, Ordering::Release);
+        adapter.runtime.state.lock().unjoined -= 1;
     }
 }
 
-/// Why [`quiesce`] could not finish.
+/// Why [`join_stopped`] could not finish.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Error)]
-pub(crate) enum QuiesceError {
-    /// Called on the runtime thread.
-    #[error("quiesce was called on an adapter runtime thread")]
+pub(crate) enum CloseError {
+    /// Called on one of the context's runtime threads.
+    #[error("closeContext was called on one of the context's runtime threads")]
     OnRuntimeThread,
     /// At least one pool is still running or being joined.
-    #[error("an adapter runtime thread is still running")]
+    #[error("a runtime thread of the context is still running")]
     Busy,
 }
 
-/// Joins every runtime thread that has shut down. Succeeds only when no
-/// runtime is active, after which the DLL has no threads of its own left.
-pub(crate) fn quiesce() -> Result<(), QuiesceError> {
-    if ON_RUNTIME_THREAD.get() {
-        return Err(QuiesceError::OnRuntimeThread);
-    }
-    let retired = RETIRED.lock().take();
-    join_retired(retired);
-    if UNJOINED.load(Ordering::Acquire) != 0 {
-        return Err(QuiesceError::Busy);
+/// Joins every runtime thread of `adapter` that has shut down. Succeeds only
+/// when no runtime is active, after which the context has no threads left.
+pub(crate) fn join_stopped(adapter: &Arc<Adapter>) -> Result<(), CloseError> {
+    let retired = {
+        let mut state = adapter.runtime.state.lock();
+        if state.running.contains(&win32::current_thread_id()) {
+            return Err(CloseError::OnRuntimeThread);
+        }
+        state.retired.take()
+    };
+    join_retired(adapter, retired);
+    if adapter.runtime.state.lock().unjoined != 0 {
+        return Err(CloseError::Busy);
     }
     Ok(())
 }
@@ -315,10 +348,12 @@ fn write_pipe_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::test_context;
+    use crate::context::test_trace;
     use std::time::Instant;
     use test_with_tracing::test;
 
-    const QUIESCE_TEST_TIMEOUT: Duration = Duration::from_secs(60);
+    const CLOSE_TEST_TIMEOUT: Duration = Duration::from_secs(60);
     const CONTAINED_PANIC_TIMEOUT: Duration = Duration::from_secs(10);
     const TEST_COM2_LOG_CAP_BYTES: u64 = 16;
     const TEST_COM2_LOG_EXPECTED: &str = "0123456789ABCDEF";
@@ -328,7 +363,7 @@ mod tests {
     // Expected: The VM's IOCP thread survives and runs the next task.
     #[test]
     fn contained_panic_leaves_pool_running() {
-        let trace = Arc::new(VmTrace::new("contain".into()));
+        let trace = test_trace("contain");
         let driver = start_vm_driver(Arc::clone(&trace)).expect("start driver");
         let (tx, rx) = mpsc::channel();
         spawn_contained(&driver, Arc::clone(&trace), "panics", async {
@@ -344,41 +379,46 @@ mod tests {
     }
 
     // Test: Drop the driver while its last callback is still running.
-    // Expected: The callback cannot join itself and external quiesce stays
-    // busy until the callback returns and the pool exits.
+    // Expected: The callback cannot close its own context, and an external
+    // close stays busy until the callback returns and the pool exits.
     #[test]
-    fn quiesce_refuses_runtime_thread_then_joins_once_idle() {
-        let driver = start_vm_driver(test_trace("quiesce")).expect("start driver");
+    fn close_refuses_runtime_thread_then_joins_once_idle() {
+        let trace = test_trace("close");
+        let adapter = Arc::clone(trace.adapter());
+        let driver = start_vm_driver(trace).expect("start driver");
         let (tx, rx) = mesh::oneshot();
         let (resume, wait) = mesh::oneshot();
+        let task_adapter = Arc::clone(&adapter);
         driver
-            .spawn("quiesce-on-runtime", async move {
-                tx.send(quiesce());
+            .spawn("close-on-runtime", async move {
+                tx.send(join_stopped(&task_adapter));
                 let _ = wait.await;
             })
             .detach();
         drop(driver);
         assert_eq!(
             futures::executor::block_on(rx).expect("result"),
-            Err(QuiesceError::OnRuntimeThread)
+            Err(CloseError::OnRuntimeThread)
         );
-        assert_eq!(quiesce(), Err(QuiesceError::Busy));
+        assert_eq!(join_stopped(&adapter), Err(CloseError::Busy));
         resume.send(());
-        wait_for_quiescence();
+        wait_for_close(&adapter);
     }
 
     // The pool is already stopped when thread-local destructors run. Even
-    // competing quiesce calls must wait for those destructors before unload.
+    // competing close calls must wait for those destructors before unload.
     #[test]
-    fn quiesce_waits_for_concurrent_thread_exits() {
+    fn close_waits_for_concurrent_thread_exits() {
         thread_local! {
             static UNTIL_EXIT: std::cell::OnceCell<Arc<()>> = const { std::cell::OnceCell::new() };
         }
 
+        let adapter = test_context();
         let alive = Arc::new(());
         let mut drivers = Vec::new();
         for _ in 0..8 {
-            let driver = start_vm_driver(test_trace("retire")).expect("start driver");
+            let trace = Arc::new(VmTrace::new(Arc::clone(&adapter), "retire".into()));
+            let driver = start_vm_driver(trace).expect("start driver");
             let token = Arc::clone(&alive);
             futures::executor::block_on(driver.spawn("track-exit", async move {
                 UNTIL_EXIT.with(|cell| cell.set(token).expect("new VM thread"));
@@ -387,7 +427,7 @@ mod tests {
         }
         std::thread::scope(|scope| {
             let check = || {
-                wait_for_quiescence();
+                wait_for_close(&adapter);
                 assert_eq!(Arc::strong_count(&alive), 1);
             };
             scope.spawn(check);
@@ -396,20 +436,15 @@ mod tests {
         });
     }
 
-    fn test_trace(vm_id: &str) -> Arc<VmTrace> {
-        Arc::new(VmTrace::new(vm_id.into()))
-    }
-
-    fn wait_for_quiescence() {
-        // Quiescence covers the entire DLL, including other tests' workers.
-        let deadline = Instant::now() + QUIESCE_TEST_TIMEOUT;
+    fn wait_for_close(adapter: &Arc<Adapter>) {
+        let deadline = Instant::now() + CLOSE_TEST_TIMEOUT;
         loop {
-            match quiesce() {
+            match join_stopped(adapter) {
                 Ok(()) => break,
-                Err(QuiesceError::Busy) if Instant::now() < deadline => {
+                Err(CloseError::Busy) if Instant::now() < deadline => {
                     std::thread::yield_now();
                 }
-                Err(err) => panic!("quiesce: {err:?}"),
+                Err(err) => panic!("join_stopped: {err:?}"),
             }
         }
     }
@@ -430,7 +465,7 @@ mod tests {
                 read_pipe,
                 &log_path_clone,
                 TEST_COM2_LOG_CAP_BYTES,
-                &VmTrace::new("test".into()),
+                &VmTrace::new(test_context(), "test".into()),
             )
             .await;
         });

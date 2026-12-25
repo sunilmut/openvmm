@@ -5,8 +5,8 @@
 // `openvmm_hyperv_adapter.dll` (`openvmm/openvmm_hyperv_adapter/src/abi.rs`).
 //
 // Consumers load the DLL dynamically via `LoadLibraryExW`, resolve
-// `OpenVmmHyperVGetApi` with `GetProcAddress`, and call it with their ETW
-// provider to get the function table.
+// `OpenVmmHyperVGetApi` with `GetProcAddress`, call it to get the function
+// table, and then create a context with their ETW provider.
 
 #pragma once
 
@@ -20,6 +20,9 @@
 extern "C" {
 #endif
 
+// Adapter context returned by `createContext`. It holds the host's ETW
+// provider and the runtime threads of the workers created from it.
+typedef struct OpenVmmHyperVContext OpenVmmHyperVContext;
 typedef struct OpenVmmHyperVWorker OpenVmmHyperVWorker;
 
 typedef enum OpenVmmHyperVVmState {
@@ -71,8 +74,8 @@ typedef struct OpenVmmHyperVEvent {
 
 // Callbacks run on the worker's IOCP thread and can run concurrently for
 // different workers. Implementations must be thread-safe and non-blocking,
-// and must not call `quiesce` or unload the adapter. Pointer arguments are
-// valid only for the duration of the call.
+// and must not call `closeContext` or unload the adapter. Pointer arguments
+// are valid only for the duration of the call.
 
 // Unsolicited worker events. Never runs after the worker's `destroyWorker`
 // completion has been invoked.
@@ -127,6 +130,22 @@ typedef HRESULT(WINAPI* OpenVmmHyperVOpFn)(
     void* context,
     uint64_t* operationId);
 
+// Host information passed to `createContext`. The adapter writes the
+// context's TraceLogging events to the host's ETW provider.
+typedef struct OpenVmmHyperVHostParams {
+    // Must equal `sizeof(OpenVmmHyperVHostParams)`.
+    uint32_t structSize;
+    // Required nonzero GUID of the host's ETW provider.
+    GUID traceProviderId;
+    // Must be zero.
+    uint32_t reserved;
+    // Required UTF-8 NUL-terminated name of the host's ETW provider, at most
+    // 32,767 bytes long without the NUL.
+    const char* traceProviderName;
+    // Keyword set on every adapter event.
+    uint64_t traceKeyword;
+} OpenVmmHyperVHostParams;
+
 // Asynchronous functions share one contract: a call that fails returns an
 // error and never invokes its callback; a call that succeeds invokes its
 // callback exactly once, possibly before the call returns. Operations on a
@@ -142,9 +161,28 @@ typedef struct OpenVmmHyperVApiV1 {
     uint32_t structSize;
     uint32_t abiVersion;
 
+    // Creates a context that writes to the ETW provider in `hostParams`. The
+    // host creates workers from the context and closes it with
+    // `closeContext` before it unloads the DLL. Contexts are independent and
+    // may use different providers. On failure, writes NULL to `*context`
+    // when `context` is not NULL.
+    HRESULT(WINAPI* createContext)(
+        const OpenVmmHyperVHostParams* hostParams,
+        OpenVmmHyperVContext** context);
+
+    // Joins the context's runtime threads and frees the context. Returns S_OK
+    // when the context is freed, HRESULT_FROM_WIN32(ERROR_BUSY) while a
+    // worker or callback of the context is outstanding, and
+    // RPC_E_WRONG_THREAD when called from an adapter callback. Any failure
+    // leaves the context valid, so the host can retry. While this function
+    // runs, and after it returns S_OK, the host must not pass the context to
+    // any function. The DLL may be unloaded once every context is closed.
+    HRESULT(WINAPI* closeContext)(OpenVmmHyperVContext* context);
+
     // Spawns `openvmm.exe` and returns the worker. Does not wait for the VM;
     // call `initialize` next.
     HRESULT(WINAPI* createWorker)(
+        OpenVmmHyperVContext* context,
         const OpenVmmHyperVCreateParams* params,
         OpenVmmHyperVWorker** worker);
 
@@ -217,48 +255,20 @@ typedef struct OpenVmmHyperVApiV1 {
         OpenVmmHyperVOnStateFn onState,
         void* context);
 
-    // Joins the adapter's runtime threads once no worker or callback is
-    // outstanding. Returns S_OK when the DLL may be unloaded,
-    // HRESULT_FROM_WIN32(ERROR_BUSY) while work is outstanding, and
-    // RPC_E_WRONG_THREAD when called from an adapter callback. Several
-    // threads may call it at once; each gets S_OK only after every runtime
-    // thread has exited and been joined.
-    HRESULT(WINAPI* quiesce)(void);
-
     // Reserved for future detach, attach, and modify operations; NULL.
     const void* reservedDetach;
     const void* reservedAttach;
     const void* reservedModify;
 } OpenVmmHyperVApiV1;
 
-// Host information passed to `OpenVmmHyperVGetApi`. The adapter writes its
-// TraceLogging events to the host's ETW provider.
-typedef struct OpenVmmHyperVHostParams {
-    // Must equal `sizeof(OpenVmmHyperVHostParams)`.
-    uint32_t structSize;
-    // Required nonzero GUID of the host's ETW provider.
-    GUID traceProviderId;
-    // Must be zero.
-    uint32_t reserved;
-    // Required UTF-8 NUL-terminated name of the host's ETW provider, at most
-    // 32,767 bytes long without the NUL.
-    const char* traceProviderName;
-    // Keyword set on every adapter event.
-    uint64_t traceKeyword;
-} OpenVmmHyperVHostParams;
-
-// Call before any other adapter function. The first successful call sets the
-// ETW provider in `hostParams` for the life of the DLL. A later call with the
-// same provider succeeds; a call with a different provider fails with
-// HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED) and does not write `api`.
+// Writes the function table to `api` and has no other effect. Call it before
+// any other adapter function, and then call `createContext`.
 typedef HRESULT(WINAPI* OpenVmmHyperVGetApiFn)(
     uint32_t requestedAbiVersion,
-    const OpenVmmHyperVHostParams* hostParams,
     OpenVmmHyperVApiV1* api);
 
 HRESULT WINAPI OpenVmmHyperVGetApi(
     uint32_t requestedAbiVersion,
-    const OpenVmmHyperVHostParams* hostParams,
     OpenVmmHyperVApiV1* api);
 
 #ifdef __cplusplus
