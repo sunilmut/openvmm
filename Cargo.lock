@@ -6472,7 +6472,6 @@ dependencies = [
 name = "openvmm_hyperv_adapter"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "crossbeam-utils",
  "futures",
  "getrandom 0.4.2",
@@ -6486,6 +6485,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.16",
  "tracing",
  "unix_socket",
  "vmswitch",

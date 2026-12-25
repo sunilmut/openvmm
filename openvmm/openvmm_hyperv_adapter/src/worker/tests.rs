@@ -391,8 +391,12 @@ fn post_power_off_lifecycle_operations_are_rejected_cleanly() {
 
     // Operations requiring a created VM fail cleanly with recorded diagnostics.
     let err = block_on(worker.run(WorkerOp::Start)).expect_err("start after power off");
-    assert_eq!(err.hr, hr_from_win32(ERROR_INVALID_STATE));
-    assert!(err.message.contains("already been torn down"));
+    assert_eq!(err.hr(), hr_from_win32(ERROR_INVALID_STATE));
+    assert!(
+        ErrorChain(&err)
+            .to_string()
+            .contains("already been torn down")
+    );
     assert_rejected(worker, WorkerOp::Pause);
     assert_rejected(worker, WorkerOp::Resume);
     assert_rejected(
@@ -409,7 +413,7 @@ fn post_power_off_lifecycle_operations_are_rejected_cleanly() {
 
 fn assert_rejected(worker: &OpenVmmWorker, op: WorkerOp) {
     let err = block_on(worker.run(op)).expect_err("operation must be rejected");
-    assert_eq!(err.hr, hr_from_win32(ERROR_INVALID_STATE));
+    assert_eq!(err.hr(), hr_from_win32(ERROR_INVALID_STATE));
 }
 
 // Test: Graceful shutdown after the guest has already halted.
@@ -446,7 +450,11 @@ fn graceful_shutdown_rejection_does_not_force_teardown() {
     // Graceful shutdown (force=false) must fail without calling TeardownVm.
     let err = block_on(worker.run(WorkerOp::Shutdown { force: false }))
         .expect_err("unsupported graceful shutdown");
-    assert!(err.message.contains("acpi shutdown unsupported"));
+    assert!(
+        ErrorChain(&err)
+            .to_string()
+            .contains("acpi shutdown unsupported")
+    );
     assert_eq!(harness.shutdown_calls.load(Ordering::SeqCst), 1);
     assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 0);
     assert_eq!(
@@ -511,7 +519,7 @@ fn wait_for_shutdown_call(harness: &test_support::MockServerHarness) {
 
 fn assert_abort(result: Result<OpCompletion, OpError>) {
     let err = result.expect_err("operation should be aborted");
-    assert_eq!(err.hr, E_ABORT);
+    assert_eq!(err.hr(), E_ABORT);
 }
 
 // Test: Runtime and COM2 nonces are random hexadecimal strings.
@@ -664,7 +672,7 @@ fn guest_shutdown_rejected_by_unready_guest_reports_not_ready() {
     }))
     .expect_err("Hyper-V IC power-off before the guest is ready");
 
-    assert_eq!(err.hr, hr_from_win32(ERROR_NOT_READY));
+    assert_eq!(err.hr(), hr_from_win32(ERROR_NOT_READY));
     assert_eq!(harness.shutdown_calls.load(Ordering::SeqCst), 1);
     assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 0);
 

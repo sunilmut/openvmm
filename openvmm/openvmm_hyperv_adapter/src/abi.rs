@@ -10,11 +10,13 @@
 // dereferences caller-supplied C pointers after explicit null/size validation.
 #![expect(unsafe_code)]
 
+use crate::config::ConfigError;
 use crate::config::GuestPowerOp;
 use crate::config::HostLaunchParams;
 use crate::config::KvpPool;
 use crate::config::SerialPipeMode;
 use crate::config::WorkerConfig;
+use crate::error::ErrorChain;
 use crate::hcs_schema::MAX_HCS_JSON_BYTES;
 use crate::runtime;
 use crate::runtime::QuiesceError;
@@ -23,9 +25,11 @@ use crate::trace::HostProvider;
 use crate::trace::VmTrace;
 use crate::win32;
 use crate::worker::FormattedKvpIpInfo;
+use crate::worker::HandleError;
 use crate::worker::HeartbeatAppState;
 use crate::worker::HeartbeatStatus;
 use crate::worker::IcStatus;
+use crate::worker::LaunchError;
 use crate::worker::OpError;
 use crate::worker::OpenVmmWorker;
 use crate::worker::VmState;
@@ -40,14 +44,15 @@ use std::any::Any;
 use std::ffi::OsString;
 use std::ffi::c_char;
 use std::ffi::c_void;
-use std::fmt::Display;
 use std::future::Future;
+use std::io;
 use std::os::windows::ffi::OsStringExt as _;
 use std::os::windows::io::OwnedHandle;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
+use thiserror::Error;
 use windows_sys::Win32::Foundation::E_ABORT;
 use windows_sys::Win32::Foundation::ERROR_ALREADY_INITIALIZED;
 use windows_sys::Win32::Foundation::ERROR_BUSY;
@@ -661,36 +666,69 @@ unsafe extern "system" fn abi_create_worker(
     })
 }
 
+/// Why `create_worker` failed.
+#[derive(Debug, Error)]
+enum CreateErrorKind {
+    #[error("worker out-parameter must not be null")]
+    NullWorker,
+    #[error("params must not be null")]
+    NullParams,
+    #[error("{0}")]
+    InvalidParams(&'static str),
+    #[error("failed to duplicate worker_process_token")]
+    DuplicateToken(#[source] io::Error),
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    Launch(#[from] LaunchError),
+}
+
+impl CreateErrorKind {
+    fn hr(&self) -> HRESULT {
+        match self {
+            Self::NullWorker | Self::NullParams => win32::HR_POINTER,
+            Self::InvalidParams(_) | Self::Config(_) => win32::HR_INVALIDARG,
+            Self::DuplicateToken(err) => {
+                win32::hr_from_win32(err.raw_os_error().unwrap_or(87) as u32)
+            }
+            Self::Launch(err) => err.hr(),
+        }
+    }
+}
+
 /// A `create_worker` failure. No worker exists to report it, so
 /// [`abi_create_worker`] traces it before returning its `HRESULT`.
 struct CreateError {
-    hr: HRESULT,
-    message: String,
+    kind: CreateErrorKind,
     /// The VM's trace, once the configuration has a validated VM ID.
     trace: Option<Arc<VmTrace>>,
 }
 
+impl From<CreateErrorKind> for CreateError {
+    fn from(kind: CreateErrorKind) -> Self {
+        Self { kind, trace: None }
+    }
+}
+
 impl CreateError {
-    fn new(hr: HRESULT, message: impl Display) -> Self {
-        Self {
-            hr,
-            message: message.to_string(),
-            trace: None,
-        }
+    fn hr(&self) -> HRESULT {
+        self.kind.hr()
     }
 
     /// Writes the failure to the host's ETW provider and returns its
     /// `HRESULT`. Without a VM trace, the event has an empty `VmId`.
     fn trace(self) -> HRESULT {
+        let hr = self.hr();
         let message = format!(
             "createWorker failed with HRESULT {:#010x}: {}",
-            self.hr as u32, self.message
+            hr as u32,
+            ErrorChain(&self.kind)
         );
         match self.trace {
             Some(trace) => trace.error(message),
             None => VmTrace::new(String::new()).error(message),
         }
-        self.hr
+        hr
     }
 }
 
@@ -702,10 +740,7 @@ unsafe fn create_worker(
     worker: *mut *mut OpenVmmHyperVWorker,
 ) -> Result<(), CreateError> {
     if worker.is_null() {
-        return Err(CreateError::new(
-            win32::HR_POINTER,
-            "worker out-parameter must not be null",
-        ));
+        return Err(CreateErrorKind::NullWorker.into());
     }
     // SAFETY: `worker` is non-null per the check above.
     unsafe {
@@ -732,25 +767,20 @@ struct ValidatedCreateParams<'a> {
 /// duration of the call.
 unsafe fn validate_create_params<'a>(
     params: *const OpenVmmHyperVCreateParams,
-) -> Result<ValidatedCreateParams<'a>, CreateError> {
+) -> Result<ValidatedCreateParams<'a>, CreateErrorKind> {
     if params.is_null() {
-        return Err(CreateError::new(
-            win32::HR_POINTER,
-            "params must not be null",
-        ));
+        return Err(CreateErrorKind::NullParams);
     }
 
     // SAFETY: The caller guarantees that `params` points to a readable struct.
     let params = unsafe { &*params };
     if params.struct_size != size_of::<OpenVmmHyperVCreateParams>() as u32 {
-        return Err(CreateError::new(
-            win32::HR_INVALIDARG,
+        return Err(CreateErrorKind::InvalidParams(
             "params.struct_size does not match OpenVmmHyperVCreateParams",
         ));
     }
     if params.reserved != [0; 3] {
-        return Err(CreateError::new(
-            win32::HR_INVALIDARG,
+        return Err(CreateErrorKind::InvalidParams(
             "params.reserved bytes must be zero",
         ));
     }
@@ -765,13 +795,12 @@ unsafe fn validate_create_params<'a>(
     })
 }
 
-fn parse_serial_pipe_mode(value: u8) -> Result<SerialPipeMode, CreateError> {
+fn parse_serial_pipe_mode(value: u8) -> Result<SerialPipeMode, CreateErrorKind> {
     match value {
         0 => Ok(SerialPipeMode::Auto),
         1 => Ok(SerialPipeMode::ServerOnly),
         2 => Ok(SerialPipeMode::ClientOnly),
-        _ => Err(CreateError::new(
-            win32::HR_INVALIDARG,
+        _ => Err(CreateErrorKind::InvalidParams(
             "params.com1_pipe_mode must be 0 (Auto), 1 (ServerOnly), or 2 (ClientOnly)",
         )),
     }
@@ -780,13 +809,14 @@ fn parse_serial_pipe_mode(value: u8) -> Result<SerialPipeMode, CreateError> {
 /// # Safety
 ///
 /// `params.vm_config_json` must point to `vm_config_json_bytes` readable bytes.
-unsafe fn read_vm_config_json(params: &OpenVmmHyperVCreateParams) -> Result<&[u8], CreateError> {
+unsafe fn read_vm_config_json(
+    params: &OpenVmmHyperVCreateParams,
+) -> Result<&[u8], CreateErrorKind> {
     if params.vm_config_json.is_null()
         || params.vm_config_json_bytes == 0
         || (params.vm_config_json_bytes as usize) > MAX_HCS_JSON_BYTES
     {
-        return Err(CreateError::new(
-            win32::HR_INVALIDARG,
+        return Err(CreateErrorKind::InvalidParams(
             "params.vm_config_json must be non-null with byte length in 1..=4MiB",
         ));
     }
@@ -810,8 +840,8 @@ struct CreateWorkerPaths {
 /// string for the duration of the call.
 unsafe fn read_create_worker_paths(
     params: &OpenVmmHyperVCreateParams,
-) -> Result<CreateWorkerPaths, CreateError> {
-    let invalid = |message: &str| CreateError::new(win32::HR_INVALIDARG, message);
+) -> Result<CreateWorkerPaths, CreateErrorKind> {
+    let invalid = CreateErrorKind::InvalidParams;
     // SAFETY: The ABI caller guarantees that each input string is readable.
     let Ok(vm_id) = (unsafe { read_required_wide_string(params.vm_id) }) else {
         return Err(invalid("params.vm_id is missing or invalid UTF-16"));
@@ -840,23 +870,19 @@ unsafe fn read_create_worker_paths(
 /// # Safety
 ///
 /// `handle` must be null or a valid live access-token handle.
-unsafe fn duplicate_worker_token(handle: HANDLE) -> Result<Option<OwnedHandle>, CreateError> {
+unsafe fn duplicate_worker_token(handle: HANDLE) -> Result<Option<OwnedHandle>, CreateErrorKind> {
     if handle.is_null() {
         return Ok(None);
     }
 
     // SAFETY: The ABI caller guarantees a live access-token handle; this
     // duplicates it before the caller can close it.
-    match unsafe { win32::duplicate_raw_handle_owned(handle) } {
-        Ok(token) => Ok(Some(token)),
-        Err(err) => Err(CreateError::new(
-            win32::hr_from_win32(err.raw_os_error().unwrap_or(87) as u32),
-            format_args!("failed to duplicate worker_process_token: {err}"),
-        )),
-    }
+    unsafe { win32::duplicate_raw_handle_owned(handle) }
+        .map(Some)
+        .map_err(CreateErrorKind::DuplicateToken)
 }
 
-fn build_worker_config(params: ValidatedCreateParams<'_>) -> Result<WorkerConfig, CreateError> {
+fn build_worker_config(params: ValidatedCreateParams<'_>) -> Result<WorkerConfig, CreateErrorKind> {
     // SAFETY: All pointer validity requirements come from the C ABI contract.
     let paths = unsafe { read_create_worker_paths(params.params) }?;
     // SAFETY: The ABI caller guarantees that this is a live access-token handle.
@@ -868,7 +894,7 @@ fn build_worker_config(params: ValidatedCreateParams<'_>) -> Result<WorkerConfig
         read_optional_wide_os_string(params.params.restore_directory)
             .map(|path| path.map(PathBuf::from))
     }
-    .map_err(|hr| CreateError::new(hr, "params.restore_directory is invalid UTF-16"))?;
+    .map_err(|_| CreateErrorKind::InvalidParams("params.restore_directory is invalid"))?;
     let on_event = params
         .params
         .on_event
@@ -884,8 +910,7 @@ fn build_worker_config(params: ValidatedCreateParams<'_>) -> Result<WorkerConfig
         restore_from_dir,
     };
 
-    WorkerConfig::from_hcs_json(host, params.vm_config_json)
-        .map_err(|err| CreateError::new(win32::HR_INVALIDARG, format_args!("{err:#}")))
+    Ok(WorkerConfig::from_hcs_json(host, params.vm_config_json)?)
 }
 
 /// # Safety
@@ -897,8 +922,7 @@ unsafe fn launch_abi_worker(
 ) -> Result<(), CreateError> {
     let trace = config.trace.clone();
     let instance = OpenVmmWorker::spawn(config).map_err(|err| CreateError {
-        hr: win32::hr_from_error(&err),
-        message: format!("{err:#}"),
+        kind: err.into(),
         trace: Some(trace),
     })?;
     let boxed = Box::new(AbiWorker::new(instance));
@@ -987,7 +1011,7 @@ impl CCompletion {
         match result {
             Ok(sequence) => self.invoke(win32::HR_OK, sequence),
             // The worker traced the failure.
-            Err(err) => self.invoke(err.hr, 0),
+            Err(err) => self.invoke(err.hr(), 0),
         }
     }
 
@@ -1194,7 +1218,7 @@ unsafe extern "system" fn abi_duplicate_job_handle(
 /// `out` must be null or writable.
 unsafe fn write_handle(
     out: *mut HANDLE,
-    duplicate: impl FnOnce() -> anyhow::Result<HANDLE>,
+    duplicate: impl FnOnce() -> Result<HANDLE, HandleError>,
 ) -> HRESULT {
     if out.is_null() {
         return win32::HR_POINTER;
@@ -1208,7 +1232,7 @@ unsafe fn write_handle(
         Err(err) => {
             // SAFETY: `out` is non-null and writable.
             unsafe { *out = ptr::null_mut() };
-            win32::hr_from_error(&err)
+            err.hr()
         }
     }
 }
@@ -1291,10 +1315,11 @@ unsafe extern "system" fn abi_save(
 /// Runs `fut` on the worker's IOCP thread and hands its result to `deliver`, which
 /// invokes the caller's C callback. The forwarder guard makes
 /// `destroy_worker` wait for the callback.
-fn spawn_callback<T, F, D>(abi: &AbiWorker, name: &'static str, fut: F, deliver: D)
+fn spawn_callback<T, E, F, D>(abi: &AbiWorker, name: &'static str, fut: F, deliver: D)
 where
     T: Send + 'static,
-    F: Future<Output = anyhow::Result<T>> + Send + 'static,
+    E: std::error::Error + Send + 'static,
+    F: Future<Output = Result<T, E>> + Send + 'static,
     D: FnOnce(Result<T, HRESULT>) + Send + 'static,
 {
     let guard = abi.forwarders.clone();
@@ -1760,10 +1785,7 @@ fn spawn_query_state_forwarder(abi: &AbiWorker, callback: OpenVmmHyperVOnStateFn
             // `query_state` traces its own failures.
             let (hr, state) = match query.await {
                 Ok(state) => (win32::HR_OK, OpenVmmHyperVVmState::from(state)),
-                Err(err) => (
-                    win32::hr_from_error(&err),
-                    OpenVmmHyperVVmState::Uninitialized,
-                ),
+                Err(err) => (err.hr(), OpenVmmHyperVVmState::Uninitialized),
             };
             ffi_try_void(|| {
                 // SAFETY: The caller of `query_state` guarantees that `callback`

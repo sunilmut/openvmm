@@ -24,6 +24,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
+use thiserror::Error;
 
 const COM2_PIPE_CONNECT_ATTEMPTS: usize = 50;
 const COM2_PIPE_RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -85,11 +86,13 @@ fn join_retired(thread: RetiredThread) {
 }
 
 /// Why [`quiesce`] could not finish.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Error)]
 pub(crate) enum QuiesceError {
     /// Called on the runtime thread.
+    #[error("quiesce was called on an adapter runtime thread")]
     OnRuntimeThread,
     /// At least one pool is still running or being joined.
+    #[error("an adapter runtime thread is still running")]
     Busy,
 }
 
@@ -130,8 +133,8 @@ pub(crate) async fn drain_com2_pipe_async(
 
 async fn connect_com2_pipe(driver: &DefaultDriver, pipe_path: &str) -> io::Result<PolledPipe> {
     let mut timer = PolledTimer::new(driver);
-    let mut last_err = None;
-    for _ in 0..COM2_PIPE_CONNECT_ATTEMPTS {
+    let mut attempt = 1;
+    loop {
         // `PolledPipe::new` calls `SetNamedPipeHandleState(PIPE_NOWAIT)`, which
         // requires `FILE_WRITE_ATTRIBUTES` (`read(true).write(true)`).
         // Pass `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS` so a pipe server
@@ -144,14 +147,13 @@ async fn connect_com2_pipe(driver: &DefaultDriver, pipe_path: &str) -> io::Resul
             .and_then(|file| PolledPipe::new(driver, file))
         {
             Ok(polled) => return Ok(polled),
-            Err(err) => {
-                last_err = Some(err);
+            Err(err) if attempt >= COM2_PIPE_CONNECT_ATTEMPTS => return Err(err),
+            Err(_) => {
+                attempt += 1;
                 timer.sleep(COM2_PIPE_RETRY_DELAY).await;
             }
         }
     }
-
-    Err(last_err.unwrap_or_else(|| io::Error::other("COM2 pipe connection attempts did not run")))
 }
 
 /// Drains `pipe` asynchronously into `log_path` up to `max_bytes`, continuing

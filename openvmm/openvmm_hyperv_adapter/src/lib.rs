@@ -13,6 +13,7 @@
 
 pub mod abi;
 mod config;
+mod error;
 mod hcs_schema;
 mod runtime;
 mod trace;

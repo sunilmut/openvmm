@@ -168,8 +168,9 @@ fn create_worker_error(params: *const OpenVmmHyperVCreateParams) -> CreateError 
 fn assert_create_worker_rejected(params: &OpenVmmHyperVCreateParams, expected_error: &str) {
     let err = create_worker_error(params);
 
-    assert_eq!(err.hr, win32::HR_INVALIDARG);
-    assert!(err.message.contains(expected_error), "{}", err.message);
+    let message = ErrorChain(&err.kind).to_string();
+    assert_eq!(err.hr(), win32::HR_INVALIDARG);
+    assert!(message.contains(expected_error), "{message}");
 }
 
 fn assert_enum_layout() {
@@ -500,8 +501,9 @@ fn abi_create_worker_rejects_null_parameters() {
     );
     assert!(worker.is_null());
     let err = create_worker_error(ptr::null());
-    assert_eq!(err.hr, win32::HR_POINTER);
-    assert!(err.message.contains(ERR_PARAMS_NULL), "{}", err.message);
+    let message = ErrorChain(&err.kind).to_string();
+    assert_eq!(err.hr(), win32::HR_POINTER);
+    assert!(message.contains(ERR_PARAMS_NULL), "{message}");
 }
 
 // Test: Creating a worker with non-zero reserved bytes.

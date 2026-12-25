@@ -25,18 +25,19 @@
 //!   down the VM, and waits for every per-VM task, after which no callback
 //!   can fire. The pool exits when its last driver and task are dropped.
 
+use crate::config::ConfigError;
 use crate::config::GuestPowerOp;
 use crate::config::KvpPool;
 use crate::config::SerialPipeMode;
 use crate::config::WorkerConfig;
+use crate::error::ErrorChain;
 use crate::runtime::drain_com2_pipe_async;
 use crate::runtime::start_vm_driver;
 use crate::trace::VmTrace;
 use crate::win32;
-use anyhow::Context as _;
-use anyhow::bail;
 use futures::StreamExt as _;
 use futures::future::Either;
+use guid::Guid;
 use mesh::rpc::PendingRpc;
 use mesh::rpc::Rpc;
 use mesh::rpc::RpcSend as _;
@@ -53,6 +54,8 @@ use pal_async::wait::PolledWait;
 use parking_lot::Mutex;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
+use std::fmt;
+use std::io;
 use std::os::windows::io::AsHandle as _;
 use std::os::windows::io::OwnedHandle;
 use std::path::Path;
@@ -66,6 +69,7 @@ use std::task::Context;
 use std::task::Poll;
 use std::task::ready;
 use std::time::Duration;
+use thiserror::Error;
 use windows_sys::Win32::Foundation::E_ABORT;
 use windows_sys::Win32::Foundation::ERROR_INVALID_STATE;
 use windows_sys::Win32::Foundation::ERROR_NOT_READY;
@@ -89,10 +93,105 @@ const RAM_BACKING_FILE: &str = "ram.bin";
 
 static LAUNCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+/// Why [`OpenVmmWorker::spawn`] could not start a worker.
+#[derive(Debug, Error)]
+pub enum LaunchError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error("CSPRNG failed generating IPC nonce")]
+    Nonce(#[source] getrandom::Error),
+    #[error("log_directory must not be a reparse point")]
+    LogDirectoryReparsePoint(#[source] io::Error),
+    #[error("failed to create log directory '{}'", .path.display())]
+    CreateLogDirectory {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to apply protected DACL to log directory '{}'", .path.display())]
+    LogDirectoryDacl {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to read SID from worker_process_token")]
+    WorkerTokenSid(#[source] io::Error),
+    #[error("run root must not be a reparse point")]
+    RunRootReparsePoint(#[source] io::Error),
+    #[error("failed to create runtime root directory '{}'", .path.display())]
+    CreateRunRoot {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to create protected runtime directory '{}'", .path.display())]
+    CreateRuntimeDirectory {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("socket path is not valid UTF-8")]
+    SocketPathNotUtf8,
+    #[error(
+        "AF_UNIX socket path length ({0}) exceeds Win32 SUN_LEN limit ({max}); use a shorter log_directory",
+        max = MAX_AF_UNIX_PATH_BYTES
+    )]
+    SocketPathTooLong(usize),
+    #[error("worker log file must not be a reparse point")]
+    LogFileReparsePoint(#[source] io::Error),
+    #[error("failed to start VM IOCP thread")]
+    StartDriver(#[source] io::Error),
+    #[error("failed to create worker stderr log '{}'", .path.display())]
+    CreateStderrLog {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to launch '{}'", .path.display())]
+    Spawn {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("DuplicateHandle failed for newly spawned worker process")]
+    DuplicateProcess(#[source] io::Error),
+    #[error("failed to register async process wait for openvmm.exe")]
+    ProcessWait(#[source] io::Error),
+    #[error("DuplicateHandle failed for worker job")]
+    DuplicateJob(#[source] io::Error),
+    #[error("failed to create VMSwitch DIO port switch={switch} port={port} for nic[{index}]")]
+    SwitchPort {
+        switch: Guid,
+        port: Guid,
+        index: usize,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to probe COM1 named pipe '{}'", .path.display())]
+    Com1Probe {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to build COM1 pipe SDDL")]
+    Com1PipeSddl(#[source] io::Error),
+    #[error("failed to build COM2 pipe SDDL")]
+    Com2PipeSddl(#[source] io::Error),
+    #[error("restore directory must not be a reparse point")]
+    RestoreDirReparsePoint(#[source] io::Error),
+}
+
+impl LaunchError {
+    /// Returns the HRESULT reported to the host.
+    pub fn hr(&self) -> HRESULT {
+        win32::hr_from_error(self)
+    }
+}
+
 fn resolve_com1_connect(
     mode: SerialPipeMode,
     com1_pipe_path: Option<&Path>,
-) -> anyhow::Result<bool> {
+) -> Result<bool, LaunchError> {
     let Some(path) = com1_pipe_path else {
         return Ok(false);
     };
@@ -103,15 +202,18 @@ fn resolve_com1_connect(
         // choosing client mode. A busy or access-denied probe shows only that
         // some process owns the name; an untrusted local process could have
         // claimed it first.
-        SerialPipeMode::Auto => win32::named_pipe_exists(path)
-            .with_context(|| format!("failed to probe COM1 named pipe '{}'", path.display())),
+        SerialPipeMode::Auto => {
+            win32::named_pipe_exists(path).map_err(|source| LaunchError::Com1Probe {
+                path: path.to_owned(),
+                source,
+            })
+        }
     }
 }
 
-fn generate_nonce_hex() -> anyhow::Result<String> {
+fn generate_nonce_hex() -> Result<String, getrandom::Error> {
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes)
-        .map_err(|err| anyhow::anyhow!("CSPRNG failed generating IPC nonce: {err}"))?;
+    getrandom::fill(&mut bytes)?;
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         use std::fmt::Write as _;
@@ -374,63 +476,277 @@ enum WorkerControl {
     Destroy(Rpc<(), ()>),
 }
 
-/// Failure of an accepted operation, with the HRESULT reported to the host.
-#[derive(Debug, Clone)]
-pub struct OpError {
-    pub hr: HRESULT,
-    pub message: String,
+/// Failure of an accepted operation. [`OpError::hr`] gives the HRESULT
+/// reported to the host.
+#[derive(Debug, Error)]
+pub enum OpError {
+    /// The operation was cancelled, or the worker stopped it.
+    #[error("operation {op_id} ({op}) aborted: {reason}")]
+    Aborted {
+        op_id: OpId,
+        op: &'static str,
+        reason: AbortReason,
+    },
+    /// The actor ended without completing the operation.
+    #[error("operation {op_id}: OpenVMM worker actor ended before completing the operation")]
+    ActorEnded { op_id: OpId },
+    /// The worker's state does not allow the operation.
+    #[error("operation {op_id} ({op}) rejected")]
+    Rejected {
+        op_id: OpId,
+        op: &'static str,
+        #[source]
+        source: OpRejected,
+    },
+    /// The operation ran and failed.
+    #[error("operation {op_id} ({op}) failed")]
+    Failed {
+        op_id: OpId,
+        op: &'static str,
+        #[source]
+        source: OpFailure,
+    },
 }
 
 impl OpError {
-    fn new(hr: HRESULT, err: &anyhow::Error) -> Self {
-        Self {
-            hr,
-            message: format!("{err:#}"),
+    /// Returns the HRESULT reported to the host.
+    pub fn hr(&self) -> HRESULT {
+        match self {
+            Self::Aborted { reason, .. } => reason.hr(),
+            Self::ActorEnded { .. } => E_ABORT,
+            Self::Rejected { source, .. } => source.hr(),
+            Self::Failed { source, .. } => source.hr(),
         }
     }
 }
 
-impl std::fmt::Display for OpError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} (0x{:08x})", self.message, self.hr as u32)
+/// Why the actor stopped an operation before it finished.
+#[derive(Debug, Copy, Clone)]
+pub enum AbortReason {
+    Cancelled,
+    Destroyed,
+    ProcessExited(ExitCode),
+}
+
+impl AbortReason {
+    fn hr(&self) -> HRESULT {
+        match self {
+            Self::Cancelled | Self::Destroyed => E_ABORT,
+            Self::ProcessExited(_) => win32::hr_from_win32(ERROR_PROCESS_ABORTED),
+        }
     }
 }
 
-impl std::error::Error for OpError {}
-
-/// Marks an operation that exceeded its time budget.
-#[derive(Debug)]
-struct OpTimedOut(Duration);
-
-impl std::fmt::Display for OpTimedOut {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "timed out after {}s", self.0.as_secs())
+impl fmt::Display for AbortReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("cancelled"),
+            Self::Destroyed => f.write_str("worker is being destroyed"),
+            Self::ProcessExited(code) => write!(f, "openvmm.exe exited (exit code: {code})"),
+        }
     }
 }
 
-impl std::error::Error for OpTimedOut {}
+/// `openvmm.exe` exit code, if it could be read.
+#[derive(Debug, Copy, Clone)]
+pub struct ExitCode(pub Option<u32>);
 
-/// Marks a guest power request that the guest cannot accept yet.
-#[derive(Debug)]
-struct GuestNotReady;
-
-impl std::fmt::Display for GuestNotReady {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("guest is not ready for the power request")
+impl fmt::Display for ExitCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(code) => write!(f, "0x{code:x} ({code})"),
+            None => f.write_str("unknown"),
+        }
     }
 }
 
-impl std::error::Error for GuestNotReady {}
+/// Why the actor rejected an operation without running it.
+#[derive(Debug, Error)]
+pub enum OpRejected {
+    #[error("openvmm.exe worker process has exited")]
+    ProcessExited,
+    #[error("VM has not been initialized")]
+    NotInitialized,
+    #[error("VM is already initialized")]
+    AlreadyInitialized,
+    #[error("VM has already been torn down")]
+    TornDown,
+    #[error("guest halt watcher is not running")]
+    NoHaltWatcher,
+}
 
-/// Maps a failed operation's error to the HRESULT reported to the host.
-fn op_failure_hr(err: &anyhow::Error) -> HRESULT {
-    if err.downcast_ref::<OpTimedOut>().is_some() {
-        win32::hr_from_win32(ERROR_TIMEOUT)
-    } else if err.downcast_ref::<GuestNotReady>().is_some() {
-        win32::hr_from_win32(ERROR_NOT_READY)
-    } else {
-        win32::hr_from_error(err)
+impl OpRejected {
+    fn hr(&self) -> HRESULT {
+        match self {
+            Self::ProcessExited => win32::hr_from_win32(ERROR_PROCESS_ABORTED),
+            _ => win32::hr_from_win32(ERROR_INVALID_STATE),
+        }
     }
+}
+
+/// Why a running operation failed.
+#[derive(Debug, Error)]
+pub enum OpFailure {
+    #[error(transparent)]
+    Rpc(#[from] RpcError),
+    #[error("Hyper-V IC ShutdownVM({operation:?}) failed: {status:?}")]
+    GuestShutdown {
+        operation: GuestPowerOp,
+        status: mesh_rpc::service::Status,
+    },
+    #[error("guest halt watcher ended during ACPI shutdown")]
+    HaltWatcherEnded,
+    #[error("guest did not halt within ACPI shutdown timeout")]
+    HaltTimedOut,
+    #[error("timed out after {}s", .0.as_secs())]
+    TimedOut(Duration),
+    #[error(transparent)]
+    Save(#[from] SaveError),
+}
+
+impl OpFailure {
+    fn hr(&self) -> HRESULT {
+        match self {
+            Self::TimedOut(_) => win32::hr_from_win32(ERROR_TIMEOUT),
+            // `openvmm.exe` returns FailedPrecondition when the guest cannot
+            // take the request, for example before its Shutdown IC connects.
+            // The Hyper-V worker reports this case as E_NOTREADY, so the host
+            // may retry later.
+            Self::GuestShutdown { status, .. }
+                if status.code == mesh_rpc::service::Code::FailedPrecondition as i32 =>
+            {
+                win32::hr_from_win32(ERROR_NOT_READY)
+            }
+            _ => win32::hr_from_error(self),
+        }
+    }
+}
+
+/// A `vmservice` call that `openvmm.exe` failed or did not answer.
+#[derive(Debug, Error)]
+#[error("{rpc} failed: {status:?}")]
+pub struct RpcError {
+    rpc: &'static str,
+    status: mesh_rpc::service::Status,
+}
+
+impl RpcError {
+    fn new(rpc: &'static str, status: mesh_rpc::service::Status) -> Self {
+        Self { rpc, status }
+    }
+}
+
+/// Why a VM state query failed.
+#[derive(Debug, Error)]
+pub enum QueryError {
+    #[error("openvmm.exe worker process has exited")]
+    ProcessExited,
+    #[error("failed to read openvmm.exe exit status")]
+    ExitStatus(#[source] io::Error),
+    #[error(transparent)]
+    Rpc(#[from] RpcError),
+    #[error("PropertiesVM returned unknown VM state: {0}")]
+    UnknownState(i32),
+}
+
+impl QueryError {
+    /// Returns the HRESULT reported to the host.
+    pub fn hr(&self) -> HRESULT {
+        win32::hr_from_error(self)
+    }
+}
+
+/// Why a worker handle could not be duplicated.
+#[derive(Debug, Error)]
+pub enum HandleError {
+    #[error("worker {0} handle is not available")]
+    Unavailable(&'static str),
+    #[error("DuplicateHandle failed for worker {what}")]
+    Duplicate {
+        what: &'static str,
+        #[source]
+        source: io::Error,
+    },
+}
+
+impl HandleError {
+    /// Returns the HRESULT reported to the host.
+    pub fn hr(&self) -> HRESULT {
+        win32::hr_from_error(self)
+    }
+}
+
+/// Integration component status is unavailable because the VM is not running.
+#[derive(Debug, Error)]
+#[error("integration component status rejected: VM is not running")]
+pub struct IcStatusUnavailable;
+
+/// Why a guest KVP request failed.
+#[derive(Debug, Error)]
+pub enum KvpError {
+    #[error("{0} rejected: VM is not running")]
+    NotRunning(&'static str),
+    #[error(transparent)]
+    Rpc(#[from] RpcError),
+    #[error("EnumerateKvp returned found=true without item")]
+    MissingItem,
+    #[error("GetKvpIpInfo returned empty info payload")]
+    MissingIpInfo,
+    #[error(transparent)]
+    IpInfo(#[from] KvpIpInfoError),
+}
+
+/// Why a formatted KVP IP configuration could not be parsed.
+#[derive(Debug, Error)]
+pub enum KvpIpInfoError {
+    #[error("invalid IPv6 prefix '{prefix}'")]
+    Ipv6Prefix {
+        prefix: String,
+        #[source]
+        source: std::num::ParseIntError,
+    },
+    #[error("invalid IP address '{0}'")]
+    Address(String),
+}
+
+/// Why `Save` could not stage or commit the snapshot.
+#[derive(Debug, Error)]
+pub enum SaveError {
+    #[error("save destination must not be a reparse point")]
+    DestinationReparsePoint(#[source] io::Error),
+    #[error("save destination must have a parent directory")]
+    NoParent,
+    #[error("save destination parent must not be a reparse point")]
+    ParentReparsePoint(#[source] io::Error),
+    #[error("failed to create save parent directory '{}'", .path.display())]
+    CreateParent {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("CSPRNG failed generating save staging nonce")]
+    Nonce(#[source] getrandom::Error),
+    #[error("failed to create protected save staging directory '{}'", .path.display())]
+    CreateStaging {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("save staging path is not valid UTF-8")]
+    StagingPathNotUtf8,
+    #[error("failed to remove prior snapshot directory '{}'", .path.display())]
+    RemovePrior {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to move snapshot '{}' into '{}'", .from.display(), .to.display())]
+    Commit {
+        from: PathBuf,
+        to: PathBuf,
+        #[source]
+        source: io::Error,
+    },
 }
 
 /// Result of an accepted operation; resolves when the actor completes it.
@@ -453,12 +769,9 @@ impl Future for PendingOp {
             Err(_) => {
                 // The actor did not complete this operation, so it did not
                 // trace the failure.
-                let err = anyhow::anyhow!(
-                    "operation {}: OpenVMM worker actor ended before completing the operation",
-                    this.op_id
-                );
-                this.trace.error(format_args!("{err:#}"));
-                Err(OpError::new(E_ABORT, &err))
+                let err = OpError::ActorEnded { op_id: this.op_id };
+                this.trace.error(ErrorChain(&err));
+                Err(err)
             }
         })
     }
@@ -648,14 +961,14 @@ struct ActorComponents {
     event_task: Option<Task<()>>,
 }
 
-fn prepare_log_directory(config: &WorkerConfig) -> anyhow::Result<Option<String>> {
+fn prepare_log_directory(config: &WorkerConfig) -> Result<Option<String>, LaunchError> {
     win32::reject_reparse_point(&config.log_directory)
-        .context("log_directory must not be a reparse point")?;
-    std::fs::create_dir_all(&config.log_directory).with_context(|| {
-        format!(
-            "failed to create log directory '{}'",
-            config.log_directory.display()
-        )
+        .map_err(LaunchError::LogDirectoryReparsePoint)?;
+    std::fs::create_dir_all(&config.log_directory).map_err(|source| {
+        LaunchError::CreateLogDirectory {
+            path: config.log_directory.clone(),
+            source,
+        }
     })?;
 
     // TODO: apply the protected DACL even without a worker token. Until then
@@ -665,28 +978,26 @@ fn prepare_log_directory(config: &WorkerConfig) -> anyhow::Result<Option<String>
         return Ok(None);
     }
 
-    win32::set_protected_directory_dacl(&config.log_directory, None).with_context(|| {
-        format!(
-            "failed to apply protected DACL to log directory '{}'",
-            config.log_directory.display()
-        )
+    win32::set_protected_directory_dacl(&config.log_directory, None).map_err(|source| {
+        LaunchError::LogDirectoryDacl {
+            path: config.log_directory.clone(),
+            source,
+        }
     })?;
     config
         .worker_process_token
         .as_ref()
         .map(|token| win32::get_token_user_sid_string(token.as_handle()))
         .transpose()
-        .context("failed to read SID from worker_process_token")
+        .map_err(LaunchError::WorkerTokenSid)
 }
 
-fn ensure_runtime_root(log_directory: &Path) -> anyhow::Result<PathBuf> {
+fn ensure_runtime_root(log_directory: &Path) -> Result<PathBuf, LaunchError> {
     let run_root = log_directory.join("run");
-    win32::reject_reparse_point(&run_root).context("run root must not be a reparse point")?;
-    std::fs::create_dir_all(&run_root).with_context(|| {
-        format!(
-            "failed to create runtime root directory '{}'",
-            run_root.display()
-        )
+    win32::reject_reparse_point(&run_root).map_err(LaunchError::RunRootReparsePoint)?;
+    std::fs::create_dir_all(&run_root).map_err(|source| LaunchError::CreateRunRoot {
+        path: run_root.clone(),
+        source,
     })?;
     Ok(run_root)
 }
@@ -695,12 +1006,12 @@ fn create_runtime_dir_guard(
     runtime_dir: &Path,
     socket_path: &Path,
     vm_sid: Option<&str>,
-) -> anyhow::Result<RuntimeDirGuard> {
-    win32::create_protected_directory(runtime_dir, vm_sid).with_context(|| {
-        format!(
-            "failed to create protected runtime directory '{}'",
-            runtime_dir.display()
-        )
+) -> Result<RuntimeDirGuard, LaunchError> {
+    win32::create_protected_directory(runtime_dir, vm_sid).map_err(|source| {
+        LaunchError::CreateRuntimeDirectory {
+            path: runtime_dir.to_owned(),
+            source,
+        }
     })?;
     Ok(RuntimeDirGuard::new(
         runtime_dir.to_owned(),
@@ -708,21 +1019,19 @@ fn create_runtime_dir_guard(
     ))
 }
 
-fn validate_socket_path(socket_path: &Path) -> anyhow::Result<()> {
+fn validate_socket_path(socket_path: &Path) -> Result<(), LaunchError> {
     let socket_path_len = socket_path
         .to_str()
-        .context("socket path is not valid UTF-8")?
+        .ok_or(LaunchError::SocketPathNotUtf8)?
         .len();
     if socket_path_len > MAX_AF_UNIX_PATH_BYTES {
-        bail!(
-            "AF_UNIX socket path length ({socket_path_len}) exceeds Win32 SUN_LEN limit ({MAX_AF_UNIX_PATH_BYTES}); use a shorter log_directory"
-        );
+        return Err(LaunchError::SocketPathTooLong(socket_path_len));
     }
     Ok(())
 }
 
-fn generate_com2_pipe_path() -> anyhow::Result<String> {
-    let nonce = generate_nonce_hex()?;
+fn generate_com2_pipe_path() -> Result<String, LaunchError> {
+    let nonce = generate_nonce_hex().map_err(LaunchError::Nonce)?;
     Ok(format!(r"\\.\pipe\openvmm-hyperv-{nonce}-com2"))
 }
 
@@ -742,9 +1051,9 @@ fn build_log_paths(config: &WorkerConfig, sequence: u64) -> WorkerLogPaths {
 fn build_launch_paths(
     config: &WorkerConfig,
     vm_sid: Option<String>,
-) -> anyhow::Result<WorkerLaunchPaths> {
+) -> Result<WorkerLaunchPaths, LaunchError> {
     let sequence = LAUNCH_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
-    let run_nonce = generate_nonce_hex()?;
+    let run_nonce = generate_nonce_hex().map_err(LaunchError::Nonce)?;
     let logs = build_log_paths(config, sequence);
     let com2_pipe_path = generate_com2_pipe_path()?;
     let run_root = ensure_runtime_root(&config.log_directory)?;
@@ -754,7 +1063,7 @@ fn build_launch_paths(
     let dir_guard = create_runtime_dir_guard(&runtime_dir, &socket_path, vm_sid.as_deref())?;
 
     for path in [&logs.com2_log_path, &logs.worker_log_path] {
-        win32::reject_reparse_point(path)?;
+        win32::reject_reparse_point(path).map_err(LaunchError::LogFileReparsePoint)?;
     }
 
     Ok(WorkerLaunchPaths {
@@ -836,15 +1145,14 @@ fn log_launch_summary(config: &WorkerConfig, paths: &WorkerLaunchPaths) {
 fn launch_worker_child(
     config: &WorkerConfig,
     paths: &WorkerLaunchPaths,
-) -> anyhow::Result<win32::SpawnedProcess> {
+) -> Result<win32::SpawnedProcess, LaunchError> {
     let rpc_arg = format!("path={},transport=ttrpc", paths.socket_path.display());
-    let stderr_log =
-        win32::create_worker_stderr_log(&paths.worker_log_path).with_context(|| {
-            format!(
-                "failed to create worker stderr log '{}'",
-                paths.worker_log_path.display()
-            )
-        })?;
+    let stderr_log = win32::create_worker_stderr_log(&paths.worker_log_path).map_err(|source| {
+        LaunchError::CreateStderrLog {
+            path: paths.worker_log_path.clone(),
+            source,
+        }
+    })?;
     let spawned = win32::spawn_worker_process(
         &config.openvmm_path,
         &[OsStr::new("--rpc"), OsStr::new(&rpc_arg)],
@@ -855,7 +1163,10 @@ fn launch_worker_child(
             .map(|token| token.as_handle()),
         stderr_log.as_handle(),
     )
-    .with_context(|| format!("failed to launch '{}'", config.openvmm_path.display()))?;
+    .map_err(|source| LaunchError::Spawn {
+        path: config.openvmm_path.clone(),
+        source,
+    })?;
     drop(stderr_log);
     Ok(spawned)
 }
@@ -863,17 +1174,17 @@ fn launch_worker_child(
 fn launch_worker_process(
     config: &WorkerConfig,
     paths: &WorkerLaunchPaths,
-) -> anyhow::Result<SpawnedWorker> {
-    let driver = start_vm_driver(&config.trace.vm_id).context("failed to start VM IOCP thread")?;
+) -> Result<SpawnedWorker, LaunchError> {
+    let driver = start_vm_driver(&config.trace.vm_id).map_err(LaunchError::StartDriver)?;
     let spawned = launch_worker_child(config, paths)?;
     let process_id = spawned.process_id;
     let process_handle = win32::duplicate_handle_owned(spawned.process_handle.as_handle())
-        .context("DuplicateHandle failed for newly spawned worker process")?;
+        .map_err(LaunchError::DuplicateProcess)?;
     config
         .trace
         .info(format_args!("Launched openvmm.exe PID={process_id}"));
-    let process_wait = PolledWait::new(&driver, spawned.process_handle)
-        .context("failed to register async process wait for openvmm.exe")?;
+    let process_wait =
+        PolledWait::new(&driver, spawned.process_handle).map_err(LaunchError::ProcessWait)?;
     Ok(SpawnedWorker {
         process_id,
         process_handle,
@@ -886,17 +1197,17 @@ fn launch_worker_process(
 fn create_switch_ports(
     config: &WorkerConfig,
     init_guard: &mut ChildInitGuard,
-) -> anyhow::Result<()> {
+) -> Result<(), LaunchError> {
     for (index, nic) in config.nics.iter().enumerate() {
         let port = vmswitch::kernel::SwitchPort::new(&vmswitch::kernel::SwitchPortId {
             switch: nic.switch_id,
             port: nic.port_id,
         })
-        .with_context(|| {
-            format!(
-                "failed to create VMSwitch DIO port switch={} port={} for nic[{index}]",
-                nic.switch_id, nic.port_id
-            )
+        .map_err(|source| LaunchError::SwitchPort {
+            switch: nic.switch_id,
+            port: nic.port_id,
+            index,
+            source,
         })?;
         config.trace.info(format_args!(
             "  Created VMSwitch DIO port for nic[{index}]: switch={} port={}",
@@ -910,7 +1221,7 @@ fn create_switch_ports(
 fn build_vm_create_request(
     config: &WorkerConfig,
     paths: &WorkerLaunchPaths,
-) -> anyhow::Result<CreateRequest> {
+) -> Result<CreateRequest, LaunchError> {
     let com1_connect =
         resolve_com1_connect(config.com1_pipe_mode, config.com1_pipe_path.as_deref())?;
     if config.com1_pipe_path.is_some() {
@@ -926,15 +1237,14 @@ fn build_vm_create_request(
             .as_ref()
             .map(|_| win32::build_com1_pipe_sddl(paths.vm_sid.as_deref()))
             .transpose()
-            .context("failed to build COM1 pipe SDDL")?
+            .map_err(LaunchError::Com1PipeSddl)?
     } else {
         None
     };
-    let com2_sddl = win32::build_com2_pipe_sddl(paths.vm_sid.as_deref())
-        .context("failed to build COM2 pipe SDDL")?;
+    let com2_sddl =
+        win32::build_com2_pipe_sddl(paths.vm_sid.as_deref()).map_err(LaunchError::Com2PipeSddl)?;
     if let Some(restore_dir) = &config.restore_from_dir {
-        win32::reject_reparse_point(restore_dir)
-            .context("restore directory must not be a reparse point")?;
+        win32::reject_reparse_point(restore_dir).map_err(LaunchError::RestoreDirReparsePoint)?;
         config
             .trace
             .info(format_args!("  RestoreDirectory={}", restore_dir.display()));
@@ -960,7 +1270,7 @@ fn build_actor_start(
     config: &WorkerConfig,
     paths: WorkerLaunchPaths,
     spawned: SpawnedWorker,
-) -> anyhow::Result<ActorStart> {
+) -> Result<ActorStart, LaunchError> {
     let create_req = build_vm_create_request(config, &paths)?;
     let mut init_guard = ChildInitGuard {
         process_wait: Some(spawned.process_wait),
@@ -975,7 +1285,7 @@ fn build_actor_start(
         .as_ref()
         .map(|job| win32::duplicate_handle_owned(job.as_handle()))
         .transpose()
-        .context("DuplicateHandle failed for worker job")?;
+        .map_err(LaunchError::DuplicateJob)?;
     create_switch_ports(config, &mut init_guard)?;
     let (process_wait, job_handle, switch_ports, runtime_dir, socket_path) = init_guard.disarm();
 
@@ -1151,7 +1461,7 @@ impl OpenVmmWorker {
     /// synchronous kernel calls, so the host gets the process handle
     /// immediately. Submit [`WorkerOp::Initialize`] to connect over `AF_UNIX`
     /// TTRPC and create the VM.
-    pub fn spawn(config: WorkerConfig) -> anyhow::Result<Self> {
+    pub fn spawn(config: WorkerConfig) -> Result<Self, LaunchError> {
         config.validate()?;
         let vm_sid = prepare_log_directory(&config)?;
         let paths = build_launch_paths(&config, vm_sid)?;
@@ -1242,33 +1552,28 @@ impl OpenVmmWorker {
 
     /// Duplicates the child `openvmm.exe` process handle into the current
     /// process without involving the actor.
-    pub fn duplicate_process_handle(&self) -> anyhow::Result<HANDLE> {
-        let res = self
-            .process_handle
-            .as_ref()
-            .context("worker process handle is no longer available")
-            .and_then(|handle| {
-                win32::duplicate_handle_raw(handle.as_handle())
-                    .context("DuplicateHandle failed for worker process")
-            });
-        if let Err(err) = &res {
-            self.trace.error(format_args!("{err:#}"));
-        }
-        res
+    pub fn duplicate_process_handle(&self) -> Result<HANDLE, HandleError> {
+        self.duplicate_handle(self.process_handle.as_deref(), "process")
     }
 
     /// Duplicates the worker's job object handle into the current process.
-    pub fn duplicate_job_handle(&self) -> anyhow::Result<HANDLE> {
-        let res = self
-            .job_handle
-            .as_ref()
-            .context("worker job handle is not available")
+    pub fn duplicate_job_handle(&self) -> Result<HANDLE, HandleError> {
+        self.duplicate_handle(self.job_handle.as_ref(), "job")
+    }
+
+    fn duplicate_handle(
+        &self,
+        handle: Option<&OwnedHandle>,
+        what: &'static str,
+    ) -> Result<HANDLE, HandleError> {
+        let res = handle
+            .ok_or(HandleError::Unavailable(what))
             .and_then(|handle| {
                 win32::duplicate_handle_raw(handle.as_handle())
-                    .context("DuplicateHandle failed for worker job")
+                    .map_err(|source| HandleError::Duplicate { what, source })
             });
         if let Err(err) = &res {
-            self.trace.error(format_args!("{err:#}"));
+            self.trace.error(ErrorChain(err));
         }
         res
     }
@@ -1327,7 +1632,9 @@ impl OpenVmmWorker {
 
     /// Queries the current VM state via `PropertiesVM` on a connection that
     /// never queues behind state operations.
-    pub fn query_state(&self) -> impl Future<Output = anyhow::Result<VmState>> + Send + 'static {
+    pub fn query_state(
+        &self,
+    ) -> impl Future<Output = Result<VmState, QueryError>> + Send + 'static {
         let query = Arc::clone(&self.query);
         let process = self.process_handle.clone();
         async move {
@@ -1339,11 +1646,8 @@ impl OpenVmmWorker {
     /// Returns the last integration component status reported by
     /// `openvmm.exe` without issuing an RPC. Before the first report every
     /// component reads as disconnected. Fails once the VM is torn down.
-    pub fn ic_status(&self) -> anyhow::Result<IcStatus> {
-        let res = self
-            .ic_cache
-            .get()
-            .context("integration component status rejected: VM is not running");
+    pub fn ic_status(&self) -> Result<IcStatus, IcStatusUnavailable> {
+        let res = self.ic_cache.get().ok_or(IcStatusUnavailable);
         self.query.record_error(res)
     }
 
@@ -1353,7 +1657,7 @@ impl OpenVmmWorker {
         &self,
         pool: KvpPool,
         index: u32,
-    ) -> impl Future<Output = anyhow::Result<Option<(String, String)>>> + Send + 'static {
+    ) -> impl Future<Output = Result<Option<(String, String)>, KvpError>> + Send + 'static {
         let query = Arc::clone(&self.query);
         async move {
             let res = query.handle_kvp_enumerate(pool, index).await;
@@ -1367,7 +1671,7 @@ impl OpenVmmWorker {
         pool: KvpPool,
         key: String,
         value: String,
-    ) -> impl Future<Output = anyhow::Result<()>> + Send + 'static {
+    ) -> impl Future<Output = Result<(), KvpError>> + Send + 'static {
         let query = Arc::clone(&self.query);
         async move {
             let res = query.handle_kvp_set(pool, key, value).await;
@@ -1380,7 +1684,7 @@ impl OpenVmmWorker {
         &self,
         pool: KvpPool,
         key: String,
-    ) -> impl Future<Output = anyhow::Result<()>> + Send + 'static {
+    ) -> impl Future<Output = Result<(), KvpError>> + Send + 'static {
         let query = Arc::clone(&self.query);
         async move {
             let res = query.handle_kvp_delete(pool, key).await;
@@ -1392,7 +1696,7 @@ impl OpenVmmWorker {
     pub fn kvp_get_ip_info(
         &self,
         mac_address: String,
-    ) -> impl Future<Output = anyhow::Result<FormattedKvpIpInfo>> + Send + 'static {
+    ) -> impl Future<Output = Result<FormattedKvpIpInfo, KvpError>> + Send + 'static {
         let query = Arc::clone(&self.query);
         async move {
             let res = query.handle_kvp_get_ip_info(mac_address).await;
@@ -1405,7 +1709,7 @@ impl OpenVmmWorker {
         &self,
         adapter_id: String,
         info: FormattedKvpIpInfo,
-    ) -> impl Future<Output = anyhow::Result<()>> + Send + 'static {
+    ) -> impl Future<Output = Result<(), KvpError>> + Send + 'static {
         let query = Arc::clone(&self.query);
         async move {
             let res = query.handle_kvp_set_ip_info(adapter_id, info).await;
@@ -1455,7 +1759,7 @@ enum CreateRequest {
     Restore(vmservice::RestoreVmRequest),
 }
 
-type OpFuture = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
+type OpFuture = Pin<Box<dyn Future<Output = Result<(), OpFailure>> + Send>>;
 
 struct InFlight {
     op_id: OpId,
@@ -1470,7 +1774,7 @@ enum Wake {
     WaitVm(Result<(), mesh_rpc::service::Status>),
     GuestReset(Result<vmservice::WaitGuestResetResponse, mesh_rpc::service::Status>),
     IcStatus(Result<vmservice::WaitIcStatusChangeResponse, mesh_rpc::service::Status>),
-    OpDone(anyhow::Result<()>),
+    OpDone(Result<(), OpFailure>),
     Request(Option<WorkerRpc>),
 }
 
@@ -1535,15 +1839,17 @@ impl WorkerActor {
         };
 
         self.trace.info("Destroy: tearing down worker");
-        self.abort_in_flight(E_ABORT, "worker is being destroyed");
+        self.abort_in_flight(AbortReason::Destroyed);
         while let Ok(WorkerRpc::Op(rpc)) = self.req_rx.try_recv() {
             let ((op_id, op), rpc) = rpc.split();
-            let err = anyhow::anyhow!(
-                "operation {op_id} ({}) aborted: worker is being destroyed",
-                op.name()
+            self.fail_op(
+                rpc,
+                OpError::Aborted {
+                    op_id,
+                    op: op.name(),
+                    reason: AbortReason::Destroyed,
+                },
             );
-            self.record_error(&err);
-            rpc.complete(Err(OpError::new(E_ABORT, &err)));
         }
         self.event_tx = None;
         self.cleanup().await;
@@ -1607,8 +1913,10 @@ impl WorkerActor {
         }
     }
 
-    fn record_error(&self, err: &anyhow::Error) {
-        self.trace.error(format_args!("{err:#}"));
+    /// Traces `err` and completes the operation with it.
+    fn fail_op(&self, rpc: Rpc<(), Result<u64, OpError>>, err: OpError) {
+        self.trace.error(ErrorChain(&err));
+        rpc.complete(Err(err));
     }
 
     fn take_cancelled(&mut self, op_id: OpId) -> bool {
@@ -1622,9 +1930,14 @@ impl WorkerActor {
         let ((op_id, op), rpc) = rpc.split();
         self.status.last_dequeued = op_id;
         if self.take_cancelled(op_id) {
-            let err = anyhow::anyhow!("operation {op_id} ({}) was cancelled", op.name());
-            self.record_error(&err);
-            rpc.complete(Err(OpError::new(E_ABORT, &err)));
+            self.fail_op(
+                rpc,
+                OpError::Aborted {
+                    op_id,
+                    op: op.name(),
+                    reason: AbortReason::Cancelled,
+                },
+            );
             return;
         }
         self.trace
@@ -1639,53 +1952,49 @@ impl WorkerActor {
                     fut,
                 });
             }
-            Err(err) => {
-                let hr = if self.status.process_exited {
-                    win32::hr_from_win32(ERROR_PROCESS_ABORTED)
-                } else {
-                    win32::hr_from_win32(ERROR_INVALID_STATE)
-                };
-                self.record_error(&err);
-                rpc.complete(Err(OpError::new(hr, &err)));
-            }
+            Err(source) => self.fail_op(
+                rpc,
+                OpError::Rejected {
+                    op_id,
+                    op: op.name(),
+                    source,
+                },
+            ),
         }
     }
 
-    fn reject_unless_created(&self, op: &WorkerOp) -> anyhow::Result<()> {
+    fn reject_unless_created(&self) -> Result<(), OpRejected> {
         if self.status.process_exited {
-            bail!(
-                "{} rejected: openvmm.exe worker process has exited",
-                op.name()
-            );
+            return Err(OpRejected::ProcessExited);
         }
         if !self.status.vm_created {
             if self.create_req.is_some() {
-                bail!("{} rejected: VM has not been initialized", op.name());
+                return Err(OpRejected::NotInitialized);
             }
-            bail!("{} rejected: VM has already been torn down", op.name());
+            return Err(OpRejected::TornDown);
         }
         Ok(())
     }
 
-    fn build_op(&mut self, op: &WorkerOp) -> anyhow::Result<OpFuture> {
+    fn build_op(&mut self, op: &WorkerOp) -> Result<OpFuture, OpRejected> {
         let client = Arc::clone(&self.client);
         Ok(match op {
             WorkerOp::Initialize => self.build_initialize_op(client)?,
-            WorkerOp::Start | WorkerOp::Resume => self.build_resume_op(client, op)?,
-            WorkerOp::Pause => self.build_pause_op(client, op)?,
+            WorkerOp::Start | WorkerOp::Resume => self.build_resume_op(client)?,
+            WorkerOp::Pause => self.build_pause_op(client)?,
             WorkerOp::GuestShutdown { operation, force } => {
-                self.build_guest_shutdown_op(client, op, *operation, *force)?
+                self.build_guest_shutdown_op(client, *operation, *force)?
             }
             WorkerOp::Reset => {
-                self.reject_unless_created(op)?;
+                self.reject_unless_created()?;
                 Box::pin(call_empty(client, vmservice::Vm::ResetVm, "ResetVM"))
             }
-            WorkerOp::Shutdown { force: false } => self.build_graceful_shutdown_op(client, op)?,
+            WorkerOp::Shutdown { force: false } => self.build_graceful_shutdown_op(client)?,
             WorkerOp::Shutdown { force: true } | WorkerOp::PowerOff => {
                 self.build_forced_shutdown_op(client)
             }
             WorkerOp::Save { destination_dir } => {
-                self.reject_unless_created(op)?;
+                self.reject_unless_created()?;
                 // Saving tears the VM down, so the resulting halt is expected.
                 self.status.expected_stop = true;
                 let torn_down = Arc::new(AtomicBool::new(false));
@@ -1701,20 +2010,20 @@ impl WorkerActor {
         })
     }
 
-    fn build_initialize_op(&mut self, client: Arc<Client>) -> anyhow::Result<OpFuture> {
+    fn build_initialize_op(&mut self, client: Arc<Client>) -> Result<OpFuture, OpRejected> {
         if self.status.process_exited {
-            bail!("Initialize rejected: openvmm.exe worker process has exited");
+            return Err(OpRejected::ProcessExited);
         }
         let req = self
             .create_req
             .take()
-            .context("Initialize rejected: VM is already initialized")?;
+            .ok_or(OpRejected::AlreadyInitialized)?;
         self.status.needs_teardown = true;
         Ok(Box::pin(initialize_vm(client, req, self.trace.clone())))
     }
 
-    fn build_resume_op(&self, client: Arc<Client>, op: &WorkerOp) -> anyhow::Result<OpFuture> {
-        self.reject_unless_created(op)?;
+    fn build_resume_op(&self, client: Arc<Client>) -> Result<OpFuture, OpRejected> {
+        self.reject_unless_created()?;
         Ok(Box::pin(call_empty(
             client,
             vmservice::Vm::ResumeVm,
@@ -1722,8 +2031,8 @@ impl WorkerActor {
         )))
     }
 
-    fn build_pause_op(&self, client: Arc<Client>, op: &WorkerOp) -> anyhow::Result<OpFuture> {
-        self.reject_unless_created(op)?;
+    fn build_pause_op(&self, client: Arc<Client>) -> Result<OpFuture, OpRejected> {
+        self.reject_unless_created()?;
         Ok(Box::pin(call_empty(
             client,
             vmservice::Vm::PauseVm,
@@ -1734,20 +2043,15 @@ impl WorkerActor {
     fn build_guest_shutdown_op(
         &self,
         client: Arc<Client>,
-        op: &WorkerOp,
         operation: GuestPowerOp,
         force: bool,
-    ) -> anyhow::Result<OpFuture> {
-        self.reject_unless_created(op)?;
+    ) -> Result<OpFuture, OpRejected> {
+        self.reject_unless_created()?;
         Ok(Box::pin(guest_shutdown(client, operation, force)))
     }
 
-    fn build_graceful_shutdown_op(
-        &mut self,
-        client: Arc<Client>,
-        op: &WorkerOp,
-    ) -> anyhow::Result<OpFuture> {
-        self.reject_unless_created(op)?;
+    fn build_graceful_shutdown_op(&mut self, client: Arc<Client>) -> Result<OpFuture, OpRejected> {
+        self.reject_unless_created()?;
         let halted = self.register_halt_waiter()?;
         self.status.expected_stop = true;
         Ok(Box::pin(graceful_shutdown(
@@ -1772,19 +2076,19 @@ impl WorkerActor {
         }
     }
 
-    fn register_halt_waiter(&mut self) -> anyhow::Result<mesh::OneshotReceiver<()>> {
+    fn register_halt_waiter(&mut self) -> Result<mesh::OneshotReceiver<()>, OpRejected> {
         let (tx, rx) = mesh::oneshot();
         if self.status.halted {
             tx.send(());
         } else if self.wait_vm.is_some() {
             self.halt_waiters.push(tx);
         } else {
-            bail!("Shutdown rejected: guest halt watcher is not running");
+            return Err(OpRejected::NoHaltWatcher);
         }
         Ok(rx)
     }
 
-    fn finish_op(&mut self, res: anyhow::Result<()>) {
+    fn finish_op(&mut self, res: Result<(), OpFailure>) {
         let InFlight { op_id, op, rpc, .. } = self.in_flight.take().expect("op in flight");
         match res {
             Ok(()) => self.complete_op_success(op_id, op, rpc),
@@ -1821,13 +2125,17 @@ impl WorkerActor {
         op_id: OpId,
         op: WorkerOp,
         rpc: Rpc<(), Result<u64, OpError>>,
-        err: anyhow::Error,
+        source: OpFailure,
     ) {
         self.on_op_failed(&op);
-        let hr = op_failure_hr(&err);
-        let err = err.context(format!("operation {op_id} ({}) failed", op.name()));
-        self.record_error(&err);
-        rpc.complete(Err(OpError::new(hr, &err)));
+        self.fail_op(
+            rpc,
+            OpError::Failed {
+                op_id,
+                op: op.name(),
+                source,
+            },
+        );
     }
 
     fn on_op_failed(&mut self, op: &WorkerOp) {
@@ -1852,13 +2160,13 @@ impl WorkerActor {
 
     fn cancel(&mut self, op_id: OpId) {
         if self.in_flight.as_ref().is_some_and(|f| f.op_id == op_id) {
-            self.abort_in_flight(E_ABORT, "cancelled");
+            self.abort_in_flight(AbortReason::Cancelled);
         } else if op_id > self.status.last_dequeued {
             self.cancelled.insert(op_id);
         }
     }
 
-    fn abort_in_flight(&mut self, hr: HRESULT, reason: &str) {
+    fn abort_in_flight(&mut self, reason: AbortReason) {
         if let Some(InFlight {
             op_id,
             op,
@@ -1868,9 +2176,14 @@ impl WorkerActor {
         {
             drop(fut);
             self.on_op_failed(&op);
-            let err = anyhow::anyhow!("operation {op_id} ({}) aborted: {reason}", op.name());
-            self.record_error(&err);
-            rpc.complete(Err(OpError::new(hr, &err)));
+            self.fail_op(
+                rpc,
+                OpError::Aborted {
+                    op_id,
+                    op: op.name(),
+                    reason,
+                },
+            );
         }
     }
 
@@ -2015,13 +2328,13 @@ impl WorkerActor {
 
     fn on_process_exited(&mut self) {
         self.status.process_exited = true;
-        let exit_code = self
-            .process_wait
-            .as_ref()
-            .and_then(|w| win32::try_get_exit_code(w.get().as_handle()).ok().flatten());
-        let code = exit_code.map_or_else(|| "unknown".to_owned(), |c| format!("0x{c:x} ({c})"));
+        let exit_code = ExitCode(
+            self.process_wait
+                .as_ref()
+                .and_then(|w| win32::try_get_exit_code(w.get().as_handle()).ok().flatten()),
+        );
         self.trace
-            .info(format_args!("openvmm.exe exited (exit code: {code})"));
+            .info(format_args!("openvmm.exe exited (exit code: {exit_code})"));
         self.status.vm_created = false;
         self.status.needs_teardown = false;
         self.vm_alive.store(false, Ordering::Release);
@@ -2030,11 +2343,10 @@ impl WorkerActor {
         self.guest_reset = None;
         self.ic_status = None;
         self.halt_waiters.clear();
-        self.abort_in_flight(
-            win32::hr_from_win32(ERROR_PROCESS_ABORTED),
-            &format!("openvmm.exe exited (exit code: {code})"),
-        );
-        self.emit(WorkerEventKind::WorkerExited { exit_code });
+        self.abort_in_flight(AbortReason::ProcessExited(exit_code));
+        self.emit(WorkerEventKind::WorkerExited {
+            exit_code: exit_code.0,
+        });
     }
 
     fn child_is_alive(&self) -> bool {
@@ -2109,12 +2421,12 @@ fn with_op_timeout(driver: &DefaultDriver, timeout: Duration, fut: OpFuture) -> 
         let sleep = std::pin::pin!(timer.sleep(timeout));
         match futures::future::select(fut, sleep).await {
             Either::Left((res, _)) => res,
-            Either::Right(_) => Err(OpTimedOut(timeout).into()),
+            Either::Right(_) => Err(OpFailure::TimedOut(timeout)),
         }
     })
 }
 
-async fn call_empty<F>(client: Arc<Client>, rpc_fn: F, name: &'static str) -> anyhow::Result<()>
+async fn call_empty<F>(client: Arc<Client>, rpc_fn: F, name: &'static str) -> Result<(), OpFailure>
 where
     F: FnOnce((), mesh::OneshotSender<Result<(), mesh_rpc::service::Status>>) -> vmservice::Vm,
 {
@@ -2123,21 +2435,21 @@ where
         .timeout(Some(RPC_CALL_TIMEOUT))
         .start(rpc_fn, ())
         .await
-        .map_err(|status| anyhow::anyhow!("{name} failed: {status:?}"))
+        .map_err(|status| RpcError::new(name, status).into())
 }
 
 async fn initialize_vm(
     client: Arc<Client>,
     create_req: CreateRequest,
     trace: Arc<VmTrace>,
-) -> anyhow::Result<()> {
+) -> Result<(), OpFailure> {
     let caps = client
         .call()
         .timeout(Some(RPC_CONNECT_TIMEOUT))
         .wait_ready(true)
         .start(vmservice::Vm::CapabilitiesVm, ())
         .await
-        .map_err(|status| anyhow::anyhow!("CapabilitiesVM failed: {status:?}"))?;
+        .map_err(|status| RpcError::new("CapabilitiesVM", status))?;
     trace.info(format_args!(
         "CapabilitiesVM succeeded, supported_guest_os={:?}",
         caps.supported_guest_os
@@ -2149,7 +2461,7 @@ async fn initialize_vm(
                 .timeout(Some(RPC_CALL_TIMEOUT))
                 .start(vmservice::Vm::CreateVm, req)
                 .await
-                .map_err(|status| anyhow::anyhow!("CreateVM failed: {status:?}"))?;
+                .map_err(|status| RpcError::new("CreateVM", status))?;
             trace.info("CreateVM succeeded; VM is initialized and ready for Start");
         }
         CreateRequest::Restore(req) => {
@@ -2158,7 +2470,7 @@ async fn initialize_vm(
                 .timeout(Some(RPC_CALL_TIMEOUT))
                 .start(vmservice::Vm::RestoreVm, req)
                 .await
-                .map_err(|status| anyhow::anyhow!("RestoreVM failed: {status:?}"))?;
+                .map_err(|status| RpcError::new("RestoreVM", status))?;
             trace.info(format_args!(
                 "RestoreVM succeeded (snapshot_id={}); VM is paused and ready for Start",
                 resp.snapshot_id
@@ -2180,36 +2492,32 @@ async fn save_vm(
     vm_sid: Option<String>,
     trace: Arc<VmTrace>,
     torn_down: Arc<AtomicBool>,
-) -> anyhow::Result<()> {
-    win32::reject_reparse_point(&destination_dir)
-        .context("save destination must not be a reparse point")?;
+) -> Result<(), OpFailure> {
+    win32::reject_reparse_point(&destination_dir).map_err(SaveError::DestinationReparsePoint)?;
     let parent = destination_dir
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .context("save destination must have a parent directory")?;
-    win32::reject_reparse_point(parent)
-        .context("save destination parent must not be a reparse point")?;
-    std::fs::create_dir_all(parent).with_context(|| {
-        format!(
-            "failed to create save parent directory '{}'",
-            parent.display()
-        )
+        .ok_or(SaveError::NoParent)?;
+    win32::reject_reparse_point(parent).map_err(SaveError::ParentReparsePoint)?;
+    std::fs::create_dir_all(parent).map_err(|source| SaveError::CreateParent {
+        path: parent.to_owned(),
+        source,
     })?;
 
-    let nonce = generate_nonce_hex()?;
+    let nonce = generate_nonce_hex().map_err(SaveError::Nonce)?;
     let staging_parent = parent.join(format!(".save-staging-{nonce}"));
-    win32::create_protected_directory(&staging_parent, vm_sid.as_deref()).with_context(|| {
-        format!(
-            "failed to create protected save staging directory '{}'",
-            staging_parent.display()
-        )
+    win32::create_protected_directory(&staging_parent, vm_sid.as_deref()).map_err(|source| {
+        SaveError::CreateStaging {
+            path: staging_parent.clone(),
+            source,
+        }
     })?;
 
     let staging_snap = staging_parent.join("snap");
     let res = async {
         let staging_snap_str = staging_snap
             .to_str()
-            .context("save staging path is not valid UTF-8")?
+            .ok_or(SaveError::StagingPathNotUtf8)?
             .to_owned();
         trace.info(format_args!(
             "Save -> SaveVM(staging='{}', final='{}')",
@@ -2226,7 +2534,7 @@ async fn save_vm(
                 },
             )
             .await
-            .map_err(|status| anyhow::anyhow!("SaveVM failed: {status:?}"))?;
+            .map_err(|status| RpcError::new("SaveVM", status))?;
         trace.info(format_args!(
             "SaveVM succeeded (snapshot_id={}); tearing down VM and committing snapshot",
             resp.snapshot_id
@@ -2236,21 +2544,17 @@ async fn save_vm(
         torn_down.store(true, Ordering::Release);
 
         if destination_dir.exists() {
-            std::fs::remove_dir_all(&destination_dir).with_context(|| {
-                format!(
-                    "failed to remove prior snapshot directory '{}'",
-                    destination_dir.display()
-                )
+            std::fs::remove_dir_all(&destination_dir).map_err(|source| SaveError::RemovePrior {
+                path: destination_dir.clone(),
+                source,
             })?;
         }
-        std::fs::rename(&staging_snap, &destination_dir).with_context(|| {
-            format!(
-                "failed to move snapshot '{}' into '{}'",
-                staging_snap.display(),
-                destination_dir.display()
-            )
+        std::fs::rename(&staging_snap, &destination_dir).map_err(|source| SaveError::Commit {
+            from: staging_snap.clone(),
+            to: destination_dir.clone(),
+            source,
         })?;
-        anyhow::Ok(())
+        Ok::<(), OpFailure>(())
     }
     .await;
 
@@ -2270,7 +2574,7 @@ async fn guest_shutdown(
     client: Arc<Client>,
     operation: GuestPowerOp,
     force: bool,
-) -> anyhow::Result<()> {
+) -> Result<(), OpFailure> {
     let proto_op = match operation {
         GuestPowerOp::PowerOff => vmservice::shutdown_vm_request::Operation::PowerOff,
         GuestPowerOp::Reboot => vmservice::shutdown_vm_request::Operation::Reboot,
@@ -2286,23 +2590,7 @@ async fn guest_shutdown(
         .timeout(Some(RPC_CALL_TIMEOUT))
         .start(vmservice::Vm::ShutdownVm, req)
         .await
-        .map_err(|status| guest_shutdown_error(operation, status))
-}
-
-fn guest_shutdown_error(
-    operation: GuestPowerOp,
-    status: mesh_rpc::service::Status,
-) -> anyhow::Error {
-    let not_ready = status.code == mesh_rpc::service::Code::FailedPrecondition as i32;
-    let err = anyhow::anyhow!("Hyper-V IC ShutdownVM({operation:?}) failed: {status:?}");
-    // `openvmm.exe` returns FailedPrecondition when the guest cannot take the
-    // request, for example before its Shutdown IC connects. The Hyper-V worker
-    // reports this case as E_NOTREADY, so the host may retry later.
-    if not_ready {
-        err.context(GuestNotReady)
-    } else {
-        err
-    }
+        .map_err(|status| OpFailure::GuestShutdown { operation, status })
 }
 
 async fn graceful_shutdown(
@@ -2310,13 +2598,13 @@ async fn graceful_shutdown(
     driver: DefaultDriver,
     halted: mesh::OneshotReceiver<()>,
     trace: Arc<VmTrace>,
-) -> anyhow::Result<()> {
+) -> Result<(), OpFailure> {
     let halted = match poll_halt(halted).await {
         HaltPoll::Halted => {
             teardown_vm(&client, &trace).await;
             return Ok(());
         }
-        HaltPoll::WatcherEnded => bail!("guest halt watcher ended during ACPI shutdown"),
+        HaltPoll::WatcherEnded => return Err(OpFailure::HaltWatcherEnded),
         HaltPoll::Pending(halted) => halted,
     };
 
@@ -2327,13 +2615,11 @@ async fn graceful_shutdown(
                     teardown_vm(&client, &trace).await;
                     return Ok(());
                 }
-                HaltPoll::WatcherEnded => {
-                    bail!("guest halt watcher ended during ACPI shutdown")
-                }
+                HaltPoll::WatcherEnded => return Err(OpFailure::HaltWatcherEnded),
                 HaltPoll::Pending(_) => {}
             }
         }
-        bail!("ACPI ShutdownVM failed: {status:?}");
+        return Err(RpcError::new("ACPI ShutdownVM", status).into());
     }
 
     wait_for_guest_halt(&driver, halted).await?;
@@ -2371,16 +2657,14 @@ async fn request_acpi_shutdown(client: &Client) -> Result<(), mesh_rpc::service:
 async fn wait_for_guest_halt(
     driver: &DefaultDriver,
     halted: mesh::OneshotReceiver<()>,
-) -> anyhow::Result<()> {
+) -> Result<(), OpFailure> {
     let mut timer = PolledTimer::new(driver);
     let halted = std::pin::pin!(halted);
     let sleep = std::pin::pin!(timer.sleep(SHUTDOWN_WAIT_TIMEOUT));
     match futures::future::select(halted, sleep).await {
         Either::Left((Ok(()), _)) => {}
-        Either::Left((Err(_), _)) => {
-            bail!("guest halt watcher ended during ACPI shutdown")
-        }
-        Either::Right(_) => bail!("guest did not halt within ACPI shutdown timeout"),
+        Either::Left((Err(_), _)) => return Err(OpFailure::HaltWatcherEnded),
+        Either::Right(_) => return Err(OpFailure::HaltTimedOut),
     }
     Ok(())
 }
@@ -2414,25 +2698,31 @@ struct QueryClient {
 }
 
 impl QueryClient {
-    fn ensure_vm_created(&self, op_name: &str) -> anyhow::Result<()> {
+    fn ensure_vm_created(&self, op_name: &'static str) -> Result<(), KvpError> {
         if !self.vm_alive.load(Ordering::Acquire) {
-            bail!("{op_name} rejected: VM is not running");
+            return Err(KvpError::NotRunning(op_name));
         }
         Ok(())
     }
 
     /// Traces a failed query and returns `res` unchanged.
-    fn record_error<T>(&self, res: anyhow::Result<T>) -> anyhow::Result<T> {
+    fn record_error<T, E: std::error::Error + 'static>(&self, res: Result<T, E>) -> Result<T, E> {
         if let Err(err) = &res {
-            self.trace.error(format_args!("{err:#}"));
+            self.trace.error(ErrorChain(err));
         }
         res
     }
 
-    async fn handle_query_state(&self, process: Option<&OwnedHandle>) -> anyhow::Result<VmState> {
+    async fn handle_query_state(
+        &self,
+        process: Option<&OwnedHandle>,
+    ) -> Result<VmState, QueryError> {
         if let Some(process) = process {
-            if win32::try_get_exit_code(process.as_handle())?.is_some() {
-                bail!("openvmm.exe worker process has exited");
+            if win32::try_get_exit_code(process.as_handle())
+                .map_err(QueryError::ExitStatus)?
+                .is_some()
+            {
+                return Err(QueryError::ProcessExited);
             }
         }
         let props = self
@@ -2444,7 +2734,7 @@ impl QueryClient {
                 vmservice::PropertiesVmRequest { types: Vec::new() },
             )
             .await
-            .map_err(|status| anyhow::anyhow!("PropertiesVM failed: {status:?}"))?;
+            .map_err(|status| RpcError::new("PropertiesVM", status))?;
         vm_state_from_rpc_value(props.state)
     }
 
@@ -2452,7 +2742,7 @@ impl QueryClient {
         &self,
         pool: KvpPool,
         index: u32,
-    ) -> anyhow::Result<Option<(String, String)>> {
+    ) -> Result<Option<(String, String)>, KvpError> {
         self.ensure_vm_created("EnumerateKvp")?;
         let resp = self
             .client
@@ -2466,13 +2756,11 @@ impl QueryClient {
                 },
             )
             .await
-            .map_err(|status| anyhow::anyhow!("EnumerateKvp failed: {status:?}"))?;
+            .map_err(|status| RpcError::new("EnumerateKvp", status))?;
         if !resp.found {
             return Ok(None);
         }
-        let item = resp
-            .item
-            .context("EnumerateKvp returned found=true without item")?;
+        let item = resp.item.ok_or(KvpError::MissingItem)?;
         let val = match item.value {
             Some(vmservice::kvp_item::Value::StringValue(s)) => s,
             Some(vmservice::kvp_item::Value::U32Value(v)) => v.to_string(),
@@ -2487,7 +2775,7 @@ impl QueryClient {
         pool: KvpPool,
         key: String,
         value: String,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), KvpError> {
         self.ensure_vm_created("SetKvp")?;
         self.client
             .call()
@@ -2503,10 +2791,10 @@ impl QueryClient {
                 },
             )
             .await
-            .map_err(|status| anyhow::anyhow!("SetKvp failed: {status:?}"))
+            .map_err(|status| RpcError::new("SetKvp", status).into())
     }
 
-    async fn handle_kvp_delete(&self, pool: KvpPool, key: String) -> anyhow::Result<()> {
+    async fn handle_kvp_delete(&self, pool: KvpPool, key: String) -> Result<(), KvpError> {
         self.ensure_vm_created("DeleteKvp")?;
         self.client
             .call()
@@ -2519,13 +2807,13 @@ impl QueryClient {
                 },
             )
             .await
-            .map_err(|status| anyhow::anyhow!("DeleteKvp failed: {status:?}"))
+            .map_err(|status| RpcError::new("DeleteKvp", status).into())
     }
 
     async fn handle_kvp_get_ip_info(
         &self,
         mac_address: String,
-    ) -> anyhow::Result<FormattedKvpIpInfo> {
+    ) -> Result<FormattedKvpIpInfo, KvpError> {
         self.ensure_vm_created("GetKvpIpInfo")?;
         let resp = self
             .client
@@ -2538,10 +2826,8 @@ impl QueryClient {
                 },
             )
             .await
-            .map_err(|status| anyhow::anyhow!("GetKvpIpInfo failed: {status:?}"))?;
-        let info = resp
-            .info
-            .context("GetKvpIpInfo returned empty info payload")?;
+            .map_err(|status| RpcError::new("GetKvpIpInfo", status))?;
+        let info = resp.info.ok_or(KvpError::MissingIpInfo)?;
         Ok(format_kvp_ip_info(info))
     }
 
@@ -2549,7 +2835,7 @@ impl QueryClient {
         &self,
         adapter_id: String,
         info: FormattedKvpIpInfo,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), KvpError> {
         self.ensure_vm_created("SetKvpIpInfo")?;
         let proto_info = parse_formatted_kvp_ip_info(&info)?;
         self.client
@@ -2563,7 +2849,7 @@ impl QueryClient {
                 },
             )
             .await
-            .map_err(|status| anyhow::anyhow!("SetKvpIpInfo failed: {status:?}"))
+            .map_err(|status| RpcError::new("SetKvpIpInfo", status).into())
     }
 }
 
@@ -2616,7 +2902,9 @@ fn format_kvp_ip_info(info: vmservice::KvpIpInfo) -> FormattedKvpIpInfo {
     }
 }
 
-fn parse_formatted_kvp_ip_info(info: &FormattedKvpIpInfo) -> anyhow::Result<vmservice::KvpIpInfo> {
+fn parse_formatted_kvp_ip_info(
+    info: &FormattedKvpIpInfo,
+) -> Result<vmservice::KvpIpInfo, KvpIpInfoError> {
     let mut ipv4_addresses = Vec::new();
     let mut ipv6_addresses = Vec::new();
     let ips: Vec<&str> = info
@@ -2640,21 +2928,23 @@ fn parse_formatted_kvp_ip_info(info: &FormattedKvpIpInfo) -> anyhow::Result<vmse
                 origin: vmservice::KvpAddressOrigin::Unknown as i32,
             });
         } else if let Ok(v6) = ip_str.parse::<std::net::Ipv6Addr>() {
-            let prefix_length: u32 = sub_str
-                .trim_start_matches('/')
-                .parse()
-                .with_context(|| format!("invalid IPv6 prefix '{sub_str}'"))?;
+            let prefix_length: u32 = sub_str.trim_start_matches('/').parse().map_err(|source| {
+                KvpIpInfoError::Ipv6Prefix {
+                    prefix: sub_str.to_owned(),
+                    source,
+                }
+            })?;
             ipv6_addresses.push(vmservice::KvpIpv6AddressInfo {
                 address: v6.to_string(),
                 prefix_length,
                 origin: vmservice::KvpAddressOrigin::Unknown as i32,
             });
         } else {
-            bail!("invalid IP address '{ip_str}'");
+            return Err(KvpIpInfoError::Address((*ip_str).to_owned()));
         }
     }
 
-    let split_v4_v6 = |list: &str| -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    let split_v4_v6 = |list: &str| -> Result<(Vec<String>, Vec<String>), KvpIpInfoError> {
         let mut v4s = Vec::new();
         let mut v6s = Vec::new();
         for item in list.split(';').map(str::trim).filter(|s| !s.is_empty()) {
@@ -2663,7 +2953,7 @@ fn parse_formatted_kvp_ip_info(info: &FormattedKvpIpInfo) -> anyhow::Result<vmse
             } else if item.parse::<std::net::Ipv6Addr>().is_ok() {
                 v6s.push(item.to_owned());
             } else {
-                bail!("invalid IP address '{item}'");
+                return Err(KvpIpInfoError::Address(item.to_owned()));
             }
         }
         Ok((v4s, v6s))
@@ -2685,9 +2975,8 @@ fn parse_formatted_kvp_ip_info(info: &FormattedKvpIpInfo) -> anyhow::Result<vmse
     })
 }
 
-fn vm_state_from_rpc_value(value: i32) -> anyhow::Result<VmState> {
-    let proto_state = vmservice::VmState::from_i32(value)
-        .ok_or_else(|| anyhow::anyhow!("PropertiesVM returned unknown VM state: {value}"))?;
+fn vm_state_from_rpc_value(value: i32) -> Result<VmState, QueryError> {
+    let proto_state = vmservice::VmState::from_i32(value).ok_or(QueryError::UnknownState(value))?;
     Ok(VmState::from(proto_state))
 }
 
