@@ -8,6 +8,7 @@ use super::*;
 use crate::error::ErrorChain;
 use serde_json::Value;
 use serde_json::json;
+use test_with_tracing::test;
 
 /// Schema major version that Windows emits (`SchemaVersion 2.x`).
 const SPEC_SCHEMA_MAJOR: u32 = 2;

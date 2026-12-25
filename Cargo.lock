@@ -6483,6 +6483,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "unix_socket",
  "vmswitch",
@@ -6503,6 +6504,7 @@ dependencies = [
  "pal_async",
  "parking_lot",
  "tempfile",
+ "test_with_tracing",
  "unix_socket",
  "windows-sys 0.61.0",
 ]

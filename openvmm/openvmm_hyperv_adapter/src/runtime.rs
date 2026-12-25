@@ -316,6 +316,7 @@ fn write_pipe_chunk(
 mod tests {
     use super::*;
     use std::time::Instant;
+    use test_with_tracing::test;
 
     const QUIESCE_TEST_TIMEOUT: Duration = Duration::from_secs(60);
     const CONTAINED_PANIC_TIMEOUT: Duration = Duration::from_secs(10);

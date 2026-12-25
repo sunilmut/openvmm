@@ -27,6 +27,7 @@ windows-sys = { workspace = true, features = [
 guid.workspace = true
 openvmm_hyperv_adapter.workspace = true
 tempfile.workspace = true
+test_with_tracing.workspace = true
 
 [lints]
 workspace = true

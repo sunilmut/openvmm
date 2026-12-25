@@ -13,6 +13,7 @@ use std::os::windows::ffi::OsStringExt as _;
 use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
+use test_with_tracing::test;
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
