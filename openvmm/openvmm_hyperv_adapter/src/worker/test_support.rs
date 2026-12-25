@@ -4,11 +4,13 @@
 //! Test support for OpenVMM worker RPC integration tests.
 
 use super::*;
+use crate::context::test_trace;
 use futures::Stream;
 use futures::executor::block_on;
 use pal_async::DefaultPool;
 use pal_async::task::Spawn as _;
 use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use unix_socket::UnixListener;
 
@@ -394,10 +396,10 @@ fn start_mock_worker(
     socket_path: PathBuf,
     on_event: Option<WorkerEventCallback>,
 ) -> OpenVmmWorker {
-    let driver =
-        start_vm_driver(Arc::new(VmTrace::new("test".into()))).expect("start mock VM driver");
+    let trace = test_trace("test");
+    let driver = start_vm_driver(Arc::clone(&trace)).expect("start mock VM driver");
     let client = build_rpc_client(&driver, &socket_path);
-    OpenVmmWorker::from_test_connection(process_id, client, driver, socket_path, on_event)
+    OpenVmmWorker::from_test_connection(process_id, client, driver, socket_path, on_event, trace)
 }
 
 impl Drop for MockServerHarness {

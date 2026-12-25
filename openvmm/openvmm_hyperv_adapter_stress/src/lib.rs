@@ -2,7 +2,8 @@
 // Licensed under the MIT License.
 
 //! Shared definitions for the Hyper-V adapter stress test
-//! (`tests/stress.rs`) and its mock `openvmm.exe` (`mock_openvmm`).
+//! (`tests/stress.rs`), the DLL reload test (`tests/reload.rs`), and their
+//! mock `openvmm.exe` (`mock_openvmm`).
 
 use std::time::Duration;
 

@@ -4,6 +4,7 @@
 //! Tests for HCS JSON parsing, config validation, and TTRPC request building.
 
 use super::*;
+use crate::context::test_context;
 use crate::error::ErrorChain;
 use serde_json::Value;
 use serde_json::json;
@@ -131,12 +132,12 @@ fn hcs_document(vm: Value) -> Vec<u8> {
 
 /// Parses `vm` with the sample host parameters.
 fn parse(vm: Value) -> Result<WorkerConfig, ConfigError> {
-    WorkerConfig::from_hcs_json(sample_host(), &hcs_document(vm))
+    WorkerConfig::from_hcs_json(&test_context(), sample_host(), &hcs_document(vm))
 }
 
 /// Parses the sample VM with the given host parameters.
 fn parse_with_host(host: HostLaunchParams) -> Result<WorkerConfig, ConfigError> {
-    WorkerConfig::from_hcs_json(host, &hcs_document(sample_vm()))
+    WorkerConfig::from_hcs_json(&test_context(), host, &hcs_document(sample_vm()))
 }
 
 /// Builds a request with the sample host's COM1 and COM2 security descriptors.

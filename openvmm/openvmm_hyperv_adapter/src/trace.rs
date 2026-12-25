@@ -3,10 +3,11 @@
 
 //! TraceLogging diagnostics written to the host's ETW provider.
 //!
-//! The host passes its provider GUID, name, and keyword to
-//! `OpenVmmHyperVGetApi`. Each [`VmTrace`] registers that provider and writes
-//! `OpenVmmAdapter` events with two UTF-8 fields, `VmId` and `Message`, so
-//! adapter events appear in the host's trace.
+//! The host passes its provider GUID, name, and keyword to `createContext`.
+//! Each context registers that provider once and writes `OpenVmmAdapter`
+//! events with two UTF-8 fields, `VmId` and `Message`, so adapter events
+//! appear in the host's trace. Events that belong to no VM have an empty
+//! `VmId`.
 //!
 //! The provider is known only at run time, so the adapter encodes the
 //! TraceLogging metadata itself instead of using `win_etw_macros`. The
@@ -18,9 +19,10 @@
 //! same event. `win_etw_provider` registers the provider and writes the
 //! events.
 
+use crate::context::Adapter;
 use guid::Guid;
 use std::fmt::Display;
-use std::sync::OnceLock;
+use std::sync::Arc;
 use win_etw_provider::EtwProvider;
 use win_etw_provider::EventDataDescriptor;
 use win_etw_provider::EventDescriptor;
@@ -42,49 +44,6 @@ pub(crate) struct HostProvider {
     pub(crate) name: String,
     /// Keyword set on every event.
     pub(crate) keyword: u64,
-}
-
-/// Error returned when the adapter already writes to a different provider.
-#[derive(Debug)]
-pub(crate) struct ProviderAlreadySet;
-
-/// The host's provider and its encoded provider traits.
-struct Identity {
-    host: HostProvider,
-    traits: Box<[u8]>,
-}
-
-impl Identity {
-    fn new(host: HostProvider) -> Self {
-        let traits = provider_traits(&host.name).into();
-        Self { host, traits }
-    }
-}
-
-static IDENTITY: OnceLock<Identity> = OnceLock::new();
-
-/// Sets the provider that every later [`VmTrace`] writes to.
-///
-/// The first call wins. A later call with the same provider succeeds; a call
-/// with a different provider fails.
-pub(crate) fn set_host_provider(host: &HostProvider) -> Result<(), ProviderAlreadySet> {
-    let identity = IDENTITY.get_or_init(|| Identity::new(host.clone()));
-    if identity.host == *host {
-        Ok(())
-    } else {
-        Err(ProviderAlreadySet)
-    }
-}
-
-#[cfg(not(test))]
-fn identity() -> Option<&'static Identity> {
-    IDENTITY.get()
-}
-
-// Unit tests write to a test provider instead of a host's provider.
-#[cfg(test)]
-fn identity() -> Option<&'static Identity> {
-    Some(IDENTITY.get_or_init(|| Identity::new(test_host_provider())))
 }
 
 /// Provider that unit tests write to.
@@ -203,17 +162,13 @@ fn provider_traits(name: &str) -> Vec<u8> {
     traits
 }
 
-/// A registration of the host's provider.
-struct HostEtw {
-    identity: &'static Identity,
-    provider: EtwProvider,
-}
-
-/// Writes events for one VM. The last worker reference drops the
-/// registration before DLL unload.
-pub(crate) struct VmTrace {
-    pub(crate) vm_id: String,
-    etw: Option<HostEtw>,
+/// A context's registration of the host's provider.
+pub(crate) struct HostEtw {
+    // Declared first, so that the provider unregisters before `traits` is
+    // freed.
+    provider: Option<EtwProvider>,
+    traits: Box<[u8]>,
+    keyword: u64,
 }
 
 // Leave room for TraceLogging metadata, the VM ID, and ETW headers even
@@ -227,36 +182,41 @@ fn bounded(message: &str) -> &str {
     &message[..message.floor_char_boundary(MAX_MESSAGE_BYTES)]
 }
 
-impl VmTrace {
-    pub(crate) fn new(vm_id: String) -> Self {
+impl HostEtw {
+    pub(crate) fn new(host: &HostProvider) -> Self {
+        let traits: Box<[u8]> = provider_traits(&host.name).into();
         let mut traits_error = None;
-        let etw = identity().and_then(|identity| {
-            // If registration fails, this VM writes no diagnostics: the host's
-            // provider is the only place the adapter writes them.
-            let mut provider = EtwProvider::new(&identity.host.id.into()).ok()?;
+        // If registration fails, the context writes no diagnostics: the host's
+        // provider is the only place the adapter writes them.
+        let provider = EtwProvider::new(&host.id.into()).ok().map(|mut provider| {
             // Like `win_etw_macros`, keep writing events if this fails.
-            traits_error = provider.set_provider_traits(&identity.traits).err();
-            Some(HostEtw { identity, provider })
+            traits_error = provider.set_provider_traits(&traits).err();
+            provider
         });
-        let trace = Self { vm_id, etw };
+        let etw = Self {
+            provider,
+            traits,
+            keyword: host.keyword,
+        };
         if let Some(err) = traits_error {
-            trace.warn(format_args!(
-                "could not set the ETW provider traits: {err:?}"
-            ));
+            etw.write(
+                "",
+                Level::WARN,
+                format_args!("could not set the ETW provider traits: {err:?}"),
+            );
         }
-        trace
+        etw
     }
 
-    fn write(&self, level: Level, message: impl Display) {
-        let Some(etw) = &self.etw else {
+    fn write(&self, vm_id: &str, level: Level, message: impl Display) {
+        let Some(provider) = &self.provider else {
             return;
         };
-        let keyword = etw.identity.host.keyword;
-        if !etw.provider.is_enabled(level.0, keyword) {
+        if !provider.is_enabled(level.0, self.keyword) {
             return;
         }
         let message = message.to_string();
-        let (vm_id, message) = (bounded(&self.vm_id), bounded(&message));
+        let (vm_id, message) = (bounded(vm_id), bounded(&message));
         let (vm_id_len, message_len) = (vm_id.len() as u16, message.len() as u16);
         let descriptor = EventDescriptor {
             id: 0,
@@ -265,13 +225,13 @@ impl VmTrace {
             level,
             opcode: 0,
             task: 0,
-            keyword,
+            keyword: self.keyword,
         };
-        etw.provider.write(
+        provider.write(
             None,
             &descriptor,
             &[
-                EventDataDescriptor::for_provider_metadata(&etw.identity.traits),
+                EventDataDescriptor::for_provider_metadata(&self.traits),
                 EventDataDescriptor::for_event_metadata(&EVENT_METADATA),
                 EventDataDescriptor::from(&vm_id_len),
                 EventDataDescriptor::from(vm_id),
@@ -280,17 +240,34 @@ impl VmTrace {
             ],
         );
     }
+}
+
+/// Writes events for one VM to its context's provider.
+pub(crate) struct VmTrace {
+    pub(crate) vm_id: String,
+    adapter: Arc<Adapter>,
+}
+
+impl VmTrace {
+    pub(crate) fn new(adapter: Arc<Adapter>, vm_id: String) -> Self {
+        Self { vm_id, adapter }
+    }
+
+    /// Returns the context that this trace belongs to.
+    pub(crate) fn adapter(&self) -> &Arc<Adapter> {
+        &self.adapter
+    }
 
     pub(crate) fn info(&self, message: impl Display) {
-        self.write(Level::INFO, message);
+        self.adapter.etw.write(&self.vm_id, Level::INFO, message);
     }
 
     pub(crate) fn warn(&self, message: impl Display) {
-        self.write(Level::WARN, message);
+        self.adapter.etw.write(&self.vm_id, Level::WARN, message);
     }
 
     pub(crate) fn error(&self, message: impl Display) {
-        self.write(Level::ERROR, message);
+        self.adapter.etw.write(&self.vm_id, Level::ERROR, message);
     }
 }
 

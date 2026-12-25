@@ -65,7 +65,6 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
@@ -92,8 +91,6 @@ const MAX_AF_UNIX_PATH_BYTES: usize = 107;
 /// Sparse file in the runtime directory that backs guest RAM, so `SaveVM`
 /// can hard-link it into a snapshot on the same volume.
 const RAM_BACKING_FILE: &str = "ram.bin";
-
-static LAUNCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Why [`OpenVmmWorker::spawn`] could not start a worker.
 #[derive(Debug, Error)]
@@ -1030,15 +1027,13 @@ fn generate_com2_pipe_path() -> Result<String, LaunchError> {
     Ok(format!(r"\\.\pipe\openvmm-hyperv-{nonce}-com2"))
 }
 
-fn build_log_paths(config: &WorkerConfig, sequence: u64) -> WorkerLogPaths {
-    let log_suffix = format!("{}-{sequence}", config.trace.vm_id);
+// Each launch gets its own worker log, so a relaunch, even from a reloaded
+// DLL, does not overwrite an earlier run's log.
+fn build_log_paths(log_directory: &Path, vm_id: &str, run_nonce: &str) -> WorkerLogPaths {
+    let log_suffix = format!("{vm_id}-{run_nonce}");
     WorkerLogPaths {
-        com2_log_path: config
-            .log_directory
-            .join(format!("com2-{}.log", config.trace.vm_id)),
-        worker_log_path: config
-            .log_directory
-            .join(format!("openvmm-{log_suffix}.log")),
+        com2_log_path: log_directory.join(format!("com2-{vm_id}.log")),
+        worker_log_path: log_directory.join(format!("openvmm-{log_suffix}.log")),
         log_suffix,
     }
 }
@@ -1047,12 +1042,11 @@ fn build_launch_paths(
     config: &WorkerConfig,
     vm_sid: Option<String>,
 ) -> Result<WorkerLaunchPaths, LaunchError> {
-    let sequence = LAUNCH_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
     let run_nonce = generate_nonce_hex().map_err(LaunchError::Nonce)?;
-    let logs = build_log_paths(config, sequence);
+    let logs = build_log_paths(&config.log_directory, &config.trace.vm_id, &run_nonce);
     let com2_pipe_path = generate_com2_pipe_path()?;
     let run_root = ensure_runtime_root(&config.log_directory)?;
-    let runtime_dir = run_root.join(run_nonce);
+    let runtime_dir = run_root.join(&run_nonce);
     let socket_path = runtime_dir.join("rpc.sock");
     validate_socket_path(&socket_path)?;
     let dir_guard = create_runtime_dir_guard(&runtime_dir, &socket_path, vm_sid.as_deref())?;
@@ -1529,6 +1523,7 @@ impl OpenVmmWorker {
         driver: DefaultDriver,
         socket_path: PathBuf,
         on_event: Option<WorkerEventCallback>,
+        trace: Arc<VmTrace>,
     ) -> Self {
         Self::start_actor(
             process_id,
@@ -1542,7 +1537,7 @@ impl OpenVmmWorker {
                 switch_ports: Vec::new(),
                 create_req: None,
                 com2: None,
-                trace: Arc::new(VmTrace::new("test".into())),
+                trace,
                 socket_path,
                 runtime_dir: None,
                 vm_sid: None,
