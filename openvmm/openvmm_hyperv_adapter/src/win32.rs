@@ -534,10 +534,7 @@ pub fn build_com1_pipe_sddl(vm_sid: Option<&str>) -> io::Result<String> {
     match vm_sid {
         Some(sid) => {
             if !is_valid_sid_string(sid) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid VM SID string",
-                ));
+                return Err(HelperError::InvalidVmSid.into());
             }
             Ok(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})(A;;GRGW;;;BA)"))
         }
@@ -551,10 +548,7 @@ pub fn build_com2_pipe_sddl(vm_sid: Option<&str>) -> io::Result<String> {
     match vm_sid {
         Some(sid) => {
             if !is_valid_sid_string(sid) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid VM SID string",
-                ));
+                return Err(HelperError::InvalidVmSid.into());
             }
             Ok(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"))
         }
