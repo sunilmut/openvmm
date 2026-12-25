@@ -298,8 +298,6 @@ Each is marked with a `TODO` in the source.
 
 **Required before production use:**
 
-- Launch workers with `DETACHED_PROCESS` once the PAL process builder supports
-  it; otherwise a service host gives each worker a hidden console.
 - Supply restricted security descriptors for the COM1 and COM2 named-pipe
   servers created by `openvmm.exe`; they currently use the default DACL.
 
