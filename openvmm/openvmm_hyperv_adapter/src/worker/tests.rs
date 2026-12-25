@@ -378,6 +378,29 @@ fn worker_drop_without_power_off_tears_down_cleanly() {
     harness.shutdown_server();
 }
 
+// Test: Destroy a worker whose openvmm.exe never answers TeardownVM or Quit.
+// Expected: Destroy gives up on both calls and finishes.
+#[test]
+fn destroy_finishes_when_teardown_and_quit_hang() {
+    let mut harness = test_support::MockServerHarness::start_hung_teardown(5353);
+    block_on(harness.worker().run(WorkerOp::Start)).expect("start");
+    let worker = harness.worker.take().expect("worker");
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        block_on(worker.destroy());
+        let _ = done.send(());
+    });
+    // TeardownVM and Quit time out after 5 s and 2 s.
+    if finished.recv_timeout(Duration::from_secs(30)).is_err() {
+        // The server still holds the hung requests; do not wait for it.
+        std::mem::forget(harness);
+        panic!("destroy did not finish");
+    }
+    assert_eq!(harness.teardown_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.quit_calls.load(Ordering::SeqCst), 1);
+    harness.shutdown_server();
+}
+
 // Test: Lifecycle operations after PowerOff are rejected.
 // Expected: Each rejected operation reports ERROR_INVALID_STATE.
 #[test]

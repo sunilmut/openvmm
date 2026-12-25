@@ -6494,6 +6494,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "openvmm_hyperv_adapter_stress"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "guid",
+ "mesh",
+ "mesh_rpc",
+ "openvmm_hyperv_adapter",
+ "openvmm_ttrpc_vmservice",
+ "pal_async",
+ "parking_lot",
+ "tempfile",
+ "unix_socket",
+ "windows-sys 0.61.0",
+]
+
+[[package]]
 name = "openvmm_hypervisors"
 version = "0.0.0"
 dependencies = [

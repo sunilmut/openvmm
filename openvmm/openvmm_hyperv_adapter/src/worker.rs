@@ -38,6 +38,7 @@ use crate::win32;
 use futures::StreamExt as _;
 use futures::future::Either;
 use guid::Guid;
+use mesh::MeshPayload;
 use mesh::rpc::PendingRpc;
 use mesh::rpc::Rpc;
 use mesh::rpc::RpcSend as _;
@@ -1341,6 +1342,7 @@ fn create_query_client(
     Arc::new(QueryClient {
         client: build_rpc_client(driver, &init.socket_path),
         vm_alive,
+        driver: driver.clone(),
         trace: init.trace.clone(),
     })
 }
@@ -2359,21 +2361,22 @@ impl WorkerActor {
 
     async fn request_child_shutdown(&mut self) {
         if self.status.needs_teardown {
-            let _ = self
+            let call = self
                 .client
                 .call()
                 .timeout(Some(WORKER_EXIT_WAIT))
-                .start(vmservice::Vm::TeardownVm, ())
-                .await;
+                .start(vmservice::Vm::TeardownVm, ());
+            let _ = call_with_timeout(&self.driver, call, WORKER_EXIT_WAIT).await;
             self.status.needs_teardown = false;
             self.status.vm_created = false;
         }
-        let _ = self
+        let quit_timeout = Duration::from_secs(2);
+        let call = self
             .client
             .call()
-            .timeout(Some(Duration::from_secs(2)))
-            .start(vmservice::Vm::Quit, ())
-            .await;
+            .timeout(Some(quit_timeout))
+            .start(vmservice::Vm::Quit, ());
+        let _ = call_with_timeout(&self.driver, call, quit_timeout).await;
     }
 
     async fn cleanup(mut self) {
@@ -2424,6 +2427,30 @@ fn with_op_timeout(driver: &DefaultDriver, timeout: Duration, fut: OpFuture) -> 
             Either::Right(_) => Err(OpFailure::TimedOut(timeout)),
         }
     })
+}
+
+/// Waits at most `timeout` for `call`.
+///
+/// `mesh_rpc` enforces a call timeout only until the connection is up. After
+/// that it sends the deadline to `openvmm.exe` and waits for the reply, so a
+/// hung `openvmm.exe` blocks the call forever. Calls outside an operation,
+/// which [`with_op_timeout`] does not bound, use this function.
+async fn call_with_timeout<T: 'static + Send>(
+    driver: &DefaultDriver,
+    call: mesh_rpc::client::Call<T>,
+    timeout: Duration,
+) -> Result<T, mesh_rpc::service::Status> {
+    let mut timer = PolledTimer::new(driver);
+    let call = std::pin::pin!(call);
+    let sleep = std::pin::pin!(timer.sleep(timeout));
+    match futures::future::select(call, sleep).await {
+        Either::Left((res, _)) => res,
+        Either::Right(_) => Err(mesh_rpc::service::Status {
+            code: mesh_rpc::service::Code::DeadlineExceeded as i32,
+            message: format!("no reply within {timeout:?}"),
+            details: Vec::new(),
+        }),
+    }
 }
 
 async fn call_empty<F>(client: Arc<Client>, rpc_fn: F, name: &'static str) -> Result<(), OpFailure>
@@ -2694,6 +2721,7 @@ async fn teardown_vm(client: &Client, trace: &VmTrace) {
 struct QueryClient {
     client: Client,
     vm_alive: Arc<AtomicBool>,
+    driver: DefaultDriver,
     trace: Arc<VmTrace>,
 }
 
@@ -2703,6 +2731,20 @@ impl QueryClient {
             return Err(KvpError::NotRunning(op_name));
         }
         Ok(())
+    }
+
+    /// Calls `rpc` and waits at most [`RPC_CALL_TIMEOUT`] for the reply.
+    async fn call<F, T, U>(&self, rpc: F, input: T) -> Result<U, mesh_rpc::service::Status>
+    where
+        F: FnOnce(T, mesh::OneshotSender<Result<U, mesh_rpc::service::Status>>) -> vmservice::Vm,
+        U: 'static + MeshPayload + Send,
+    {
+        let call = self
+            .client
+            .call()
+            .timeout(Some(RPC_CALL_TIMEOUT))
+            .start(rpc, input);
+        call_with_timeout(&self.driver, call, RPC_CALL_TIMEOUT).await
     }
 
     /// Traces a failed query and returns `res` unchanged.
@@ -2726,10 +2768,7 @@ impl QueryClient {
             }
         }
         let props = self
-            .client
-            .call()
-            .timeout(Some(RPC_CALL_TIMEOUT))
-            .start(
+            .call(
                 vmservice::Vm::PropertiesVm,
                 vmservice::PropertiesVmRequest { types: Vec::new() },
             )
@@ -2745,10 +2784,7 @@ impl QueryClient {
     ) -> Result<Option<(String, String)>, KvpError> {
         self.ensure_vm_created("EnumerateKvp")?;
         let resp = self
-            .client
-            .call()
-            .timeout(Some(RPC_CALL_TIMEOUT))
-            .start(
+            .call(
                 vmservice::Vm::EnumerateKvp,
                 vmservice::EnumerateKvpRequest {
                     pool: vmservice::KvpPool::from(pool) as i32,
@@ -2777,37 +2813,31 @@ impl QueryClient {
         value: String,
     ) -> Result<(), KvpError> {
         self.ensure_vm_created("SetKvp")?;
-        self.client
-            .call()
-            .timeout(Some(RPC_CALL_TIMEOUT))
-            .start(
-                vmservice::Vm::SetKvp,
-                vmservice::SetKvpRequest {
-                    pool: vmservice::KvpPool::from(pool) as i32,
-                    item: Some(vmservice::KvpItem {
-                        key,
-                        value: Some(vmservice::kvp_item::Value::StringValue(value)),
-                    }),
-                },
-            )
-            .await
-            .map_err(|status| RpcError::new("SetKvp", status).into())
+        self.call(
+            vmservice::Vm::SetKvp,
+            vmservice::SetKvpRequest {
+                pool: vmservice::KvpPool::from(pool) as i32,
+                item: Some(vmservice::KvpItem {
+                    key,
+                    value: Some(vmservice::kvp_item::Value::StringValue(value)),
+                }),
+            },
+        )
+        .await
+        .map_err(|status| RpcError::new("SetKvp", status).into())
     }
 
     async fn handle_kvp_delete(&self, pool: KvpPool, key: String) -> Result<(), KvpError> {
         self.ensure_vm_created("DeleteKvp")?;
-        self.client
-            .call()
-            .timeout(Some(RPC_CALL_TIMEOUT))
-            .start(
-                vmservice::Vm::DeleteKvp,
-                vmservice::DeleteKvpRequest {
-                    pool: vmservice::KvpPool::from(pool) as i32,
-                    key,
-                },
-            )
-            .await
-            .map_err(|status| RpcError::new("DeleteKvp", status).into())
+        self.call(
+            vmservice::Vm::DeleteKvp,
+            vmservice::DeleteKvpRequest {
+                pool: vmservice::KvpPool::from(pool) as i32,
+                key,
+            },
+        )
+        .await
+        .map_err(|status| RpcError::new("DeleteKvp", status).into())
     }
 
     async fn handle_kvp_get_ip_info(
@@ -2816,10 +2846,7 @@ impl QueryClient {
     ) -> Result<FormattedKvpIpInfo, KvpError> {
         self.ensure_vm_created("GetKvpIpInfo")?;
         let resp = self
-            .client
-            .call()
-            .timeout(Some(RPC_CALL_TIMEOUT))
-            .start(
+            .call(
                 vmservice::Vm::GetKvpIpInfo,
                 vmservice::GetKvpIpInfoRequest {
                     adapter_id: mac_address,
@@ -2838,18 +2865,15 @@ impl QueryClient {
     ) -> Result<(), KvpError> {
         self.ensure_vm_created("SetKvpIpInfo")?;
         let proto_info = parse_formatted_kvp_ip_info(&info)?;
-        self.client
-            .call()
-            .timeout(Some(RPC_CALL_TIMEOUT))
-            .start(
-                vmservice::Vm::SetKvpIpInfo,
-                vmservice::SetKvpIpInfoRequest {
-                    adapter_id,
-                    info: Some(proto_info),
-                },
-            )
-            .await
-            .map_err(|status| RpcError::new("SetKvpIpInfo", status).into())
+        self.call(
+            vmservice::Vm::SetKvpIpInfo,
+            vmservice::SetKvpIpInfoRequest {
+                adapter_id,
+                info: Some(proto_info),
+            },
+        )
+        .await
+        .map_err(|status| RpcError::new("SetKvpIpInfo", status).into())
     }
 }
 

@@ -15,6 +15,8 @@ use unix_socket::UnixListener;
 struct MockServerOptions {
     accept_acpi_shutdown: bool,
     halt_on_shutdown: bool,
+    /// Never answer `TeardownVm` or `Quit`, like a hung `openvmm.exe`.
+    hang_teardown: bool,
 }
 
 #[derive(Clone)]
@@ -47,6 +49,7 @@ struct MockHandlerState {
     state: vmservice::VmState,
     halted: bool,
     pending_wait: Option<mesh::OneshotSender<Result<(), mesh_rpc::service::Status>>>,
+    hung: Vec<mesh::OneshotSender<Result<(), mesh_rpc::service::Status>>>,
 }
 
 impl MockHandlerState {
@@ -57,6 +60,7 @@ impl MockHandlerState {
             state: vmservice::VmState::Paused,
             halted: false,
             pending_wait: None,
+            hung: Vec::new(),
         }
     }
 
@@ -78,6 +82,14 @@ impl MockHandlerState {
             | vmservice::Vm::PropertiesVm(_, _)) => self.handle_state_request(req),
             vmservice::Vm::ShutdownVm(req, resp) => self.handle_shutdown(req, resp),
             vmservice::Vm::WaitVm((), resp) => self.handle_wait(resp),
+            vmservice::Vm::TeardownVm((), resp) if self.options.hang_teardown => {
+                self.counters.teardown_calls.fetch_add(1, Ordering::SeqCst);
+                self.hung.push(resp);
+            }
+            vmservice::Vm::Quit((), resp) if self.options.hang_teardown => {
+                self.counters.quit_calls.fetch_add(1, Ordering::SeqCst);
+                self.hung.push(resp);
+            }
             vmservice::Vm::TeardownVm((), resp) => {
                 self.counters.teardown_calls.fetch_add(1, Ordering::SeqCst);
                 self.state = vmservice::VmState::Uninitialized;
@@ -292,16 +304,39 @@ impl MockServerHarness {
         halt_on_shutdown: bool,
         on_event: Option<WorkerEventCallback>,
     ) -> Self {
-        let tempdir = tempfile::tempdir().expect("tempdir");
-        let socket_path = tempdir.path().join("mock-worker.sock");
-        let listener = UnixListener::bind(&socket_path).expect("bind mock unix socket");
-        let server = start_mock_server(
-            listener,
+        Self::start_inner(
+            process_id,
             MockServerOptions {
                 accept_acpi_shutdown,
                 halt_on_shutdown,
+                hang_teardown: false,
             },
-        );
+            on_event,
+        )
+    }
+
+    /// Starts a server that never answers `TeardownVm` or `Quit`.
+    pub(crate) fn start_hung_teardown(process_id: u32) -> Self {
+        Self::start_inner(
+            process_id,
+            MockServerOptions {
+                accept_acpi_shutdown: true,
+                halt_on_shutdown: true,
+                hang_teardown: true,
+            },
+            None,
+        )
+    }
+
+    fn start_inner(
+        process_id: u32,
+        options: MockServerOptions,
+        on_event: Option<WorkerEventCallback>,
+    ) -> Self {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let socket_path = tempdir.path().join("mock-worker.sock");
+        let listener = UnixListener::bind(&socket_path).expect("bind mock unix socket");
+        let server = start_mock_server(listener, options);
         let worker = start_mock_worker(process_id, socket_path, on_event);
 
         Self {
