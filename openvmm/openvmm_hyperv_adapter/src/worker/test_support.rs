@@ -382,7 +382,8 @@ fn start_mock_worker(
     socket_path: PathBuf,
     on_event: Option<WorkerEventCallback>,
 ) -> OpenVmmWorker {
-    let driver = start_vm_driver("test").expect("start mock VM driver");
+    let driver =
+        start_vm_driver(Arc::new(VmTrace::new("test".into()))).expect("start mock VM driver");
     let client = build_rpc_client(&driver, &socket_path);
     OpenVmmWorker::from_test_connection(process_id, client, driver, socket_path, on_event)
 }

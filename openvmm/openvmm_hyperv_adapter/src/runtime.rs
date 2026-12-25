@@ -51,17 +51,24 @@ const _: () = assert!(AtomicCell::<RetiredThread>::is_lock_free());
 
 /// Each VM has its own pool. The driver and its outstanding tasks keep the
 /// scheduler alive until the last callback returns.
-pub(crate) fn start_vm_driver(vm_id: &str) -> io::Result<DefaultDriver> {
+pub(crate) fn start_vm_driver(trace: Arc<VmTrace>) -> io::Result<DefaultDriver> {
     let pool = DefaultPool::new();
     let driver = pool.driver();
     let (tx, rx) = mpsc::channel();
-    let builder = std::thread::Builder::new().name(format!("openvmm-hyperv-{vm_id}"));
+    let builder = std::thread::Builder::new().name(format!("openvmm-hyperv-{}", trace.vm_id));
     UNJOINED.fetch_add(1, Ordering::Relaxed);
     let thread = builder
         .spawn(move || {
             let _retire = RetireOnExit(rx);
             ON_RUNTIME_THREAD.set(true);
-            pool.run();
+            // A task started without `spawn_contained` can still panic, which
+            // ends the pool. Report it while this VM's trace is at hand.
+            if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| pool.run())) {
+                trace.error(format_args!(
+                    "IOCP thread panicked: {}",
+                    panic_payload_to_string(payload)
+                ));
+            }
         })
         .inspect_err(|_| {
             UNJOINED.fetch_sub(1, Ordering::Release);
@@ -85,7 +92,7 @@ impl Drop for RetireOnExit {
 fn join_retired(thread: RetiredThread) {
     if let Some(thread) = thread {
         if thread.join().is_err() {
-            tracing::error!("OpenVMM adapter IOCP thread panicked");
+            VmTrace::new(String::new()).error("IOCP thread exited with a panic");
         }
         UNJOINED.fetch_sub(1, Ordering::Release);
     }
@@ -318,8 +325,8 @@ mod tests {
     // Expected: The VM's IOCP thread survives and runs the next task.
     #[test]
     fn contained_panic_leaves_pool_running() {
-        let driver = start_vm_driver("contain").expect("start driver");
         let trace = Arc::new(VmTrace::new("contain".into()));
+        let driver = start_vm_driver(Arc::clone(&trace)).expect("start driver");
         let (tx, rx) = mpsc::channel();
         spawn_contained(&driver, Arc::clone(&trace), "panics", async {
             panic!("contained test panic");
@@ -338,7 +345,7 @@ mod tests {
     // busy until the callback returns and the pool exits.
     #[test]
     fn quiesce_refuses_runtime_thread_then_joins_once_idle() {
-        let driver = start_vm_driver("quiesce").expect("start driver");
+        let driver = start_vm_driver(test_trace("quiesce")).expect("start driver");
         let (tx, rx) = mesh::oneshot();
         let (resume, wait) = mesh::oneshot();
         driver
@@ -368,7 +375,7 @@ mod tests {
         let alive = Arc::new(());
         let mut drivers = Vec::new();
         for _ in 0..8 {
-            let driver = start_vm_driver("retire").expect("start driver");
+            let driver = start_vm_driver(test_trace("retire")).expect("start driver");
             let token = Arc::clone(&alive);
             futures::executor::block_on(driver.spawn("track-exit", async move {
                 UNTIL_EXIT.with(|cell| cell.set(token).expect("new VM thread"));
@@ -384,6 +391,10 @@ mod tests {
             drop(drivers);
             check();
         });
+    }
+
+    fn test_trace(vm_id: &str) -> Arc<VmTrace> {
+        Arc::new(VmTrace::new(vm_id.into()))
     }
 
     fn wait_for_quiescence() {

@@ -253,7 +253,7 @@ two log files for each worker.
   for a caught panic, has an empty `VmId`.
 - **Registration:** Each worker registers the provider and releases it
   before the DLL can be unloaded. The DLL installs no `tracing` subscriber,
-  so `tracing` output from the adapter and its libraries is discarded.
+  so `tracing` output from the libraries it uses is discarded.
 - **Log files:** The adapter writes these to the log directory that the
   host passes to `api.createWorker`:
   - `com2-<VmId>.log`: the guest's COM2 output from the latest launch, up

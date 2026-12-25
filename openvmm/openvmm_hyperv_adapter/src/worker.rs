@@ -957,7 +957,7 @@ fn launch_worker_process(
     config: &WorkerConfig,
     paths: &WorkerLaunchPaths,
 ) -> Result<SpawnedWorker, LaunchError> {
-    let driver = start_vm_driver(&config.trace.vm_id).map_err(LaunchError::StartDriver)?;
+    let driver = start_vm_driver(Arc::clone(&config.trace)).map_err(LaunchError::StartDriver)?;
     let spawned = launch_worker_child(config, paths)?;
     let process_id = spawned.process_id;
     let process_handle = win32::duplicate_handle_owned(spawned.process_handle.as_handle())
