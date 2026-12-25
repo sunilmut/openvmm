@@ -5,6 +5,7 @@
 //! the payload size limit, and the byte order mark.
 
 use super::*;
+use crate::error::ErrorChain;
 use serde_json::Value;
 use serde_json::json;
 
@@ -135,7 +136,7 @@ fn sample_vm() -> HcsVirtualMachine {
 fn assert_parse_error(json: &[u8], expected: &str) {
     let message = match parse_hcs_compute_system(json) {
         Ok(_) => panic!("expected an error containing {expected:?}, got success"),
-        Err(err) => format!("{err:#}"),
+        Err(err) => ErrorChain(&err).to_string(),
     };
 
     assert!(

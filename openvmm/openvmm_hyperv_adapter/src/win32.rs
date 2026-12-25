@@ -42,7 +42,9 @@ use std::os::windows::io::FromRawHandle as _;
 use std::os::windows::io::IntoRawHandle as _;
 use std::os::windows::io::OwnedHandle;
 use std::path::Path;
+use std::path::PathBuf;
 use std::ptr;
+use thiserror::Error;
 use windows_sys::Win32::Foundation::E_FAIL;
 use windows_sys::Win32::Foundation::E_INVALIDARG;
 use windows_sys::Win32::Foundation::E_NOINTERFACE;
@@ -119,9 +121,60 @@ const PIPE_PREFIX: &str = r"\\.\pipe\";
 /// in UTF-8 bytes, which is never fewer than the UTF-16 units Windows counts.
 const MAX_PIPE_NAME_BYTES: usize = 256;
 
-/// Builds an [`io::ErrorKind::InvalidInput`] error with a fixed message.
-fn invalid_input(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
+/// Failure that a helper in this module detects itself, rather than one that a
+/// Win32 call reports. Helpers return it inside an [`io::Error`] with the
+/// matching [`io::ErrorKind`].
+#[derive(Debug, Error)]
+enum HelperError {
+    #[error("named pipe path is not valid UTF-8")]
+    PipePathNotUtf8,
+    #[error("named pipe path must start with '\\\\.\\pipe\\'")]
+    PipePathPrefix,
+    #[error("named pipe name is too long")]
+    PipeNameTooLong,
+    #[error("named pipe name contains disallowed path characters")]
+    PipeNameCharacters,
+    #[error("invalid Windows handle")]
+    InvalidHandle,
+    #[error("invalid VM SID string")]
+    InvalidVmSid,
+    #[error("TokenUser returned null SID")]
+    NullTokenSid,
+    #[error("unexpected SID format from token")]
+    UnexpectedSidFormat,
+    #[error("unexpected TokenUser buffer size")]
+    TokenUserBufferSize,
+    #[error("SID string contained invalid UTF-16")]
+    SidStringNotUtf16,
+    #[error("security descriptor has no DACL")]
+    NoDacl,
+    #[error("refusing to operate on reparse point '{}'", .0.display())]
+    ReparsePoint(PathBuf),
+}
+
+impl HelperError {
+    fn kind(&self) -> io::ErrorKind {
+        match self {
+            Self::PipePathNotUtf8
+            | Self::PipePathPrefix
+            | Self::PipeNameTooLong
+            | Self::PipeNameCharacters
+            | Self::InvalidHandle
+            | Self::InvalidVmSid => io::ErrorKind::InvalidInput,
+            Self::ReparsePoint(_) => io::ErrorKind::PermissionDenied,
+            Self::NullTokenSid
+            | Self::UnexpectedSidFormat
+            | Self::TokenUserBufferSize
+            | Self::SidStringNotUtf16
+            | Self::NoDacl => io::ErrorKind::Other,
+        }
+    }
+}
+
+impl From<HelperError> for io::Error {
+    fn from(err: HelperError) -> Self {
+        io::Error::new(err.kind(), err)
+    }
 }
 
 /// Returns the name after the `\\.\pipe\` prefix (compared case-insensitively),
@@ -137,22 +190,18 @@ fn strip_pipe_prefix(raw: &str) -> Option<&str> {
 /// Validates that `pipe_path` is a local Win32 named pipe path (`\\.\pipe\<name>`)
 /// with a single safe pipe name segment and no path traversal characters.
 pub fn validate_named_pipe_path(pipe_path: &Path) -> io::Result<()> {
-    let raw = pipe_path
-        .to_str()
-        .ok_or_else(|| invalid_input("named pipe path is not valid UTF-8"))?;
+    let raw = pipe_path.to_str().ok_or(HelperError::PipePathNotUtf8)?;
 
     let name = strip_pipe_prefix(raw)
         .filter(|name| !name.is_empty())
-        .ok_or_else(|| invalid_input("named pipe path must start with '\\\\.\\pipe\\'"))?;
+        .ok_or(HelperError::PipePathPrefix)?;
 
     // The name must be a single segment: no separators, NULs, or `..`.
     if name.len() > MAX_PIPE_NAME_BYTES {
-        return Err(invalid_input("named pipe name is too long"));
+        return Err(HelperError::PipeNameTooLong.into());
     }
     if name.contains(['\\', '/', '\0']) || name.contains("..") {
-        return Err(invalid_input(
-            "named pipe name contains disallowed path characters",
-        ));
+        return Err(HelperError::PipeNameCharacters.into());
     }
 
     Ok(())
@@ -205,14 +254,20 @@ pub const fn hr_from_win32(code: u32) -> HRESULT {
     }
 }
 
-/// Maps an `anyhow::Error` to an `HRESULT`, preserving Win32 OS error codes when present.
-pub fn hr_from_error(err: &anyhow::Error) -> HRESULT {
-    for cause in err.chain() {
-        if let Some(io_err) = cause.downcast_ref::<io::Error>() {
-            if let Some(raw) = io_err.raw_os_error() {
-                return hr_from_win32(raw as u32);
-            }
+/// Maps an error to an `HRESULT`.
+///
+/// Returns the `HRESULT` of the first Win32 OS error in the `source()`
+/// chain of `err`, or `E_FAIL` when the chain has none.
+pub fn hr_from_error(err: &(dyn std::error::Error + 'static)) -> HRESULT {
+    let mut cause = Some(err);
+    while let Some(err) = cause {
+        if let Some(raw) = err
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error)
+        {
+            return hr_from_win32(raw as u32);
         }
+        cause = err.source();
     }
     HR_FAIL
 }
@@ -239,7 +294,7 @@ pub fn duplicate_handle_raw(source: BorrowedHandle<'_>) -> io::Result<HANDLE> {
 /// `raw` must be a valid Windows handle in the current process.
 pub unsafe fn duplicate_raw_handle_owned(raw: HANDLE) -> io::Result<OwnedHandle> {
     if raw.is_null() || raw == INVALID_HANDLE_VALUE {
-        return Err(invalid_input("invalid Windows handle"));
+        return Err(HelperError::InvalidHandle.into());
     }
     // SAFETY: Caller guarantees `raw` is a valid live handle for this call.
     let borrowed = unsafe { BorrowedHandle::borrow_raw(raw) };
@@ -282,13 +337,13 @@ pub fn get_token_user_sid_string(token: BorrowedHandle<'_>) -> io::Result<String
     // `TOKEN_USER`.
     let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
     if sid.is_null() {
-        return Err(io::Error::other("TokenUser returned null SID"));
+        return Err(HelperError::NullTokenSid.into());
     }
 
     // SAFETY: `sid` points into `buf`, which outlives this call.
     let sid_str = unsafe { sid_to_string(sid) }?;
     if !is_valid_sid_string(&sid_str) {
-        return Err(io::Error::other("unexpected SID format from token"));
+        return Err(HelperError::UnexpectedSidFormat.into());
     }
 
     Ok(sid_str)
@@ -313,7 +368,7 @@ fn query_token_user(token: BorrowedHandle<'_>) -> io::Result<Vec<u64>> {
         }
     }
     if needed < size_of::<TOKEN_USER>() as u32 {
-        return Err(io::Error::other("unexpected TokenUser buffer size"));
+        return Err(HelperError::TokenUserBufferSize.into());
     }
 
     let words = (needed as usize).div_ceil(size_of::<u64>());
@@ -361,7 +416,7 @@ unsafe fn sid_to_string(sid: PSID) -> io::Result<String> {
     // SAFETY: `sid_wstr` has `len` valid UTF-16 units.
     let units = unsafe { std::slice::from_raw_parts(sid_wstr, len) };
 
-    String::from_utf16(units).map_err(|_| io::Error::other("SID string contained invalid UTF-16"))
+    String::from_utf16(units).map_err(|_| HelperError::SidStringNotUtf16.into())
 }
 
 /// Rejects an existing filesystem path if it is an NTFS symlink, junction, or
@@ -386,10 +441,7 @@ pub fn reject_reparse_point(path: &Path) -> io::Result<()> {
     }
 
     if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("refusing to operate on reparse point '{}'", path.display()),
-        ));
+        return Err(HelperError::ReparsePoint(path.to_owned()).into());
     }
 
     Ok(())
@@ -404,7 +456,7 @@ fn build_protected_directory_sddl(vm_sid: Option<&str>) -> io::Result<String> {
     match vm_sid {
         Some(sid) => {
             if !is_valid_sid_string(sid) {
-                return Err(invalid_input("invalid VM SID string"));
+                return Err(HelperError::InvalidVmSid.into());
             }
             Ok(format!("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;{sid})"))
         }
@@ -476,7 +528,7 @@ fn dacl_of(sd: &LocalSecurityDescriptor) -> io::Result<*mut ACL> {
         return Err(io::Error::last_os_error());
     }
     if dacl_present == 0 {
-        return Err(io::Error::other("security descriptor has no DACL"));
+        return Err(HelperError::NoDacl.into());
     }
 
     Ok(dacl)
