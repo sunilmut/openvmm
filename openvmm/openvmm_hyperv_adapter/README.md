@@ -191,6 +191,8 @@ on that VM's pool. A ready TTRPC call, process wait, or timer wakes the
 waiting task.
 Scheduling within a VM is cooperative, so a blocking callback can stall
 that VM. Other VMs run independently and their callbacks can run concurrently.
+A panic ends only the task that raised it. That task's pending callback
+reports `E_UNEXPECTED` or `E_ABORT`.
 
 The pool and its thread exit after the last driver and task are dropped;
 [Unload](#unload) describes how the host waits for them.
@@ -251,7 +253,7 @@ two log files for each worker.
   for a caught panic, has an empty `VmId`.
 - **Registration:** Each worker registers the provider and releases it
   before the DLL can be unloaded. The DLL installs no `tracing` subscriber,
-  so `tracing` output from the adapter and its libraries is discarded.
+  so `tracing` output from the libraries it uses is discarded.
 - **Log files:** The adapter writes these to the log directory that the
   host passes to `api.createWorker`:
   - `com2-<VmId>.log`: the guest's COM2 output from the latest launch, up
@@ -327,9 +329,14 @@ cargo xtask fmt --pass lints
 cargo clippy -p openvmm_hyperv_adapter --no-deps --all-targets -- -D warnings
 cargo doc --no-deps -p openvmm_hyperv_adapter
 cargo test -p openvmm_hyperv_adapter
-cargo build --release -p openvmm_hyperv_adapter
+cargo build --profile hyperv-adapter-release -p openvmm_hyperv_adapter
 ```
+
+Build the DLL with the `hyperv-adapter-dev` or `hyperv-adapter-release`
+profile. They set `panic = 'unwind'`, so a panic in the adapter becomes an
+error `HRESULT` for the host. The workspace's `dev` and `release` profiles
+abort the host process instead.
 
 Key outputs:
 
-- `target\debug\openvmm_hyperv_adapter.dll` / `target\release\openvmm_hyperv_adapter.dll` (ABI entry point: `OpenVmmHyperVGetApi`)
+- `target\hyperv-adapter-dev\openvmm_hyperv_adapter.dll` / `target\hyperv-adapter-release\openvmm_hyperv_adapter.dll` (ABI entry point: `OpenVmmHyperVGetApi`)

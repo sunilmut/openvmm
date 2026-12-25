@@ -73,9 +73,6 @@ const CHILD_EXIT_TIMEOUT_MS: u32 = 10_000;
 /// violation, and not a code that the child chose.
 const FIRST_CRASH_EXIT_CODE: u32 = 0x8000_0000;
 
-/// The exit code that a test passes to `terminate_process`.
-const TERMINATE_EXIT_CODE: u32 = 0x00D1_ED00;
-
 /// `ping.exe` arguments that keep it running for about two minutes, far longer
 /// than any test waits for it.
 const LONG_PING_ARGS: [&str; 3] = ["-n", "120", "127.0.0.1"];
@@ -884,44 +881,6 @@ fn encode_wide_nul_appends_a_terminator() {
     assert_eq!(encode("\u{1F600}"), [0xD83D, 0xDE00, 0]);
 }
 
-// Test: Quoting arguments that need no quotes, and arguments with a space, a
-// tab, quotes, and backslashes before a quote or at the end.
-// Expected: The output follows the `CommandLineToArgvW` rules: it is quoted
-// only when needed, and backslashes are doubled only before a quote.
-#[test]
-fn quote_windows_arg_follows_command_line_to_argv_rules() {
-    const CASES: [(&str, &str); 8] = [
-        ("plain", "plain"),
-        ("", r#""""#),
-        ("two words", r#""two words""#),
-        ("tab\tseparated", "\"tab\tseparated\""),
-        (r#"say "hi""#, r#""say \"hi\"""#),
-        (r"C:\dir\file", r"C:\dir\file"),
-        (r"C:\my dir\", r#""C:\my dir\\""#),
-        (r#"a\"b c"#, r#""a\\\"b c""#),
-    ];
-
-    for (arg, expected) in CASES {
-        let quoted = quote_windows_arg(OsStr::new(arg));
-
-        assert_eq!(quoted, expected, "quoting {arg:?}");
-    }
-}
-
-// Test: Building a command line from an executable path and an argument that
-// both contain spaces.
-// Expected: Each part is quoted on its own, and single spaces separate them.
-#[test]
-fn build_command_line_quotes_each_part_separately() {
-    let exe = Path::new(r"C:\Program Files\openvmm\openvmm.exe");
-    let args = [OsStr::new("--rpc"), OsStr::new(r"path=C:\a b\s.sock")];
-
-    assert_eq!(
-        build_command_line(exe, &args),
-        r#""C:\Program Files\openvmm\openvmm.exe" --rpc "path=C:\a b\s.sock""#
-    );
-}
-
 // Test: Launching this test binary with an option it rejects. It runs in a
 // protected run directory, and its stderr goes to a log file that the parent
 // closes after the spawn.
@@ -997,22 +956,4 @@ fn dropping_the_job_kills_the_worker_process() {
         wait_for_exit(process.as_handle(), CHILD_EXIT_TIMEOUT_MS),
         "child outlived its job"
     );
-}
-
-// Test: Terminating a long-running child with a distinctive exit code.
-// Expected: The child exits, and `try_get_exit_code` reports that code.
-#[test]
-fn terminate_process_ends_the_process_with_the_requested_exit_code() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let spawned = spawn_long_running_child(dir.path());
-    let process = spawned.process_handle.as_handle();
-
-    terminate_process(process, TERMINATE_EXIT_CODE).expect("terminate the child");
-
-    assert!(
-        wait_for_exit(process, CHILD_EXIT_TIMEOUT_MS),
-        "the child did not exit"
-    );
-    let exit_code = try_get_exit_code(process).expect("query exit code");
-    assert_eq!(exit_code, Some(TERMINATE_EXIT_CODE));
 }

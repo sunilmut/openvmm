@@ -10,21 +10,22 @@ rust-version.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(windows)'.dependencies]
-crossbeam-utils.workspace = true
-futures.workspace = true
-getrandom.workspace = true
+openvmm_ttrpc_vmservice.workspace = true
+vmswitch.workspace = true
+
 guid.workspace = true
 mesh.workspace = true
 mesh_rpc.workspace = true
-openvmm_ttrpc_vmservice.workspace = true
 pal.workspace = true
 pal_async.workspace = true
+
+crossbeam-utils.workspace = true
+futures.workspace = true
+getrandom.workspace = true
 parking_lot.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["std"] }
 thiserror.workspace = true
-tracing.workspace = true
-vmswitch.workspace = true
 win_etw_provider.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
@@ -37,8 +38,9 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
-tempfile.workspace = true
 unix_socket.workspace = true
+
+tempfile.workspace = true
 
 [lints]
 workspace = true

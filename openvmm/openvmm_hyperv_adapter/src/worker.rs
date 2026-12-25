@@ -15,7 +15,7 @@
 //! - Async COM2 capture uses `pal_async::pipe::PolledPipe` and `PolledTimer`
 //!   without an extra thread; `openvmm.exe` stderr goes straight to an
 //!   inherited log file handle.
-//! - Async child exit waiting uses `pal_async::wait::PolledWait<OwnedHandle>`
+//! - Async child exit waiting uses `pal_async::wait::PolledWait<Process>`
 //!   and `PolledTimer` with zero sleep-polling loops.
 //! - Teardown is explicit: [`OpenVmmWorker::destroy`] stops the actor, tears
 //!   down the VM, and waits for every per-VM task, after which no callback
@@ -27,6 +27,7 @@ use crate::config::SerialPipeMode;
 use crate::config::WorkerConfig;
 use crate::error::ErrorChain;
 use crate::runtime::drain_com2_pipe_async;
+use crate::runtime::spawn_contained;
 use crate::runtime::start_vm_driver;
 use crate::trace::VmTrace;
 use crate::win32;
@@ -40,9 +41,9 @@ use mesh_rpc::Client;
 use mesh_rpc::client::ClientBuilder;
 use mesh_rpc::client::UnixDialier;
 use openvmm_ttrpc_vmservice as vmservice;
+use pal::windows::Process;
 use pal::windows::job::Job;
 use pal_async::DefaultDriver;
-use pal_async::task::Spawn as _;
 use pal_async::task::Task;
 use pal_async::timer::PolledTimer;
 use pal_async::wait::PolledWait;
@@ -519,13 +520,6 @@ pub enum QueryError {
     UnknownState(i32),
 }
 
-impl QueryError {
-    /// Returns the HRESULT reported to the host.
-    pub fn hr(&self) -> HRESULT {
-        win32::hr_from_error(self)
-    }
-}
-
 /// Why a worker handle could not be duplicated.
 #[derive(Debug, Error)]
 pub enum HandleError {
@@ -659,7 +653,7 @@ impl Drop for RuntimeDirGuard {
 /// child exits), and removes its per-VM runtime directory if initialization
 /// fails or its future is cancelled before ownership moves into the actor task.
 struct ChildInitGuard {
-    process_wait: Option<PolledWait<OwnedHandle>>,
+    process_wait: Option<PolledWait<Process>>,
     job_handle: Option<Job>,
     switch_ports: Vec<vmswitch::kernel::SwitchPort>,
     dir_guard: Option<RuntimeDirGuard>,
@@ -669,7 +663,7 @@ impl ChildInitGuard {
     fn disarm(
         mut self,
     ) -> (
-        Option<PolledWait<OwnedHandle>>,
+        Option<PolledWait<Process>>,
         Option<Job>,
         Vec<vmswitch::kernel::SwitchPort>,
         PathBuf,
@@ -693,7 +687,7 @@ impl ChildInitGuard {
 impl Drop for ChildInitGuard {
     fn drop(&mut self) {
         if let Some(wait) = self.process_wait.take() {
-            let _ = win32::terminate_process(wait.get().as_handle(), 1);
+            let _ = wait.get().kill(1);
             drop(wait);
             self.job_handle.take();
             // Release kernel VMSwitch DIO ports only after terminating child/job.
@@ -724,7 +718,7 @@ struct SpawnedWorker {
     process_id: u32,
     process_handle: OwnedHandle,
     job_handle: Job,
-    process_wait: PolledWait<OwnedHandle>,
+    process_wait: PolledWait<Process>,
     driver: DefaultDriver,
 }
 
@@ -967,7 +961,7 @@ fn launch_worker_process(
     config: &WorkerConfig,
     paths: &WorkerLaunchPaths,
 ) -> Result<SpawnedWorker, LaunchError> {
-    let driver = start_vm_driver(&config.trace.vm_id).map_err(LaunchError::StartDriver)?;
+    let driver = start_vm_driver(Arc::clone(&config.trace)).map_err(LaunchError::StartDriver)?;
     let spawned = launch_worker_child(config, paths)?;
     let process_id = spawned.process_id;
     let process_handle = win32::duplicate_handle_owned(spawned.process_handle.as_handle())
@@ -975,8 +969,8 @@ fn launch_worker_process(
     config
         .trace
         .info(format_args!("Launched openvmm.exe PID={process_id}"));
-    let process_wait =
-        PolledWait::new(&driver, spawned.process_handle).map_err(LaunchError::ProcessWait)?;
+    let process_wait = PolledWait::new(&driver, Process::from(spawned.process_handle))
+        .map_err(LaunchError::ProcessWait)?;
     Ok(SpawnedWorker {
         process_id,
         process_handle,
@@ -1091,17 +1085,23 @@ fn build_actor_start(
 
 fn create_event_forwarder(
     driver: &DefaultDriver,
+    trace: &Arc<VmTrace>,
     callback: Option<WorkerEventCallback>,
     name_suffix: &str,
 ) -> (Option<mesh::Sender<WorkerEvent>>, Option<Task<()>>) {
     match callback {
         Some(callback) => {
             let (tx, mut rx) = mesh::channel::<WorkerEvent>();
-            let task = driver.spawn(format!("openvmm-events-{name_suffix}"), async move {
-                while let Some(event) = rx.next().await {
-                    callback(event);
-                }
-            });
+            let task = spawn_contained(
+                driver,
+                Arc::clone(trace),
+                format!("openvmm-events-{name_suffix}"),
+                async move {
+                    while let Some(event) = rx.next().await {
+                        callback(event);
+                    }
+                },
+            );
             (Some(tx), Some(task))
         }
         None => (None, None),
@@ -1185,7 +1185,7 @@ fn create_actor_components(
     let query = create_query_client(driver, &init);
     let (req_tx, req_rx) = mesh::channel();
     let (control_tx, control_rx) = mesh::channel();
-    let (event_tx, event_task) = create_event_forwarder(driver, on_event, name_suffix);
+    let (event_tx, event_task) = create_event_forwarder(driver, &trace, on_event, name_suffix);
     let actor = build_worker_actor(
         init,
         name_suffix,
@@ -1196,7 +1196,12 @@ fn create_actor_components(
             control_rx,
         },
     );
-    let actor_task = driver.spawn(format!("openvmm-worker-{name_suffix}"), actor.run());
+    let actor_task = spawn_contained(
+        driver,
+        Arc::clone(&trace),
+        format!("openvmm-worker-{name_suffix}"),
+        actor.run(),
+    );
 
     ActorComponents {
         trace,
@@ -1260,6 +1265,12 @@ impl OpenVmmWorker {
 
     pub(crate) fn driver(&self) -> &DefaultDriver {
         &self.driver
+    }
+
+    /// Returns the VM's trace, for failures that the adapter detects outside
+    /// the worker.
+    pub(crate) fn trace(&self) -> &Arc<VmTrace> {
+        &self.trace
     }
 
     #[cfg(test)]
@@ -1410,7 +1421,7 @@ struct Com2Capture {
 
 struct ActorInit {
     client: Client,
-    process_wait: Option<PolledWait<OwnedHandle>>,
+    process_wait: Option<PolledWait<Process>>,
     job: Option<Job>,
     switch_ports: Vec<vmswitch::kernel::SwitchPort>,
     /// `None` when the VM already exists (test connections).
@@ -1443,7 +1454,7 @@ enum Wake {
 struct WorkerActor {
     driver: DefaultDriver,
     client: Arc<Client>,
-    process_wait: Option<PolledWait<OwnedHandle>>,
+    process_wait: Option<PolledWait<Process>>,
     job: Option<Job>,
     switch_ports: Vec<vmswitch::kernel::SwitchPort>,
     create_req: Option<vmservice::CreateVmRequest>,
@@ -1800,7 +1811,9 @@ impl WorkerActor {
     fn on_vm_created(&mut self) {
         self.wait_vm = Some(self.client.call().start(vmservice::Vm::WaitVm, ()));
         if let Some(com2) = self.com2.take() {
-            self.com2_task = Some(self.driver.spawn(
+            self.com2_task = Some(spawn_contained(
+                &self.driver,
+                self.trace.clone(),
                 format!("openvmm-com2-{}", self.name_suffix),
                 drain_com2_pipe_async(
                     self.driver.clone(),
@@ -2167,7 +2180,7 @@ fn build_rpc_client(driver: &DefaultDriver, socket_path: &Path) -> Client {
 
 async fn wait_or_kill_process_async(
     driver: &DefaultDriver,
-    mut process_wait: PolledWait<OwnedHandle>,
+    mut process_wait: PolledWait<Process>,
     timeout: Duration,
     trace: &VmTrace,
 ) {
@@ -2183,10 +2196,10 @@ async fn wait_or_kill_process_async(
     if timed_out {
         trace.warn("openvmm.exe did not exit within timeout; killing");
 
-        // TODO: log a `terminate_process` failure and bound the wait below.
+        // TODO: log a `Process::kill` failure and bound the wait below.
         // If termination fails, this wait has no timeout and can block the
         // actor indefinitely.
-        let _ = win32::terminate_process(process_wait.get().as_handle(), 1);
+        let _ = process_wait.get().kill(1);
         let _ = process_wait.wait().await;
     }
 }

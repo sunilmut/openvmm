@@ -18,9 +18,8 @@
 
 // UNSAFETY: Calling Windows C APIs not wrapped directly by `pal::windows`
 // (`WaitNamedPipeW`, `GetTokenInformation`, `ConvertSidToStringSidW`,
-// `SetNamedSecurityInfoW`, `GetSecurityDescriptorDacl`, `GetFileAttributesW`,
-// `DuplicateTokenEx`, `AdjustTokenPrivileges`, `GetExitCodeProcess`,
-// `TerminateProcess`).
+// `SetNamedSecurityInfoW`, `GetSecurityDescriptorDacl`, `DuplicateTokenEx`,
+// `AdjustTokenPrivileges`, `GetExitCodeProcess`).
 #![expect(unsafe_code)]
 
 use pal::windows::BorrowedHandleExt as _;
@@ -35,6 +34,7 @@ use pal::windows::security::create_directory_with_security;
 use std::ffi::OsStr;
 use std::io;
 use std::os::windows::ffi::OsStrExt as _;
+use std::os::windows::fs::MetadataExt as _;
 use std::os::windows::io::AsHandle as _;
 use std::os::windows::io::AsRawHandle as _;
 use std::os::windows::io::BorrowedHandle;
@@ -87,14 +87,11 @@ use windows_sys::Win32::Security::TOKEN_USER;
 use windows_sys::Win32::Security::TokenPrimary;
 use windows_sys::Win32::Security::TokenUser;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-use windows_sys::Win32::Storage::FileSystem::GetFileAttributesW;
-use windows_sys::Win32::Storage::FileSystem::INVALID_FILE_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::SECURITY_ANONYMOUS;
 use windows_sys::Win32::Storage::FileSystem::SECURITY_SQOS_PRESENT;
 use windows_sys::Win32::System::Pipes::NMPWAIT_NOWAIT;
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
-use windows_sys::Win32::System::Threading::TerminateProcess;
 use windows_sys::core::HRESULT;
 use windows_sys::core::PWSTR;
 
@@ -432,15 +429,12 @@ pub fn reject_reparse_point(path: &Path) -> io::Result<()> {
     // TODO: also reject reparse points in the ancestors of `path`, or open the
     // final handle with `FILE_FLAG_OPEN_REPARSE_POINT` and verify it, so callers
     // do not have to trust every ancestor directory.
-    let wide = encode_wide_nul(path.as_os_str());
-    // SAFETY: `wide` is a NUL-terminated UTF-16 path string.
-    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
-    if attrs == INVALID_FILE_ATTRIBUTES {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
         // Path does not exist yet (or is inaccessible); not an existing reparse point.
         return Ok(());
-    }
+    };
 
-    if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(HelperError::ReparsePoint(path.to_owned()).into());
     }
 
@@ -672,58 +666,6 @@ fn primary_launch_token(token: BorrowedHandle<'_>) -> io::Result<OwnedHandle> {
     duplicate_primary_token(token)
 }
 
-/// Quotes `arg` so that `CommandLineToArgvW` and the C runtime parse it back as
-/// a single argument: backslashes are doubled only when they precede a quote
-/// (or the closing quote), and embedded quotes are escaped.
-fn quote_windows_arg(arg: &OsStr) -> String {
-    let s = arg.to_string_lossy();
-    if !s.is_empty() && !s.bytes().any(|b| b == b' ' || b == b'\t' || b == b'"') {
-        return s.into_owned();
-    }
-
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-
-    // Backslashes are buffered until the next character shows whether they
-    // need escaping.
-    let mut backslashes = 0usize;
-    for ch in s.chars() {
-        if ch == '\\' {
-            backslashes += 1;
-        } else if ch == '"' {
-            for _ in 0..(backslashes * 2 + 1) {
-                out.push('\\');
-            }
-            out.push('"');
-            backslashes = 0;
-        } else {
-            for _ in 0..backslashes {
-                out.push('\\');
-            }
-            backslashes = 0;
-            out.push(ch);
-        }
-    }
-
-    // Trailing backslashes would otherwise escape the closing quote.
-    for _ in 0..(backslashes * 2) {
-        out.push('\\');
-    }
-    out.push('"');
-    out
-}
-
-/// Builds the `CreateProcess` command line: `exe_path` followed by `args`, each
-/// quoted with [`quote_windows_arg`].
-fn build_command_line(exe_path: &Path, args: &[&OsStr]) -> String {
-    let mut cmdline = quote_windows_arg(exe_path.as_os_str());
-    for arg in args {
-        cmdline.push(' ');
-        cmdline.push_str(&quote_windows_arg(arg));
-    }
-    cmdline
-}
-
 /// Spawns `exe_path` with `args` inside a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
 /// Job Object using `pal::windows::process::Builder`, inheriting only `NUL`
 /// (stdin/stdout) and `stderr` (typically a per-launch log file, so no
@@ -744,14 +686,12 @@ pub fn spawn_worker_process(
     job.set_terminate_on_close()?;
 
     let primary_token = worker_token.map(primary_launch_token).transpose()?;
-    let cmdline = build_command_line(exe_path, args);
 
     // TODO: call `env_clear` and pass only the variables `openvmm.exe` needs.
     // The worker currently inherits the host environment, even when it runs
     // under a per-VM token.
-    let mut builder = ProcessBuilder::new(&cmdline);
+    let mut builder = ProcessBuilder::from_args(exe_path, args);
     builder
-        .application_name(exe_path)
         .current_directory(current_dir)
         .detached_process(true)
         .stdin(Stdio::Null)
@@ -801,15 +741,6 @@ pub fn try_get_exit_code(process: BorrowedHandle<'_>) -> io::Result<Option<u32>>
     } else {
         Ok(Some(code))
     }
-}
-
-/// Forcefully terminates `process` with `exit_code`.
-pub fn terminate_process(process: BorrowedHandle<'_>, exit_code: u32) -> io::Result<()> {
-    // SAFETY: `process` is a valid borrowed process handle.
-    if unsafe { TerminateProcess(process.as_raw_handle() as HANDLE, exit_code) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 /// Encodes an `OsStr` as a NUL-terminated UTF-16 vector.
