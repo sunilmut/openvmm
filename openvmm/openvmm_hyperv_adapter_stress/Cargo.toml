@@ -1,0 +1,32 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "openvmm_hyperv_adapter_stress"
+edition.workspace = true
+rust-version.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+futures.workspace = true
+mesh.workspace = true
+mesh_rpc.workspace = true
+openvmm_ttrpc_vmservice.workspace = true
+pal_async.workspace = true
+parking_lot.workspace = true
+unix_socket.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+guid.workspace = true
+openvmm_hyperv_adapter.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
