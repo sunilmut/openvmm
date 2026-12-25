@@ -136,6 +136,9 @@ typedef HRESULT(WINAPI* OpenVmmHyperVOpFn)(
 // Return values and callbacks carry only an HRESULT. The adapter writes the
 // reason for each failure to the host's ETW provider.
 typedef struct OpenVmmHyperVApiV1 {
+    // Set by the caller to the size of its table, at least
+    // `sizeof(OpenVmmHyperVApiV1)`. The adapter fills the V1 table and sets
+    // this field to the V1 size.
     uint32_t structSize;
     uint32_t abiVersion;
 
