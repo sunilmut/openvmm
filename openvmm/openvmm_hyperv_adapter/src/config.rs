@@ -493,6 +493,10 @@ pub struct WorkerConfig {
     pub smbios_system: Option<SmbiosSystemConfig>,
     /// Synthetic VMBus NICs attached to Hyper-V VMSwitch DIO ports.
     pub nics: Vec<NicConfig>,
+    /// Optional default Hyper-V socket bind SDDL for this VM.
+    pub hvsocket_bind_sddl: Option<String>,
+    /// Optional default Hyper-V socket connect SDDL for this VM.
+    pub hvsocket_connect_sddl: Option<String>,
     /// Optional per-VM Windows access token used to launch `openvmm.exe`.
     pub worker_process_token: Option<OwnedHandle>,
     /// Optional callback for unsolicited worker events (guest halt, worker exit).
@@ -814,6 +818,13 @@ impl WorkerConfig {
         let com1_pipe_path = com1_pipe_from_hcs(&devices);
         let scsi_disks = scsi_disks_from_hcs(&trace, devices.scsi)?;
         let nics = nics_from_hcs(devices.network_adapters)?;
+        let hvsocket = devices.hv_socket.and_then(|h| h.hv_socket_config);
+        let (hvsocket_bind_sddl, hvsocket_connect_sddl) = hvsocket.map_or((None, None), |c| {
+            (
+                trimmed(c.default_bind_security_descriptor.as_deref()).map(str::to_owned),
+                trimmed(c.default_connect_security_descriptor.as_deref()).map(str::to_owned),
+            )
+        });
 
         Ok(Self {
             trace,
@@ -830,6 +841,8 @@ impl WorkerConfig {
             stop_on_reset: vm.stop_on_reset,
             smbios_system,
             nics,
+            hvsocket_bind_sddl,
+            hvsocket_connect_sddl,
             worker_process_token: host.worker_process_token,
             on_event: host.on_event,
             restore_from_dir: host.restore_from_dir,
@@ -982,6 +995,11 @@ impl WorkerConfig {
                 .map(|guid| vmservice::HvSocketConfig {
                     path: String::new(),
                     windows_vm_id: guid.to_string(),
+                    windows_default_bind_sddl: self.hvsocket_bind_sddl.clone().unwrap_or_default(),
+                    windows_default_connect_sddl: self
+                        .hvsocket_connect_sddl
+                        .clone()
+                        .unwrap_or_default(),
                 });
 
         Ok(vmservice::VmConfig {

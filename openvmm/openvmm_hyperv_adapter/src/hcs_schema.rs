@@ -151,6 +151,29 @@ pub struct HcsDevices {
     pub com_ports: BTreeMap<String, HcsComPort>,
     /// Map of adapter key (friendly name or GUID) to synthetic NIC config.
     pub network_adapters: BTreeMap<String, HcsNetworkAdapter>,
+    /// Hyper-V socket settings.
+    pub hv_socket: Option<HcsHvSocket>,
+}
+
+/// HCS `Devices.HvSocket`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct HcsHvSocket {
+    /// Partition-wide Hyper-V socket settings.
+    pub hv_socket_config: Option<HcsHvSocketSystemConfig>,
+}
+
+/// HCS `Devices.HvSocket.HvSocketConfig`.
+///
+/// The adapter applies only the default security descriptors. `ServiceTable`
+/// is ignored.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct HcsHvSocketSystemConfig {
+    /// SDDL that controls which host callers may bind on this VM's ID.
+    pub default_bind_security_descriptor: Option<String>,
+    /// SDDL that controls which host callers may connect to this VM.
+    pub default_connect_security_descriptor: Option<String>,
 }
 
 /// HCS `Devices.Scsi[controller]`.

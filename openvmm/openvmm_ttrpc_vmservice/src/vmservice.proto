@@ -996,6 +996,12 @@ message HVSocketConfig {
     // registration via `\Device\VmbusProxy` and `\\.\VMBusPipe\partition\{<id>}`.
     // Mutually exclusive with `path`.
     string windows_vm_id = 2;
+    // Optional SDDL for host binds on `windows_vm_id`. Empty keeps the
+    // VMMS default, which denies binds from the host.
+    string windows_default_bind_sddl = 3;
+    // Optional SDDL for host connects to `windows_vm_id`. Empty keeps the
+    // VMMS default (SYSTEM, Administrators, Hyper-V Administrators).
+    string windows_default_connect_sddl = 4;
 }
 
 // SMBIOS (DMI) identity overrides, grouped by SMBIOS structure type to mirror

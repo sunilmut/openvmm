@@ -2980,9 +2980,17 @@ impl InitializedVm {
                 }
 
                 if let Some(hvsock_vm_id) = vmbus_cfg.windows_hvsock_vm_id {
+                    let security = vmbus_proxy::HvsocketSecurity {
+                        default_bind_sddl: vmbus_cfg.windows_hvsock_bind_sddl.as_deref(),
+                        default_connect_sddl: vmbus_cfg.windows_hvsock_connect_sddl.as_deref(),
+                    };
                     vmbus_pipe_partition = Some(
-                        vmbus_proxy::VmbusPipePartition::new(hvsock_vm_id, proxy.handle())
-                            .context("failed to register Windows AF_HYPERV hvsocket partition")?,
+                        vmbus_proxy::VmbusPipePartition::new(
+                            hvsock_vm_id,
+                            proxy.handle(),
+                            security,
+                        )
+                        .context("failed to register Windows AF_HYPERV hvsocket partition")?,
                     );
                 }
                 vmbus_proxy = Some(proxy);

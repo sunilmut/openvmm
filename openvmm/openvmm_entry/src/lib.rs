@@ -2306,6 +2306,10 @@ async fn vm_config_from_command_line(
             vmbusproxy_handle,
             #[cfg(windows)]
             windows_hvsock_vm_id: None,
+            #[cfg(windows)]
+            windows_hvsock_bind_sddl: None,
+            #[cfg(windows)]
+            windows_hvsock_connect_sddl: None,
         }),
         vtl2_vmbus: (with_hv && opt.vtl2).then_some(VmbusConfig {
             vsock_listener: vtl2_vsock_listener,

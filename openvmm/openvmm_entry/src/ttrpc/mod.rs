@@ -2129,6 +2129,12 @@ impl VmService {
                             .context("failed to open \\Device\\VmbusProxy for Windows AF_HYPERV")?,
                     );
                     vmbus.windows_hvsock_vm_id = Some(vm_id);
+                    vmbus.windows_hvsock_bind_sddl =
+                        (!hvsocket_config.windows_default_bind_sddl.is_empty())
+                            .then_some(hvsocket_config.windows_default_bind_sddl);
+                    vmbus.windows_hvsock_connect_sddl =
+                        (!hvsocket_config.windows_default_connect_sddl.is_empty())
+                            .then_some(hvsocket_config.windows_default_connect_sddl);
                 }
                 #[cfg(not(windows))]
                 {

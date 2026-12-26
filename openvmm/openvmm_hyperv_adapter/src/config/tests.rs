@@ -474,6 +474,36 @@ fn create_and_restore_requests_carry_guest_bvt_state_configuration() {
     );
 }
 
+// Test: An hcsshim-style `HvSocket.HvSocketConfig` with only a bind SDDL,
+// and a document without one.
+// Expected: The bind SDDL reaches the request; missing values stay empty so
+// the worker keeps its defaults.
+#[test]
+fn request_carries_hvsocket_default_security_descriptors() {
+    const BIND_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+    let mut vm = sample_vm();
+    vm["Devices"]["HvSocket"] = json!({
+        "HvSocketConfig": {
+            "DefaultBindSecurityDescriptor": BIND_SDDL,
+            "ServiceTable": {
+                "172dad59-976d-45f2-8b6c-6d1b13f2ac4d": { "AllowWildcardBinds": true },
+            },
+        },
+    });
+
+    let hvsocket = translate(vm, false)
+        .hvsocket_config
+        .expect("HvSocket config");
+    assert_eq!(hvsocket.windows_default_bind_sddl, BIND_SDDL);
+    assert!(hvsocket.windows_default_connect_sddl.is_empty());
+
+    let defaults = translate(sample_vm(), false)
+        .hvsocket_config
+        .expect("HvSocket config");
+    assert!(defaults.windows_default_bind_sddl.is_empty());
+    assert!(defaults.windows_default_connect_sddl.is_empty());
+}
+
 // Test: `StopOnReset` set to true and to false.
 // Expected: True makes a guest reset halt the VM; false sends no power actions.
 #[test]
