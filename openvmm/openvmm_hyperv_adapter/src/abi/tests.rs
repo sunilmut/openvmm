@@ -17,6 +17,7 @@ use std::time::Duration;
 use std::time::Instant;
 use test_with_tracing::test;
 use windows_sys::Win32::Foundation::ERROR_INVALID_STATE;
+use windows_sys::Win32::Foundation::STATUS_FAIL_FAST_EXCEPTION;
 
 const HEADER_U32_SIZE_ALIGN: [usize; 2] = [4, 4];
 const HEADER_HOST_PARAMS_SIZE_ALIGN: [usize; 2] = [40, 8];
@@ -892,6 +893,66 @@ fn ffi_try_catches_panics_and_returns_e_unexpected() {
         panic!("{PANIC_TEST_MESSAGE}");
     });
     assert_eq!(hr, win32::HR_UNEXPECTED);
+}
+
+/// Set in a child test process that is expected to fail fast.
+const FAIL_FAST_CHILD_ENV: &str = "OPENVMM_HYPERV_ADAPTER_FAIL_FAST_CHILD";
+
+fn in_fail_fast_child() -> bool {
+    std::env::var_os(FAIL_FAST_CHILD_ENV).is_some()
+}
+
+/// Runs the test `name` in a child process and returns its exit code.
+fn run_fail_fast_child(name: &str) -> Option<i32> {
+    let exe = std::env::current_exe().expect("current_exe");
+    std::process::Command::new(exe)
+        .args(["--exact", &format!("abi::tests::{name}"), "--nocapture"])
+        .env(FAIL_FAST_CHILD_ENV, "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("run child test")
+        .code()
+}
+
+// Test: Passing a context handle to a worker function.
+// Expected: The worker magic check fails fast; the call does not return.
+#[test]
+fn a_context_handle_passed_as_a_worker_fails_fast() {
+    if in_fail_fast_child() {
+        let raw = Arc::into_raw(test_context())
+            .cast_mut()
+            .cast::<OpenVmmHyperVWorker>();
+        let mut pid = 0;
+        // SAFETY: Breaks the contract on purpose; the check stops the call.
+        unsafe { abi_get_process_id(raw, &mut pid) };
+        std::process::exit(0);
+    }
+    assert_eq!(
+        run_fail_fast_child("a_context_handle_passed_as_a_worker_fails_fast"),
+        Some(STATUS_FAIL_FAST_EXCEPTION)
+    );
+}
+
+// Test: Passing a context whose magic is dead, as after `close_context`.
+// Expected: The context magic check fails fast; the call does not return.
+#[test]
+fn a_dead_context_handle_fails_fast() {
+    if in_fail_fast_child() {
+        let adapter = test_context();
+        adapter.magic.kill();
+        let raw = Arc::into_raw(adapter)
+            .cast_mut()
+            .cast::<OpenVmmHyperVContext>();
+        let mut worker = ptr::null_mut();
+        // SAFETY: Breaks the contract on purpose; the check stops the call.
+        unsafe { abi_create_worker(raw, ptr::null(), &mut worker) };
+        std::process::exit(0);
+    }
+    assert_eq!(
+        run_fail_fast_child("a_dead_context_handle_fails_fast"),
+        Some(STATUS_FAIL_FAST_EXCEPTION)
+    );
 }
 
 const MOCK_PROCESS_ID: u32 = 7777;
