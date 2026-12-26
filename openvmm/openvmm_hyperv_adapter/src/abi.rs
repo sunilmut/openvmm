@@ -137,7 +137,8 @@ impl From<VmState> for OpenVmmHyperVVmState {
     }
 }
 
-/// Guest power operation invoked via [`OpenVmmHyperVApiV1::guest_shutdown`].
+/// Guest power operation invoked via
+/// [`OpenVmmHyperVWorkerApiV1::guest_shutdown`].
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum OpenVmmHyperVGuestPowerOp {
@@ -182,7 +183,7 @@ pub struct OpenVmmHyperVEvent {
 /// Runs on the worker's IOCP thread. `event` is valid only for the
 /// duration of the call. Implementations must be thread-safe and
 /// non-blocking, and must not call `close_context` or unload the adapter.
-/// Never runs after the worker's `destroy_worker` completion has been invoked.
+/// Never runs after the worker's `worker.destroy` completion has been invoked.
 pub type OpenVmmHyperVOnEventFn =
     unsafe extern "system" fn(context: *mut c_void, event: *const OpenVmmHyperVEvent);
 
@@ -190,7 +191,7 @@ pub type OpenVmmHyperVOnEventFn =
 /// once per accepted call.
 ///
 /// `sequence` orders the completion against other completions and events of
-/// the same worker (zero on failure and for `destroy_worker`). The same
+/// the same worker (zero on failure and for `worker.destroy`). The same
 /// threading rules as [`OpenVmmHyperVOnEventFn`] apply.
 pub type OpenVmmHyperVOnCompleteFn = unsafe extern "system" fn(
     context: *mut c_void,
@@ -199,8 +200,9 @@ pub type OpenVmmHyperVOnCompleteFn = unsafe extern "system" fn(
     sequence: u64,
 );
 
-/// Completion callback for [`OpenVmmHyperVApiV1::query_state`]. Invoked exactly
-/// once per accepted call; `state` is valid only when `result` succeeds.
+/// Completion callback for [`OpenVmmHyperVWorkerApiV1::query_state`]. Invoked
+/// exactly once per accepted call; `state` is valid only when `result`
+/// succeeds.
 pub type OpenVmmHyperVOnStateFn =
     unsafe extern "system" fn(context: *mut c_void, result: HRESULT, state: OpenVmmHyperVVmState);
 
@@ -271,18 +273,26 @@ pub struct OpenVmmHyperVApiV1 {
     /// to any function.
     pub close_context: unsafe extern "system" fn(context: *mut OpenVmmHyperVContext) -> HRESULT,
     /// Spawns `openvmm.exe` and returns the worker handle. Does not wait for
-    /// the VM; call `initialize` next.
+    /// the VM; call `worker.initialize` next.
     pub create_worker: unsafe extern "system" fn(
         context: *mut OpenVmmHyperVContext,
         params: *const OpenVmmHyperVCreateParams,
         worker: *mut *mut OpenVmmHyperVWorker,
     ) -> HRESULT,
+    /// Functions that act on one worker.
+    pub worker: OpenVmmHyperVWorkerApiV1,
+}
+
+/// Functions in [`OpenVmmHyperVApiV1::worker`]. Each acts on one worker
+/// returned by [`OpenVmmHyperVApiV1::create_worker`].
+#[repr(C)]
+pub struct OpenVmmHyperVWorkerApiV1 {
     /// Connects to `openvmm.exe` and creates the VM paused (async).
     pub initialize: OpenVmmHyperVOpFn,
     /// Destroys the worker (async). The handle is invalid once the call
     /// returns. The completion (operation ID 0, sequence 0) runs after every
     /// other callback for this worker, and no callback for it runs afterwards.
-    pub destroy_worker: unsafe extern "system" fn(
+    pub destroy: unsafe extern "system" fn(
         worker: *mut OpenVmmHyperVWorker,
         on_complete: Option<OpenVmmHyperVOnCompleteFn>,
         context: *mut c_void,
@@ -335,7 +345,7 @@ pub struct OpenVmmHyperVApiV1 {
         operation_id: *mut u64,
     ) -> HRESULT,
     /// Tears down the guest VM while leaving `openvmm.exe` alive until
-    /// `destroy_worker` (async).
+    /// `destroy` (async).
     pub power_off: OpenVmmHyperVOpFn,
     /// Aborts a queued or in-flight operation; its completion reports
     /// `E_ABORT`. A cancel for a completed operation has no effect. Abort only
@@ -436,22 +446,24 @@ fn api_v1_table(struct_size: u32) -> OpenVmmHyperVApiV1 {
         create_context: abi_create_context,
         close_context: abi_close_context,
         create_worker: abi_create_worker,
-        initialize: abi_initialize,
-        destroy_worker: abi_destroy_worker,
-        duplicate_process_handle: abi_duplicate_process_handle,
-        duplicate_job_handle: abi_duplicate_job_handle,
-        get_process_id: abi_get_process_id,
-        start: abi_start,
-        pause: abi_pause,
-        resume: abi_resume,
-        shutdown: abi_shutdown,
-        guest_shutdown: abi_guest_shutdown,
-        power_off: abi_power_off,
-        cancel: abi_cancel,
-        query_state: abi_query_state,
-        reserved_detach: ptr::null(),
-        reserved_attach: ptr::null(),
-        reserved_modify: ptr::null(),
+        worker: OpenVmmHyperVWorkerApiV1 {
+            initialize: abi_initialize,
+            destroy: abi_destroy_worker,
+            duplicate_process_handle: abi_duplicate_process_handle,
+            duplicate_job_handle: abi_duplicate_job_handle,
+            get_process_id: abi_get_process_id,
+            start: abi_start,
+            pause: abi_pause,
+            resume: abi_resume,
+            shutdown: abi_shutdown,
+            guest_shutdown: abi_guest_shutdown,
+            power_off: abi_power_off,
+            cancel: abi_cancel,
+            query_state: abi_query_state,
+            reserved_detach: ptr::null(),
+            reserved_attach: ptr::null(),
+            reserved_modify: ptr::null(),
+        },
     }
 }
 
@@ -837,7 +849,7 @@ unsafe fn launch_abi_worker(
     })?;
     let boxed = Box::new(AbiWorker::new(instance));
     // SAFETY: The caller checked `worker` and transfers ownership to the ABI
-    // caller, who releases it through `destroy_worker`.
+    // caller, who releases it through `worker.destroy`.
     unsafe {
         worker.write(Box::into_raw(boxed).cast::<OpenVmmHyperVWorker>());
     }
@@ -870,7 +882,7 @@ fn c_event_forwarder(
         ffi_try_void(&trace, || {
             // SAFETY: The caller of `create_worker` guarantees that `on_event`
             // is thread-safe and that `context` remains valid until the
-            // `destroy_worker` completion, which runs after the event task
+            // `worker.destroy` completion, which runs after the event task
             // finishes.
             unsafe { callback(context as *mut c_void, &c_event) }
         });
@@ -880,7 +892,7 @@ fn c_event_forwarder(
 /// Worker state behind an [`OpenVmmHyperVWorker`] handle.
 struct AbiWorker {
     worker: OpenVmmWorker,
-    /// Each callback-forwarding task holds a clone; `destroy_worker` waits for
+    /// Each callback-forwarding task holds a clone; `worker.destroy` waits for
     /// all of them so its completion is the worker's last callback.
     forwarders: mesh::Sender<()>,
     forwarders_done: mesh::Receiver<()>,
@@ -1316,7 +1328,7 @@ unsafe extern "system" fn abi_query_state(
 
 /// Runs `fut` on the worker's IOCP thread and hands its result to `deliver`, which
 /// invokes the caller's C callback. A panic in `fut` reports `E_UNEXPECTED`.
-/// The forwarder guard makes `destroy_worker` wait for the callback.
+/// The forwarder guard makes `worker.destroy` wait for the callback.
 fn spawn_callback<T, E, F, D>(abi: &AbiWorker, name: &'static str, fut: F, deliver: D)
 where
     T: Send + 'static,

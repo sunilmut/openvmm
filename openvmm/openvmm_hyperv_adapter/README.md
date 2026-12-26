@@ -47,7 +47,9 @@ Process and identity boundaries (per VM):
 ## From creation to unload
 
 In the steps below, `api.<name>` denotes a function pointer in the adapter's
-v1 API table that the host invokes.
+v1 API table that the host invokes. `api.createContext`, `api.closeContext`,
+and `api.createWorker` are global. The functions in `api.worker` act on one
+worker handle returned by `api.createWorker`.
 
 1. **Configure:** The host loads the DLL, calls `OpenVmmHyperVGetApi` to
    get the adapter's v1 API table (`api`), and invokes `api.createContext`
@@ -61,25 +63,26 @@ v1 API table that the host invokes.
    `openvmm.exe --rpc` in a Job Object, and creates VMSwitch DirectIO ports
    for configured NICs in the host process. It returns a worker handle
    without waiting for the VM to start.
-3. **Run:** The host invokes `api.initialize`; the adapter connects to the
-   worker over AF_UNIX TTRPC and creates the VM paused. The host then invokes
-   `api.start`, `api.pause`, or `api.resume` as needed. State-changing
-   operations run in submission order. `api.queryState` uses a separate
-   connection so it need not wait for a long-running operation.
-4. **Stop and unload:** The host invokes `api.shutdown` to request ACPI
+3. **Run:** The host invokes `api.worker.initialize`; the adapter connects to
+   the worker over AF_UNIX TTRPC and creates the VM paused. The host then
+   invokes `api.worker.start`, `api.worker.pause`, or `api.worker.resume` as
+   needed. State-changing operations run in submission order.
+   `api.worker.queryState` uses a separate connection so it need not wait for
+   a long-running operation.
+4. **Stop and unload:** The host invokes `api.worker.shutdown` to request ACPI
    shutdown; the adapter waits for guest halt and tears down the VM. Forced
    shutdown skips the cooperative wait. The host can invoke
-   `api.guestShutdown` to ask the guest, through the Hyper-V Shutdown IC, to
-   power off, reboot, or hibernate without tearing down the worker. It
+   `api.worker.guestShutdown` to ask the guest, through the Hyper-V Shutdown
+   IC, to power off, reboot, or hibernate without tearing down the worker. It
    completes when the guest accepts the request, or with
    `HRESULT_FROM_WIN32(ERROR_NOT_READY)` when the guest cannot accept it yet.
    A guest that then powers off raises a guest-halt event. Once
    `api.createWorker` succeeds, the host owns the worker even if
-   `api.initialize` fails: it must invoke `api.destroyWorker` and wait for its
-   completion, which follows all other operations and event callbacks. After
-   destroying all workers, the host invokes `api.closeContext` and may unload
-   the DLL only when it returns `S_OK` for every context; see
-   [Unload](#unload).
+   `api.worker.initialize` fails: it must invoke `api.worker.destroy` and wait
+   for its completion, which follows all other operations and event
+   callbacks. After destroying all workers, the host invokes
+   `api.closeContext` and may unload the DLL only when it returns `S_OK` for
+   every context; see [Unload](#unload).
 
 Accepted asynchronous operations invoke their completion callback exactly
 once, possibly before the call returns; rejected calls invoke none. Callback
@@ -113,7 +116,7 @@ takes effect only when `vmms.exe` next loads the adapter.
 The host must not unload the DLL while an adapter thread can still run its
 code. To unload, the host:
 
-1. Invokes `api.destroyWorker` for each worker and waits for its completion,
+1. Invokes `api.worker.destroy` for each worker and waits for its completion,
    which is the worker's last callback.
 2. Invokes `api.closeContext` for each context from a thread that is not
    running an adapter callback, because an adapter thread cannot wait for
@@ -121,7 +124,7 @@ code. To unload, the host:
 3. Unloads the DLL only after `api.closeContext` succeeds for every context.
 
 A VM's IOCP thread (see [Queue model](#queue-model)) can still be running
-after the `destroyWorker` completion returns. Each exiting thread joins the
+after the `worker.destroy` completion returns. Each exiting thread joins the
 thread of the same context that exited before it, and `api.closeContext`
 joins the last one. `api.closeContext` succeeds only when every thread of the
 context has exited and been joined, and then frees the context. Until then
@@ -143,12 +146,13 @@ created or `api.closeContext` fails for another reason, the DLL stays loaded.
 Inside the adapter DLL, each VM has its own actor, two inbound command queues,
 and zero or one outbound event queue. These queues are not shared between VMs:
 
-- **Operations:** `api.initialize`, `api.start`, `api.pause`, `api.resume`,
-  `api.shutdown`, `api.guestShutdown`, and `api.powerOff` enter this queue.
+- **Operations:** `api.worker.initialize`, `api.worker.start`,
+  `api.worker.pause`, `api.worker.resume`, `api.worker.shutdown`,
+  `api.worker.guestShutdown`, and `api.worker.powerOff` enter this queue.
   The adapter assigns operation IDs under a per-VM submission lock, preserving
   the order of concurrent submissions.
-- **Control:** `api.cancel` and `api.destroyWorker` enter a separate queue so
-  the actor can handle them while an operation is in flight.
+- **Control:** `api.worker.cancel` and `api.worker.destroy` enter a separate
+  queue so the actor can handle them while an operation is in flight.
 - **Events (outbound, optional):** When the host supplies `onEvent`, one queue
   carries guest-halt and worker-exit notifications from the actor to its
   event callback task. Without `onEvent`, no event queue is created.
@@ -187,9 +191,9 @@ The actor checks control messages first, then process-exit and guest-halt
 notifications and the current operation. It removes the next operation from
 its queue only when none is in flight. Cancellation can abort a queued or
 in-flight operation; destruction aborts remaining operations and waits for
-their callbacks before its own completion. `api.queryState` bypasses these
-queues, using a separate per-VM RPC connection; its result is not ordered
-with state operations.
+their callbacks before its own completion. `api.worker.queryState` bypasses
+these queues, using a separate per-VM RPC connection; its result is not
+ordered with state operations.
 
 Each worker owns one `DefaultPool` with its own IOCP thread and driver.
 The actor, queries, COM2 capture, event and completion callbacks all run
@@ -204,11 +208,11 @@ The pool and its thread exit after the last driver and task are dropped;
 [Unload](#unload) describes how the host waits for them.
 
 There is no outbound completion queue: each accepted operation and each
-`api.queryState` call has its own callback-forwarding task. Callback delivery
-can differ from operation order. Successful queued-operation completions and
-events receive increasing numbers from the same per-VM sequence; failed
-completions and the `api.destroyWorker` completion use zero. `api.queryState`
-callbacks have no sequence field.
+`api.worker.queryState` call has its own callback-forwarding task. Callback
+delivery can differ from operation order. Successful queued-operation
+completions and events receive increasing numbers from the same per-VM
+sequence; failed completions and the `api.worker.destroy` completion use
+zero. `api.worker.queryState` callbacks have no sequence field.
 
 ## Locking and synchronization
 
