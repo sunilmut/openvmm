@@ -9,6 +9,8 @@
 //! of its own, so once `closeContext` succeeds for every context, the host can
 //! unload the DLL.
 
+use crate::magic::HandleKind;
+use crate::magic::HandleMagic;
 use crate::runtime::RuntimeTracker;
 use crate::trace::HostEtw;
 use crate::trace::HostProvider;
@@ -16,7 +18,12 @@ use crate::trace::VmTrace;
 use std::sync::Arc;
 
 /// State shared by every worker created from one context.
+///
+/// `#[repr(C)]` keeps `magic` at offset 0 of the context handle.
+#[repr(C)]
 pub(crate) struct Adapter {
+    /// Checked on each host call that takes the context handle.
+    pub(crate) magic: HandleMagic,
     /// The host's ETW provider, registered for this context.
     pub(crate) etw: HostEtw,
     /// The context's runtime threads.
@@ -26,6 +33,7 @@ pub(crate) struct Adapter {
 impl Adapter {
     pub(crate) fn new(host: &HostProvider) -> Arc<Self> {
         Arc::new(Self {
+            magic: HandleMagic::new(HandleKind::Context),
             etw: HostEtw::new(host),
             runtime: RuntimeTracker::default(),
         })

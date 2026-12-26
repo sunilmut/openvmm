@@ -19,6 +19,9 @@ use crate::config::WorkerConfig;
 use crate::context::Adapter;
 use crate::error::ErrorChain;
 use crate::hcs_schema::MAX_HCS_JSON_BYTES;
+use crate::magic;
+use crate::magic::HandleKind;
+use crate::magic::HandleMagic;
 use crate::runtime;
 use crate::runtime::CloseError;
 use crate::trace;
@@ -711,6 +714,8 @@ unsafe extern "system" fn abi_close_context(context: *mut OpenVmmHyperVContext) 
         if context.is_null() {
             return win32::HR_POINTER;
         }
+        // SAFETY: The caller guarantees that `context` is a live context.
+        unsafe { magic::check(context.cast_const().cast(), HandleKind::Context) };
         // SAFETY: The pointer came from `Arc::into_raw` in
         // `abi_create_context`, and the host still owns that reference. The
         // `ManuallyDrop` keeps the reference unless the close succeeds.
@@ -720,6 +725,9 @@ unsafe extern "system" fn abi_close_context(context: *mut OpenVmmHyperVContext) 
             Err(CloseError::Busy) => return win32::hr_from_win32(ERROR_BUSY),
             Err(CloseError::OnRuntimeThread) => return RPC_E_WRONG_THREAD,
         }
+        // `try_unwrap` frees the allocation that the handle points to when it
+        // moves the adapter out, so the magic must die first.
+        adapter.magic.kill();
         // The threads have stopped, so only the host should still hold a
         // reference. Keep the context if another reference exists.
         match Arc::try_unwrap(ManuallyDrop::into_inner(adapter)) {
@@ -728,6 +736,7 @@ unsafe extern "system" fn abi_close_context(context: *mut OpenVmmHyperVContext) 
                 win32::HR_OK
             }
             Err(adapter) => {
+                adapter.magic.revive(HandleKind::Context);
                 // Give the host's reference back.
                 let _ = Arc::into_raw(adapter);
                 win32::hr_from_win32(ERROR_BUSY)
@@ -746,6 +755,8 @@ unsafe fn clone_context(context: *mut OpenVmmHyperVContext) -> Option<Arc<Adapte
         return None;
     }
     let context = context.cast_const().cast::<Adapter>();
+    // SAFETY: Guaranteed by the caller.
+    unsafe { magic::check(context.cast(), HandleKind::Context) };
     // SAFETY: The pointer came from `Arc::into_raw`, and the host's reference
     // keeps it alive for this call. The new reference is owned by the result.
     unsafe {
@@ -1097,7 +1108,12 @@ fn c_event_forwarder(
 }
 
 /// Worker state behind an [`OpenVmmHyperVWorker`] handle.
+///
+/// `#[repr(C)]` keeps `magic` at offset 0 of the handle.
+#[repr(C)]
 struct AbiWorker {
+    /// Checked by [`worker_ref`] on each host call that takes the handle.
+    magic: HandleMagic,
     worker: OpenVmmWorker,
     /// Each callback-forwarding task holds a clone; `worker.destroy` waits for
     /// all of them so its completion is the worker's last callback.
@@ -1109,6 +1125,7 @@ impl AbiWorker {
     fn new(worker: OpenVmmWorker) -> Self {
         let (forwarders, forwarders_done) = mesh::channel();
         Self {
+            magic: HandleMagic::new(HandleKind::Worker),
             worker,
             forwarders,
             forwarders_done,
@@ -1249,10 +1266,18 @@ fn read_fixed_wide_string(buf: &[u16]) -> Result<String, HRESULT> {
     String::from_utf16(&buf[..len]).map_err(|_| win32::HR_INVALIDARG)
 }
 
+/// Returns the worker behind a handle, or `None` if it is null. Fails fast if
+/// the handle is not a live worker.
+///
 /// # Safety
 ///
 /// `worker` must be null or a live handle returned by `abi_create_worker`.
 unsafe fn worker_ref<'a>(worker: *const OpenVmmHyperVWorker) -> Option<&'a AbiWorker> {
+    if worker.is_null() {
+        return None;
+    }
+    // SAFETY: Guaranteed by the caller.
+    unsafe { magic::check(worker.cast(), HandleKind::Worker) };
     // SAFETY: Guaranteed by the caller.
     unsafe { worker.cast::<AbiWorker>().as_ref() }
 }
@@ -1342,10 +1367,12 @@ unsafe extern "system" fn abi_destroy_worker(
         let Some(callback) = on_complete else {
             return win32::HR_POINTER;
         };
+        abi.magic.kill();
         // SAFETY: `worker` was returned by `abi_create_worker` via `Box::into_raw`
         // and is destroyed at most once.
         let abi = unsafe { Box::from_raw(worker.cast::<AbiWorker>()) };
         let AbiWorker {
+            magic: _,
             worker,
             forwarders,
             mut forwarders_done,

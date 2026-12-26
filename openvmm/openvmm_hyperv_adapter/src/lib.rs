@@ -17,6 +17,7 @@ mod config;
 mod context;
 mod error;
 mod hcs_schema;
+mod magic;
 mod runtime;
 mod trace;
 mod win32;
