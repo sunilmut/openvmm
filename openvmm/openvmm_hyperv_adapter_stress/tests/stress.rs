@@ -5,8 +5,9 @@
 //!
 //! Drives many workers backed by `mock_openvmm` with random operations,
 //! cancellations, and destroys, plus periodic barriers that drain every
-//! worker and close the context. `mock_openvmm` injects delays, RPC errors,
-//! hangs, guest halts, and crashes. The test checks the ABI contract:
+//! worker and close the context. Now and then several threads act on one
+//! worker at once. `mock_openvmm` injects delays, RPC errors, hangs, guest
+//! halts, and crashes. The test checks the ABI contract:
 //!
 //! - An accepted call invokes its callback exactly once. A rejected call
 //!   invokes none.
@@ -103,6 +104,7 @@ const MAX_PENDING_OPS: usize = 8;
 const MAX_OPS_PER_WORKER: u64 = 80;
 const HANDLE_LEAK_SLACK: u32 = 64;
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(30);
+const MOCK_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 const WRONG_THREAD_PROBE_INTERVAL: u64 = 509;
 const MAX_RECORDED_VIOLATIONS: usize = 1000;
 const PROVIDER_ID: Guid = guid::guid!("6c0ba1f4-4c37-4f0d-9a4e-2f4bd1b6f0a7");
@@ -184,12 +186,26 @@ struct Stats {
     injected_crashes: AtomicU64,
     wrong_thread_probes: AtomicU64,
     barriers: AtomicU64,
+    races: AtomicU64,
+    live_samples: AtomicU64,
+    live_sum: AtomicU64,
+    live_peak: AtomicU64,
+    mock_samples: AtomicU64,
+    mock_sum: AtomicU64,
+    mock_peak: AtomicU64,
     completions: Mutex<BTreeMap<(&'static str, HRESULT), u64>>,
 }
 
 impl Stats {
     const fn new() -> Self {
         Self {
+            races: AtomicU64::new(0),
+            live_samples: AtomicU64::new(0),
+            live_sum: AtomicU64::new(0),
+            live_peak: AtomicU64::new(0),
+            mock_samples: AtomicU64::new(0),
+            mock_sum: AtomicU64::new(0),
+            mock_peak: AtomicU64::new(0),
             workers_created: AtomicU64::new(0),
             create_failures: AtomicU64::new(0),
             workers_destroyed: AtomicU64::new(0),
@@ -229,6 +245,18 @@ impl Stats {
             load(&self.wrong_thread_probes)
         );
         println!("barriers:               {}", load(&self.barriers));
+        println!("races:                  {}", load(&self.races));
+        let average = |sum: &AtomicU64, samples: &AtomicU64| load(sum) / load(samples).max(1);
+        println!(
+            "live workers:           average {}, peak {}",
+            average(&self.live_sum, &self.live_samples),
+            load(&self.live_peak)
+        );
+        println!(
+            "mock processes:         average {}, peak {}",
+            average(&self.mock_sum, &self.mock_samples),
+            load(&self.mock_peak)
+        );
         println!("completions by operation and result:");
         for ((name, hr), count) in self.completions.lock().iter() {
             println!("  {name:<16} {:<16} {count}", hr_name(*hr));
@@ -590,12 +618,18 @@ struct Live {
 // SAFETY: The ABI allows a worker handle on any thread. Each `Live` belongs
 // to one driver thread at a time.
 unsafe impl Send for Live {}
+// SAFETY: Every ABI call except `destroy_worker` takes the worker by shared
+// reference, so racers may call it at once. The owner destroys the worker
+// only after its racers have joined.
+unsafe impl Sync for Live {}
 
 struct Driver<'a> {
     shared: &'a Shared,
     rng: Rng,
     slots: Vec<Option<Live>>,
     destroying: Vec<Arc<Track>>,
+    /// Set on a racer thread, which must not start another race.
+    racer: bool,
 }
 
 impl Driver<'_> {
@@ -823,9 +857,39 @@ impl Driver<'_> {
                 // SAFETY: `w` is live and `id` is writable.
                 unsafe { (api().power_off)(w, cb, cx, id) }
             }),
+            100..103 if !self.racer => self.race(live),
             // Idle, so that queued operations can finish.
             _ => {}
         }
+    }
+
+    /// Runs random actions on `live` from several threads at once.
+    fn race(&mut self, live: &Live) {
+        STATS.races.fetch_add(1, Ordering::Relaxed);
+        let racers = 2 + self.rng.below(3) as usize;
+        let start = std::sync::Barrier::new(racers);
+        let shared = self.shared;
+        std::thread::scope(|scope| {
+            for _ in 0..racers {
+                let mut racer = Driver {
+                    shared,
+                    rng: Rng::new(self.rng.next_u64()),
+                    slots: Vec::new(),
+                    destroying: Vec::new(),
+                    racer: true,
+                };
+                let start = &start;
+                std::thread::Builder::new()
+                    .name("stress-racer".into())
+                    .spawn_scoped(scope, move || {
+                        start.wait();
+                        for _ in 0..1 + racer.rng.below(4) {
+                            racer.act(live);
+                        }
+                    })
+                    .expect("spawn racer thread");
+            }
+        });
     }
 
     fn cancel(&mut self, live: &Live) {
@@ -1070,6 +1134,13 @@ fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
         .unwrap_or(default)
 }
 
+/// Adds `value` to a running average and peak.
+fn sample(samples: &AtomicU64, sum: &AtomicU64, peak: &AtomicU64, value: u64) {
+    samples.fetch_add(1, Ordering::Relaxed);
+    sum.fetch_add(value, Ordering::Relaxed);
+    peak.fetch_max(value, Ordering::Relaxed);
+}
+
 #[test]
 #[ignore = "spawns many processes; run explicitly with --ignored"]
 fn adapter_stress() {
@@ -1115,6 +1186,7 @@ fn adapter_stress() {
                 rng: Rng::new(rng.next_u64()),
                 slots: (0..slots).map(|_| None).collect(),
                 destroying: Vec::new(),
+                racer: false,
             };
             std::thread::Builder::new()
                 .name(format!("stress-driver-{thread}"))
@@ -1125,20 +1197,37 @@ fn adapter_stress() {
         let start = Instant::now();
         let mut next_barrier = start + barrier_interval;
         let mut next_progress = start + PROGRESS_INTERVAL;
+        let mut next_mock_sample = start;
+        let mut mocks = 0;
         while start.elapsed() < duration {
             std::thread::sleep(Duration::from_millis(500));
             let now = Instant::now();
             let tracks = shared.tracks.lock().clone();
+            let mut live = 0;
             for track in &tracks {
                 track.check_stalls(now);
+                live += u64::from(!track.is_destroyed());
+            }
+            sample(&STATS.live_samples, &STATS.live_sum, &STATS.live_peak, live);
+            if now >= next_mock_sample {
+                next_mock_sample = now + MOCK_SAMPLE_INTERVAL;
+                mocks = mock_process_count() as u64;
+                sample(
+                    &STATS.mock_samples,
+                    &STATS.mock_sum,
+                    &STATS.mock_peak,
+                    mocks,
+                );
             }
             if now >= next_progress {
                 next_progress = now + PROGRESS_INTERVAL;
                 println!(
-                    "{:>4}s: {} workers, {} ops, {} violations",
+                    "{:>4}s: {} workers, {} ops, {} races, {live} live, {mocks} mocks, \
+                     {} violations",
                     start.elapsed().as_secs(),
                     STATS.workers_created.load(Ordering::Relaxed),
                     STATS.ops_submitted.load(Ordering::Relaxed),
+                    STATS.races.load(Ordering::Relaxed),
                     VIOLATION_COUNT.load(Ordering::Relaxed)
                 );
             }
