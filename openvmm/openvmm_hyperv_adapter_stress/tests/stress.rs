@@ -11,7 +11,7 @@
 //!
 //! - An accepted call invokes its callback exactly once. A rejected call
 //!   invokes none.
-//! - The `destroy_worker` completion is the last callback of a worker.
+//! - The `worker.destroy` completion is the last callback of a worker.
 //! - Sequence numbers are unique per worker, and successful operations
 //!   complete in submission order.
 //! - Operations and destroys finish within their deadlines.
@@ -618,7 +618,7 @@ struct Live {
 // SAFETY: The ABI allows a worker handle on any thread. Each `Live` belongs
 // to one driver thread at a time.
 unsafe impl Send for Live {}
-// SAFETY: Every ABI call except `destroy_worker` takes the worker by shared
+// SAFETY: Every ABI call except `worker.destroy` takes the worker by shared
 // reference, so racers may call it at once. The owner destroys the worker
 // only after its racers have joined.
 unsafe impl Sync for Live {}
@@ -735,12 +735,12 @@ impl Driver<'_> {
         if !self.rng.chance(1, 10) {
             self.submit(&live, "initialize", |w, cb, cx, id| {
                 // SAFETY: `w` is live and `id` is writable.
-                unsafe { (api().initialize)(w, cb, cx, id) }
+                unsafe { (api().worker.initialize)(w, cb, cx, id) }
             });
             if !self.rng.chance(1, 5) {
                 self.submit(&live, "start", |w, cb, cx, id| {
                     // SAFETY: `w` is live and `id` is writable.
-                    unsafe { (api().start)(w, cb, cx, id) }
+                    unsafe { (api().worker.start)(w, cb, cx, id) }
                 });
             }
         }
@@ -751,11 +751,11 @@ impl Driver<'_> {
         live.track.inner.lock().destroy_started = Some(Instant::now());
         // SAFETY: `live.handle` is live and no other thread uses it.
         let hr = unsafe {
-            (api().destroy_worker)(live.handle, Some(on_destroyed), live.track.context())
+            (api().worker.destroy)(live.handle, Some(on_destroyed), live.track.context())
         };
         if hr != S_OK {
             violation(format!(
-                "worker {}: destroy_worker returned {}",
+                "worker {}: worker.destroy returned {}",
                 live.track.number,
                 hr_name(hr)
             ));
@@ -819,27 +819,27 @@ impl Driver<'_> {
             }
             30..33 => self.submit(live, "initialize", |w, cb, cx, id| {
                 // SAFETY: `w` is live and `id` is writable.
-                unsafe { (api().initialize)(w, cb, cx, id) }
+                unsafe { (api().worker.initialize)(w, cb, cx, id) }
             }),
             33..50 => self.submit(live, "start", |w, cb, cx, id| {
                 // SAFETY: `w` is live and `id` is writable.
-                unsafe { (api().start)(w, cb, cx, id) }
+                unsafe { (api().worker.start)(w, cb, cx, id) }
             }),
             50..60 => self.submit(live, "pause", |w, cb, cx, id| {
                 // SAFETY: `w` is live and `id` is writable.
-                unsafe { (api().pause)(w, cb, cx, id) }
+                unsafe { (api().worker.pause)(w, cb, cx, id) }
             }),
             60..70 => self.submit(live, "resume", |w, cb, cx, id| {
                 // SAFETY: `w` is live and `id` is writable.
-                unsafe { (api().resume)(w, cb, cx, id) }
+                unsafe { (api().worker.resume)(w, cb, cx, id) }
             }),
             70..76 => self.submit(live, "shutdown", |w, cb, cx, id| {
                 // SAFETY: `w` is live and `id` is writable.
-                unsafe { (api().shutdown)(w, 0, cb, cx, id) }
+                unsafe { (api().worker.shutdown)(w, 0, cb, cx, id) }
             }),
             76..81 => self.submit(live, "shutdown_force", |w, cb, cx, id| {
                 // SAFETY: `w` is live and `id` is writable.
-                unsafe { (api().shutdown)(w, 1, cb, cx, id) }
+                unsafe { (api().worker.shutdown)(w, 1, cb, cx, id) }
             }),
             81..88 => {
                 let op = match self.rng.below(3) {
@@ -850,12 +850,12 @@ impl Driver<'_> {
                 let force = self.rng.below(2) as u8;
                 self.submit(live, "guest_shutdown", |w, cb, cx, id| {
                     // SAFETY: `w` is live and `id` is writable.
-                    unsafe { (api().guest_shutdown)(w, op, force, cb, cx, id) }
+                    unsafe { (api().worker.guest_shutdown)(w, op, force, cb, cx, id) }
                 });
             }
             88..100 => self.submit(live, "power_off", |w, cb, cx, id| {
                 // SAFETY: `w` is live and `id` is writable.
-                unsafe { (api().power_off)(w, cb, cx, id) }
+                unsafe { (api().worker.power_off)(w, cb, cx, id) }
             }),
             100..103 if !self.racer => self.race(live),
             // Idle, so that queued operations can finish.
@@ -909,7 +909,7 @@ impl Driver<'_> {
         };
         STATS.cancels.fetch_add(1, Ordering::Relaxed);
         // SAFETY: `live.handle` is live.
-        let hr = unsafe { (api().cancel)(live.handle, op_id) };
+        let hr = unsafe { (api().worker.cancel)(live.handle, op_id) };
         if hr != S_OK {
             violation(format!(
                 "worker {}: cancel returned {}",
@@ -923,7 +923,9 @@ impl Driver<'_> {
         STATS.queries.fetch_add(1, Ordering::Relaxed);
         live.track.inner.lock().queries += 1;
         // SAFETY: `live.handle` is live and the context outlives the callback.
-        let hr = unsafe { (api().query_state)(live.handle, Some(on_state), live.track.context()) };
+        let hr = unsafe {
+            (api().worker.query_state)(live.handle, Some(on_state), live.track.context())
+        };
         if hr != S_OK {
             live.track.inner.lock().queries -= 1;
             violation(format!(
@@ -938,13 +940,13 @@ impl Driver<'_> {
         let mut handle: HANDLE = std::ptr::null_mut();
         let hr = match self.rng.below(3) {
             // SAFETY: `live.handle` is live and `handle` is writable.
-            0 => unsafe { (api().duplicate_process_handle)(live.handle, &mut handle) },
+            0 => unsafe { (api().worker.duplicate_process_handle)(live.handle, &mut handle) },
             // SAFETY: `live.handle` is live and `handle` is writable.
-            1 => unsafe { (api().duplicate_job_handle)(live.handle, &mut handle) },
+            1 => unsafe { (api().worker.duplicate_job_handle)(live.handle, &mut handle) },
             _ => {
                 let mut pid = 0;
                 // SAFETY: `live.handle` is live and `pid` is writable.
-                let hr = unsafe { (api().get_process_id)(live.handle, &mut pid) };
+                let hr = unsafe { (api().worker.get_process_id)(live.handle, &mut pid) };
                 if hr == S_OK && pid == 0 {
                     violation(format!("worker {}: process id 0", live.track.number));
                 }
@@ -964,12 +966,12 @@ impl Driver<'_> {
         let checks = [
             ("start without callback", E_POINTER, {
                 // SAFETY: `live.handle` is live and `op_id` is writable.
-                unsafe { (api().start)(live.handle, None, context, &mut op_id) }
+                unsafe { (api().worker.start)(live.handle, None, context, &mut op_id) }
             }),
             ("guest_shutdown with operation 0", E_INVALIDARG, {
                 // SAFETY: `live.handle` is live and `op_id` is writable.
                 unsafe {
-                    (api().guest_shutdown)(
+                    (api().worker.guest_shutdown)(
                         live.handle,
                         0,
                         0,
@@ -983,7 +985,7 @@ impl Driver<'_> {
                 // SAFETY: `live.handle` is live; the null operation ID is the
                 // case under test.
                 unsafe {
-                    (api().pause)(
+                    (api().worker.pause)(
                         live.handle,
                         Some(on_complete),
                         context,
