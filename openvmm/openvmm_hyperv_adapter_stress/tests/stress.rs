@@ -12,7 +12,7 @@
 //!
 //! - An accepted call invokes its callback exactly once. A rejected call
 //!   invokes none.
-//! - The `destroy_worker` completion is the last callback of a worker.
+//! - The `worker.destroy` completion is the last callback of a worker.
 //! - Sequence numbers are unique per worker, and successful operations
 //!   complete in submission order.
 //! - Operations and destroys finish within their deadlines, and some
@@ -862,7 +862,7 @@ fn read_ic(live: &Live) {
     // SAFETY: `live.handle` is live. Both enums are `repr(u32)`, so a `u32`
     // can hold any value the adapter writes.
     let hr = unsafe {
-        (api().get_heartbeat_status)(
+        (api().worker.get_heartbeat_status)(
             live.handle,
             (&raw mut status).cast::<OpenVmmHyperVHeartbeatStatus>(),
             (&raw mut app).cast::<OpenVmmHyperVHeartbeatAppState>(),
@@ -881,8 +881,11 @@ fn read_ic(live: &Live) {
         ));
     }
     let getters = [
-        ("get_kvp_status", api().get_kvp_status),
-        ("get_shutdown_ic_status", api().get_shutdown_ic_status),
+        ("get_kvp_status", api().worker.get_kvp_status),
+        (
+            "get_shutdown_ic_status",
+            api().worker.get_shutdown_ic_status,
+        ),
     ];
     for (name, get) in getters {
         let mut connected = u8::MAX;
@@ -924,7 +927,7 @@ struct Live {
 // SAFETY: The ABI allows a worker handle on any thread. Each `Live` belongs
 // to one driver thread at a time.
 unsafe impl Send for Live {}
-// SAFETY: Every ABI call except `destroy_worker` takes the worker by shared
+// SAFETY: Every ABI call except `worker.destroy` takes the worker by shared
 // reference, so racers may call it at once. The owner destroys the worker
 // only after its racers have joined.
 unsafe impl Sync for Live {}
@@ -1054,12 +1057,12 @@ impl Driver<'_> {
         if !self.rng.chance(1, 10) {
             self.submit(&live, "initialize", |w, cb, cx, id| {
                 // SAFETY: `w` is live and `id` is writable.
-                unsafe { (api().initialize)(w, cb, cx, id) }
+                unsafe { (api().worker.initialize)(w, cb, cx, id) }
             });
             if !self.rng.chance(1, 5) {
                 self.submit(&live, "start", |w, cb, cx, id| {
                     // SAFETY: `w` is live and `id` is writable.
-                    unsafe { (api().start)(w, cb, cx, id) }
+                    unsafe { (api().worker.start)(w, cb, cx, id) }
                 });
             }
         }
@@ -1070,11 +1073,11 @@ impl Driver<'_> {
         live.track.inner.lock().destroy_started = Some(Instant::now());
         // SAFETY: `live.handle` is live and no other thread uses it.
         let hr = unsafe {
-            (api().destroy_worker)(live.handle, Some(on_destroyed), live.track.context())
+            (api().worker.destroy)(live.handle, Some(on_destroyed), live.track.context())
         };
         if hr != S_OK {
             violation(format!(
-                "worker {}: destroy_worker returned {}",
+                "worker {}: worker.destroy returned {}",
                 live.track.number,
                 hr_name(hr)
             ));
@@ -1157,27 +1160,27 @@ impl Driver<'_> {
             }
             30..33 => self.submit(live, "initialize", |w, cb, cx, id| {
                 // SAFETY: `w` is live and `id` is writable.
-                unsafe { (api().initialize)(w, cb, cx, id) }
+                unsafe { (api().worker.initialize)(w, cb, cx, id) }
             }),
             33..50 => self.submit(live, "start", |w, cb, cx, id| {
                 // SAFETY: `w` is live and `id` is writable.
-                unsafe { (api().start)(w, cb, cx, id) }
+                unsafe { (api().worker.start)(w, cb, cx, id) }
             }),
             50..60 => self.submit(live, "pause", |w, cb, cx, id| {
                 // SAFETY: `w` is live and `id` is writable.
-                unsafe { (api().pause)(w, cb, cx, id) }
+                unsafe { (api().worker.pause)(w, cb, cx, id) }
             }),
             60..70 => self.submit(live, "resume", |w, cb, cx, id| {
                 // SAFETY: `w` is live and `id` is writable.
-                unsafe { (api().resume)(w, cb, cx, id) }
+                unsafe { (api().worker.resume)(w, cb, cx, id) }
             }),
             70..76 => self.submit(live, "shutdown", |w, cb, cx, id| {
                 // SAFETY: `w` is live and `id` is writable.
-                unsafe { (api().shutdown)(w, 0, cb, cx, id) }
+                unsafe { (api().worker.shutdown)(w, 0, cb, cx, id) }
             }),
             76..81 => self.submit(live, "shutdown_force", |w, cb, cx, id| {
                 // SAFETY: `w` is live and `id` is writable.
-                unsafe { (api().shutdown)(w, 1, cb, cx, id) }
+                unsafe { (api().worker.shutdown)(w, 1, cb, cx, id) }
             }),
             81..88 => {
                 let op = match self.rng.below(3) {
@@ -1188,16 +1191,16 @@ impl Driver<'_> {
                 let force = self.rng.below(2) as u8;
                 self.submit(live, "guest_shutdown", |w, cb, cx, id| {
                     // SAFETY: `w` is live and `id` is writable.
-                    unsafe { (api().guest_shutdown)(w, op, force, cb, cx, id) }
+                    unsafe { (api().worker.guest_shutdown)(w, op, force, cb, cx, id) }
                 });
             }
             88..100 => self.submit(live, "power_off", |w, cb, cx, id| {
                 // SAFETY: `w` is live and `id` is writable.
-                unsafe { (api().power_off)(w, cb, cx, id) }
+                unsafe { (api().worker.power_off)(w, cb, cx, id) }
             }),
             100..104 => self.submit(live, "reset", |w, cb, cx, id| {
                 // SAFETY: `w` is live and `id` is writable.
-                unsafe { (api().reset)(w, cb, cx, id) }
+                unsafe { (api().worker.reset)(w, cb, cx, id) }
             }),
             104..107 => self.save(live),
             107..113 => read_ic(live),
@@ -1247,7 +1250,7 @@ impl Driver<'_> {
         self.submit_to(live, "save", Some(dir), |w, cb, cx, id| {
             // SAFETY: `w` is live, `path` is NUL-terminated, and `id` is
             // writable.
-            unsafe { (api().save)(w, path.as_ptr(), cb, cx, id) }
+            unsafe { (api().worker.save)(w, path.as_ptr(), cb, cx, id) }
         });
     }
 
@@ -1262,33 +1265,40 @@ impl Driver<'_> {
                 let index = self.rng.below(KVP_KEYS + 1) as u32;
                 // SAFETY: `w` is live and `cx` outlives the callback.
                 kvp_call(live, "kvp_enumerate", || unsafe {
-                    (api().kvp_enumerate)(w, pool, index, Some(on_kvp_item), cx)
+                    (api().worker.kvp_enumerate)(w, pool, index, Some(on_kvp_item), cx)
                 });
             }
             1 => {
                 let value = wide(format!("v{}", self.rng.next_u64()));
                 // SAFETY: As above; the strings are NUL-terminated.
                 kvp_call(live, "kvp_set", || unsafe {
-                    (api().kvp_set)(w, pool, key.as_ptr(), value.as_ptr(), Some(on_kvp_set), cx)
+                    (api().worker.kvp_set)(
+                        w,
+                        pool,
+                        key.as_ptr(),
+                        value.as_ptr(),
+                        Some(on_kvp_set),
+                        cx,
+                    )
                 });
             }
             2 => {
                 // SAFETY: As above.
                 kvp_call(live, "kvp_delete", || unsafe {
-                    (api().kvp_delete)(w, pool, key.as_ptr(), Some(on_kvp_delete), cx)
+                    (api().worker.kvp_delete)(w, pool, key.as_ptr(), Some(on_kvp_delete), cx)
                 });
             }
             3 => {
                 // SAFETY: As above.
                 kvp_call(live, "kvp_get_ip_info", || unsafe {
-                    (api().kvp_get_ip_info)(w, adapter.as_ptr(), Some(on_kvp_ip_info), cx)
+                    (api().worker.kvp_get_ip_info)(w, adapter.as_ptr(), Some(on_kvp_ip_info), cx)
                 });
             }
             _ => {
                 let info = ip_info(self.rng.below(250) as u8 + 2);
                 // SAFETY: As above; `info` is valid for the call.
                 kvp_call(live, "kvp_set_ip_info", || unsafe {
-                    (api().kvp_set_ip_info)(
+                    (api().worker.kvp_set_ip_info)(
                         w,
                         adapter.as_ptr(),
                         &*info,
@@ -1317,7 +1327,7 @@ impl Driver<'_> {
         };
         STATS.cancels.fetch_add(1, Ordering::Relaxed);
         // SAFETY: `live.handle` is live.
-        let hr = unsafe { (api().cancel)(live.handle, op_id) };
+        let hr = unsafe { (api().worker.cancel)(live.handle, op_id) };
         if hr != S_OK {
             violation(format!(
                 "worker {}: cancel returned {}",
@@ -1331,7 +1341,9 @@ impl Driver<'_> {
         STATS.queries.fetch_add(1, Ordering::Relaxed);
         live.track.inner.lock().queries += 1;
         // SAFETY: `live.handle` is live and the context outlives the callback.
-        let hr = unsafe { (api().query_state)(live.handle, Some(on_state), live.track.context()) };
+        let hr = unsafe {
+            (api().worker.query_state)(live.handle, Some(on_state), live.track.context())
+        };
         if hr != S_OK {
             live.track.inner.lock().queries -= 1;
             violation(format!(
@@ -1346,13 +1358,13 @@ impl Driver<'_> {
         let mut handle: HANDLE = std::ptr::null_mut();
         let hr = match self.rng.below(3) {
             // SAFETY: `live.handle` is live and `handle` is writable.
-            0 => unsafe { (api().duplicate_process_handle)(live.handle, &mut handle) },
+            0 => unsafe { (api().worker.duplicate_process_handle)(live.handle, &mut handle) },
             // SAFETY: `live.handle` is live and `handle` is writable.
-            1 => unsafe { (api().duplicate_job_handle)(live.handle, &mut handle) },
+            1 => unsafe { (api().worker.duplicate_job_handle)(live.handle, &mut handle) },
             _ => {
                 let mut pid = 0;
                 // SAFETY: `live.handle` is live and `pid` is writable.
-                let hr = unsafe { (api().get_process_id)(live.handle, &mut pid) };
+                let hr = unsafe { (api().worker.get_process_id)(live.handle, &mut pid) };
                 if hr == S_OK && pid == 0 {
                     violation(format!("worker {}: process id 0", live.track.number));
                 }
@@ -1372,12 +1384,12 @@ impl Driver<'_> {
         let checks = [
             ("start without callback", E_POINTER, {
                 // SAFETY: `live.handle` is live and `op_id` is writable.
-                unsafe { (api().start)(live.handle, None, context, &mut op_id) }
+                unsafe { (api().worker.start)(live.handle, None, context, &mut op_id) }
             }),
             ("guest_shutdown with operation 0", E_INVALIDARG, {
                 // SAFETY: `live.handle` is live and `op_id` is writable.
                 unsafe {
-                    (api().guest_shutdown)(
+                    (api().worker.guest_shutdown)(
                         live.handle,
                         0,
                         0,
@@ -1391,7 +1403,7 @@ impl Driver<'_> {
                 // SAFETY: `live.handle` is live; the null operation ID is the
                 // case under test.
                 unsafe {
-                    (api().pause)(
+                    (api().worker.pause)(
                         live.handle,
                         Some(on_complete),
                         context,
@@ -1403,7 +1415,7 @@ impl Driver<'_> {
                 // SAFETY: `live.handle` is live; the null destination is the
                 // case under test.
                 unsafe {
-                    (api().save)(
+                    (api().worker.save)(
                         live.handle,
                         std::ptr::null(),
                         Some(on_complete),
@@ -1417,7 +1429,7 @@ impl Driver<'_> {
                 // SAFETY: `live.handle` is live; the null key is the case
                 // under test. A callback would be flagged as unexpected.
                 unsafe {
-                    (api().kvp_set)(
+                    (api().worker.kvp_set)(
                         live.handle,
                         0,
                         std::ptr::null(),
@@ -1430,12 +1442,14 @@ impl Driver<'_> {
             ("kvp_enumerate with pool 4", E_INVALIDARG, {
                 // SAFETY: `live.handle` is live; the pool is the case under
                 // test.
-                unsafe { (api().kvp_enumerate)(live.handle, 4, 0, Some(on_kvp_item), context) }
+                unsafe {
+                    (api().worker.kvp_enumerate)(live.handle, 4, 0, Some(on_kvp_item), context)
+                }
             }),
             ("kvp_get_ip_info without callback", E_POINTER, {
                 let mac = wide(ADAPTERS[0]);
                 // SAFETY: `live.handle` is live and `mac` is NUL-terminated.
-                unsafe { (api().kvp_get_ip_info)(live.handle, mac.as_ptr(), None, context) }
+                unsafe { (api().worker.kvp_get_ip_info)(live.handle, mac.as_ptr(), None, context) }
             }),
             ("kvp_set_ip_info with bad struct_size", E_INVALIDARG, {
                 let mac = wide(ADAPTERS[0]);
@@ -1444,7 +1458,7 @@ impl Driver<'_> {
                 // SAFETY: `live.handle` is live and `info` is valid; its size
                 // is the case under test.
                 unsafe {
-                    (api().kvp_set_ip_info)(
+                    (api().worker.kvp_set_ip_info)(
                         live.handle,
                         mac.as_ptr(),
                         &*info,
@@ -1458,7 +1472,7 @@ impl Driver<'_> {
                 // SAFETY: `live.handle` is live; the null status is the case
                 // under test.
                 unsafe {
-                    (api().get_heartbeat_status)(
+                    (api().worker.get_heartbeat_status)(
                         live.handle,
                         std::ptr::null_mut(),
                         (&raw mut app).cast(),
@@ -1468,7 +1482,7 @@ impl Driver<'_> {
             ("get_kvp_status without output", E_POINTER, {
                 // SAFETY: `live.handle` is live; the null output is the case
                 // under test.
-                unsafe { (api().get_kvp_status)(live.handle, std::ptr::null_mut()) }
+                unsafe { (api().worker.get_kvp_status)(live.handle, std::ptr::null_mut()) }
             }),
         ];
         for (name, expected, hr) in checks {

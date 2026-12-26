@@ -45,7 +45,7 @@ typedef enum OpenVmmHyperVSerialPipeMode {
 } OpenVmmHyperVSerialPipeMode;
 
 // Guest power operation invoked via the Hyper-V Shutdown Integration Component
-// (`OpenVmmHyperVApiV1.guestShutdown`).
+// (`OpenVmmHyperVApiV1.worker.guestShutdown`).
 typedef enum OpenVmmHyperVGuestPowerOp {
     OpenVmmHyperVGuestPowerOp_PowerOff = 1,
     OpenVmmHyperVGuestPowerOp_Reboot = 2,
@@ -124,7 +124,7 @@ typedef struct OpenVmmHyperVEvent {
 // and must not call `closeContext` or unload the adapter. Pointer arguments
 // are valid only for the duration of the call.
 
-// Unsolicited worker events. Never runs after the worker's `destroyWorker`
+// Unsolicited worker events. Never runs after the worker's `worker.destroy`
 // completion has been invoked.
 typedef void(WINAPI* OpenVmmHyperVOnEventFn)(
     void* context,
@@ -132,7 +132,7 @@ typedef void(WINAPI* OpenVmmHyperVOnEventFn)(
 
 // Completion of an accepted asynchronous operation; invoked exactly once.
 // `sequence` orders the completion against other completions and events of
-// the same worker (0 on failure and for `destroyWorker`).
+// the same worker (0 on failure and for `worker.destroy`).
 typedef void(WINAPI* OpenVmmHyperVOnCompleteFn)(
     void* context,
     uint64_t operationId,
@@ -226,45 +226,17 @@ typedef struct OpenVmmHyperVHostParams {
 //
 // Return values and callbacks carry only an HRESULT. The adapter writes the
 // reason for each failure to the host's ETW provider.
-typedef struct OpenVmmHyperVApiV1 {
-    // Set by the caller to the size of its table, at least
-    // `sizeof(OpenVmmHyperVApiV1)`. The adapter fills the V1 table and sets
-    // this field to the V1 size.
-    uint32_t structSize;
-    uint32_t abiVersion;
 
-    // Creates a context that writes to the ETW provider in `hostParams`. The
-    // host creates workers from the context and closes it with
-    // `closeContext` before it unloads the DLL. Contexts are independent and
-    // may use different providers. On failure, writes NULL to `*context`
-    // when `context` is not NULL.
-    HRESULT(WINAPI* createContext)(
-        const OpenVmmHyperVHostParams* hostParams,
-        OpenVmmHyperVContext** context);
-
-    // Joins the context's runtime threads and frees the context. Returns S_OK
-    // when the context is freed, HRESULT_FROM_WIN32(ERROR_BUSY) while a
-    // worker or callback of the context is outstanding, and
-    // RPC_E_WRONG_THREAD when called from an adapter callback. Any failure
-    // leaves the context valid, so the host can retry. While this function
-    // runs, and after it returns S_OK, the host must not pass the context to
-    // any function. The DLL may be unloaded once every context is closed.
-    HRESULT(WINAPI* closeContext)(OpenVmmHyperVContext* context);
-
-    // Spawns `openvmm.exe` and returns the worker. Does not wait for the VM;
-    // call `initialize` next.
-    HRESULT(WINAPI* createWorker)(
-        OpenVmmHyperVContext* context,
-        const OpenVmmHyperVCreateParams* params,
-        OpenVmmHyperVWorker** worker);
-
+// Functions in `OpenVmmHyperVApiV1.worker`. Each acts on one worker returned
+// by `createWorker`.
+typedef struct OpenVmmHyperVWorkerApiV1 {
     // Connects to `openvmm.exe` and creates the VM paused.
     OpenVmmHyperVOpFn initialize;
 
     // Destroys the worker. The handle is invalid once the call returns. The
     // completion (operation ID 0, sequence 0) runs after every other callback
     // for this worker, and no callback for it runs afterwards.
-    HRESULT(WINAPI* destroyWorker)(
+    HRESULT(WINAPI* destroy)(
         OpenVmmHyperVWorker* worker,
         OpenVmmHyperVOnCompleteFn onComplete,
         void* context);
@@ -311,7 +283,7 @@ typedef struct OpenVmmHyperVApiV1 {
         void* context,
         uint64_t* operationId);
 
-    // Tears down the guest VM; `openvmm.exe` stays alive until `destroyWorker`.
+    // Tears down the guest VM; `openvmm.exe` stays alive until `destroy`.
     OpenVmmHyperVOpFn powerOff;
 
     // Aborts a queued or in-flight operation; its completion reports
@@ -393,6 +365,42 @@ typedef struct OpenVmmHyperVApiV1 {
         const OpenVmmHyperVKvpIpInfo* info,
         OpenVmmHyperVOnResultFn onResult,
         void* context);
+} OpenVmmHyperVWorkerApiV1;
+
+typedef struct OpenVmmHyperVApiV1 {
+    // Set by the caller to the size of its table, at least
+    // `sizeof(OpenVmmHyperVApiV1)`. The adapter fills the V1 table and sets
+    // this field to the V1 size.
+    uint32_t structSize;
+    uint32_t abiVersion;
+
+    // Creates a context that writes to the ETW provider in `hostParams`. The
+    // host creates workers from the context and closes it with
+    // `closeContext` before it unloads the DLL. Contexts are independent and
+    // may use different providers. On failure, writes NULL to `*context`
+    // when `context` is not NULL.
+    HRESULT(WINAPI* createContext)(
+        const OpenVmmHyperVHostParams* hostParams,
+        OpenVmmHyperVContext** context);
+
+    // Joins the context's runtime threads and frees the context. Returns S_OK
+    // when the context is freed, HRESULT_FROM_WIN32(ERROR_BUSY) while a
+    // worker or callback of the context is outstanding, and
+    // RPC_E_WRONG_THREAD when called from an adapter callback. Any failure
+    // leaves the context valid, so the host can retry. While this function
+    // runs, and after it returns S_OK, the host must not pass the context to
+    // any function. The DLL may be unloaded once every context is closed.
+    HRESULT(WINAPI* closeContext)(OpenVmmHyperVContext* context);
+
+    // Spawns `openvmm.exe` and returns the worker. Does not wait for the VM;
+    // call `worker.initialize` next.
+    HRESULT(WINAPI* createWorker)(
+        OpenVmmHyperVContext* context,
+        const OpenVmmHyperVCreateParams* params,
+        OpenVmmHyperVWorker** worker);
+
+    // Functions that act on one worker.
+    OpenVmmHyperVWorkerApiV1 worker;
 } OpenVmmHyperVApiV1;
 
 // Writes the function table to `api` and has no other effect. Call it before

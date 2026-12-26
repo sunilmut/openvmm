@@ -257,25 +257,25 @@ impl Cycle<'_> {
         }
         let started = self.op("initialize", &calls, |cx, id| {
             // SAFETY: `worker` is live, and `calls` outlives its callbacks.
-            unsafe { (api.initialize)(worker, Some(on_complete), cx, id) }
+            unsafe { (api.worker.initialize)(worker, Some(on_complete), cx, id) }
         }) && self.op("start", &calls, |cx, id| {
             // SAFETY: As above.
-            unsafe { (api.start)(worker, Some(on_complete), cx, id) }
+            unsafe { (api.worker.start)(worker, Some(on_complete), cx, id) }
         });
         if started {
             let mut pid = 0;
             // SAFETY: `worker` is live and `pid` is writable.
-            let hr = unsafe { (api.get_process_id)(worker, &mut pid) };
+            let hr = unsafe { (api.worker.get_process_id)(worker, &mut pid) };
             self.check("get_process_id", hr);
             let mut process = std::ptr::null_mut();
             // SAFETY: `worker` is live and `process` is writable.
-            let hr = unsafe { (api.duplicate_process_handle)(worker, &mut process) };
+            let hr = unsafe { (api.worker.duplicate_process_handle)(worker, &mut process) };
             if self.check("duplicate_process_handle", hr) {
                 // SAFETY: The caller owns the duplicated handle.
                 unsafe { CloseHandle(process) };
             }
             // SAFETY: `worker` is live, and `calls` outlives its callbacks.
-            let hr = unsafe { (api.query_state)(worker, Some(on_state), calls.context()) };
+            let hr = unsafe { (api.worker.query_state)(worker, Some(on_state), calls.context()) };
             if self.check("query_state", hr) {
                 match calls.wait(|inner| inner.state) {
                     Some(hr) => {
@@ -286,14 +286,14 @@ impl Cycle<'_> {
             }
         }
         // SAFETY: `worker` is live and is not used after this call.
-        let hr = unsafe { (api.destroy_worker)(worker, Some(on_destroyed), calls.context()) };
-        if self.check("destroy_worker", hr) {
+        let hr = unsafe { (api.worker.destroy)(worker, Some(on_destroyed), calls.context()) };
+        if self.check("worker.destroy", hr) {
             match calls.wait(|inner| inner.destroyed) {
                 Some(hr) => {
-                    self.check("destroy_worker completion", hr);
+                    self.check("worker.destroy completion", hr);
                 }
                 // `calls` must outlive the worker's callbacks.
-                None => panic!("cycle {}: destroy_worker did not complete", self.number),
+                None => panic!("cycle {}: worker.destroy did not complete", self.number),
             }
         }
     }

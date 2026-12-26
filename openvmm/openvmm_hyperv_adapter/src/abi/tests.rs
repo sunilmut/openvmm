@@ -25,11 +25,12 @@ const HEADER_CREATE_PARAMS_SIZE_ALIGN: [usize; 2] = [88, 8];
 const HEADER_CREATE_PARAMS_OFFSETS: [usize; 13] =
     [0, 8, 16, 24, 32, 40, 48, 52, 53, 56, 64, 72, 80];
 const HEADER_API_V1_SIZE_ALIGN: [usize; 2] = [240, 8];
-const HEADER_API_V1_OFFSETS: [usize; 31] = [
-    0, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160,
-    168, 176, 184, 192, 200, 208, 216, 224, 232,
+const HEADER_API_V1_OFFSETS: [usize; 6] = [0, 4, 8, 16, 24, 32];
+const HEADER_WORKER_API_V1_SIZE_ALIGN: [usize; 2] = [208, 8];
+const HEADER_WORKER_API_V1_OFFSETS: [usize; 26] = [
+    0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168,
+    176, 184, 192, 200,
 ];
-const HEADER_API_V1_RESERVED_MODIFY_OFFSET: usize = 152;
 const HEADER_EVENT_SIZE_ALIGN: [usize; 2] = [24, 8];
 const HEADER_EVENT_OFFSETS: [usize; 6] = [0, 4, 8, 16, 20, 21];
 const VALID_HCS_JSON: &[u8] = br#"{"SchemaVersion":{"Major":2,"Minor":5},"VirtualMachine":{"ComputeTopology":{"Memory":{"SizeInMB":1024},"Processor":{"Count":2}}}}"#;
@@ -243,6 +244,11 @@ fn assert_api_v1_size_align() {
         align_of::<OpenVmmHyperVApiV1>(),
     ];
     assert_eq!(size_align, HEADER_API_V1_SIZE_ALIGN);
+    let worker_size_align = [
+        size_of::<OpenVmmHyperVWorkerApiV1>(),
+        align_of::<OpenVmmHyperVWorkerApiV1>(),
+    ];
+    assert_eq!(worker_size_align, HEADER_WORKER_API_V1_SIZE_ALIGN);
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -253,39 +259,39 @@ fn assert_api_v1_offsets() {
         offset_of!(OpenVmmHyperVApiV1, create_context),
         offset_of!(OpenVmmHyperVApiV1, close_context),
         offset_of!(OpenVmmHyperVApiV1, create_worker),
-        offset_of!(OpenVmmHyperVApiV1, initialize),
-        offset_of!(OpenVmmHyperVApiV1, destroy_worker),
-        offset_of!(OpenVmmHyperVApiV1, duplicate_process_handle),
-        offset_of!(OpenVmmHyperVApiV1, duplicate_job_handle),
-        offset_of!(OpenVmmHyperVApiV1, get_process_id),
-        offset_of!(OpenVmmHyperVApiV1, start),
-        offset_of!(OpenVmmHyperVApiV1, pause),
-        offset_of!(OpenVmmHyperVApiV1, resume),
-        offset_of!(OpenVmmHyperVApiV1, shutdown),
-        offset_of!(OpenVmmHyperVApiV1, guest_shutdown),
-        offset_of!(OpenVmmHyperVApiV1, power_off),
-        offset_of!(OpenVmmHyperVApiV1, cancel),
-        offset_of!(OpenVmmHyperVApiV1, query_state),
-        offset_of!(OpenVmmHyperVApiV1, reserved_detach),
-        offset_of!(OpenVmmHyperVApiV1, reserved_attach),
-        offset_of!(OpenVmmHyperVApiV1, reserved_modify),
-        offset_of!(OpenVmmHyperVApiV1, reset),
-        offset_of!(OpenVmmHyperVApiV1, save),
-        offset_of!(OpenVmmHyperVApiV1, get_heartbeat_status),
-        offset_of!(OpenVmmHyperVApiV1, get_kvp_status),
-        offset_of!(OpenVmmHyperVApiV1, get_shutdown_ic_status),
-        offset_of!(OpenVmmHyperVApiV1, kvp_enumerate),
-        offset_of!(OpenVmmHyperVApiV1, kvp_set),
-        offset_of!(OpenVmmHyperVApiV1, kvp_delete),
-        offset_of!(OpenVmmHyperVApiV1, kvp_get_ip_info),
-        offset_of!(OpenVmmHyperVApiV1, kvp_set_ip_info),
+        offset_of!(OpenVmmHyperVApiV1, worker),
+    ];
+    let worker_offsets = [
+        offset_of!(OpenVmmHyperVWorkerApiV1, initialize),
+        offset_of!(OpenVmmHyperVWorkerApiV1, destroy),
+        offset_of!(OpenVmmHyperVWorkerApiV1, duplicate_process_handle),
+        offset_of!(OpenVmmHyperVWorkerApiV1, duplicate_job_handle),
+        offset_of!(OpenVmmHyperVWorkerApiV1, get_process_id),
+        offset_of!(OpenVmmHyperVWorkerApiV1, start),
+        offset_of!(OpenVmmHyperVWorkerApiV1, pause),
+        offset_of!(OpenVmmHyperVWorkerApiV1, resume),
+        offset_of!(OpenVmmHyperVWorkerApiV1, shutdown),
+        offset_of!(OpenVmmHyperVWorkerApiV1, guest_shutdown),
+        offset_of!(OpenVmmHyperVWorkerApiV1, power_off),
+        offset_of!(OpenVmmHyperVWorkerApiV1, cancel),
+        offset_of!(OpenVmmHyperVWorkerApiV1, query_state),
+        offset_of!(OpenVmmHyperVWorkerApiV1, reserved_detach),
+        offset_of!(OpenVmmHyperVWorkerApiV1, reserved_attach),
+        offset_of!(OpenVmmHyperVWorkerApiV1, reserved_modify),
+        offset_of!(OpenVmmHyperVWorkerApiV1, reset),
+        offset_of!(OpenVmmHyperVWorkerApiV1, save),
+        offset_of!(OpenVmmHyperVWorkerApiV1, get_heartbeat_status),
+        offset_of!(OpenVmmHyperVWorkerApiV1, get_kvp_status),
+        offset_of!(OpenVmmHyperVWorkerApiV1, get_shutdown_ic_status),
+        offset_of!(OpenVmmHyperVWorkerApiV1, kvp_enumerate),
+        offset_of!(OpenVmmHyperVWorkerApiV1, kvp_set),
+        offset_of!(OpenVmmHyperVWorkerApiV1, kvp_delete),
+        offset_of!(OpenVmmHyperVWorkerApiV1, kvp_get_ip_info),
+        offset_of!(OpenVmmHyperVWorkerApiV1, kvp_set_ip_info),
     ];
 
     assert_eq!(offsets, HEADER_API_V1_OFFSETS);
-    assert_eq!(
-        offset_of!(OpenVmmHyperVApiV1, reserved_modify),
-        HEADER_API_V1_RESERVED_MODIFY_OFFSET
-    );
+    assert_eq!(worker_offsets, HEADER_WORKER_API_V1_OFFSETS);
 }
 
 fn assert_event_layout() {
@@ -349,9 +355,9 @@ fn get_api_validates_version_and_struct_size() {
         );
         let initialized = api.assume_init();
         assert_eq!(initialized.abi_version, OPENVMM_HYPERV_ABI_VERSION);
-        assert!(initialized.reserved_detach.is_null());
-        assert!(initialized.reserved_attach.is_null());
-        assert!(initialized.reserved_modify.is_null());
+        assert!(initialized.worker.reserved_detach.is_null());
+        assert!(initialized.worker.reserved_attach.is_null());
+        assert!(initialized.worker.reserved_modify.is_null());
         assert_eq!(
             initialized.struct_size,
             size_of::<OpenVmmHyperVApiV1>() as u32
