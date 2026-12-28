@@ -108,6 +108,7 @@ pub struct ProxyIntegrationBuilder<'a, T: SpawnDriver + Clone> {
     server: ProxyServerInfo,
     vtl2_server: Option<ProxyServerInfo>,
     mem: Option<&'a GuestMemory>,
+    vm_identity: Option<(Guid, String)>,
     require_flush_before_start: bool,
     vp_to_physical_node_map: Vec<u16>,
 }
@@ -122,6 +123,13 @@ impl<'a, T: SpawnDriver + Clone> ProxyIntegrationBuilder<'a, T> {
     /// Sets the guest memory the proxy driver should use.
     pub fn memory(mut self, mem: Option<&'a GuestMemory>) -> Self {
         self.mem = mem;
+        self
+    }
+
+    /// Sets the Windows VM ID and name to register with the proxy driver
+    /// along with guest memory. Required for host `AF_HYPERV` sockets.
+    pub fn vm_identity(mut self, identity: Option<(Guid, String)>) -> Self {
+        self.vm_identity = identity;
         self
     }
 
@@ -145,7 +153,14 @@ impl<'a, T: SpawnDriver + Clone> ProxyIntegrationBuilder<'a, T> {
         let mut proxy = VmbusProxy::new(self.driver, self.handle, cancel_ctx, drop_send)?;
         let handle = proxy.handle().try_clone_to_owned()?;
         if let Some(mem) = self.mem {
-            proxy.set_memory(mem).await?;
+            proxy
+                .set_memory(
+                    mem,
+                    self.vm_identity
+                        .as_ref()
+                        .map(|(id, name)| (*id, name.as_str())),
+                )
+                .await?;
         }
 
         let (flush_send, flush_recv) = mesh::channel();
@@ -192,6 +207,7 @@ impl ProxyIntegration {
             server,
             vtl2_server: None,
             mem: None,
+            vm_identity: None,
             require_flush_before_start: false,
             vp_to_physical_node_map: vec![],
         }

@@ -383,6 +383,8 @@ impl PetriVmConfigOpenVmm {
                     vtl2_redirect: false,
                     #[cfg(windows)]
                     vmbusproxy_handle: None,
+                    #[cfg(windows)]
+                    windows_hvsock_vm_id: None,
                 }),
                 Some(ged),
                 Some(ged_send),
@@ -739,6 +741,8 @@ impl PetriVmConfigOpenVmm {
                     vtl2_redirect: firmware.openhcl_config().is_some_and(|c| c.vmbus_redirect),
                     #[cfg(windows)]
                     vmbusproxy_handle: None,
+                    #[cfg(windows)]
+                    windows_hvsock_vm_id: None,
                 })
             },
             vtl2_vmbus,

@@ -16,14 +16,25 @@
 //! - return an `HRESULT` and leave per-worker logic to [`AbiWorker`].
 
 use super::OpenVmmHyperVGuestPowerOp;
+use super::OpenVmmHyperVHeartbeatAppState;
+use super::OpenVmmHyperVHeartbeatStatus;
+use super::OpenVmmHyperVKvpIpInfo;
 use super::OpenVmmHyperVOnCompleteFn;
+use super::OpenVmmHyperVOnKvpIpInfoFn;
+use super::OpenVmmHyperVOnKvpItemFn;
+use super::OpenVmmHyperVOnResultFn;
 use super::OpenVmmHyperVOnStateFn;
 use super::OpenVmmHyperVWorker;
 use super::abi_worker::AbiWorker;
 use super::callback::HostContext;
 use super::ffi;
+use super::strings::read_required_wide_path;
+use super::strings::read_required_wide_string;
+use super::strings::read_wide_string_or_empty;
+use crate::config::KvpPool;
 use crate::win32;
 use crate::worker::HandleError;
+use crate::worker::IcStatus;
 use crate::worker::WorkerOp;
 use std::ffi::c_void;
 use std::ptr;
@@ -58,6 +69,7 @@ simple_op!(start, WorkerOp::Start);
 simple_op!(pause, WorkerOp::Pause);
 simple_op!(resume, WorkerOp::Resume);
 simple_op!(power_off, WorkerOp::PowerOff);
+simple_op!(reset, WorkerOp::Reset);
 
 /// Implements [`OpenVmmHyperVWorkerApiV1::destroy`](super::OpenVmmHyperVWorkerApiV1::destroy).
 ///
@@ -222,6 +234,285 @@ pub(super) unsafe extern "system" fn query_state(
             return win32::HR_POINTER;
         };
         abi.query_state(on_state, HostContext::new(context));
+        win32::HR_OK
+    })
+}
+
+/// Implements [`OpenVmmHyperVWorkerApiV1::save`](super::OpenVmmHyperVWorkerApiV1::save).
+///
+/// # Safety
+///
+/// Same contract as [`submit_op`], and `destination_directory` must be null
+/// or NUL-terminated UTF-16.
+pub(super) unsafe extern "system" fn save(
+    worker: *mut OpenVmmHyperVWorker,
+    destination_directory: *const u16,
+    on_complete: Option<OpenVmmHyperVOnCompleteFn>,
+    context: *mut c_void,
+    operation_id: *mut u64,
+) -> HRESULT {
+    let op = || {
+        if destination_directory.is_null() {
+            return Err(win32::HR_POINTER);
+        }
+        // SAFETY: Guaranteed by the caller.
+        let destination_dir = unsafe { read_required_wide_path(destination_directory) }
+            .map_err(|_| win32::HR_INVALIDARG)?;
+        Ok(WorkerOp::Save { destination_dir })
+    };
+    // SAFETY: Guaranteed by the caller.
+    unsafe { submit_op(worker, on_complete, context, operation_id, op) }
+}
+
+/// Implements [`OpenVmmHyperVWorkerApiV1::get_heartbeat_status`](super::OpenVmmHyperVWorkerApiV1::get_heartbeat_status).
+///
+/// # Safety
+///
+/// `worker` must be a live handle returned by `create_worker`, and the
+/// out-parameters must be null or writable.
+pub(super) unsafe extern "system" fn get_heartbeat_status(
+    worker: *const OpenVmmHyperVWorker,
+    status: *mut OpenVmmHyperVHeartbeatStatus,
+    app_state: *mut OpenVmmHyperVHeartbeatAppState,
+) -> HRESULT {
+    // SAFETY: Guaranteed by the caller.
+    let abi = unsafe { AbiWorker::from_handle(worker) };
+    with_worker(abi, |abi| {
+        if status.is_null() || app_state.is_null() {
+            return win32::HR_POINTER;
+        }
+        match abi.ic_status() {
+            Ok(ic) => {
+                // SAFETY: Both pointers are non-null and writable.
+                unsafe {
+                    status.write(ic.heartbeat.status.into());
+                    app_state.write(ic.heartbeat.app_state.into());
+                }
+                win32::HR_OK
+            }
+            Err(hr) => hr,
+        }
+    })
+}
+
+/// Implements [`OpenVmmHyperVWorkerApiV1::get_kvp_status`](super::OpenVmmHyperVWorkerApiV1::get_kvp_status).
+///
+/// # Safety
+///
+/// Same contract as [`write_ic_connected`].
+pub(super) unsafe extern "system" fn get_kvp_status(
+    worker: *const OpenVmmHyperVWorker,
+    connected: *mut u8,
+) -> HRESULT {
+    // SAFETY: Guaranteed by the caller.
+    unsafe { write_ic_connected(worker, connected, |ic| ic.kvp_connected) }
+}
+
+/// Implements [`OpenVmmHyperVWorkerApiV1::get_shutdown_ic_status`](super::OpenVmmHyperVWorkerApiV1::get_shutdown_ic_status).
+///
+/// # Safety
+///
+/// Same contract as [`write_ic_connected`].
+pub(super) unsafe extern "system" fn get_shutdown_ic_status(
+    worker: *const OpenVmmHyperVWorker,
+    connected: *mut u8,
+) -> HRESULT {
+    // SAFETY: Guaranteed by the caller.
+    unsafe { write_ic_connected(worker, connected, |ic| ic.shutdown_connected) }
+}
+
+/// Writes whether the integration component chosen by `select` is connected.
+///
+/// # Safety
+///
+/// `worker` must be a live handle returned by `create_worker`, and
+/// `connected` must be null or writable.
+unsafe fn write_ic_connected(
+    worker: *const OpenVmmHyperVWorker,
+    connected: *mut u8,
+    select: fn(&IcStatus) -> bool,
+) -> HRESULT {
+    // SAFETY: Guaranteed by the caller.
+    let abi = unsafe { AbiWorker::from_handle(worker) };
+    with_worker(abi, |abi| {
+        if connected.is_null() {
+            return win32::HR_POINTER;
+        }
+        match abi.ic_status() {
+            Ok(ic) => {
+                // SAFETY: `connected` is non-null and writable.
+                unsafe { connected.write(select(&ic).into()) };
+                win32::HR_OK
+            }
+            Err(hr) => hr,
+        }
+    })
+}
+
+/// Implements [`OpenVmmHyperVWorkerApiV1::kvp_enumerate`](super::OpenVmmHyperVWorkerApiV1::kvp_enumerate).
+///
+/// # Safety
+///
+/// `worker` must be a live handle returned by `create_worker`.
+pub(super) unsafe extern "system" fn kvp_enumerate(
+    worker: *mut OpenVmmHyperVWorker,
+    pool: u32,
+    index: u32,
+    on_item: Option<OpenVmmHyperVOnKvpItemFn>,
+    context: *mut c_void,
+) -> HRESULT {
+    // SAFETY: Guaranteed by the caller.
+    let abi = unsafe { AbiWorker::from_handle(worker) };
+    with_worker(abi, |abi| {
+        let Some(on_item) = on_item else {
+            return win32::HR_POINTER;
+        };
+        let Ok(pool) = KvpPool::try_from(pool) else {
+            return win32::HR_INVALIDARG;
+        };
+        abi.kvp_enumerate(pool, index, on_item, HostContext::new(context));
+        win32::HR_OK
+    })
+}
+
+/// Implements [`OpenVmmHyperVWorkerApiV1::kvp_set`](super::OpenVmmHyperVWorkerApiV1::kvp_set).
+///
+/// # Safety
+///
+/// `worker` must be a live handle returned by `create_worker`; `key` and
+/// `value` must be null or NUL-terminated UTF-16.
+pub(super) unsafe extern "system" fn kvp_set(
+    worker: *mut OpenVmmHyperVWorker,
+    pool: u32,
+    key: *const u16,
+    value: *const u16,
+    on_result: Option<OpenVmmHyperVOnResultFn>,
+    context: *mut c_void,
+) -> HRESULT {
+    // SAFETY: Guaranteed by the caller.
+    let abi = unsafe { AbiWorker::from_handle(worker) };
+    with_worker(abi, |abi| {
+        let Some(on_result) = on_result else {
+            return win32::HR_POINTER;
+        };
+        if key.is_null() || value.is_null() {
+            return win32::HR_POINTER;
+        }
+        let Ok(pool) = KvpPool::try_from(pool) else {
+            return win32::HR_INVALIDARG;
+        };
+        // SAFETY: Guaranteed by the caller.
+        let Ok(key) = (unsafe { read_required_wide_string(key) }) else {
+            return win32::HR_INVALIDARG;
+        };
+        // SAFETY: Guaranteed by the caller.
+        let Ok(value) = (unsafe { read_wide_string_or_empty(value) }) else {
+            return win32::HR_INVALIDARG;
+        };
+        abi.kvp_set(pool, key, value, on_result, HostContext::new(context));
+        win32::HR_OK
+    })
+}
+
+/// Implements [`OpenVmmHyperVWorkerApiV1::kvp_delete`](super::OpenVmmHyperVWorkerApiV1::kvp_delete).
+///
+/// # Safety
+///
+/// `worker` must be a live handle returned by `create_worker`; `key` must be
+/// null or NUL-terminated UTF-16.
+pub(super) unsafe extern "system" fn kvp_delete(
+    worker: *mut OpenVmmHyperVWorker,
+    pool: u32,
+    key: *const u16,
+    on_result: Option<OpenVmmHyperVOnResultFn>,
+    context: *mut c_void,
+) -> HRESULT {
+    // SAFETY: Guaranteed by the caller.
+    let abi = unsafe { AbiWorker::from_handle(worker) };
+    with_worker(abi, |abi| {
+        let Some(on_result) = on_result else {
+            return win32::HR_POINTER;
+        };
+        if key.is_null() {
+            return win32::HR_POINTER;
+        }
+        let Ok(pool) = KvpPool::try_from(pool) else {
+            return win32::HR_INVALIDARG;
+        };
+        // SAFETY: Guaranteed by the caller.
+        let Ok(key) = (unsafe { read_required_wide_string(key) }) else {
+            return win32::HR_INVALIDARG;
+        };
+        abi.kvp_delete(pool, key, on_result, HostContext::new(context));
+        win32::HR_OK
+    })
+}
+
+/// Implements [`OpenVmmHyperVWorkerApiV1::kvp_get_ip_info`](super::OpenVmmHyperVWorkerApiV1::kvp_get_ip_info).
+///
+/// # Safety
+///
+/// `worker` must be a live handle returned by `create_worker`; `mac_address`
+/// must be null or NUL-terminated UTF-16.
+pub(super) unsafe extern "system" fn kvp_get_ip_info(
+    worker: *mut OpenVmmHyperVWorker,
+    mac_address: *const u16,
+    on_info: Option<OpenVmmHyperVOnKvpIpInfoFn>,
+    context: *mut c_void,
+) -> HRESULT {
+    // SAFETY: Guaranteed by the caller.
+    let abi = unsafe { AbiWorker::from_handle(worker) };
+    with_worker(abi, |abi| {
+        let Some(on_info) = on_info else {
+            return win32::HR_POINTER;
+        };
+        if mac_address.is_null() {
+            return win32::HR_POINTER;
+        }
+        // SAFETY: Guaranteed by the caller.
+        let Ok(mac_address) = (unsafe { read_required_wide_string(mac_address) }) else {
+            return win32::HR_INVALIDARG;
+        };
+        abi.kvp_get_ip_info(mac_address, on_info, HostContext::new(context));
+        win32::HR_OK
+    })
+}
+
+/// Implements [`OpenVmmHyperVWorkerApiV1::kvp_set_ip_info`](super::OpenVmmHyperVWorkerApiV1::kvp_set_ip_info).
+///
+/// # Safety
+///
+/// `worker` must be a live handle returned by `create_worker`; `adapter_id`
+/// must be null or NUL-terminated UTF-16, and `info` null or readable.
+pub(super) unsafe extern "system" fn kvp_set_ip_info(
+    worker: *mut OpenVmmHyperVWorker,
+    adapter_id: *const u16,
+    info: *const OpenVmmHyperVKvpIpInfo,
+    on_result: Option<OpenVmmHyperVOnResultFn>,
+    context: *mut c_void,
+) -> HRESULT {
+    // SAFETY: Guaranteed by the caller.
+    let abi = unsafe { AbiWorker::from_handle(worker) };
+    with_worker(abi, |abi| {
+        let Some(on_result) = on_result else {
+            return win32::HR_POINTER;
+        };
+        // SAFETY: Guaranteed by the caller.
+        let Some(info) = (unsafe { info.as_ref() }) else {
+            return win32::HR_POINTER;
+        };
+        if adapter_id.is_null() {
+            return win32::HR_POINTER;
+        }
+        let info = match info.to_formatted() {
+            Ok(info) => info,
+            Err(hr) => return hr,
+        };
+        // SAFETY: Guaranteed by the caller.
+        let Ok(adapter_id) = (unsafe { read_required_wide_string(adapter_id) }) else {
+            return win32::HR_INVALIDARG;
+        };
+        abi.kvp_set_ip_info(adapter_id, info, on_result, HostContext::new(context));
         win32::HR_OK
     })
 }

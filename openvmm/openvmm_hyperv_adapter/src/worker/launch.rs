@@ -5,6 +5,7 @@
 //! its switch ports, up to the point where the actor takes ownership.
 
 use super::actor::ActorInit;
+use super::actor::CreateRequest;
 use super::endpoint::MAX_AF_UNIX_PATH_BYTES;
 use super::endpoint::RpcEndpoint;
 use crate::config::ConfigError;
@@ -15,7 +16,6 @@ use crate::config::WorkerConfig;
 use crate::runtime::start_vm_driver;
 use crate::win32;
 use guid::Guid;
-use openvmm_ttrpc_vmservice as vmservice;
 use pal::windows::Process;
 use pal::windows::job::Job;
 use pal_async::DefaultDriver;
@@ -28,6 +28,10 @@ use std::path::Path;
 use std::path::PathBuf;
 use thiserror::Error;
 use windows_sys::core::HRESULT;
+
+/// Sparse file in the runtime directory that backs guest RAM, so `SaveVM`
+/// can hard-link it into a snapshot on the same volume.
+pub(super) const RAM_BACKING_FILE: &str = "ram.bin";
 
 /// Why [`OpenVmmWorker::spawn`](super::OpenVmmWorker::spawn) could not start a worker.
 #[derive(Debug, Error)]
@@ -118,6 +122,8 @@ pub enum LaunchError {
     },
     #[error("failed to build the serial pipe SDDL")]
     SerialPipeSddl(#[source] io::Error),
+    #[error("restore directory must not be a reparse point")]
+    RestoreDirReparsePoint(#[source] io::Error),
 }
 
 impl LaunchError {
@@ -157,9 +163,9 @@ pub(super) fn resolve_serial_pipe_role(
 }
 
 /// Returns 16 random bytes as 32 lowercase hexadecimal characters.
-pub(super) fn generate_nonce_hex() -> Result<String, LaunchError> {
+pub(super) fn generate_nonce_hex() -> Result<String, getrandom::Error> {
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(LaunchError::Nonce)?;
+    getrandom::fill(&mut bytes)?;
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         use std::fmt::Write as _;
@@ -168,8 +174,8 @@ pub(super) fn generate_nonce_hex() -> Result<String, LaunchError> {
     Ok(out)
 }
 
-/// Owns a per-VM `run\<nonce>` directory and its RPC endpoint, and removes
-/// both when dropped. The launch holds it until the worker actor takes it
+/// Owns a per-VM `run\<nonce>` directory, its RPC endpoint, and the RAM
+/// backing file, and removes them when dropped. The launch holds it until the worker actor takes it
 /// over; the actor drops it after `openvmm.exe` has exited.
 pub(super) struct RuntimeDirGuard {
     endpoint: RpcEndpoint,
@@ -216,6 +222,7 @@ impl Drop for RuntimeDirGuard {
     fn drop(&mut self) {
         self.endpoint.remove();
         if let Some(dir) = &self.dir {
+            let _ = std::fs::remove_file(dir.join(RAM_BACKING_FILE));
             let _ = std::fs::remove_dir(dir);
         }
     }
@@ -388,7 +395,7 @@ impl WorkerLaunchPaths {
     /// Creates the per-launch runtime directory and chooses the RPC endpoint
     /// and worker log paths.
     pub(super) fn new(config: &WorkerConfig, vm_sid: Option<String>) -> Result<Self, LaunchError> {
-        let run_nonce = generate_nonce_hex()?;
+        let run_nonce = generate_nonce_hex().map_err(LaunchError::Nonce)?;
         let logs = WorkerLogPaths::new(&config.log_directory, &config.trace.vm_id, &run_nonce);
         let run_root = ensure_runtime_root(&config.log_directory)?;
         let runtime_dir = run_root.join(&run_nonce);
@@ -435,6 +442,41 @@ impl WorkerLaunchPaths {
         }
         if let Some(com2) = &config.com2_pipe_path {
             trace.info(format_args!("  Com2PipePath={}", com2.display()));
+        }
+    }
+
+    /// Builds the `CreateVm` or `RestoreVm` request for this launch.
+    fn vm_create_request(&self, config: &WorkerConfig) -> Result<CreateRequest, LaunchError> {
+        let mode = config.serial_pipe_mode;
+        let roles = SerialPipeRoles {
+            com1: resolve_serial_pipe_role(mode, "COM1", config.com1_pipe_path.as_deref())?,
+            com2: resolve_serial_pipe_role(mode, "COM2", config.com2_pipe_path.as_deref())?,
+        };
+        if config.com1_pipe_path.is_some() || config.com2_pipe_path.is_some() {
+            config.trace.info(format_args!(
+                "  SerialPipeMode={mode:?} -> COM1 {:?}, COM2 {:?}",
+                roles.com1, roles.com2,
+            ));
+        }
+        let pipe_sddl = win32::build_serial_pipe_sddl(self.vm_sid.as_deref())
+            .map_err(LaunchError::SerialPipeSddl)?;
+        if let Some(restore_dir) = &config.restore_from_dir {
+            win32::reject_reparse_point(restore_dir)
+                .map_err(LaunchError::RestoreDirReparsePoint)?;
+            config
+                .trace
+                .info(format_args!("  RestoreDirectory={}", restore_dir.display()));
+            Ok(CreateRequest::Restore(config.to_restore_vm_request(
+                restore_dir,
+                roles,
+                &pipe_sddl,
+            )?))
+        } else {
+            Ok(CreateRequest::Create(config.to_create_vm_request(
+                roles,
+                &pipe_sddl,
+                Some(&self.runtime_dir.join(RAM_BACKING_FILE)),
+            )?))
         }
     }
 }
@@ -546,25 +588,6 @@ impl SpawnedWorker {
     }
 }
 
-fn build_vm_create_request(
-    config: &WorkerConfig,
-    vm_sid: Option<&str>,
-) -> Result<vmservice::CreateVmRequest, LaunchError> {
-    let mode = config.serial_pipe_mode;
-    let roles = SerialPipeRoles {
-        com1: resolve_serial_pipe_role(mode, "COM1", config.com1_pipe_path.as_deref())?,
-        com2: resolve_serial_pipe_role(mode, "COM2", config.com2_pipe_path.as_deref())?,
-    };
-    if config.com1_pipe_path.is_some() || config.com2_pipe_path.is_some() {
-        config.trace.info(format_args!(
-            "  SerialPipeMode={mode:?} -> COM1 {:?}, COM2 {:?}",
-            roles.com1, roles.com2,
-        ));
-    }
-    let pipe_sddl = win32::build_serial_pipe_sddl(vm_sid).map_err(LaunchError::SerialPipeSddl)?;
-    Ok(config.to_create_vm_request(roles, &pipe_sddl)?)
-}
-
 impl ActorStart {
     /// Creates the VMSwitch ports and gathers everything the actor needs.
     pub(super) fn new(
@@ -572,7 +595,7 @@ impl ActorStart {
         paths: WorkerLaunchPaths,
         spawned: SpawnedWorker,
     ) -> Result<Self, LaunchError> {
-        let create_req = build_vm_create_request(config, paths.vm_sid.as_deref())?;
+        let create_req = paths.vm_create_request(config)?;
         let mut init_guard = ChildInitGuard {
             process_wait: Some(spawned.process_wait),
             job_handle: Some(spawned.job_handle),
@@ -601,6 +624,8 @@ impl ActorStart {
                 create_req: Some(create_req),
                 trace: config.trace.clone(),
                 runtime,
+                vm_sid: paths.vm_sid,
+                watch_guest_reset: !config.stop_on_reset,
             },
             driver: spawned.driver,
             log_suffix: paths.log_suffix,

@@ -6,24 +6,33 @@
 //! Drives many workers backed by `mock_openvmm` with random operations,
 //! cancellations, and destroys, plus periodic barriers that drain every
 //! worker and close the context. Now and then several threads act on one
-//! worker at once. `mock_openvmm` injects delays, RPC errors, hangs, guest
-//! halts, and crashes. The test checks the ABI contract:
+//! worker at once. `mock_openvmm` injects startup failures,
+//! delays, RPC errors, hangs, dropped connections, guest halt, reset, and IC
+//! storms, and crashes. The test checks the ABI contract:
 //!
 //! - An accepted call invokes its callback exactly once. A rejected call
 //!   invokes none.
 //! - The `worker.destroy` completion is the last callback of a worker.
 //! - Sequence numbers are unique per worker, and successful operations
 //!   complete in submission order.
-//! - Operations and destroys finish within their deadlines.
+//! - Operations and destroys finish within their deadlines, and some
+//!   callback arrives at least every two minutes.
 //! - `close_context` fails while a worker is live or on a callback thread.
 //!   Once every worker is destroyed, it succeeds after the host waits on each
-//!   handle that a pending close returns. No worker process or host handle
-//!   leaks.
+//!   handle that a pending close returns. No worker process leaks, and host
+//!   handles, threads, and memory do not grow.
+//! - A successful `save` leaves a snapshot, a failed one leaves nothing, and
+//!   no save leaves a staging directory behind.
+//! - Synchronous IC getters return values in range, and KVP calls invoke
+//!   their callback exactly once with pointers that match the result.
 //!
-//! Run with `cargo test -p openvmm_hyperv_adapter_stress -- --ignored
-//! --nocapture`. `OPENVMM_HYPERV_STRESS_SECS` (default 10) sets the duration,
+//! Run with `RUST_LOG=info cargo test -p openvmm_hyperv_adapter_stress --
+//! --ignored --nocapture`. Without `RUST_LOG`, debug tracing floods the
+//! output. `OPENVMM_HYPERV_STRESS_SECS` (default 10) sets the duration,
 //! `OPENVMM_HYPERV_STRESS_WORKERS` (default 64) the number of concurrent
-//! workers, and `OPENVMM_HYPERV_STRESS_SEED` the random seed.
+//! workers, and `OPENVMM_HYPERV_STRESS_SEED` the random seed. The seed fixes
+//! the operation mix, but not the fault sequence, which also depends on
+//! timing and on a random socket path.
 
 #![cfg(windows)]
 // UNSAFETY: Calling the adapter's C ABI and its callbacks.
@@ -39,7 +48,10 @@ use openvmm_hyperv_adapter::abi::OpenVmmHyperVEvent;
 use openvmm_hyperv_adapter::abi::OpenVmmHyperVEventKind;
 use openvmm_hyperv_adapter::abi::OpenVmmHyperVGetApi;
 use openvmm_hyperv_adapter::abi::OpenVmmHyperVGuestPowerOp;
+use openvmm_hyperv_adapter::abi::OpenVmmHyperVHeartbeatAppState;
+use openvmm_hyperv_adapter::abi::OpenVmmHyperVHeartbeatStatus;
 use openvmm_hyperv_adapter::abi::OpenVmmHyperVHostParams;
+use openvmm_hyperv_adapter::abi::OpenVmmHyperVKvpIpInfo;
 use openvmm_hyperv_adapter::abi::OpenVmmHyperVOnCompleteFn;
 use openvmm_hyperv_adapter::abi::OpenVmmHyperVVmState;
 use openvmm_hyperv_adapter::abi::OpenVmmHyperVWorker;
@@ -58,6 +70,7 @@ use std::os::windows::io::AsRawHandle as _;
 use std::os::windows::io::FromRawHandle as _;
 use std::os::windows::io::OwnedHandle;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
@@ -72,6 +85,8 @@ use windows_sys::Win32::Foundation::E_ABORT;
 use windows_sys::Win32::Foundation::E_INVALIDARG;
 use windows_sys::Win32::Foundation::E_POINTER;
 use windows_sys::Win32::Foundation::ERROR_BUSY;
+use windows_sys::Win32::Foundation::ERROR_INVALID_STATE;
+use windows_sys::Win32::Foundation::ERROR_NO_MORE_ITEMS;
 use windows_sys::Win32::Foundation::ERROR_NOT_READY;
 use windows_sys::Win32::Foundation::ERROR_TIMEOUT;
 use windows_sys::Win32::Foundation::HANDLE;
@@ -84,6 +99,13 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::PROCESSENTRY32W;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::Process32FirstW;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::Process32NextW;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::TH32CS_SNAPPROCESS;
+use windows_sys::Win32::System::Diagnostics::ToolHelp::TH32CS_SNAPTHREAD;
+use windows_sys::Win32::System::Diagnostics::ToolHelp::THREADENTRY32;
+use windows_sys::Win32::System::Diagnostics::ToolHelp::Thread32First;
+use windows_sys::Win32::System::Diagnostics::ToolHelp::Thread32Next;
+use windows_sys::Win32::System::ProcessStatus::K32GetProcessMemoryInfo;
+use windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS;
+use windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::Threading::GetProcessHandleCount;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
@@ -100,13 +122,19 @@ const MIN_BARRIER_INTERVAL: Duration = Duration::from_secs(5);
 /// Graceful shutdown is the longest operation: a 30 s halt wait plus two
 /// 60 s RPCs.
 const OP_DEADLINE: Duration = Duration::from_secs(180);
-/// Destroy tears down (5 s), quits (2 s), and waits for exit (5 s).
-const DESTROY_DEADLINE: Duration = Duration::from_secs(30);
+/// Destroy tears down (5 s), quits (2 s), and waits for exit (5 s). A hung
+/// or dead mock must not hold it for longer than this.
+const DESTROY_DEADLINE: Duration = Duration::from_secs(60);
 const CLOSE_DEADLINE: Duration = Duration::from_secs(30);
 const PROCESS_EXIT_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_PENDING_OPS: usize = 8;
 const MAX_OPS_PER_WORKER: u64 = 80;
 const HANDLE_LEAK_SLACK: u32 = 64;
+const THREAD_LEAK_SLACK: u32 = 16;
+const MEMORY_LEAK_SLACK: usize = 128 << 20;
+/// No completion or destroy callback for this long means the adapter is
+/// stuck.
+const NO_PROGRESS_DEADLINE: Duration = Duration::from_secs(120);
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(30);
 const MOCK_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 const WRONG_THREAD_PROBE_INTERVAL: u64 = 509;
@@ -115,6 +143,13 @@ const PROVIDER_ID: Guid = guid::guid!("6c0ba1f4-4c37-4f0d-9a4e-2f4bd1b6f0a7");
 const PROVIDER_NAME: &std::ffi::CStr = c"OpenVmmHyperVAdapterStress";
 const MOCK_EXE_NAME: &str = "mock_openvmm.exe";
 const FIRMWARE_PATH: &str = r"C:\openvmm-stress\MSVM.fd";
+/// The file `mock_openvmm` writes into every saved snapshot.
+const MANIFEST: &str = "manifest.json";
+const STAGING_PREFIX: &str = ".save-staging-";
+const MAX_SNAPSHOTS: usize = 64;
+const KVP_KEYS: u64 = 8;
+const KVP_POOLS: u64 = 4;
+const ADAPTERS: [&str; 2] = ["00-15-5D-00-00-01", "00-15-5D-00-00-02"];
 const HCS_JSON: &[u8] = br#"{"SchemaVersion":{"Major":2,"Minor":5},"VirtualMachine":{"ComputeTopology":{"Memory":{"SizeInMB":1024},"Processor":{"Count":2}}}}"#;
 
 const fn hresult_from_win32(code: u32) -> HRESULT {
@@ -148,10 +183,14 @@ static CONTEXT: RwLock<Context> = RwLock::new(Context(std::ptr::null_mut()));
 static VIOLATIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static VIOLATION_COUNT: AtomicUsize = AtomicUsize::new(0);
 static CALLBACKS: AtomicU64 = AtomicU64::new(0);
+/// Completion and destroy callbacks so far.
+static PROGRESS: AtomicU64 = AtomicU64::new(0);
 /// Set when a wrong-thread probe is due, until a callback can take the
 /// context lock without blocking.
 static PROBE_PENDING: AtomicBool = AtomicBool::new(false);
 static STATS: Stats = Stats::new();
+/// Snapshots from successful saves, which later workers restore from.
+static SNAPSHOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 fn api() -> &'static OpenVmmHyperVApiV1 {
     &API.get().expect("API loaded").0
@@ -166,6 +205,35 @@ fn violation(message: String) {
     }
 }
 
+/// Reports a period of [`NO_PROGRESS_DEADLINE`] without a completion or
+/// destroy callback.
+struct Watchdog {
+    progress: u64,
+    since: Instant,
+}
+
+impl Watchdog {
+    fn new() -> Self {
+        Self {
+            progress: PROGRESS.load(Ordering::Relaxed),
+            since: Instant::now(),
+        }
+    }
+
+    fn check(&mut self, now: Instant) {
+        let progress = PROGRESS.load(Ordering::Relaxed);
+        if progress != self.progress {
+            self.progress = progress;
+            self.since = now;
+        } else if now.duration_since(self.since) > NO_PROGRESS_DEADLINE {
+            violation(format!(
+                "no completion or destroy callback for {NO_PROGRESS_DEADLINE:?}"
+            ));
+            self.since = now;
+        }
+    }
+}
+
 fn hr_name(hr: HRESULT) -> String {
     match hr {
         S_OK => "S_OK".into(),
@@ -176,6 +244,8 @@ fn hr_name(hr: HRESULT) -> String {
         E_PENDING => "E_PENDING".into(),
         hr if hr == hresult_from_win32(ERROR_TIMEOUT) => "ERROR_TIMEOUT".into(),
         hr if hr == hresult_from_win32(ERROR_NOT_READY) => "ERROR_NOT_READY".into(),
+        hr if hr == hresult_from_win32(ERROR_NO_MORE_ITEMS) => "ERROR_NO_MORE_ITEMS".into(),
+        hr if hr == hresult_from_win32(ERROR_INVALID_STATE) => "ERROR_INVALID_STATE".into(),
         hr => format!("{:#010X}", hr as u32),
     }
 }
@@ -190,7 +260,10 @@ struct Stats {
     queries: AtomicU64,
     guest_halted_events: AtomicU64,
     worker_exited_events: AtomicU64,
+    guest_reset_events: AtomicU64,
     injected_crashes: AtomicU64,
+    ic_reads: AtomicU64,
+    restores: AtomicU64,
     wrong_thread_probes: AtomicU64,
     barriers: AtomicU64,
     races: AtomicU64,
@@ -222,7 +295,10 @@ impl Stats {
             queries: AtomicU64::new(0),
             guest_halted_events: AtomicU64::new(0),
             worker_exited_events: AtomicU64::new(0),
+            guest_reset_events: AtomicU64::new(0),
             injected_crashes: AtomicU64::new(0),
+            ic_reads: AtomicU64::new(0),
+            restores: AtomicU64::new(0),
             wrong_thread_probes: AtomicU64::new(0),
             barriers: AtomicU64::new(0),
             completions: Mutex::new(BTreeMap::new()),
@@ -246,7 +322,11 @@ impl Stats {
             "WorkerExited events:    {}",
             load(&self.worker_exited_events)
         );
+        println!("GuestReset events:      {}", load(&self.guest_reset_events));
         println!("injected crashes:       {}", load(&self.injected_crashes));
+        println!("IC status reads:        {}", load(&self.ic_reads));
+        println!("restoring workers:      {}", load(&self.restores));
+        println!("snapshots kept:         {}", SNAPSHOTS.lock().len());
         println!(
             "wrong-thread probes:    {}",
             load(&self.wrong_thread_probes)
@@ -291,6 +371,10 @@ struct TrackInner {
     sequences: HashSet<u64>,
     successes: Vec<(u64, u64)>,
     queries: u32,
+    /// Outstanding KVP callbacks by call name.
+    aux: HashMap<&'static str, u32>,
+    /// Destination of each `save` operation.
+    saves: HashMap<u64, PathBuf>,
     exits: u32,
     destroy_started: Option<Instant>,
     destroy_done: bool,
@@ -302,6 +386,9 @@ impl TrackInner {
     fn finish(&mut self, worker: u64, op_id: u64, name: &'static str, hr: HRESULT, seq: u64) {
         self.completed.insert(op_id);
         *STATS.completions.lock().entry((name, hr)).or_default() += 1;
+        if let Some(dir) = self.saves.remove(&op_id) {
+            check_saved(worker, &dir, hr);
+        }
         if hr >= 0 {
             if seq == 0 {
                 violation(format!(
@@ -415,6 +502,9 @@ impl Track {
                     violation(format!("worker {number}: WorkerExited reported twice"));
                 }
             }
+            k if k == OpenVmmHyperVEventKind::GuestReset as u32 => {
+                STATS.guest_reset_events.fetch_add(1, Ordering::Relaxed);
+            }
             kind => violation(format!("worker {number}: unknown event kind {kind}")),
         }
     }
@@ -443,6 +533,24 @@ impl Track {
                 "worker {number}: query_state returned state {state}"
             ));
         }
+    }
+
+    /// Records the callback of a KVP call.
+    fn aux_done(&self, name: &'static str, hr: HRESULT) {
+        let mut inner = self.inner.lock();
+        let number = self.number;
+        if inner.destroy_done {
+            violation(format!("worker {number}: {name} completed after destroy"));
+            return;
+        }
+        match inner.aux.get_mut(name) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => {
+                violation(format!("worker {number}: unexpected {name} callback"));
+                return;
+            }
+        }
+        *STATS.completions.lock().entry((name, hr)).or_default() += 1;
     }
 
     fn destroyed(&self, op_id: u64, hr: HRESULT, seq: u64) {
@@ -481,6 +589,12 @@ impl Track {
             violation(format!(
                 "worker {number}: destroy completed before {} query_state callbacks",
                 inner.queries
+            ));
+        }
+        let outstanding: Vec<_> = inner.aux.iter().filter(|(_, n)| **n != 0).collect();
+        if !outstanding.is_empty() {
+            violation(format!(
+                "worker {number}: destroy completed before KVP callbacks {outstanding:?}"
             ));
         }
         inner.successes.sort_unstable();
@@ -534,7 +648,7 @@ impl Track {
 
 fn track_ref<'a>(context: *mut c_void) -> &'a Track {
     // SAFETY: Every context is a `Track` that `Shared::tracks` keeps alive
-    // until the test ends.
+    // until a successful `close_context` after its worker is destroyed.
     unsafe { &*context.cast::<Track>() }
 }
 
@@ -571,6 +685,7 @@ fn probe_wrong_thread() {
 /// `context` must be a `Track` from [`Track::context`].
 unsafe extern "system" fn on_complete(context: *mut c_void, op_id: u64, hr: HRESULT, seq: u64) {
     track_ref(context).complete(op_id, hr, seq);
+    PROGRESS.fetch_add(1, Ordering::Relaxed);
     probe_wrong_thread();
 }
 
@@ -579,6 +694,7 @@ unsafe extern "system" fn on_complete(context: *mut c_void, op_id: u64, hr: HRES
 /// `context` must be a `Track` from [`Track::context`].
 unsafe extern "system" fn on_destroyed(context: *mut c_void, op_id: u64, hr: HRESULT, seq: u64) {
     track_ref(context).destroyed(op_id, hr, seq);
+    PROGRESS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// # Safety
@@ -599,12 +715,205 @@ unsafe extern "system" fn on_state(context: *mut c_void, hr: HRESULT, state: Ope
     track_ref(context).query_done(hr, state as u32);
 }
 
+/// # Safety
+///
+/// `context` must be a `Track` from [`Track::context`].
+unsafe extern "system" fn on_kvp_item(
+    context: *mut c_void,
+    hr: HRESULT,
+    key: *const u16,
+    value: *const u16,
+) {
+    let track = track_ref(context);
+    if (hr >= 0) == (key.is_null() || value.is_null()) {
+        violation(format!(
+            "worker {}: kvp_enumerate {} with key {key:?}, value {value:?}",
+            track.number,
+            hr_name(hr)
+        ));
+    }
+    track.aux_done("kvp_enumerate", hr);
+    probe_wrong_thread();
+}
+
+/// # Safety
+///
+/// `context` must be a `Track` from [`Track::context`], and `info` must be
+/// null or valid for the call.
+unsafe extern "system" fn on_kvp_ip_info(
+    context: *mut c_void,
+    hr: HRESULT,
+    info: *const OpenVmmHyperVKvpIpInfo,
+) {
+    let track = track_ref(context);
+    if (hr >= 0) == info.is_null() {
+        violation(format!(
+            "worker {}: kvp_get_ip_info {} with info {info:?}",
+            track.number,
+            hr_name(hr)
+        ));
+    } else if !info.is_null() {
+        // SAFETY: The adapter passes valid info for the duration of the call.
+        let info = unsafe { &*info };
+        let terminated = [
+            &info.ip_addresses[..],
+            &info.subnets[..],
+            &info.gateways[..],
+            &info.dns_servers[..],
+        ]
+        .iter()
+        .all(|field| field.contains(&0));
+        if info.struct_size as usize != size_of::<OpenVmmHyperVKvpIpInfo>()
+            || usize::from(info.origin_count) > info.origins.len()
+            || !terminated
+        {
+            violation(format!(
+                "worker {}: kvp_get_ip_info returned malformed info",
+                track.number
+            ));
+        }
+    }
+    track.aux_done("kvp_get_ip_info", hr);
+    probe_wrong_thread();
+}
+
+/// # Safety
+///
+/// `context` must be a `Track` from [`Track::context`].
+unsafe extern "system" fn on_kvp_set(context: *mut c_void, hr: HRESULT) {
+    track_ref(context).aux_done("kvp_set", hr);
+}
+
+/// # Safety
+///
+/// `context` must be a `Track` from [`Track::context`].
+unsafe extern "system" fn on_kvp_delete(context: *mut c_void, hr: HRESULT) {
+    track_ref(context).aux_done("kvp_delete", hr);
+}
+
+/// # Safety
+///
+/// `context` must be a `Track` from [`Track::context`].
+unsafe extern "system" fn on_kvp_set_ip_info(context: *mut c_void, hr: HRESULT) {
+    track_ref(context).aux_done("kvp_set_ip_info", hr);
+}
+
+/// Checks that `save` left a snapshot on success and nothing on failure.
+fn check_saved(worker: u64, dir: &Path, hr: HRESULT) {
+    if hr >= 0 {
+        if dir.join(MANIFEST).is_file() {
+            let mut snapshots = SNAPSHOTS.lock();
+            if snapshots.len() < MAX_SNAPSHOTS {
+                snapshots.push(dir.to_owned());
+            }
+        } else {
+            violation(format!(
+                "worker {worker}: save succeeded without {}",
+                dir.join(MANIFEST).display()
+            ));
+        }
+    } else if dir.exists() {
+        violation(format!(
+            "worker {worker}: failed save left {}",
+            dir.display()
+        ));
+    }
+}
+
+/// Fills a fixed-size, NUL-terminated UTF-16 field.
+fn fill(field: &mut [u16], value: &str) {
+    let len = value.len().min(field.len() - 1);
+    for (dst, src) in field.iter_mut().zip(value.encode_utf16().take(len)) {
+        *dst = src;
+    }
+    field[len] = 0;
+}
+
+/// Boxed, because the structure is about 7.4 KB.
+fn ip_info(host: u8) -> Box<OpenVmmHyperVKvpIpInfo> {
+    // SAFETY: The structure is plain data; all-zero is valid.
+    let mut info: Box<OpenVmmHyperVKvpIpInfo> = Box::new(unsafe { std::mem::zeroed() });
+    info.struct_size = size_of::<OpenVmmHyperVKvpIpInfo>() as u32;
+    info.address_family = 1;
+    fill(&mut info.ip_addresses, &format!("192.168.0.{host}"));
+    fill(&mut info.subnets, "255.255.255.0");
+    fill(&mut info.gateways, "192.168.0.1");
+    fill(&mut info.dns_servers, "192.168.0.1");
+    info
+}
+
+/// Makes an asynchronous KVP call. Accepted calls must call back once;
+/// rejected calls must not call back.
+fn kvp_call(live: &Live, name: &'static str, call: impl FnOnce() -> HRESULT) {
+    STATS.ops_submitted.fetch_add(1, Ordering::Relaxed);
+    *live.track.inner.lock().aux.entry(name).or_default() += 1;
+    let hr = call();
+    if hr != S_OK {
+        *live.track.inner.lock().aux.entry(name).or_default() -= 1;
+        violation(format!(
+            "worker {}: {name} rejected with {}",
+            live.track.number,
+            hr_name(hr)
+        ));
+    }
+}
+
+/// Reads the cached IC status. The VM may be in any state, so
+/// `ERROR_INVALID_STATE` is allowed.
+fn read_ic(live: &Live) {
+    STATS.ic_reads.fetch_add(1, Ordering::Relaxed);
+    let number = live.track.number;
+    let not_running = hresult_from_win32(ERROR_INVALID_STATE);
+    let mut status = u32::MAX;
+    let mut app = u32::MAX;
+    // SAFETY: `live.handle` is live. Both enums are `repr(u32)`, so a `u32`
+    // can hold any value the adapter writes.
+    let hr = unsafe {
+        (api().worker.get_heartbeat_status)(
+            live.handle,
+            (&raw mut status).cast::<OpenVmmHyperVHeartbeatStatus>(),
+            (&raw mut app).cast::<OpenVmmHyperVHeartbeatAppState>(),
+        )
+    };
+    if hr == S_OK {
+        if status > 3 || app > 2 {
+            violation(format!(
+                "worker {number}: heartbeat status {status}, app state {app}"
+            ));
+        }
+    } else if hr != not_running {
+        violation(format!(
+            "worker {number}: get_heartbeat_status returned {}",
+            hr_name(hr)
+        ));
+    }
+    let getters = [
+        ("get_kvp_status", api().worker.get_kvp_status),
+        (
+            "get_shutdown_ic_status",
+            api().worker.get_shutdown_ic_status,
+        ),
+    ];
+    for (name, get) in getters {
+        let mut connected = u8::MAX;
+        // SAFETY: `live.handle` is live and `connected` is writable.
+        let hr = unsafe { get(live.handle, &mut connected) };
+        if (hr == S_OK && connected > 1) || (hr != S_OK && hr != not_running) {
+            violation(format!(
+                "worker {number}: {name} returned {} with {connected}",
+                hr_name(hr)
+            ));
+        }
+    }
+}
+
 fn wide(value: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain(Some(0)).collect()
 }
 
 struct Shared {
     log_dir: Vec<u16>,
+    snapshot_dir: PathBuf,
     openvmm_path: Vec<u16>,
     firmware_path: Vec<u16>,
     run_id: u32,
@@ -700,6 +1009,16 @@ impl Driver<'_> {
             inner: Mutex::new(TrackInner::default()),
         });
         shared.tracks.lock().push(track.clone());
+        let restore = if self.rng.chance(1, 10) {
+            let snapshots = SNAPSHOTS.lock();
+            (!snapshots.is_empty())
+                .then(|| wide(&snapshots[self.rng.below(snapshots.len() as u64) as usize]))
+        } else {
+            None
+        };
+        if restore.is_some() {
+            STATS.restores.fetch_add(1, Ordering::Relaxed);
+        }
         let params = OpenVmmHyperVCreateParams {
             struct_size: size_of::<OpenVmmHyperVCreateParams>() as u32,
             vm_id: vm_id.as_ptr(),
@@ -713,6 +1032,9 @@ impl Driver<'_> {
             worker_process_token: std::ptr::null_mut(),
             on_event: Some(on_event),
             on_event_context: track.context(),
+            restore_directory: restore
+                .as_ref()
+                .map_or(std::ptr::null(), |dir| dir.as_ptr()),
         };
         let mut handle = std::ptr::null_mut();
         let hr = {
@@ -783,6 +1105,22 @@ impl Driver<'_> {
             *mut u64,
         ) -> HRESULT,
     ) {
+        self.submit_to(live, name, None, call);
+    }
+
+    /// Like [`Self::submit`]; `save_dir` is the destination of a `save`.
+    fn submit_to(
+        &mut self,
+        live: &Live,
+        name: &'static str,
+        save_dir: Option<PathBuf>,
+        call: impl FnOnce(
+            *mut OpenVmmHyperVWorker,
+            Option<OpenVmmHyperVOnCompleteFn>,
+            *mut c_void,
+            *mut u64,
+        ) -> HRESULT,
+    ) {
         STATS.ops_submitted.fetch_add(1, Ordering::Relaxed);
         let mut op_id = 0;
         let hr = call(
@@ -792,6 +1130,9 @@ impl Driver<'_> {
             &mut op_id,
         );
         if hr == S_OK {
+            if let Some(dir) = save_dir {
+                live.track.inner.lock().saves.insert(op_id, dir);
+            }
             live.track.register(op_id, name);
         } else {
             STATS.ops_rejected.fetch_add(1, Ordering::Relaxed);
@@ -808,7 +1149,7 @@ impl Driver<'_> {
         let roll = if busy {
             self.rng.below(30)
         } else {
-            self.rng.below(140)
+            self.rng.below(170)
         };
         match roll {
             0..4 => self.cancel(live),
@@ -864,7 +1205,14 @@ impl Driver<'_> {
                 // SAFETY: `w` is live and `id` is writable.
                 unsafe { (api().worker.power_off)(w, cb, cx, id) }
             }),
-            100..103 if !self.racer => self.race(live),
+            100..104 => self.submit(live, "reset", |w, cb, cx, id| {
+                // SAFETY: `w` is live and `id` is writable.
+                unsafe { (api().worker.reset)(w, cb, cx, id) }
+            }),
+            104..107 => self.save(live),
+            107..113 => read_ic(live),
+            113..128 => self.kvp(live),
+            128..131 if !self.racer => self.race(live),
             // Idle, so that queued operations can finish.
             _ => {}
         }
@@ -897,6 +1245,76 @@ impl Driver<'_> {
                     .expect("spawn racer thread");
             }
         });
+    }
+
+    fn save(&mut self, live: &Live) {
+        let dir = self.shared.snapshot_dir.join(format!(
+            "w{}-{:016x}",
+            live.track.number,
+            self.rng.next_u64()
+        ));
+        let path = wide(&dir);
+        self.submit_to(live, "save", Some(dir), |w, cb, cx, id| {
+            // SAFETY: `w` is live, `path` is NUL-terminated, and `id` is
+            // writable.
+            unsafe { (api().worker.save)(w, path.as_ptr(), cb, cx, id) }
+        });
+    }
+
+    fn kvp(&mut self, live: &Live) {
+        let w = live.handle;
+        let cx = live.track.context();
+        let pool = self.rng.below(KVP_POOLS) as u32;
+        let key = wide(format!("k{}", self.rng.below(KVP_KEYS)));
+        let adapter = wide(ADAPTERS[self.rng.below(ADAPTERS.len() as u64) as usize]);
+        match self.rng.below(5) {
+            0 => {
+                let index = self.rng.below(KVP_KEYS + 1) as u32;
+                // SAFETY: `w` is live and `cx` outlives the callback.
+                kvp_call(live, "kvp_enumerate", || unsafe {
+                    (api().worker.kvp_enumerate)(w, pool, index, Some(on_kvp_item), cx)
+                });
+            }
+            1 => {
+                let value = wide(format!("v{}", self.rng.next_u64()));
+                // SAFETY: As above; the strings are NUL-terminated.
+                kvp_call(live, "kvp_set", || unsafe {
+                    (api().worker.kvp_set)(
+                        w,
+                        pool,
+                        key.as_ptr(),
+                        value.as_ptr(),
+                        Some(on_kvp_set),
+                        cx,
+                    )
+                });
+            }
+            2 => {
+                // SAFETY: As above.
+                kvp_call(live, "kvp_delete", || unsafe {
+                    (api().worker.kvp_delete)(w, pool, key.as_ptr(), Some(on_kvp_delete), cx)
+                });
+            }
+            3 => {
+                // SAFETY: As above.
+                kvp_call(live, "kvp_get_ip_info", || unsafe {
+                    (api().worker.kvp_get_ip_info)(w, adapter.as_ptr(), Some(on_kvp_ip_info), cx)
+                });
+            }
+            _ => {
+                let info = ip_info(self.rng.below(250) as u8 + 2);
+                // SAFETY: As above; `info` is valid for the call.
+                kvp_call(live, "kvp_set_ip_info", || unsafe {
+                    (api().worker.kvp_set_ip_info)(
+                        w,
+                        adapter.as_ptr(),
+                        &*info,
+                        Some(on_kvp_set_ip_info),
+                        cx,
+                    )
+                });
+            }
+        }
     }
 
     fn cancel(&mut self, live: &Live) {
@@ -999,6 +1417,79 @@ impl Driver<'_> {
                         std::ptr::null_mut(),
                     )
                 }
+            }),
+            ("save without destination", E_POINTER, {
+                // SAFETY: `live.handle` is live; the null destination is the
+                // case under test.
+                unsafe {
+                    (api().worker.save)(
+                        live.handle,
+                        std::ptr::null(),
+                        Some(on_complete),
+                        context,
+                        &mut op_id,
+                    )
+                }
+            }),
+            ("kvp_set without key", E_POINTER, {
+                let value = wide("v");
+                // SAFETY: `live.handle` is live; the null key is the case
+                // under test. A callback would be flagged as unexpected.
+                unsafe {
+                    (api().worker.kvp_set)(
+                        live.handle,
+                        0,
+                        std::ptr::null(),
+                        value.as_ptr(),
+                        Some(on_kvp_set),
+                        context,
+                    )
+                }
+            }),
+            ("kvp_enumerate with pool 4", E_INVALIDARG, {
+                // SAFETY: `live.handle` is live; the pool is the case under
+                // test.
+                unsafe {
+                    (api().worker.kvp_enumerate)(live.handle, 4, 0, Some(on_kvp_item), context)
+                }
+            }),
+            ("kvp_get_ip_info without callback", E_POINTER, {
+                let mac = wide(ADAPTERS[0]);
+                // SAFETY: `live.handle` is live and `mac` is NUL-terminated.
+                unsafe { (api().worker.kvp_get_ip_info)(live.handle, mac.as_ptr(), None, context) }
+            }),
+            ("kvp_set_ip_info with bad struct_size", E_INVALIDARG, {
+                let mac = wide(ADAPTERS[0]);
+                let mut info = ip_info(2);
+                info.struct_size -= 2;
+                // SAFETY: `live.handle` is live and `info` is valid; its size
+                // is the case under test.
+                unsafe {
+                    (api().worker.kvp_set_ip_info)(
+                        live.handle,
+                        mac.as_ptr(),
+                        &*info,
+                        Some(on_kvp_set_ip_info),
+                        context,
+                    )
+                }
+            }),
+            ("get_heartbeat_status without status", E_POINTER, {
+                let mut app = 0u32;
+                // SAFETY: `live.handle` is live; the null status is the case
+                // under test.
+                unsafe {
+                    (api().worker.get_heartbeat_status)(
+                        live.handle,
+                        std::ptr::null_mut(),
+                        (&raw mut app).cast(),
+                    )
+                }
+            }),
+            ("get_kvp_status without output", E_POINTER, {
+                // SAFETY: `live.handle` is live; the null output is the case
+                // under test.
+                unsafe { (api().worker.get_kvp_status)(live.handle, std::ptr::null_mut()) }
             }),
         ];
         for (name, expected, hr) in checks {
@@ -1105,22 +1596,113 @@ fn handle_count() -> u32 {
     count
 }
 
+fn thread_count() -> u32 {
+    // SAFETY: Takes a snapshot of all threads.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    assert_ne!(snapshot, INVALID_HANDLE_VALUE, "CreateToolhelp32Snapshot");
+    // SAFETY: `snapshot` is a valid handle that nothing else owns.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    // SAFETY: `THREADENTRY32` is plain data; all-zero is valid.
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<THREADENTRY32>() as u32;
+    let me = std::process::id();
+    let mut count = 0;
+    // SAFETY: `entry.dwSize` is set and `entry` is writable.
+    let mut more = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) } != 0;
+    while more {
+        if entry.th32OwnerProcessID == me {
+            count += 1;
+        }
+        // SAFETY: As above.
+        more = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) } != 0;
+    }
+    count
+}
+
+fn private_bytes() -> usize {
+    // SAFETY: `PROCESS_MEMORY_COUNTERS_EX` is plain data; all-zero is valid.
+    let mut counters: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    // SAFETY: Queries the current process into `counters`, which is `size`
+    // bytes and begins with a `PROCESS_MEMORY_COUNTERS`.
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+            size,
+        )
+    };
+    assert_ne!(ok, 0, "K32GetProcessMemoryInfo");
+    counters.PrivateUsage
+}
+
+/// Resources of the test process when no worker exists.
+#[derive(Clone, Copy)]
+struct Usage {
+    handles: u32,
+    threads: u32,
+    private_bytes: usize,
+}
+
+impl Usage {
+    fn now() -> Self {
+        Self {
+            handles: handle_count(),
+            threads: thread_count(),
+            private_bytes: private_bytes(),
+        }
+    }
+
+    fn check_growth(&self, label: &str, base: &Self) {
+        if self.handles > base.handles + HANDLE_LEAK_SLACK {
+            violation(format!(
+                "{label}: handle count grew from {} to {}",
+                base.handles, self.handles
+            ));
+        }
+        if self.threads > base.threads + THREAD_LEAK_SLACK {
+            violation(format!(
+                "{label}: thread count grew from {} to {}",
+                base.threads, self.threads
+            ));
+        }
+        if self.private_bytes > base.private_bytes + MEMORY_LEAK_SLACK {
+            violation(format!(
+                "{label}: private memory grew from {} MiB to {} MiB",
+                base.private_bytes >> 20,
+                self.private_bytes >> 20
+            ));
+        }
+    }
+}
+
 /// Runs once every worker is destroyed: `close_context` must succeed, every
-/// `mock_openvmm` must exit, and the handle count must not grow.
-fn check_drained(label: &str, baseline: &mut Option<u32>) {
+/// `mock_openvmm` must exit, handles, threads, and memory must not grow, and
+/// no save may leave a staging directory behind. Returns whether
+/// `close_context` succeeded.
+fn check_drained(label: &str, baseline: &mut Option<Usage>, snapshot_dir: &Path) -> bool {
     STATS.barriers.fetch_add(1, Ordering::Relaxed);
+    for entry in std::fs::read_dir(snapshot_dir).expect("read snapshot directory") {
+        let name = entry.expect("read snapshot entry").file_name();
+        if name.to_string_lossy().starts_with(STAGING_PREFIX) {
+            violation(format!(
+                "{label}: save left staging directory {}",
+                name.to_string_lossy()
+            ));
+        }
+    }
     let deadline = Instant::now() + CLOSE_DEADLINE;
     let mut context = CONTEXT.write();
-    loop {
+    let closed = loop {
         let (hr, wait) = close_context(&mut context);
         if hr == S_OK {
-            break;
+            break true;
         }
         // Every worker is destroyed, so only an exiting runtime thread can
         // keep the context open.
         let Some(wait) = wait.filter(|_| hr == E_PENDING) else {
             violation(format!("{label}: close_context returned {}", hr_name(hr)));
-            break;
+            break false;
         };
         let remaining = deadline.saturating_duration_since(Instant::now());
         // SAFETY: `wait` is a valid handle.
@@ -1132,9 +1714,9 @@ fn check_drained(label: &str, baseline: &mut Option<u32>) {
         };
         if status != WAIT_OBJECT_0 {
             violation(format!("{label}: runtime thread did not exit"));
-            break;
+            break false;
         }
-    }
+    };
     drop(context);
     let deadline = Instant::now() + PROCESS_EXIT_DEADLINE;
     let mut processes = mock_process_count();
@@ -1147,17 +1729,18 @@ fn check_drained(label: &str, baseline: &mut Option<u32>) {
             "{label}: {processes} mock_openvmm processes still running"
         ));
     }
-    let handles = handle_count();
-    match *baseline {
-        None => *baseline = Some(handles),
-        Some(base) if handles > base + HANDLE_LEAK_SLACK => {
-            violation(format!(
-                "{label}: handle count grew from {base} to {handles}"
-            ));
-        }
-        Some(_) => {}
+    let usage = Usage::now();
+    match baseline {
+        None => *baseline = Some(usage),
+        Some(base) => usage.check_growth(label, base),
     }
-    println!("{label}: closed the context, handles={handles}");
+    println!(
+        "{label}: closed={closed}, handles={}, threads={}, private={} MiB",
+        usage.handles,
+        usage.threads,
+        usage.private_bytes >> 20
+    );
+    closed
 }
 
 fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -1189,7 +1772,7 @@ fn adapter_stress() {
 
     // SAFETY: Set before any thread of this test starts. Child processes
     // inherit the environment.
-    unsafe { std::env::set_var(FAULTS_ENV, "1") };
+    unsafe { std::env::set_var(FAULTS_ENV, seed.to_string()) };
     if !cfg!(debug_assertions) {
         panic!(
             "run without --release: only builds with debug assertions accept the \
@@ -1206,8 +1789,11 @@ fn adapter_stress() {
         .tempdir()
         .expect("create log directory");
     let mut rng = Rng::new(seed);
+    let snapshot_dir = log_dir.path().join("snapshots");
+    std::fs::create_dir(&snapshot_dir).expect("create snapshot directory");
     let shared = Shared {
         log_dir: wide(log_dir.path()),
+        snapshot_dir: snapshot_dir.clone(),
         openvmm_path: wide(Path::new(env!("CARGO_BIN_EXE_mock_openvmm"))),
         firmware_path: wide(FIRMWARE_PATH),
         run_id: rng.next_u64() as u32,
@@ -1238,6 +1824,7 @@ fn adapter_stress() {
         let start = Instant::now();
         let mut next_barrier = start + barrier_interval;
         let mut next_progress = start + PROGRESS_INTERVAL;
+        let mut watchdog = Watchdog::new();
         let mut next_mock_sample = start;
         let mut mocks = 0;
         while start.elapsed() < duration {
@@ -1260,6 +1847,7 @@ fn adapter_stress() {
                     mocks,
                 );
             }
+            watchdog.check(now);
             if now >= next_progress {
                 next_progress = now + PROGRESS_INTERVAL;
                 println!(
@@ -1280,11 +1868,20 @@ fn adapter_stress() {
                     for track in &tracks {
                         track.check_stalls(now);
                     }
+                    watchdog.check(now);
                 }
-                check_drained(
+                drop(tracks);
+                let closed = check_drained(
                     &format!("barrier at {}s", start.elapsed().as_secs()),
                     &mut baseline,
+                    &snapshot_dir,
                 );
+                if closed {
+                    // No callback can arrive for a destroyed worker after
+                    // `close_context` succeeds, so its track can be freed.
+                    shared.tracks.lock().retain(|track| !track.is_destroyed());
+                }
+                watchdog = Watchdog::new();
                 open_context();
                 shared.drained.store(0, Ordering::Release);
                 shared.drain.store(false, Ordering::Release);
@@ -1293,7 +1890,7 @@ fn adapter_stress() {
         }
         shared.stop.store(true, Ordering::Release);
     });
-    check_drained("final", &mut baseline);
+    check_drained("final", &mut baseline, &snapshot_dir);
 
     STATS.print();
     let violations = VIOLATIONS.lock();

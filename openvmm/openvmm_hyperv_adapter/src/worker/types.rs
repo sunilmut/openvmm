@@ -16,6 +16,7 @@ use mesh::rpc::PendingRpc;
 use openvmm_ttrpc_vmservice as vmservice;
 use std::fmt;
 use std::io;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Context;
@@ -67,7 +68,7 @@ impl VmState {
 pub type OpId = u64;
 
 /// State-changing operation executed in order by the per-VM actor.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub enum WorkerOp {
     /// Connects to `openvmm.exe` and creates the configured VM in a paused state.
     Initialize,
@@ -98,6 +99,14 @@ pub enum WorkerOp {
     /// Tears down the VM via `TeardownVM`; `openvmm.exe` stays alive until
     /// the worker is destroyed.
     PowerOff,
+    /// Hard-resets the VM in place via `ResetVM`.
+    Reset,
+    /// Saves guest memory and device state to `destination_dir` via `SaveVM`,
+    /// then tears down the VM and commits the snapshot.
+    Save {
+        /// Final snapshot directory; replaced if it already exists.
+        destination_dir: PathBuf,
+    },
 }
 
 impl WorkerOp {
@@ -112,6 +121,8 @@ impl WorkerOp {
             Self::Shutdown { force: true } => "Shutdown(force)",
             Self::GuestShutdown { .. } => "GuestShutdown",
             Self::PowerOff => "PowerOff",
+            Self::Reset => "Reset",
+            Self::Save { .. } => "Save",
         }
     }
 
@@ -120,13 +131,17 @@ impl WorkerOp {
         match self {
             Self::Initialize => RPC_CONNECT_TIMEOUT + RPC_CALL_TIMEOUT,
             Self::Shutdown { force: false } => SHUTDOWN_WAIT_TIMEOUT + 2 * RPC_CALL_TIMEOUT,
+            Self::Save { .. } => 2 * RPC_CALL_TIMEOUT + OP_TIMEOUT_SLACK,
             _ => RPC_CALL_TIMEOUT + OP_TIMEOUT_SLACK,
         }
     }
 
     /// Operations after which a guest halt is expected and not reported.
     pub(super) fn stops_vm(&self) -> bool {
-        matches!(self, Self::Shutdown { .. } | Self::PowerOff)
+        matches!(
+            self,
+            Self::Shutdown { .. } | Self::PowerOff | Self::Save { .. }
+        )
     }
 }
 
@@ -135,6 +150,9 @@ impl WorkerOp {
 pub enum WorkerEventKind {
     /// The guest halted on its own, outside a host-requested stop.
     GuestHalted,
+    /// The guest rebooted and OpenVMM reset the VM in place; it is running
+    /// again. Only reported when the VM is not configured to stop on reset.
+    GuestReset,
     /// `openvmm.exe` exited while the worker was still in use.
     WorkerExited {
         /// Process exit code, if it could be read.
@@ -288,6 +306,8 @@ pub enum OpFailure {
     HaltTimedOut,
     #[error("timed out after {}s", .0.as_secs())]
     TimedOut(Duration),
+    #[error(transparent)]
+    Save(#[from] SaveError),
 }
 
 impl OpFailure {
@@ -354,6 +374,46 @@ impl HandleError {
     pub fn hr(&self) -> HRESULT {
         win32::hr_from_error(self)
     }
+}
+
+/// Why `Save` could not stage or commit the snapshot.
+#[derive(Debug, Error)]
+pub enum SaveError {
+    #[error("save destination must not be a reparse point")]
+    DestinationReparsePoint(#[source] io::Error),
+    #[error("save destination must have a parent directory")]
+    NoParent,
+    #[error("save destination parent must not be a reparse point")]
+    ParentReparsePoint(#[source] io::Error),
+    #[error("failed to create save parent directory '{}'", .path.display())]
+    CreateParent {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("CSPRNG failed generating save staging nonce")]
+    Nonce(#[source] getrandom::Error),
+    #[error("failed to create protected save staging directory '{}'", .path.display())]
+    CreateStaging {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("save staging path is not valid UTF-8")]
+    StagingPathNotUtf8,
+    #[error("failed to remove prior snapshot directory '{}'", .path.display())]
+    RemovePrior {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to move snapshot '{}' into '{}'", .from.display(), .to.display())]
+    Commit {
+        from: PathBuf,
+        to: PathBuf,
+        #[source]
+        source: io::Error,
+    },
 }
 
 /// Result of an accepted operation; resolves when the actor completes it.

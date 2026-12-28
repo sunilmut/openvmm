@@ -105,6 +105,9 @@ pub enum VmControllerEvent {
     VncWorkerStopped { error: Option<String> },
     /// The guest halted.
     GuestHalt(String),
+    /// The guest drove a power event that the controller handled by
+    /// resetting the VM in place; the VM is running again.
+    GuestReset,
     /// The controller requests that the process exit with this code, because the
     /// guest drove a power event the user opted into exiting on.
     ExitRequested { code: i32 },
@@ -318,6 +321,8 @@ impl VmController {
                                 );
                                 event_send
                                     .send(VmControllerEvent::GuestHalt(format!("{reason:?}")));
+                            } else {
+                                event_send.send(VmControllerEvent::GuestReset);
                             }
                         }
                         GuestPowerAction::Halt => {

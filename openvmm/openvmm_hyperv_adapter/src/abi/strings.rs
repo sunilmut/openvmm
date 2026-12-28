@@ -55,6 +55,35 @@ pub(super) unsafe fn read_required_wide_path(ptr: *const u16) -> Result<PathBuf,
     Ok(PathBuf::from(s))
 }
 
+/// Reads an optional NUL-terminated UTF-16 path; null or empty is `None`.
+///
+/// # Safety
+///
+/// Same preconditions as [`read_optional_wide_os_string`].
+pub(super) unsafe fn read_optional_wide_path(
+    ptr: *const u16,
+) -> Result<Option<PathBuf>, StringError> {
+    // SAFETY: Forwarded to `read_optional_wide_os_string` under the same contract.
+    Ok(unsafe { read_optional_wide_os_string(ptr) }?.map(PathBuf::from))
+}
+
+/// Reads a NUL-terminated UTF-16 string that must be valid Unicode; null or
+/// empty reads as `""`.
+///
+/// # Safety
+///
+/// Same preconditions as [`read_optional_wide_os_string`].
+pub(super) unsafe fn read_wide_string_or_empty(ptr: *const u16) -> Result<String, StringError> {
+    // SAFETY: Forwarded to `read_optional_wide_os_string` under the same contract.
+    let s = unsafe { read_optional_wide_os_string(ptr) }?.unwrap_or_default();
+    s.into_string().map_err(|_| StringError::InvalidUtf16)
+}
+
+/// Returns `s` as a NUL-terminated UTF-16 string.
+pub(super) fn to_wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 /// Reads a nonempty UTF-8 provider name of at most
 /// [`trace::MAX_PROVIDER_NAME_BYTES`] bytes.
 ///
@@ -79,6 +108,20 @@ unsafe fn read_wide_os_string(ptr: *const u16) -> Result<OsString, StringError> 
     // SAFETY: Forwarded to `read_bounded` under the same contract.
     let units = unsafe { read_bounded(ptr, MAX_WIDE_STRING_UNITS) }?;
     Ok(OsString::from_wide(units))
+}
+
+/// Like [`read_wide_os_string`], but null or empty reads as `None`.
+///
+/// # Safety
+///
+/// Same preconditions as [`read_bounded`].
+unsafe fn read_optional_wide_os_string(ptr: *const u16) -> Result<Option<OsString>, StringError> {
+    // SAFETY: Forwarded to `read_wide_os_string` under the same contract.
+    match unsafe { read_wide_os_string(ptr) } {
+        Ok(s) => Ok(Some(s)),
+        Err(StringError::Missing) => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// Returns the units of the NUL-terminated string at `ptr`, excluding the NUL.

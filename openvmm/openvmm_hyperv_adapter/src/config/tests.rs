@@ -105,6 +105,7 @@ fn sample_host() -> HostLaunchParams {
         log_directory: PathBuf::from(LOG_DIRECTORY),
         serial_pipe_mode: SerialPipeMode::Auto,
         worker_process_token: None,
+        restore_from_dir: None,
     }
 }
 
@@ -152,7 +153,7 @@ fn translate(vm: Value) -> vmservice::VmConfig {
 fn translate_with_roles(vm: Value, roles: SerialPipeRoles) -> vmservice::VmConfig {
     parse(vm)
         .expect("valid VM")
-        .to_create_vm_request(roles, PIPE_SDDL)
+        .to_create_vm_request(roles, PIPE_SDDL, None)
         .expect("valid request")
         .config
         .expect("vm config")
@@ -415,7 +416,7 @@ fn missing_or_zero_topology_is_rejected() {
 fn request_carries_log_id_memory_and_processors() {
     let request = parse(sample_vm())
         .expect("sample VM parses")
-        .to_create_vm_request(SerialPipeRoles::default(), PIPE_SDDL)
+        .to_create_vm_request(SerialPipeRoles::default(), PIPE_SDDL, None)
         .expect("valid request");
     let vm = request.config.expect("vm config");
 
@@ -423,6 +424,53 @@ fn request_carries_log_id_memory_and_processors() {
     assert_eq!(vm.memory_config.expect("memory").memory_mb, MEMORY_MB);
     let processors = vm.processor_config.expect("processors");
     assert_eq!(processors.processor_count, PROCESSOR_COUNT);
+}
+
+#[test]
+fn create_and_restore_requests_carry_guest_bvt_state_configuration() {
+    let cfg = parse(sample_vm()).expect("sample VM parses");
+    let backing_file = Path::new(r"C:\test\logs\run\nonce\ram.bin");
+
+    let create = cfg
+        .to_create_vm_request(SerialPipeRoles::default(), PIPE_SDDL, Some(backing_file))
+        .expect("create request");
+    let create_vm = create.config.expect("create VM config");
+    let memory = create_vm.memory_config.expect("memory config");
+    assert_eq!(
+        memory.backing_file_path.as_deref(),
+        Some(backing_file.to_str().expect("UTF-8 path"))
+    );
+    assert_eq!(
+        create_vm
+            .hvsocket_config
+            .expect("HvSocket config")
+            .windows_vm_id,
+        "921fbd7e-0437-4136-a386-b25ac2f562ff"
+    );
+
+    let restore = cfg
+        .to_restore_vm_request(
+            Path::new(r"C:\test\snapshots\vm"),
+            SerialPipeRoles::default(),
+            PIPE_SDDL,
+        )
+        .expect("restore request");
+    assert_eq!(restore.source_dir, r"C:\test\snapshots\vm");
+    let restore_vm = restore.config.expect("restore VM config");
+    assert!(
+        restore_vm
+            .memory_config
+            .expect("memory config")
+            .backing_file_path
+            .is_none()
+    );
+    let restore_serial = restore_vm.serial_config.expect("restore serial");
+    assert!(
+        restore_serial
+            .ports
+            .iter()
+            .all(|p| p.windows_security_descriptor == PIPE_SDDL)
+    );
 }
 
 // Test: `StopOnReset` set to true and to false.
@@ -856,7 +904,7 @@ fn com2_without_com1_yields_only_port_1() {
 fn document_without_devices_yields_no_devices_or_serial_config() {
     let request = parse(json!({}))
         .expect("Devices is optional")
-        .to_create_vm_request(SerialPipeRoles::default(), PIPE_SDDL)
+        .to_create_vm_request(SerialPipeRoles::default(), PIPE_SDDL, None)
         .expect("valid request");
     let vm = request.config.expect("vm config");
 
@@ -986,7 +1034,7 @@ fn non_utf8_paths_are_rejected() {
     let mut cfg = parse(sample_vm()).expect("sample VM parses");
     cfg.scsi_disks[0].host_path = bad_path;
     assert_error_contains(
-        cfg.to_create_vm_request(SerialPipeRoles::default(), PIPE_SDDL),
+        cfg.to_create_vm_request(SerialPipeRoles::default(), PIPE_SDDL, None),
         ERR_SCSI_PATH_UTF8,
     );
 }
@@ -1000,14 +1048,14 @@ fn building_a_request_revalidates_the_config() {
 
     cfg.memory_mb = 0;
     assert_error_contains(
-        cfg.to_create_vm_request(SerialPipeRoles::default(), PIPE_SDDL),
+        cfg.to_create_vm_request(SerialPipeRoles::default(), PIPE_SDDL, None),
         ERR_ZERO_MEMORY,
     );
 
     cfg.memory_mb = MEMORY_MB;
     cfg.processor_count = 0;
     assert_error_contains(
-        cfg.to_create_vm_request(SerialPipeRoles::default(), PIPE_SDDL),
+        cfg.to_create_vm_request(SerialPipeRoles::default(), PIPE_SDDL, None),
         ERR_ZERO_PROCESSORS,
     );
 }

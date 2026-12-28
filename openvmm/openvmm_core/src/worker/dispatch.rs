@@ -916,6 +916,8 @@ struct LoadedVmInner {
     #[cfg(windows)]
     _vmbus_proxy: Option<vmbus_server::ProxyIntegration>,
     #[cfg(windows)]
+    _vmbus_pipe_partition: Option<vmbus_proxy::VmbusPipePartition>,
+    #[cfg(windows)]
     _kernel_vmnics: Vec<vmswitch::kernel::KernelVmNic>,
     numa_cfg: NumaTopology,
     mem_layout: MemoryLayout,
@@ -2208,6 +2210,8 @@ impl InitializedVm {
 
         let mut vtl0_hvsock_relay = None;
         #[cfg(windows)]
+        let mut vmbus_pipe_partition = None;
+        #[cfg(windows)]
         let mut vmbus_proxy = None;
         #[cfg(windows)]
         let mut kernel_vmnics = Vec::new();
@@ -2942,39 +2946,63 @@ impl InitializedVm {
                 .build()
                 .context("failed to create vmbus server")?;
 
+            let mut hvsock_relay_half = Some(hvsock_channel.relay_half);
+
             // Start the vmbus kernel proxy if it's in use.
             #[cfg(windows)]
             if let Some(proxy_handle) = vmbus_cfg.vmbusproxy_handle {
-                vmbus_proxy =
-                    Some(
-                        vmbus_server::ProxyIntegration::builder(
-                            &vmbus_driver,
-                            proxy_handle,
-                            vmbus_server::ProxyServerInfo::new(vmbus.control()),
-                        )
-                        .vtl2_server(vtl2_vmbus.as_ref().map(|server| {
-                            vmbus_server::ProxyServerInfo::new(server.control().clone())
-                        }))
-                        .memory(Some(&gm))
-                        .build()
-                        .await
-                        .context("failed to start the vmbus proxy")?,
-                    )
+                let mut proxy_server_info = vmbus_server::ProxyServerInfo::new(vmbus.control());
+                if vmbus_cfg.windows_hvsock_vm_id.is_some() {
+                    proxy_server_info =
+                        proxy_server_info.with_hvsock_relay(hvsock_relay_half.take());
+                }
+                let proxy = vmbus_server::ProxyIntegration::builder(
+                    &vmbus_driver,
+                    proxy_handle,
+                    proxy_server_info,
+                )
+                .vtl2_server(
+                    vtl2_vmbus
+                        .as_ref()
+                        .map(|server| vmbus_server::ProxyServerInfo::new(server.control().clone())),
+                )
+                .memory(Some(&gm))
+                .vm_identity(
+                    vmbus_cfg
+                        .windows_hvsock_vm_id
+                        .map(|id| (id, id.to_string())),
+                )
+                .build()
+                .await
+                .context("failed to start the vmbus proxy")?;
+                if let Some(hvsock_vm_id) = vmbus_cfg.windows_hvsock_vm_id {
+                    tracing::info!(%hvsock_vm_id, "registered vmbus proxy VM identity");
+                }
+
+                if let Some(hvsock_vm_id) = vmbus_cfg.windows_hvsock_vm_id {
+                    vmbus_pipe_partition = Some(
+                        vmbus_proxy::VmbusPipePartition::new(hvsock_vm_id, proxy.handle())
+                            .context("failed to register Windows AF_HYPERV hvsocket partition")?,
+                    );
+                }
+                vmbus_proxy = Some(proxy);
             }
 
             let vmbus = VmbusServerHandle::new(&vmbus_driver, state_units.add("vmbus"), vmbus)
                 .context("failed to add vmbus state unit")?;
 
-            let relay = HvsockRelay::new(
-                vmbus_driver,
-                vmbus.control().clone(),
-                hvsock_channel.relay_half,
-                vmbus_cfg.vsock_path.map(Into::into),
-                vmbus_cfg.vsock_listener,
-            )
-            .context("failed to create hvsock relay")?;
+            if let Some(relay_half) = hvsock_relay_half {
+                let relay = HvsockRelay::new(
+                    vmbus_driver,
+                    vmbus.control().clone(),
+                    relay_half,
+                    vmbus_cfg.vsock_path.map(Into::into),
+                    vmbus_cfg.vsock_listener,
+                )
+                .context("failed to create hvsock relay")?;
 
-            vtl0_hvsock_relay = Some(relay);
+                vtl0_hvsock_relay = Some(relay);
+            }
             vmbus_server = Some(vmbus);
             vtl2_vmbus_server = vtl2_vmbus;
         }
@@ -3323,6 +3351,8 @@ impl InitializedVm {
                 vmbus_redirect,
                 input_distributor,
                 vtl2_framebuffer_gpa_base,
+                #[cfg(windows)]
+                _vmbus_pipe_partition: vmbus_pipe_partition,
                 #[cfg(windows)]
                 _vmbus_proxy: vmbus_proxy,
                 #[cfg(windows)]
@@ -3829,6 +3859,15 @@ impl LoadedVm {
         if self.running {
             return false;
         }
+        #[cfg(windows)]
+        if let Some(pipe) = &self.inner._vmbus_pipe_partition {
+            if let Err(err) = pipe.resume() {
+                tracing::warn!(
+                    error = &err as &dyn std::error::Error,
+                    "failed to resume Windows AF_HYPERV hvsocket partition"
+                );
+            }
+        }
         self.state_units.start().await;
         self.running = true;
         true
@@ -3839,6 +3878,17 @@ impl LoadedVm {
             return false;
         }
         self.state_units.stop().await;
+        // Mirror vmwp's VmbusVdev: pause pipes/hvsockets with the VM. This is
+        // also required before an in-place pipe partition reset.
+        #[cfg(windows)]
+        if let Some(pipe) = &self.inner._vmbus_pipe_partition {
+            if let Err(err) = pipe.pause() {
+                tracing::warn!(
+                    error = &err as &dyn std::error::Error,
+                    "failed to pause Windows AF_HYPERV hvsocket partition"
+                );
+            }
+        }
         self.running = false;
         true
     }
@@ -4482,8 +4532,20 @@ impl LoadedVm {
         self.pause().await;
         self.teardown_chipset_devices().await;
         self.inner.partition_unit.teardown().await;
-        if let Some(vmbus) = self.inner.vmbus_server {
+        if let Some(vmbus) = self.inner.vmbus_server.take() {
             vmbus.remove().await.shutdown().await;
+        }
+        if let Some(vmbus) = self.inner.vtl2_vmbus_server.take() {
+            vmbus.remove().await.shutdown().await;
+        }
+        #[cfg(windows)]
+        {
+            // Shutting down the servers closes their request streams so the
+            // proxy can finish before the pipe partition closes its kernel handle.
+            if let Some(mut proxy) = self.inner._vmbus_proxy.take() {
+                proxy.cancel().await;
+            }
+            drop(self.inner._vmbus_pipe_partition.take());
         }
     }
 
@@ -4702,6 +4764,11 @@ impl LoadedVm {
         let resume = self.pause().await;
 
         self.state_units.reset().await?;
+        #[cfg(windows)]
+        if let Some(pipe) = &self.inner._vmbus_pipe_partition {
+            pipe.reset()
+                .context("failed to reset Windows AF_HYPERV hvsocket partition")?;
+        }
         super::memory::reset(
             &self.inner.memory_manager,
             self.inner.ram_resize.as_ref(),

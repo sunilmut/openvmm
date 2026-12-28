@@ -12,6 +12,7 @@ use super::abi_worker::AbiWorker;
 use super::callback::HostContext;
 use super::callback::c_event_forwarder;
 use super::strings::StringError;
+use super::strings::read_optional_wide_path;
 use super::strings::read_required_wide_path;
 use super::strings::read_required_wide_string;
 use crate::config::ConfigError;
@@ -168,6 +169,7 @@ struct CreateParams<'a> {
     vm_config_json: &'a [u8],
     worker_process_token: Option<OwnedHandle>,
     on_event: Option<(OpenVmmHyperVOnEventFn, HostContext)>,
+    restore_from_dir: Option<PathBuf>,
 }
 
 /// Reads and validates `params`. The result borrows the configuration JSON
@@ -209,6 +211,9 @@ unsafe fn read_create_params(
     // SAFETY: Guaranteed by the caller.
     let log_directory = unsafe { read_required_wide_path(params.log_directory) }
         .map_err(invalid("logDirectory"))?;
+    // SAFETY: Guaranteed by the caller.
+    let restore_from_dir = unsafe { read_optional_wide_path(params.restore_directory) }
+        .map_err(invalid("restoreDirectory"))?;
     let worker_process_token = if params.worker_process_token.is_null() {
         None
     } else {
@@ -229,6 +234,7 @@ unsafe fn read_create_params(
         on_event: params
             .on_event
             .map(|callback| (callback, HostContext::new(params.on_event_context))),
+        restore_from_dir,
     })
 }
 
@@ -245,6 +251,7 @@ fn build_worker_config(
         log_directory: params.log_directory,
         serial_pipe_mode: params.serial_pipe_mode,
         worker_process_token: params.worker_process_token,
+        restore_from_dir: params.restore_from_dir,
     };
     let mut config = WorkerConfig::from_hcs_json(context, host, params.vm_config_json)?;
     // Built after parsing so that the callback shares the worker's trace.

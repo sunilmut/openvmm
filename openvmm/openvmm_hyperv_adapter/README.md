@@ -236,6 +236,12 @@ callback. It has no process-wide lock, and VMs share no IOCP or driver.
   finished.
 - **Actor state:** Each VM's actor task owns its state, so the state needs
   no lock. Other code reaches the actor only through its queues.
+- **Integration component status:** Each VM caches its heartbeat, KVP, and
+  Shutdown IC status under a short per-VM lock, so the IC status functions
+  need no RPC. The actor updates the cache and closes it at teardown or when
+  the status stream fails; reads then fail.
+- **VM flags:** Per-VM atomic flags tell the KVP functions whether the VM
+  exists, and tell the actor whether a failed save already tore it down.
 - **Context state:** A short per-context lock guards the context's thread
   handles and live-worker count for `api.closeContext`. Worker log names use
   a random value for each launch, so no counter is shared.
@@ -344,14 +350,16 @@ one for each launch.
   submission, and teardown. Its submodules:
   - [src/worker/types.rs](src/worker/types.rs): operations, VM states,
     events, and errors.
+  - [src/worker/ic.rs](src/worker/ic.rs): integration component status,
+    guest KVP data, and their errors.
   - [src/worker/endpoint.rs](src/worker/endpoint.rs): the `AF_UNIX`
     endpoint `openvmm.exe` serves `vmservice` on, and the client for it.
   - [src/worker/launch.rs](src/worker/launch.rs): process launch, log and
     runtime directories, and VMSwitch port creation.
   - [src/worker/actor.rs](src/worker/actor.rs): the per-VM actor that runs
     operations in order.
-  - [src/worker/rpc.rs](src/worker/rpc.rs): `vmservice` calls, state
-    queries, and waiting for `openvmm.exe` to exit.
+  - [src/worker/rpc.rs](src/worker/rpc.rs): `vmservice` calls, state and
+    KVP queries, `Save` staging, and waiting for `openvmm.exe` to exit.
 - [src/context.rs](src/context.rs): the context that `api.createContext`
   returns, which owns the registered ETW provider and tracks IOCP threads.
 - [src/runtime.rs](src/runtime.rs), [src/trace.rs](src/trace.rs), and

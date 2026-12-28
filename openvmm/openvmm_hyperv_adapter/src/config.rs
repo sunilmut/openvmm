@@ -95,6 +95,11 @@ pub enum MacAddressError {
 #[error("unsupported disk image extension {0:?} (expected .vhd or .vhdx)")]
 pub struct UnsupportedDiskType(String);
 
+/// Error from converting a raw value to [`KvpPool`].
+#[derive(Debug, Error)]
+#[error("invalid KvpPool value {0} (expected 0..=3)")]
+pub struct InvalidKvpPool(pub u32);
+
 /// Error from building or validating a [`WorkerConfig`].
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -168,6 +173,12 @@ pub enum ConfigError {
     /// `firmware_path` is not UTF-8.
     #[error("firmwarePath is not valid UTF-8")]
     FirmwarePathNotUtf8,
+    /// The guest RAM backing file path is not UTF-8.
+    #[error("memory_backing_file is not valid UTF-8")]
+    MemoryBackingFileNotUtf8,
+    /// `restore_from_dir` is not UTF-8.
+    #[error("restoreDirectory is not valid UTF-8")]
+    RestoreDirNotUtf8,
     /// `log_directory` is empty.
     #[error("logDirectory must not be empty")]
     EmptyLogDirectory,
@@ -322,6 +333,44 @@ pub enum GuestPowerOp {
     Hibernate,
 }
 
+/// KVP pool selector matching Hyper-V `IC_KVP_EXCHANGE_POOL`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum KvpPool {
+    /// Host-to-guest external pool (`ICKvpExchangePoolExternal = 0`).
+    External,
+    /// Guest-to-host pool (`ICKvpExchangePoolGuest = 1`).
+    Guest,
+    /// Guest intrinsic/auto pool (`ICKvpExchangePoolAuto = 2`).
+    Auto,
+    /// Host intrinsic/auto-external pool (`ICKvpExchangePoolAutoExternal = 3`).
+    AutoExternal,
+}
+
+impl TryFrom<u32> for KvpPool {
+    type Error = InvalidKvpPool;
+
+    fn try_from(raw: u32) -> Result<Self, Self::Error> {
+        match raw {
+            0 => Ok(Self::External),
+            1 => Ok(Self::Guest),
+            2 => Ok(Self::Auto),
+            3 => Ok(Self::AutoExternal),
+            other => Err(InvalidKvpPool(other)),
+        }
+    }
+}
+
+impl From<KvpPool> for vmservice::KvpPool {
+    fn from(pool: KvpPool) -> Self {
+        match pool {
+            KvpPool::External => Self::External,
+            KvpPool::Guest => Self::Guest,
+            KvpPool::Auto => Self::Auto,
+            KvpPool::AutoExternal => Self::AutoExternal,
+        }
+    }
+}
+
 /// Host-controlled worker launch policy and OS handles passed separately from
 /// VM configuration JSON.
 pub struct HostLaunchParams {
@@ -339,6 +388,8 @@ pub struct HostLaunchParams {
     /// `NT VIRTUAL MACHINE\<VM-GUID>` token) used to launch `openvmm.exe` via
     /// `CreateProcessAsUserW`.
     pub worker_process_token: Option<OwnedHandle>,
+    /// Optional directory containing a previously saved OpenVMM snapshot.
+    pub restore_from_dir: Option<PathBuf>,
 }
 
 /// Validated SCSI disk attachment.
@@ -428,6 +479,8 @@ pub struct WorkerConfig {
     /// exit). [`Self::from_hcs_json`] leaves it unset; the caller sets it so
     /// that the callback can share [`Self::trace`].
     pub on_event: Option<WorkerEventCallback>,
+    /// Optional snapshot directory to restore from via `RestoreVM`.
+    pub restore_from_dir: Option<PathBuf>,
 }
 
 /// Trims `value` and treats an empty result as missing.
@@ -804,6 +857,7 @@ impl WorkerConfig {
             nics,
             worker_process_token: host.worker_process_token,
             on_event: None,
+            restore_from_dir: host.restore_from_dir,
         })
     }
 
@@ -930,29 +984,43 @@ impl WorkerConfig {
         Ok(())
     }
 
-    /// Translates this configuration into an `openvmm_ttrpc_vmservice::CreateVmRequest`.
+    /// Builds the core `vmservice::VmConfig` shared by `CreateVM` and `RestoreVM`.
     ///
     /// `roles` selects how `openvmm.exe` opens each COM port's pipe.
     /// `pipe_sddl` is the security descriptor of each pipe that `openvmm.exe`
     /// creates as a server.
-    pub fn to_create_vm_request(
+    pub fn to_vm_config(
         &self,
         roles: SerialPipeRoles,
         pipe_sddl: &str,
-    ) -> Result<vmservice::CreateVmRequest, ConfigError> {
+        memory_backing_file: Option<&Path>,
+    ) -> Result<vmservice::VmConfig, ConfigError> {
         self.validate()?;
-
-        Ok(vmservice::CreateVmRequest {
-            config: Some(self.vm_config(roles, pipe_sddl)),
-            log_id: self.trace.vm_id.clone(),
-        })
+        self.vm_config(roles, pipe_sddl, memory_backing_file)
     }
 
     /// Builds the TTRPC `VmConfig`. The caller must have validated `self`.
-    fn vm_config(&self, roles: SerialPipeRoles, pipe_sddl: &str) -> vmservice::VmConfig {
-        vmservice::VmConfig {
+    fn vm_config(
+        &self,
+        roles: SerialPipeRoles,
+        pipe_sddl: &str,
+        memory_backing_file: Option<&Path>,
+    ) -> Result<vmservice::VmConfig, ConfigError> {
+        let backing_file_path = memory_backing_file
+            .map(|path| path_to_utf8(path).ok_or(ConfigError::MemoryBackingFileNotUtf8))
+            .transpose()?;
+        let hvsocket_config =
+            parse_non_zero_guid(&self.trace.vm_id)
+                .ok()
+                .map(|guid| vmservice::HvSocketConfig {
+                    path: String::new(),
+                    windows_vm_id: guid.to_string(),
+                });
+
+        Ok(vmservice::VmConfig {
             memory_config: Some(vmservice::MemoryConfig {
                 memory_mb: self.memory_mb,
+                backing_file_path,
                 ..Default::default()
             }),
             processor_config: Some(vmservice::ProcessorConfig {
@@ -966,10 +1034,44 @@ impl WorkerConfig {
                 initial_variables: self.initial_variables(),
                 secure_boot_enabled: self.secure_boot_enabled,
             })),
+            hvsocket_config,
             guest_power_actions: self.guest_power_actions(),
             smbios_config: self.smbios_config(),
             ..Default::default()
-        }
+        })
+    }
+
+    /// Translates this configuration into a `CreateVmRequest`. See
+    /// [`Self::to_vm_config`] for the parameters.
+    pub fn to_create_vm_request(
+        &self,
+        roles: SerialPipeRoles,
+        pipe_sddl: &str,
+        memory_backing_file: Option<&Path>,
+    ) -> Result<vmservice::CreateVmRequest, ConfigError> {
+        let vm_config = self.to_vm_config(roles, pipe_sddl, memory_backing_file)?;
+        Ok(vmservice::CreateVmRequest {
+            config: Some(vm_config),
+            log_id: self.trace.vm_id.clone(),
+        })
+    }
+
+    /// Translates this configuration into a `RestoreVmRequest`.
+    pub fn to_restore_vm_request(
+        &self,
+        source_dir: &Path,
+        roles: SerialPipeRoles,
+        pipe_sddl: &str,
+    ) -> Result<vmservice::RestoreVmRequest, ConfigError> {
+        let source_dir = path_to_utf8(source_dir).ok_or(ConfigError::RestoreDirNotUtf8)?;
+        let vm_config = self.to_vm_config(roles, pipe_sddl, None)?;
+        Ok(vmservice::RestoreVmRequest {
+            source_dir,
+            config: Some(vm_config),
+            expected_snapshot_id: None,
+            resume: false,
+            kind: vmservice::RestoreKind::SameVm as i32,
+        })
     }
 
     /// Builds the SCSI and NIC configuration, or `None` when the VM has neither.
@@ -1193,6 +1295,12 @@ impl std::fmt::Display for MacAddress {
 /// because `validate` rejects paths that are not UTF-8.
 fn validated_utf8(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+/// Converts a path that `validate` does not cover to UTF-8, or `None` if it is
+/// not valid UTF-8.
+fn path_to_utf8(path: &Path) -> Option<String> {
+    path.to_str().map(str::to_owned)
 }
 
 #[cfg(test)]

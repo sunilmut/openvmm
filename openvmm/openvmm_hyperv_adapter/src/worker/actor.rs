@@ -8,6 +8,9 @@ use super::QUIT_TIMEOUT;
 use super::WORKER_EXIT_WAIT;
 use super::WorkerControl;
 use super::WorkerRpc;
+use super::ic::HeartbeatInfo;
+use super::ic::IcStatus;
+use super::ic::IcStatusCache;
 use super::launch::RuntimeDirGuard;
 use super::rpc::QueryClient;
 use super::rpc::call_empty;
@@ -15,6 +18,7 @@ use super::rpc::call_with_timeout;
 use super::rpc::graceful_shutdown;
 use super::rpc::guest_shutdown;
 use super::rpc::initialize_vm;
+use super::rpc::save_vm;
 use super::rpc::teardown_vm;
 use super::rpc::wait_or_kill_process_async;
 use super::types::AbortReason;
@@ -43,12 +47,17 @@ use pal_async::DefaultDriver;
 use pal_async::task::Task;
 use pal_async::timer::PolledTimer;
 use pal_async::wait::PolledWait;
+use parking_lot::Mutex;
 use std::collections::BTreeSet;
 use std::os::windows::io::AsHandle as _;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
+use std::time::Duration;
 
 #[derive(Default)]
 struct WorkerActorStatus {
@@ -79,6 +88,8 @@ impl WorkerActorStatus {
 struct ActorBuildResources {
     driver: DefaultDriver,
     event_tx: Option<mesh::Sender<WorkerEvent>>,
+    vm_alive: Arc<AtomicBool>,
+    ic_cache: Arc<IcStatusCache>,
     req_rx: mesh::Receiver<WorkerRpc>,
     control_rx: mesh::Receiver<WorkerControl>,
 }
@@ -89,6 +100,7 @@ pub(super) struct ActorComponents {
     pub(super) req_tx: mesh::Sender<WorkerRpc>,
     pub(super) control_tx: mesh::Sender<WorkerControl>,
     pub(super) query: Arc<QueryClient>,
+    pub(super) ic_cache: Arc<IcStatusCache>,
     pub(super) actor_task: Task<()>,
     pub(super) event_task: Option<Task<()>>,
 }
@@ -103,7 +115,9 @@ impl ActorComponents {
         name_suffix: &str,
     ) -> Self {
         let trace = init.trace.clone();
-        let query = QueryClient::new(driver, &init);
+        let vm_alive = Arc::new(AtomicBool::new(init.create_req.is_none()));
+        let ic_cache = Arc::new(IcStatusCache::default());
+        let query = QueryClient::new(driver, &init, vm_alive.clone());
         let (req_tx, req_rx) = mesh::channel();
         let (control_tx, control_rx) = mesh::channel();
         let (event_tx, event_task) = create_event_forwarder(driver, &trace, on_event, name_suffix);
@@ -112,6 +126,8 @@ impl ActorComponents {
             ActorBuildResources {
                 driver: driver.clone(),
                 event_tx,
+                vm_alive,
+                ic_cache: ic_cache.clone(),
                 req_rx,
                 control_rx,
             },
@@ -128,6 +144,7 @@ impl ActorComponents {
             req_tx,
             control_tx,
             query,
+            ic_cache,
             actor_task,
             event_task,
         }
@@ -165,9 +182,19 @@ pub(super) struct ActorInit {
     pub(super) job: Option<Job>,
     pub(super) switch_ports: Vec<vmswitch::kernel::SwitchPort>,
     /// `None` when the VM already exists (test connections).
-    pub(super) create_req: Option<vmservice::CreateVmRequest>,
+    pub(super) create_req: Option<CreateRequest>,
     pub(super) trace: Arc<VmTrace>,
     pub(super) runtime: RuntimeDirGuard,
+    pub(super) vm_sid: Option<String>,
+    /// Report in-place guest resets as [`WorkerEventKind::GuestReset`].
+    pub(super) watch_guest_reset: bool,
+}
+
+/// How `Initialize` brings up the VM.
+pub(super) enum CreateRequest {
+    Create(vmservice::CreateVmRequest),
+    /// Restore paused from a saved snapshot.
+    Restore(vmservice::RestoreVmRequest),
 }
 
 type OpFuture = Pin<Box<dyn Future<Output = Result<(), OpFailure>> + Send>>;
@@ -183,6 +210,8 @@ enum Wake {
     Control(Option<WorkerControl>),
     ProcessExited,
     WaitVm(Result<(), mesh_rpc::service::Status>),
+    GuestReset(Result<vmservice::WaitGuestResetResponse, mesh_rpc::service::Status>),
+    IcStatus(Result<vmservice::WaitIcStatusChangeResponse, mesh_rpc::service::Status>),
     OpDone(Result<(), OpFailure>),
     Request(Option<WorkerRpc>),
 }
@@ -195,11 +224,26 @@ struct WorkerActor {
     process_wait: Option<PolledWait<Process>>,
     job: Option<Job>,
     switch_ports: Vec<vmswitch::kernel::SwitchPort>,
-    create_req: Option<vmservice::CreateVmRequest>,
+    create_req: Option<CreateRequest>,
     status: WorkerActorStatus,
+    vm_alive: Arc<AtomicBool>,
+    vm_sid: Option<String>,
+    watch_guest_reset: bool,
     /// Outstanding `WaitVM` call; resolves when the guest halts.
     wait_vm: Option<mesh_rpc::client::Call<()>>,
     halt_waiters: Vec<mesh::OneshotSender<()>>,
+    /// Outstanding `WaitGuestReset` long-poll.
+    guest_reset: Option<mesh_rpc::client::Call<vmservice::WaitGuestResetResponse>>,
+    guest_resets_seen: u64,
+    /// Outstanding `WaitIcStatusChange` long-poll feeding `ic_cache`.
+    ic_status: Option<mesh_rpc::client::Call<vmservice::WaitIcStatusChangeResponse>>,
+    ic_generation: u64,
+    ic_cache: Arc<IcStatusCache>,
+    /// Set when SaveVM has torn down the VM, even if snapshot commit fails.
+    save_torn_down: Option<Arc<AtomicBool>>,
+    /// Staging directories of failed or abandoned saves, removed again once
+    /// `openvmm.exe` has exited.
+    abandoned_staging: Arc<Mutex<Vec<PathBuf>>>,
     in_flight: Option<InFlight>,
     /// Cancel requests for operations that are still queued.
     cancelled: BTreeSet<OpId>,
@@ -222,6 +266,16 @@ impl WorkerActor {
             switch_ports: init.switch_ports,
             create_req: init.create_req,
             status,
+            vm_alive: resources.vm_alive,
+            vm_sid: init.vm_sid,
+            watch_guest_reset: init.watch_guest_reset,
+            guest_reset: None,
+            guest_resets_seen: 0,
+            ic_status: None,
+            ic_generation: 0,
+            ic_cache: resources.ic_cache,
+            save_torn_down: None,
+            abandoned_staging: Arc::default(),
             wait_vm: None,
             halt_waiters: Vec::new(),
             in_flight: None,
@@ -245,6 +299,8 @@ impl WorkerActor {
                 Wake::Control(None) => self.status.control_open = false,
                 Wake::ProcessExited => self.on_process_exited(),
                 Wake::WaitVm(res) => self.on_wait_vm(res),
+                Wake::GuestReset(res) => self.on_guest_reset(res),
+                Wake::IcStatus(res) => self.on_ic_status(res),
                 Wake::OpDone(res) => self.finish_op(res),
                 Wake::Request(Some(WorkerRpc::Op(rpc))) => self.begin_op(rpc),
                 // The handle was dropped without `destroy`.
@@ -289,6 +345,18 @@ impl WorkerActor {
             if let Poll::Ready(res) = Pin::new(call).poll(cx) {
                 self.wait_vm = None;
                 return Poll::Ready(Wake::WaitVm(res));
+            }
+        }
+        if let Some(call) = &mut self.guest_reset {
+            if let Poll::Ready(res) = Pin::new(call).poll(cx) {
+                self.guest_reset = None;
+                return Poll::Ready(Wake::GuestReset(res));
+            }
+        }
+        if let Some(call) = &mut self.ic_status {
+            if let Poll::Ready(res) = Pin::new(call).poll(cx) {
+                self.ic_status = None;
+                return Poll::Ready(Wake::IcStatus(res));
             }
         }
         if let Some(in_flight) = &mut self.in_flight {
@@ -344,9 +412,9 @@ impl WorkerActor {
         }
         self.trace
             .info(format_args!("Op {op_id}: {} begin", op.name()));
-        match self.build_op(op) {
+        match self.build_op(&op) {
             Ok(fut) => {
-                let fut = with_op_timeout(&self.driver, op, fut);
+                let fut = with_op_timeout(&self.driver, op.timeout(), fut);
                 self.in_flight = Some(InFlight {
                     op_id,
                     op,
@@ -378,18 +446,37 @@ impl WorkerActor {
         Ok(())
     }
 
-    fn build_op(&mut self, op: WorkerOp) -> Result<OpFuture, OpRejected> {
+    fn build_op(&mut self, op: &WorkerOp) -> Result<OpFuture, OpRejected> {
         let client = self.client.clone();
         Ok(match op {
             WorkerOp::Initialize => self.build_initialize_op(client)?,
             WorkerOp::Start | WorkerOp::Resume => self.build_resume_op(client)?,
             WorkerOp::Pause => self.build_pause_op(client)?,
             WorkerOp::GuestShutdown { operation, force } => {
-                self.build_guest_shutdown_op(client, operation, force)?
+                self.build_guest_shutdown_op(client, *operation, *force)?
+            }
+            WorkerOp::Reset => {
+                self.reject_unless_created()?;
+                Box::pin(call_empty(client, vmservice::Vm::ResetVm, "ResetVM"))
             }
             WorkerOp::Shutdown { force: false } => self.build_graceful_shutdown_op(client)?,
             WorkerOp::Shutdown { force: true } | WorkerOp::PowerOff => {
                 self.build_forced_shutdown_op(client)
+            }
+            WorkerOp::Save { destination_dir } => {
+                self.reject_unless_created()?;
+                // Saving tears the VM down, so the resulting halt is expected.
+                self.status.expected_stop = true;
+                let torn_down = Arc::new(AtomicBool::new(false));
+                self.save_torn_down = Some(torn_down.clone());
+                Box::pin(save_vm(
+                    client,
+                    destination_dir.clone(),
+                    self.vm_sid.clone(),
+                    self.trace.clone(),
+                    torn_down,
+                    self.abandoned_staging.clone(),
+                ))
             }
         })
     }
@@ -491,7 +578,9 @@ impl WorkerActor {
                 self.status.vm_created = true;
                 self.on_vm_created();
             }
-            WorkerOp::Shutdown { .. } | WorkerOp::PowerOff => self.on_vm_stopped(),
+            WorkerOp::Shutdown { .. } | WorkerOp::PowerOff | WorkerOp::Save { .. } => {
+                self.on_vm_torn_down()
+            }
             _ => {}
         }
         let sequence = self.next_sequence();
@@ -502,15 +591,6 @@ impl WorkerActor {
         rpc.complete(Ok(sequence));
     }
 
-    fn on_vm_stopped(&mut self) {
-        self.status.vm_created = false;
-        self.status.needs_teardown = false;
-        self.wait_vm = None;
-        self.halt_waiters.clear();
-        // Release ports after the VM has torn down and disconnected its NIC endpoints.
-        self.switch_ports.clear();
-    }
-
     fn complete_op_failure(
         &mut self,
         op_id: OpId,
@@ -518,7 +598,7 @@ impl WorkerActor {
         rpc: Rpc<(), Result<u64, OpError>>,
         source: OpFailure,
     ) {
-        self.on_op_failed(op);
+        self.on_op_failed(&op);
         self.fail_op(
             rpc,
             OpError::Failed {
@@ -529,11 +609,25 @@ impl WorkerActor {
         );
     }
 
-    fn on_op_failed(&mut self, op: WorkerOp) {
-        if matches!(op, WorkerOp::Shutdown { .. } | WorkerOp::PowerOff) {
-            // The VM may still be running; a later halt is guest-initiated
-            // again.
-            self.status.expected_stop = false;
+    fn on_op_failed(&mut self, op: &WorkerOp) {
+        match op {
+            WorkerOp::Shutdown { .. } | WorkerOp::PowerOff => {
+                // The VM may still be running; a later halt is guest-initiated
+                // again.
+                self.status.expected_stop = false;
+            }
+            WorkerOp::Save { .. } => {
+                let torn_down = self
+                    .save_torn_down
+                    .take()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire));
+                if torn_down {
+                    self.on_vm_torn_down();
+                } else {
+                    self.status.expected_stop = false;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -554,7 +648,7 @@ impl WorkerActor {
         }) = self.in_flight.take()
         {
             drop(fut);
-            self.on_op_failed(op);
+            self.on_op_failed(&op);
             self.fail_op(
                 rpc,
                 OpError::Aborted {
@@ -567,7 +661,103 @@ impl WorkerActor {
     }
 
     fn on_vm_created(&mut self) {
+        self.vm_alive.store(true, Ordering::Release);
         self.wait_vm = Some(self.client.call().start(vmservice::Vm::WaitVm, ()));
+        if self.watch_guest_reset {
+            self.arm_guest_reset();
+        }
+        self.arm_ic_status();
+    }
+
+    /// Marks the VM as gone and drops everything that only makes sense while
+    /// it exists.
+    fn on_vm_torn_down(&mut self) {
+        self.status.vm_created = false;
+        self.status.needs_teardown = false;
+        self.vm_alive.store(false, Ordering::Release);
+        self.ic_cache.close();
+        self.wait_vm = None;
+        self.guest_reset = None;
+        self.ic_status = None;
+        self.halt_waiters.clear();
+        // Release kernel VMSwitch DIO ports once the VM has torn down and
+        // disconnected its NIC endpoints.
+        self.switch_ports.clear();
+    }
+
+    fn arm_guest_reset(&mut self) {
+        self.guest_reset = Some(self.client.call().start(
+            vmservice::Vm::WaitGuestReset,
+            vmservice::WaitGuestResetRequest {
+                seen_count: self.guest_resets_seen,
+            },
+        ));
+    }
+
+    fn arm_ic_status(&mut self) {
+        self.ic_status = Some(self.client.call().start(
+            vmservice::Vm::WaitIcStatusChange,
+            vmservice::WaitIcStatusChangeRequest {
+                seen_generation: self.ic_generation,
+            },
+        ));
+    }
+
+    fn on_guest_reset(
+        &mut self,
+        res: Result<vmservice::WaitGuestResetResponse, mesh_rpc::service::Status>,
+    ) {
+        match res {
+            Ok(resp) => {
+                if resp.reset_count > self.guest_resets_seen {
+                    self.guest_resets_seen = resp.reset_count;
+                    self.trace
+                        .info(format_args!("Guest reset (count={})", resp.reset_count));
+                    self.emit(WorkerEventKind::GuestReset);
+                }
+                if self.status.vm_created {
+                    self.arm_guest_reset();
+                }
+            }
+            Err(status) => {
+                if self.status.vm_created && !self.status.process_exited {
+                    self.trace
+                        .warn(format_args!("WaitGuestReset terminated: {status:?}"));
+                }
+            }
+        }
+    }
+
+    fn on_ic_status(
+        &mut self,
+        res: Result<vmservice::WaitIcStatusChangeResponse, mesh_rpc::service::Status>,
+    ) {
+        match res {
+            Ok(resp) => {
+                self.ic_generation = resp.generation;
+                self.ic_cache.store(IcStatus {
+                    heartbeat: resp
+                        .heartbeat
+                        .as_ref()
+                        .map(HeartbeatInfo::from_proto)
+                        .unwrap_or_default(),
+                    kvp_connected: resp.kvp_connected,
+                    shutdown_connected: resp.shutdown_connected,
+                });
+                if self.status.vm_created {
+                    self.arm_ic_status();
+                }
+            }
+            Err(status) => {
+                // Without the long-poll the cache would go stale, so stop
+                // serving it rather than report old values.
+                self.ic_cache.close();
+                if self.status.vm_created && !self.status.process_exited {
+                    self.trace
+                        .warn(format_args!("WaitIcStatusChange terminated: {status:?}"));
+                }
+            }
+        }
     }
 
     fn on_wait_vm(&mut self, res: Result<(), mesh_rpc::service::Status>) {
@@ -609,7 +799,11 @@ impl WorkerActor {
             .info(format_args!("openvmm.exe exited (exit code: {exit_code})"));
         self.status.vm_created = false;
         self.status.needs_teardown = false;
+        self.vm_alive.store(false, Ordering::Release);
+        self.ic_cache.close();
         self.wait_vm = None;
+        self.guest_reset = None;
+        self.ic_status = None;
         self.halt_waiters.clear();
         self.abort_in_flight(AbortReason::ProcessExited(exit_code));
         self.emit(WorkerEventKind::WorkerExited {
@@ -646,6 +840,10 @@ impl WorkerActor {
 
     async fn cleanup(mut self) {
         self.wait_vm = None;
+        self.guest_reset = None;
+        self.ic_status = None;
+        self.vm_alive.store(false, Ordering::Release);
+        self.ic_cache.close();
         let child_alive = self.child_is_alive();
         if child_alive {
             self.request_child_shutdown().await;
@@ -664,14 +862,18 @@ impl WorkerActor {
         self.job.take();
         // Release kernel switch ports only after `openvmm.exe` has exited.
         self.switch_ports.clear();
+        // Nothing can recreate an abandoned save staging directory now.
+        for path in self.abandoned_staging.lock().drain(..) {
+            let _ = std::fs::remove_dir_all(path);
+        }
+
         drop(self.runtime);
         self.trace.info("Destroy: worker torn down");
     }
 }
 
-fn with_op_timeout(driver: &DefaultDriver, op: WorkerOp, fut: OpFuture) -> OpFuture {
+fn with_op_timeout(driver: &DefaultDriver, timeout: Duration, fut: OpFuture) -> OpFuture {
     let mut timer = PolledTimer::new(driver);
-    let timeout = op.timeout();
     Box::pin(async move {
         let fut = std::pin::pin!(fut);
         let sleep = std::pin::pin!(timer.sleep(timeout));

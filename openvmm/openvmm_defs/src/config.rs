@@ -586,6 +586,8 @@ pub struct VmbusConfig {
     pub vmbus_max_version: Option<u32>,
     #[cfg(windows)]
     pub vmbusproxy_handle: Option<vmbus_proxy::ProxyHandle>,
+    #[cfg(windows)]
+    pub windows_hvsock_vm_id: Option<Guid>,
     pub vtl2_redirect: bool,
 }
 

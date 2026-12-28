@@ -108,6 +108,16 @@ impl OpenVmmHyperVWorkerApiV1 {
         reserved_detach: ptr::null(),
         reserved_attach: ptr::null(),
         reserved_modify: ptr::null(),
+        reset: worker_api::reset,
+        save: worker_api::save,
+        get_heartbeat_status: worker_api::get_heartbeat_status,
+        get_kvp_status: worker_api::get_kvp_status,
+        get_shutdown_ic_status: worker_api::get_shutdown_ic_status,
+        kvp_enumerate: worker_api::kvp_enumerate,
+        kvp_set: worker_api::kvp_set,
+        kvp_delete: worker_api::kvp_delete,
+        kvp_get_ip_info: worker_api::kvp_get_ip_info,
+        kvp_set_ip_info: worker_api::kvp_set_ip_info,
     };
 }
 

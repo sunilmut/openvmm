@@ -36,7 +36,7 @@ C_ASSERT(offsetof(OpenVmmHyperVHostParams, reserved) == 20);
 C_ASSERT(offsetof(OpenVmmHyperVHostParams, traceProviderName) == 24);
 C_ASSERT(offsetof(OpenVmmHyperVHostParams, traceKeyword) == 32);
 
-C_ASSERT(sizeof(OpenVmmHyperVCreateParams) == 80);
+C_ASSERT(sizeof(OpenVmmHyperVCreateParams) == 88);
 C_ASSERT(offsetof(OpenVmmHyperVCreateParams, vmId) == 8);
 C_ASSERT(offsetof(OpenVmmHyperVCreateParams, logDirectory) == 32);
 C_ASSERT(offsetof(OpenVmmHyperVCreateParams, vmConfigJsonBytes) == 48);
@@ -44,14 +44,15 @@ C_ASSERT(offsetof(OpenVmmHyperVCreateParams, com1PipeMode) == 52);
 C_ASSERT(offsetof(OpenVmmHyperVCreateParams, reserved) == 53);
 C_ASSERT(offsetof(OpenVmmHyperVCreateParams, workerProcessToken) == 56);
 C_ASSERT(offsetof(OpenVmmHyperVCreateParams, onEventContext) == 72);
+C_ASSERT(offsetof(OpenVmmHyperVCreateParams, restoreDirectory) == 80);
 
-C_ASSERT(sizeof(OpenVmmHyperVWorkerApiV1) == 128);
+C_ASSERT(sizeof(OpenVmmHyperVWorkerApiV1) == 208);
 C_ASSERT(offsetof(OpenVmmHyperVWorkerApiV1, getProcessId) == 32);
 C_ASSERT(offsetof(OpenVmmHyperVWorkerApiV1, guestShutdown) == 72);
 C_ASSERT(offsetof(OpenVmmHyperVWorkerApiV1, queryState) == 96);
 C_ASSERT(offsetof(OpenVmmHyperVWorkerApiV1, reservedModify) == 120);
 
-C_ASSERT(sizeof(OpenVmmHyperVApiV1) == 160);
+C_ASSERT(sizeof(OpenVmmHyperVApiV1) == 240);
 C_ASSERT(offsetof(OpenVmmHyperVApiV1, createContext) == 8);
 C_ASSERT(offsetof(OpenVmmHyperVApiV1, createWorker) == 24);
 C_ASSERT(offsetof(OpenVmmHyperVApiV1, worker) == 32);
@@ -132,6 +133,16 @@ int main(void) {
     CHECK(api.worker.reservedDetach == NULL);
     CHECK(api.worker.reservedAttach == NULL);
     CHECK(api.worker.reservedModify == NULL);
+    CHECK(api.worker.reset != NULL);
+    CHECK(api.worker.save != NULL);
+    CHECK(api.worker.getHeartbeatStatus != NULL);
+    CHECK(api.worker.getKvpStatus != NULL);
+    CHECK(api.worker.getShutdownIcStatus != NULL);
+    CHECK(api.worker.kvpEnumerate != NULL);
+    CHECK(api.worker.kvpSet != NULL);
+    CHECK(api.worker.kvpDelete != NULL);
+    CHECK(api.worker.kvpGetIpInfo != NULL);
+    CHECK(api.worker.kvpSetIpInfo != NULL);
 
     host.structSize = (uint32_t)sizeof(host);
     host.traceProviderId = ExampleProviderId;

@@ -1,31 +1,42 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! `vmservice` calls made by the actor and by state queries, and the wait
-//! for `openvmm.exe` to exit.
+//! `vmservice` calls made by the actor and by state and KVP queries, `Save`
+//! snapshot staging, and the wait for `openvmm.exe` to exit.
 
 use super::RPC_CALL_TIMEOUT;
 use super::RPC_CONNECT_TIMEOUT;
 use super::SHUTDOWN_WAIT_TIMEOUT;
 use super::actor::ActorInit;
+use super::actor::CreateRequest;
+use super::ic::FormattedKvpIpInfo;
+use super::ic::KvpError;
+use super::launch::generate_nonce_hex;
 use super::types::OpFailure;
 use super::types::QueryError;
 use super::types::RpcError;
+use super::types::SaveError;
 use super::types::VmState;
 use crate::config::GuestPowerOp;
+use crate::config::KvpPool;
 use crate::error::ErrorChain;
 use crate::trace::VmTrace;
 use crate::win32;
 use futures::future::Either;
+use mesh::MeshPayload;
 use mesh_rpc::Client;
 use openvmm_ttrpc_vmservice as vmservice;
 use pal::windows::Process;
 use pal_async::DefaultDriver;
 use pal_async::timer::PolledTimer;
 use pal_async::wait::PolledWait;
+use parking_lot::Mutex;
 use std::os::windows::io::AsHandle as _;
 use std::os::windows::io::OwnedHandle;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// Waits at most `timeout` for `call`.
@@ -72,7 +83,7 @@ where
 /// Waits for `openvmm.exe` to serve `vmservice`, then creates the VM.
 pub(super) async fn initialize_vm(
     client: Arc<Client>,
-    create_req: vmservice::CreateVmRequest,
+    create_req: CreateRequest,
     trace: Arc<VmTrace>,
 ) -> Result<(), OpFailure> {
     let caps = client
@@ -86,14 +97,153 @@ pub(super) async fn initialize_vm(
         "CapabilitiesVM succeeded, supported_guest_os={:?}",
         caps.supported_guest_os
     ));
-    client
-        .call()
-        .timeout(Some(RPC_CALL_TIMEOUT))
-        .start(vmservice::Vm::CreateVm, create_req)
-        .await
-        .map_err(|status| RpcError::new("CreateVM", status))?;
-    trace.info("CreateVM succeeded; VM is initialized and ready for Start");
+    match create_req {
+        CreateRequest::Create(req) => {
+            client
+                .call()
+                .timeout(Some(RPC_CALL_TIMEOUT))
+                .start(vmservice::Vm::CreateVm, req)
+                .await
+                .map_err(|status| RpcError::new("CreateVM", status))?;
+            trace.info("CreateVM succeeded; VM is initialized and ready for Start");
+        }
+        CreateRequest::Restore(req) => {
+            let resp = client
+                .call()
+                .timeout(Some(RPC_CALL_TIMEOUT))
+                .start(vmservice::Vm::RestoreVm, req)
+                .await
+                .map_err(|status| RpcError::new("RestoreVM", status))?;
+            trace.info(format_args!(
+                "RestoreVM succeeded (snapshot_id={}); VM is paused and ready for Start",
+                resp.snapshot_id
+            ));
+        }
+    }
     Ok(())
+}
+
+/// Saves the VM into `destination_dir`, then tears it down.
+///
+/// The snapshot is written into a protected staging directory next to the
+/// destination and only renamed into place after the VM is torn down, which
+/// releases any mapping of a previous `memory.bin` there (re-saving a restored
+/// VM). `torn_down` is set once teardown has been issued.
+pub(super) async fn save_vm(
+    client: Arc<Client>,
+    destination_dir: PathBuf,
+    vm_sid: Option<String>,
+    trace: Arc<VmTrace>,
+    torn_down: Arc<AtomicBool>,
+    abandoned: Arc<Mutex<Vec<PathBuf>>>,
+) -> Result<(), OpFailure> {
+    win32::reject_reparse_point(&destination_dir).map_err(SaveError::DestinationReparsePoint)?;
+    let parent = destination_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or(SaveError::NoParent)?;
+    win32::reject_reparse_point(parent).map_err(SaveError::ParentReparsePoint)?;
+    std::fs::create_dir_all(parent).map_err(|source| SaveError::CreateParent {
+        path: parent.to_owned(),
+        source,
+    })?;
+
+    let nonce = generate_nonce_hex().map_err(SaveError::Nonce)?;
+    let staging_parent = parent.join(format!(".save-staging-{nonce}"));
+    win32::create_protected_directory(&staging_parent, vm_sid.as_deref()).map_err(|source| {
+        SaveError::CreateStaging {
+            path: staging_parent.clone(),
+            source,
+        }
+    })?;
+    let staging = SaveStaging {
+        path: staging_parent.clone(),
+        abandoned,
+        committed: false,
+    };
+
+    let staging_snap = staging_parent.join("snap");
+    let res = async {
+        let staging_snap_str = staging_snap
+            .to_str()
+            .ok_or(SaveError::StagingPathNotUtf8)?
+            .to_owned();
+        trace.info(format_args!(
+            "Save -> SaveVM(staging='{}', final='{}')",
+            staging_snap.display(),
+            destination_dir.display()
+        ));
+        let resp = client
+            .call()
+            .timeout(Some(RPC_CALL_TIMEOUT))
+            .start(
+                vmservice::Vm::SaveVm,
+                vmservice::SaveVmRequest {
+                    destination_dir: staging_snap_str,
+                },
+            )
+            .await
+            .map_err(|status| RpcError::new("SaveVM", status))?;
+        trace.info(format_args!(
+            "SaveVM succeeded (snapshot_id={}); tearing down VM and committing snapshot",
+            resp.snapshot_id
+        ));
+
+        teardown_vm(&client, &trace).await;
+        torn_down.store(true, Ordering::Release);
+
+        if destination_dir.exists() {
+            std::fs::remove_dir_all(&destination_dir).map_err(|source| SaveError::RemovePrior {
+                path: destination_dir.clone(),
+                source,
+            })?;
+        }
+        std::fs::rename(&staging_snap, &destination_dir).map_err(|source| SaveError::Commit {
+            from: staging_snap.clone(),
+            to: destination_dir.clone(),
+            source,
+        })?;
+        Ok::<(), OpFailure>(())
+    }
+    .await;
+
+    if res.is_ok() {
+        staging.commit();
+        trace.info(format_args!(
+            "Save committed cleanly to '{}'",
+            destination_dir.display()
+        ));
+    }
+    res
+}
+
+/// Removes a save staging directory unless the snapshot was committed,
+/// including when the save future is dropped by cancellation, timeout, or
+/// destroy. A SaveVM still running in `openvmm.exe` can recreate the directory
+/// after that, so its path is also recorded in `abandoned` for a final sweep
+/// once the process has exited.
+struct SaveStaging {
+    path: PathBuf,
+    abandoned: Arc<Mutex<Vec<PathBuf>>>,
+    committed: bool,
+}
+
+impl SaveStaging {
+    /// Removes the staging directory, which is empty once the snapshot has
+    /// been renamed into place.
+    fn commit(mut self) {
+        self.committed = true;
+        let _ = std::fs::remove_dir(&self.path);
+    }
+}
+
+impl Drop for SaveStaging {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_dir_all(&self.path);
+            self.abandoned.lock().push(std::mem::take(&mut self.path));
+        }
+    }
 }
 
 /// Asks the guest, through the shutdown integration component, to power off,
@@ -218,23 +368,50 @@ pub(super) async fn teardown_vm(client: &Client, trace: &VmTrace) {
     }
 }
 
-/// Connection used for VM state queries that must not queue behind
+/// Connection used for queries (VM state, KVP) that must not queue behind
 /// long-running state operations on the worker actor, matching vmwp, which
 /// serves these on threads separate from its ordered state dispatcher.
 pub(super) struct QueryClient {
     client: Client,
+    vm_alive: Arc<AtomicBool>,
     driver: DefaultDriver,
     trace: Arc<VmTrace>,
 }
 
 impl QueryClient {
     /// Opens a second connection to the worker's endpoint for queries.
-    pub(super) fn new(driver: &DefaultDriver, init: &ActorInit) -> Arc<Self> {
+    pub(super) fn new(
+        driver: &DefaultDriver,
+        init: &ActorInit,
+        vm_alive: Arc<AtomicBool>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             client: init.runtime.endpoint().client(driver),
+            vm_alive,
             driver: driver.clone(),
             trace: init.trace.clone(),
         })
+    }
+
+    fn ensure_vm_created(&self, op_name: &'static str) -> Result<(), KvpError> {
+        if !self.vm_alive.load(Ordering::Acquire) {
+            return Err(KvpError::NotRunning(op_name));
+        }
+        Ok(())
+    }
+
+    /// Calls `rpc` and waits at most [`RPC_CALL_TIMEOUT`] for the reply.
+    async fn call<F, T, U>(&self, rpc: F, input: T) -> Result<U, mesh_rpc::service::Status>
+    where
+        F: FnOnce(T, mesh::OneshotSender<Result<U, mesh_rpc::service::Status>>) -> vmservice::Vm,
+        U: 'static + MeshPayload + Send,
+    {
+        let call = self
+            .client
+            .call()
+            .timeout(Some(RPC_CALL_TIMEOUT))
+            .start(rpc, input);
+        call_with_timeout(&self.driver, call, RPC_CALL_TIMEOUT).await
     }
 
     /// Traces a failed query and returns `res` unchanged.
@@ -261,14 +438,118 @@ impl QueryClient {
                 return Err(QueryError::ProcessExited);
             }
         }
-        let call = self.client.call().timeout(Some(RPC_CALL_TIMEOUT)).start(
-            vmservice::Vm::PropertiesVm,
-            vmservice::PropertiesVmRequest { types: Vec::new() },
-        );
-        let props = call_with_timeout(&self.driver, call, RPC_CALL_TIMEOUT)
+        let props = self
+            .call(
+                vmservice::Vm::PropertiesVm,
+                vmservice::PropertiesVmRequest { types: Vec::new() },
+            )
             .await
             .map_err(|status| RpcError::new("PropertiesVM", status))?;
         VmState::from_rpc_value(props.state)
+    }
+
+    /// Reads the KVP entry at `(pool, index)`; `None` past the last entry.
+    pub(super) async fn kvp_enumerate(
+        &self,
+        pool: KvpPool,
+        index: u32,
+    ) -> Result<Option<(String, String)>, KvpError> {
+        self.ensure_vm_created("EnumerateKvp")?;
+        let resp = self
+            .call(
+                vmservice::Vm::EnumerateKvp,
+                vmservice::EnumerateKvpRequest {
+                    pool: vmservice::KvpPool::from(pool) as i32,
+                    index,
+                },
+            )
+            .await
+            .map_err(|status| RpcError::new("EnumerateKvp", status))?;
+        if !resp.found {
+            return Ok(None);
+        }
+        let item = resp.item.ok_or(KvpError::MissingItem)?;
+        let val = match item.value {
+            Some(vmservice::kvp_item::Value::StringValue(s)) => s,
+            Some(vmservice::kvp_item::Value::U32Value(v)) => v.to_string(),
+            Some(vmservice::kvp_item::Value::U64Value(v)) => v.to_string(),
+            None => String::new(),
+        };
+        Ok(Some((item.key, val)))
+    }
+
+    /// Sets a string value for `key` in `pool`.
+    pub(super) async fn kvp_set(
+        &self,
+        pool: KvpPool,
+        key: String,
+        value: String,
+    ) -> Result<(), KvpError> {
+        self.ensure_vm_created("SetKvp")?;
+        self.call(
+            vmservice::Vm::SetKvp,
+            vmservice::SetKvpRequest {
+                pool: vmservice::KvpPool::from(pool) as i32,
+                item: Some(vmservice::KvpItem {
+                    key,
+                    value: Some(vmservice::kvp_item::Value::StringValue(value)),
+                }),
+            },
+        )
+        .await
+        .map_err(|status| RpcError::new("SetKvp", status).into())
+    }
+
+    /// Deletes `key` from `pool`.
+    pub(super) async fn kvp_delete(&self, pool: KvpPool, key: String) -> Result<(), KvpError> {
+        self.ensure_vm_created("DeleteKvp")?;
+        self.call(
+            vmservice::Vm::DeleteKvp,
+            vmservice::DeleteKvpRequest {
+                pool: vmservice::KvpPool::from(pool) as i32,
+                key,
+            },
+        )
+        .await
+        .map_err(|status| RpcError::new("DeleteKvp", status).into())
+    }
+
+    /// Reads the IP configuration of the guest adapter with `mac_address`.
+    pub(super) async fn kvp_get_ip_info(
+        &self,
+        mac_address: String,
+    ) -> Result<FormattedKvpIpInfo, KvpError> {
+        self.ensure_vm_created("GetKvpIpInfo")?;
+        let resp = self
+            .call(
+                vmservice::Vm::GetKvpIpInfo,
+                vmservice::GetKvpIpInfoRequest {
+                    adapter_id: mac_address,
+                },
+            )
+            .await
+            .map_err(|status| RpcError::new("GetKvpIpInfo", status))?;
+        let info = resp.info.ok_or(KvpError::MissingIpInfo)?;
+        Ok(FormattedKvpIpInfo::from_proto(info))
+    }
+
+    /// Sets the IP configuration of guest adapter `adapter_id`.
+    pub(super) async fn kvp_set_ip_info(
+        &self,
+        adapter_id: String,
+        info: FormattedKvpIpInfo,
+    ) -> Result<(), KvpError> {
+        self.ensure_vm_created("SetKvpIpInfo")?;
+        let proto_info = info.to_proto()?;
+        self.call(
+            vmservice::Vm::SetKvpIpInfo,
+            vmservice::SetKvpIpInfoRequest {
+                adapter_id,
+                info: Some(proto_info),
+            },
+        )
+        .await
+        .map_err(|status| RpcError::new("SetKvpIpInfo", status).into())
     }
 }
 

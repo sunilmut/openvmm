@@ -251,6 +251,7 @@ impl Cycle<'_> {
             worker_process_token: std::ptr::null_mut(),
             on_event: Some(on_event),
             on_event_context: calls.context(),
+            restore_directory: std::ptr::null(),
         };
         let mut worker = std::ptr::null_mut();
         // SAFETY: The context is open, and `params` and its strings are valid

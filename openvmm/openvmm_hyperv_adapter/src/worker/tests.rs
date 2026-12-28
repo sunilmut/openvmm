@@ -32,6 +32,53 @@ use windows_sys::Win32::Foundation::E_ABORT;
 use windows_sys::Win32::Foundation::ERROR_INVALID_STATE;
 use windows_sys::Win32::Foundation::ERROR_NOT_READY;
 
+#[test]
+fn ic_status_cache_defaults_then_closes() {
+    let cache = IcStatusCache::default();
+    assert_eq!(cache.get(), Some(IcStatus::default()));
+
+    let snapshot = IcStatus {
+        heartbeat: HeartbeatInfo {
+            status: HeartbeatStatus::Ok,
+            app_state: HeartbeatAppState::Healthy,
+        },
+        kvp_connected: true,
+        shutdown_connected: true,
+    };
+    cache.store(snapshot);
+    assert_eq!(cache.get(), Some(snapshot));
+
+    cache.close();
+    assert_eq!(cache.get(), None);
+    cache.store(snapshot);
+    assert_eq!(cache.get(), None);
+}
+
+#[test]
+fn kvp_ip_info_format_parse_roundtrip() {
+    let formatted = FormattedKvpIpInfo {
+        address_family: 0x03,
+        dhcp_enabled: true,
+        origins: vec![0, 0],
+        ip_addresses: "10.0.0.5;fe80::1".into(),
+        subnets: "255.255.255.0;64".into(),
+        gateways: "10.0.0.1;fe80::fffe".into(),
+        dns_servers: "10.0.0.2".into(),
+    };
+    let parsed = formatted.to_proto().expect("parse");
+    assert!(parsed.ipv4_enabled && parsed.ipv6_enabled && parsed.dhcp_enabled);
+    assert_eq!(parsed.ipv4_addresses.len(), 1);
+    assert_eq!(parsed.ipv6_addresses[0].prefix_length, 64);
+    assert_eq!(parsed.ipv6_gateways, vec!["fe80::fffe".to_owned()]);
+    assert_eq!(FormattedKvpIpInfo::from_proto(parsed), formatted);
+
+    let bad = FormattedKvpIpInfo {
+        ip_addresses: "not-an-ip".into(),
+        ..formatted
+    };
+    assert!(bad.to_proto().is_err());
+}
+
 struct TtrpcHarness {
     client: Client,
     cancel_send: mesh::OneshotSender<()>,
@@ -570,6 +617,53 @@ fn guest_halt_is_reported_after_cancelled_power_off() {
 fn assert_abort(result: Result<OpCompletion, OpError>) {
     let err = result.expect_err("operation should be aborted");
     assert_eq!(err.hr(), E_ABORT);
+}
+
+// Test: A save cancelled while SaveVM is in flight leaves no staging
+// directory, even when openvmm.exe writes the snapshot after the cancel.
+// Expected: E_ABORT with the staging directory removed; destroy removes the
+// late copy.
+#[test]
+fn cancelled_save_removes_staging_directory() {
+    let mut harness = test_support::MockServerHarness::start(9192, true);
+    let parent = tempfile::tempdir().expect("tempdir");
+    let entries = || {
+        std::fs::read_dir(parent.path())
+            .expect("read parent")
+            .count()
+    };
+    let staging_snap = block_on(async {
+        let worker = harness.worker();
+        let (save_id, save) = worker.submit(WorkerOp::Save {
+            destination_dir: parent.path().join("snapshot"),
+        });
+        let staging_snap = wait_for_save_call(&harness);
+        worker.cancel(save_id);
+        assert_abort(save.await);
+        staging_snap
+    });
+    assert_eq!(entries(), 0, "cancel left the staging directory");
+
+    // openvmm.exe finishes the abandoned SaveVM.
+    std::fs::create_dir_all(&staging_snap).expect("recreate staging");
+    std::fs::write(staging_snap.join("manifest.bin"), b"late").expect("write manifest");
+    harness.destroy_worker();
+    assert_eq!(entries(), 0, "destroy left the late staging directory");
+    harness.shutdown_server();
+}
+
+fn wait_for_save_call(harness: &test_support::MockServerHarness) -> PathBuf {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(dir) = harness.save_dirs.lock().first() {
+            return PathBuf::from(dir);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker did not send SaveVM"
+        );
+        std::thread::yield_now();
+    }
 }
 
 // Test: Runtime nonces are random hexadecimal strings.

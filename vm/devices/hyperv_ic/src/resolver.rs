@@ -3,11 +3,13 @@
 
 //! Resource resolvers for the ICs.
 
+use crate::heartbeat::HeartbeatIc;
 use crate::kvp::KvpIc;
 use crate::shutdown::ShutdownIc;
 use crate::timesync::TimesyncIc;
 use anyhow::Context as _;
 use async_trait::async_trait;
+use hyperv_ic_resources::heartbeat::HeartbeatIcHandle;
 use hyperv_ic_resources::kvp::KvpIcHandle;
 use hyperv_ic_resources::shutdown::ShutdownIcHandle;
 use hyperv_ic_resources::timesync::TimesyncIcHandle;
@@ -24,6 +26,31 @@ use vmbus_channel::resources::ResolveVmbusDeviceHandleParams;
 use vmbus_channel::resources::ResolvedVmbusDevice;
 use vmbus_channel::simple::SimpleDeviceWrapper;
 use vmcore::reference_time::ReferenceTimeSourceKind;
+
+/// Resource resolver for the heartbeat IC.
+pub struct HeartbeatIcResolver;
+
+declare_static_resolver! {
+    HeartbeatIcResolver,
+    (VmbusDeviceHandleKind, HeartbeatIcHandle),
+}
+
+impl ResolveResource<VmbusDeviceHandleKind, HeartbeatIcHandle> for HeartbeatIcResolver {
+    type Output = ResolvedVmbusDevice;
+    type Error = Infallible;
+
+    fn resolve(
+        &self,
+        resource: HeartbeatIcHandle,
+        input: ResolveVmbusDeviceHandleParams<'_>,
+    ) -> Result<Self::Output, Self::Error> {
+        let driver = input.driver_source.simple();
+        Ok(
+            SimpleDeviceWrapper::new(driver.clone(), HeartbeatIc::new(&driver, resource.status))
+                .into(),
+        )
+    }
+}
 
 /// Resource resolver for the shutdown IC.
 pub struct ShutdownIcResolver;

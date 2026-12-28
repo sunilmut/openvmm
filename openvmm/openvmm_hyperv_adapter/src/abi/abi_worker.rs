@@ -7,14 +7,21 @@
 //! requests, and makes sure the host hears back exactly once for each
 //! request, with the destroy completion always last.
 
+use super::OpenVmmHyperVKvpIpInfo;
 use super::OpenVmmHyperVOnCompleteFn;
+use super::OpenVmmHyperVOnKvpIpInfoFn;
+use super::OpenVmmHyperVOnKvpItemFn;
+use super::OpenVmmHyperVOnResultFn;
 use super::OpenVmmHyperVOnStateFn;
 use super::OpenVmmHyperVVmState;
 use super::OpenVmmHyperVWorker;
 use super::callback::HostCallback;
 use super::callback::HostContext;
 use super::callback::op_completion;
+use super::callback::result_completion;
 use super::create::CreateError;
+use super::strings::to_wide_nul;
+use crate::config::KvpPool;
 use crate::config::WorkerConfig;
 use crate::magic;
 use crate::magic::HandleKind;
@@ -22,12 +29,19 @@ use crate::magic::HandleMagic;
 use crate::runtime;
 use crate::trace::VmTrace;
 use crate::win32;
+use crate::worker::FormattedKvpIpInfo;
 use crate::worker::HandleError;
+use crate::worker::IcStatus;
+use crate::worker::KvpError;
 use crate::worker::OpenVmmWorker;
 use crate::worker::WorkerOp;
 use futures::StreamExt as _;
 use pal_async::task::Spawn as _;
+use std::ptr;
 use std::sync::Arc;
+use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+use windows_sys::Win32::Foundation::ERROR_INVALID_STATE;
+use windows_sys::Win32::Foundation::ERROR_NO_MORE_ITEMS;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::core::HRESULT;
 
@@ -207,6 +221,131 @@ impl AbiWorker {
         // The worker traced any failure.
         let result = async move { query.await.map_err(|err| win32::hr_from_error(&err)) };
         self.spawn_callback(result, callback);
+    }
+
+    /// Returns the last integration component status, or
+    /// `HRESULT_FROM_WIN32(ERROR_INVALID_STATE)` if the VM is not running.
+    pub(super) fn ic_status(&self) -> Result<IcStatus, HRESULT> {
+        self.worker
+            .ic_status()
+            .map_err(|_| win32::hr_from_win32(ERROR_INVALID_STATE))
+    }
+
+    /// Reads the guest KVP entry at `(pool, index)` and passes it to
+    /// `on_item`.
+    pub(super) fn kvp_enumerate(
+        &self,
+        pool: KvpPool,
+        index: u32,
+        on_item: OpenVmmHyperVOnKvpItemFn,
+        context: HostContext,
+    ) {
+        let request = self.worker.kvp_enumerate(pool, index);
+        let callback =
+            HostCallback::new(self.trace().clone(), "openvmm-kvp-enumerate", move |res| {
+                // Past the last entry is the normal end of an enumeration, not a
+                // failure, so it is not traced.
+                let res = res.and_then(|item: Option<(String, String)>| {
+                    item.map(|(key, value)| (to_wide_nul(&key), to_wide_nul(&value)))
+                        .ok_or(win32::hr_from_win32(ERROR_NO_MORE_ITEMS))
+                });
+                let (hr, key, value) = match &res {
+                    Ok((key, value)) => (win32::HR_OK, key.as_ptr(), value.as_ptr()),
+                    Err(hr) => (*hr, ptr::null(), ptr::null()),
+                };
+                // SAFETY: The caller of `kvp_enumerate` guarantees that `on_item`
+                // is thread-safe and `context` stays valid until it runs.
+                unsafe { on_item(context.get(), hr, key, value) }
+            });
+        self.spawn_callback(Self::map_kvp(request), callback);
+    }
+
+    /// Sets `key` to `value` in a guest KVP pool and reports the result to
+    /// `on_result`.
+    pub(super) fn kvp_set(
+        &self,
+        pool: KvpPool,
+        key: String,
+        value: String,
+        on_result: OpenVmmHyperVOnResultFn,
+        context: HostContext,
+    ) {
+        let request = self.worker.kvp_set(pool, key, value);
+        let callback =
+            result_completion(self.trace().clone(), "openvmm-kvp-set", on_result, context);
+        self.spawn_callback(Self::map_kvp(request), callback);
+    }
+
+    /// Deletes `key` from a guest KVP pool and reports the result to
+    /// `on_result`.
+    pub(super) fn kvp_delete(
+        &self,
+        pool: KvpPool,
+        key: String,
+        on_result: OpenVmmHyperVOnResultFn,
+        context: HostContext,
+    ) {
+        let request = self.worker.kvp_delete(pool, key);
+        let callback = result_completion(
+            self.trace().clone(),
+            "openvmm-kvp-delete",
+            on_result,
+            context,
+        );
+        self.spawn_callback(Self::map_kvp(request), callback);
+    }
+
+    /// Reads the IP configuration of the guest adapter with `mac_address` and
+    /// passes it to `on_info`.
+    pub(super) fn kvp_get_ip_info(
+        &self,
+        mac_address: String,
+        on_info: OpenVmmHyperVOnKvpIpInfoFn,
+        context: HostContext,
+    ) {
+        let request = self.worker.kvp_get_ip_info(mac_address);
+        let trace = self.trace().clone();
+        let callback = HostCallback::new(trace.clone(), "openvmm-kvp-get-ip-info", move |res| {
+            let res = res.and_then(|info: FormattedKvpIpInfo| {
+                OpenVmmHyperVKvpIpInfo::from_formatted(&info).ok_or_else(|| {
+                    trace.error("guest IP configuration does not fit OpenVmmHyperVKvpIpInfo");
+                    win32::hr_from_win32(ERROR_INSUFFICIENT_BUFFER)
+                })
+            });
+            let (hr, info) = match &res {
+                Ok(info) => (win32::HR_OK, ptr::from_ref::<OpenVmmHyperVKvpIpInfo>(info)),
+                Err(hr) => (*hr, ptr::null()),
+            };
+            // SAFETY: The caller of `kvp_get_ip_info` guarantees that
+            // `on_info` is thread-safe and `context` stays valid until it
+            // runs.
+            unsafe { on_info(context.get(), hr, info) }
+        });
+        self.spawn_callback(Self::map_kvp(request), callback);
+    }
+
+    /// Applies `info` to the guest adapter `adapter_id` and reports the result
+    /// to `on_result`.
+    pub(super) fn kvp_set_ip_info(
+        &self,
+        adapter_id: String,
+        info: FormattedKvpIpInfo,
+        on_result: OpenVmmHyperVOnResultFn,
+        context: HostContext,
+    ) {
+        let request = self.worker.kvp_set_ip_info(adapter_id, info);
+        let callback = result_completion(
+            self.trace().clone(),
+            "openvmm-kvp-set-ip-info",
+            on_result,
+            context,
+        );
+        self.spawn_callback(Self::map_kvp(request), callback);
+    }
+
+    /// Maps a KVP request's error to its `HRESULT`. The worker traced it.
+    async fn map_kvp<T>(request: impl Future<Output = Result<T, KvpError>>) -> Result<T, HRESULT> {
+        request.await.map_err(|err| win32::hr_from_error(&err))
     }
 
     /// Runs `result` on the worker's IOCP thread and passes its output to

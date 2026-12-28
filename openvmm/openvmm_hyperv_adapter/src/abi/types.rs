@@ -6,6 +6,10 @@
 
 use crate::config::GuestPowerOp;
 use crate::config::SerialPipeMode;
+use crate::win32;
+use crate::worker::FormattedKvpIpInfo;
+use crate::worker::HeartbeatAppState;
+use crate::worker::HeartbeatStatus;
 use crate::worker::VmState;
 use guid::Guid;
 use std::ffi::c_char;
@@ -155,6 +159,139 @@ pub struct InvalidEnumValue {
     value: u32,
 }
 
+/// Operational status reported by the Hyper-V Heartbeat IC.
+#[repr(u32)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum OpenVmmHyperVHeartbeatStatus {
+    /// VMBus channel is disconnected or not yet negotiated.
+    Disconnected = 0,
+    /// Negotiated, awaiting initial guest heartbeat reply.
+    NoContact = 1,
+    /// Guest is actively responding to heartbeats.
+    Ok = 2,
+    /// Guest stopped responding after previously succeeding.
+    LostCommunication = 3,
+}
+
+impl From<HeartbeatStatus> for OpenVmmHyperVHeartbeatStatus {
+    fn from(s: HeartbeatStatus) -> Self {
+        match s {
+            HeartbeatStatus::Disconnected => Self::Disconnected,
+            HeartbeatStatus::NoContact => Self::NoContact,
+            HeartbeatStatus::Ok => Self::Ok,
+            HeartbeatStatus::LostCommunication => Self::LostCommunication,
+        }
+    }
+}
+
+/// Guest application health state reported by Heartbeat IC v3.1+.
+#[repr(u32)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum OpenVmmHyperVHeartbeatAppState {
+    /// Application health unknown or protocol < v3.1.
+    Unknown = 0,
+    /// Guest applications healthy.
+    Healthy = 1,
+    /// Guest reported critical application health failure.
+    Critical = 2,
+}
+
+impl From<HeartbeatAppState> for OpenVmmHyperVHeartbeatAppState {
+    fn from(s: HeartbeatAppState) -> Self {
+        match s {
+            HeartbeatAppState::Unknown => Self::Unknown,
+            HeartbeatAppState::Healthy => Self::Healthy,
+            HeartbeatAppState::Critical => Self::Critical,
+        }
+    }
+}
+
+/// Fixed-size inline UTF-16 guest IP configuration structure matching
+/// `OpenVmmHyperVKvpIpInfo` in `include/openvmm_hyperv_abi.h`.
+#[repr(C)]
+pub struct OpenVmmHyperVKvpIpInfo {
+    /// Must equal `size_of::<OpenVmmHyperVKvpIpInfo>() as u32`.
+    pub struct_size: u32,
+    /// Address family bitmap (`0=None, 1=IPv4, 2=IPv6, 3=IPv4v6`).
+    pub address_family: u8,
+    /// Non-zero when DHCP is enabled.
+    pub dhcp_enabled: u8,
+    /// Number of valid entries in `origins` (`0..=128`).
+    pub origin_count: u16,
+    /// Flattened IPv4 + IPv6 address origins (`0=Unknown, 1=Other, 2=Static`).
+    pub origins: [u16; 128],
+    /// Semicolon-delimited NUL-terminated UTF-16 IP addresses.
+    pub ip_addresses: [u16; 1024],
+    /// Semicolon-delimited NUL-terminated UTF-16 subnets / prefix lengths.
+    pub subnets: [u16; 1024],
+    /// Semicolon-delimited NUL-terminated UTF-16 default gateways.
+    pub gateways: [u16; 512],
+    /// Semicolon-delimited NUL-terminated UTF-16 DNS servers.
+    pub dns_servers: [u16; 1024],
+}
+
+impl OpenVmmHyperVKvpIpInfo {
+    /// Converts guest IP configuration to its C layout; `None` if a string
+    /// does not fit its inline array.
+    pub(super) fn from_formatted(info: &FormattedKvpIpInfo) -> Option<Box<Self>> {
+        let mut out = Box::new(Self {
+            struct_size: size_of::<Self>() as u32,
+            address_family: info.address_family,
+            dhcp_enabled: info.dhcp_enabled.into(),
+            origin_count: 0,
+            origins: [0; 128],
+            ip_addresses: [0; 1024],
+            subnets: [0; 1024],
+            gateways: [0; 512],
+            dns_servers: [0; 1024],
+        });
+        let count = info.origins.len().min(out.origins.len());
+        out.origin_count = count as u16;
+        out.origins[..count].copy_from_slice(&info.origins[..count]);
+        (write_utf16_nul(&mut out.ip_addresses, &info.ip_addresses)
+            && write_utf16_nul(&mut out.subnets, &info.subnets)
+            && write_utf16_nul(&mut out.gateways, &info.gateways)
+            && write_utf16_nul(&mut out.dns_servers, &info.dns_servers))
+        .then_some(out)
+    }
+
+    /// Converts the host's settings to guest IP configuration. Fails with
+    /// `E_INVALIDARG` if `struct_size` is wrong or a string is not valid
+    /// UTF-16. The origins are not sent to the guest.
+    pub(super) fn to_formatted(&self) -> Result<FormattedKvpIpInfo, HRESULT> {
+        if self.struct_size != size_of::<Self>() as u32 {
+            return Err(win32::HR_INVALIDARG);
+        }
+        Ok(FormattedKvpIpInfo {
+            address_family: self.address_family,
+            dhcp_enabled: self.dhcp_enabled != 0,
+            origins: Vec::new(),
+            ip_addresses: read_fixed_wide_string(&self.ip_addresses)?,
+            subnets: read_fixed_wide_string(&self.subnets)?,
+            gateways: read_fixed_wide_string(&self.gateways)?,
+            dns_servers: read_fixed_wide_string(&self.dns_servers)?,
+        })
+    }
+}
+
+/// Encodes `s` into `dest` as a NUL-terminated UTF-16 string. Returns `false`
+/// if `dest` is too small to fit the string plus its NUL terminator.
+fn write_utf16_nul(dest: &mut [u16], s: &str) -> bool {
+    let encoded: Vec<u16> = s.encode_utf16().collect();
+    if encoded.len() + 1 > dest.len() {
+        return false;
+    }
+    dest[..encoded.len()].copy_from_slice(&encoded);
+    dest[encoded.len()] = 0;
+    true
+}
+
+/// Reads a NUL-terminated UTF-16 string from a fixed-size inline array.
+fn read_fixed_wide_string(buf: &[u16]) -> Result<String, HRESULT> {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16(&buf[..len]).map_err(|_| win32::HR_INVALIDARG)
+}
+
 /// Kind of an unsolicited worker event.
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -163,6 +300,8 @@ pub enum OpenVmmHyperVEventKind {
     GuestHalted = 1,
     /// The `openvmm.exe` worker process exited.
     WorkerExited = 2,
+    /// The guest rebooted; the VM was reset in place and keeps running.
+    GuestReset = 3,
 }
 
 /// Unsolicited worker event passed to [`OpenVmmHyperVOnEventFn`].
@@ -211,6 +350,31 @@ pub type OpenVmmHyperVOnCompleteFn = unsafe extern "system" fn(
 /// succeeds.
 pub type OpenVmmHyperVOnStateFn =
     unsafe extern "system" fn(context: *mut c_void, result: HRESULT, state: OpenVmmHyperVVmState);
+
+/// Completion callback for asynchronous calls that return only a result.
+/// Invoked exactly once per accepted call.
+pub type OpenVmmHyperVOnResultFn = unsafe extern "system" fn(context: *mut c_void, result: HRESULT);
+
+/// Completion callback for [`OpenVmmHyperVWorkerApiV1::kvp_enumerate`].
+/// Invoked exactly once per accepted call. `key` and `value` are
+/// NUL-terminated UTF-16 strings valid only for the duration of the call, and
+/// non-null only when `result` succeeds. Past the last entry, `result` is
+/// `HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS)`.
+pub type OpenVmmHyperVOnKvpItemFn = unsafe extern "system" fn(
+    context: *mut c_void,
+    result: HRESULT,
+    key: *const u16,
+    value: *const u16,
+);
+
+/// Completion callback for [`OpenVmmHyperVWorkerApiV1::kvp_get_ip_info`].
+/// Invoked exactly once per accepted call. `info` is valid only for the
+/// duration of the call, and non-null only when `result` succeeds.
+pub type OpenVmmHyperVOnKvpIpInfoFn = unsafe extern "system" fn(
+    context: *mut c_void,
+    result: HRESULT,
+    info: *const OpenVmmHyperVKvpIpInfo,
+);
 
 /// Signature shared by asynchronous operations without extra arguments. On
 /// success, writes the operation ID (usable with
@@ -277,6 +441,11 @@ pub struct OpenVmmHyperVCreateParams {
     pub on_event: Option<OpenVmmHyperVOnEventFn>,
     /// Opaque caller context pointer passed to `on_event`.
     pub on_event_context: *mut c_void,
+    /// Optional UTF-16 NUL-terminated directory containing a saved OpenVMM
+    /// snapshot (`manifest.json`, `state.bin`, `memory.bin`). When non-null,
+    /// `initialize` restores the VM paused via `RestoreVM` instead of creating
+    /// it.
+    pub restore_directory: *const u16,
 }
 
 /// Function table returned by
@@ -431,6 +600,81 @@ pub struct OpenVmmHyperVWorkerApiV1 {
     pub reserved_attach: *const c_void,
     /// Reserved for a future settings modify operation; null.
     pub reserved_modify: *const c_void,
+    /// Hard-resets the VM in place (async).
+    pub reset: OpenVmmHyperVOpFn,
+    /// Saves guest memory and device state into `destination_directory`, then
+    /// tears the VM down (async). The snapshot replaces any existing
+    /// directory only once fully written.
+    pub save: unsafe extern "system" fn(
+        worker: *mut OpenVmmHyperVWorker,
+        destination_directory: *const u16,
+        on_complete: Option<OpenVmmHyperVOnCompleteFn>,
+        context: *mut c_void,
+        operation_id: *mut u64,
+    ) -> HRESULT,
+    /// Returns the last Heartbeat IC status reported by the VM (sync; no
+    /// RPC). Before the first report, reads as disconnected. Fails with
+    /// `HRESULT_FROM_WIN32(ERROR_INVALID_STATE)` when the VM is not running.
+    pub get_heartbeat_status: unsafe extern "system" fn(
+        worker: *const OpenVmmHyperVWorker,
+        status: *mut OpenVmmHyperVHeartbeatStatus,
+        app_state: *mut OpenVmmHyperVHeartbeatAppState,
+    ) -> HRESULT,
+    /// Returns whether the KVP IC is connected (sync; same rules as
+    /// `get_heartbeat_status`).
+    pub get_kvp_status: unsafe extern "system" fn(
+        worker: *const OpenVmmHyperVWorker,
+        connected: *mut u8,
+    ) -> HRESULT,
+    /// Returns whether the Shutdown IC is connected (sync; same rules as
+    /// `get_heartbeat_status`).
+    pub get_shutdown_ic_status: unsafe extern "system" fn(
+        worker: *const OpenVmmHyperVWorker,
+        connected: *mut u8,
+    ) -> HRESULT,
+    /// Reads the guest KVP entry at `(pool, index)` (async; not ordered with
+    /// state operations).
+    pub kvp_enumerate: unsafe extern "system" fn(
+        worker: *mut OpenVmmHyperVWorker,
+        pool: u32,
+        index: u32,
+        on_item: Option<OpenVmmHyperVOnKvpItemFn>,
+        context: *mut c_void,
+    ) -> HRESULT,
+    /// Sets a string key/value pair in a guest KVP pool (async).
+    pub kvp_set: unsafe extern "system" fn(
+        worker: *mut OpenVmmHyperVWorker,
+        pool: u32,
+        key: *const u16,
+        value: *const u16,
+        on_result: Option<OpenVmmHyperVOnResultFn>,
+        context: *mut c_void,
+    ) -> HRESULT,
+    /// Deletes a key from a guest KVP pool (async).
+    pub kvp_delete: unsafe extern "system" fn(
+        worker: *mut OpenVmmHyperVWorker,
+        pool: u32,
+        key: *const u16,
+        on_result: Option<OpenVmmHyperVOnResultFn>,
+        context: *mut c_void,
+    ) -> HRESULT,
+    /// Reads a guest network adapter's IP configuration via KVP IC v5
+    /// (async).
+    pub kvp_get_ip_info: unsafe extern "system" fn(
+        worker: *mut OpenVmmHyperVWorker,
+        mac_address: *const u16,
+        on_info: Option<OpenVmmHyperVOnKvpIpInfoFn>,
+        context: *mut c_void,
+    ) -> HRESULT,
+    /// Configures a guest network adapter's IP settings via KVP IC v5
+    /// (async). `info` is read before the call returns.
+    pub kvp_set_ip_info: unsafe extern "system" fn(
+        worker: *mut OpenVmmHyperVWorker,
+        adapter_id: *const u16,
+        info: *const OpenVmmHyperVKvpIpInfo,
+        on_result: Option<OpenVmmHyperVOnResultFn>,
+        context: *mut c_void,
+    ) -> HRESULT,
 }
 
 #[cfg(test)]

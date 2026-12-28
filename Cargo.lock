@@ -6243,6 +6243,7 @@ dependencies = [
  "vm_topology",
  "vmbus_channel",
  "vmbus_core",
+ "vmbus_proxy",
  "vmbus_server",
  "vmcore",
  "vmgs",
@@ -6506,6 +6507,7 @@ dependencies = [
  "parking_lot",
  "tempfile",
  "test_with_tracing",
+ "unicycle",
  "unix_socket",
  "windows-sys 0.61.0",
 ]

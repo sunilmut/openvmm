@@ -15,6 +15,10 @@
 //! - `openvmm.exe` stderr goes straight to an inherited log file handle.
 //! - Async child exit waiting uses `pal_async::wait::PolledWait<Process>`
 //!   and `PolledTimer` with zero sleep-polling loops.
+//! - Integration component status (heartbeat, KVP, shutdown) is pushed by
+//!   `openvmm.exe` through the `WaitIcStatusChange` long-poll into a cache,
+//!   so status getters never issue an RPC. KVP data operations run on the
+//!   query connection and are not ordered with state operations.
 //! - Teardown is explicit: [`OpenVmmWorker::destroy`] stops the actor, tears
 //!   down the VM, and waits for every per-VM task, after which no callback
 //!   can fire. The pool exits when its last driver and task are dropped.
@@ -22,20 +26,24 @@
 //! The implementation is split into:
 //!
 //! - `types`: operations, VM states, events, and errors.
+//! - `ic`: integration component status, guest KVP data, and their errors.
 //! - `endpoint`: the transport `openvmm.exe` serves `vmservice` on.
 //! - `launch`: starting `openvmm.exe` and building the actor's inputs.
 //! - `actor`: the per-VM actor that runs operations in order.
-//! - `rpc`: `vmservice` calls, state queries, and waiting for the worker to
-//!   exit.
+//! - `rpc`: `vmservice` calls, state and KVP queries, `Save` staging, and
+//!   waiting for the worker to exit.
 
 mod actor;
 mod endpoint;
+mod ic;
 mod launch;
 mod rpc;
 mod types;
 
+pub use ic::*;
 pub use types::*;
 
+use crate::config::KvpPool;
 use crate::config::WorkerConfig;
 use crate::error::ErrorChain;
 use crate::trace::VmTrace;
@@ -100,6 +108,7 @@ pub struct OpenVmmWorker {
     submit: Mutex<OpSubmitter>,
     control_tx: mesh::Sender<WorkerControl>,
     query: Arc<QueryClient>,
+    ic_cache: Arc<IcStatusCache>,
     actor_task: Option<Task<()>>,
     event_task: Option<Task<()>>,
     driver: DefaultDriver,
@@ -157,6 +166,7 @@ impl OpenVmmWorker {
             }),
             control_tx: components.control_tx,
             query: components.query,
+            ic_cache: components.ic_cache,
             actor_task: Some(components.actor_task),
             event_task: components.event_task,
             driver,
@@ -194,6 +204,8 @@ impl OpenVmmWorker {
                 create_req: None,
                 trace,
                 runtime: launch::RuntimeDirGuard::endpoint_only(endpoint),
+                vm_sid: None,
+                watch_guest_reset: true,
             },
             on_event,
             "test",
@@ -309,6 +321,60 @@ impl OpenVmmWorker {
             let res = fut.await;
             query.record_error(res)
         }
+    }
+
+    /// Returns the last integration component status reported by
+    /// `openvmm.exe` without issuing an RPC. Before the first report every
+    /// component reads as disconnected. Fails once the VM is torn down.
+    pub fn ic_status(&self) -> Result<IcStatus, IcStatusUnavailable> {
+        let res = self.ic_cache.get().ok_or(IcStatusUnavailable);
+        self.query.record_error(res)
+    }
+
+    /// Reads the guest KVP entry at `(pool, index)`; `None` past the last
+    /// entry.
+    pub fn kvp_enumerate(
+        &self,
+        pool: KvpPool,
+        index: u32,
+    ) -> impl Future<Output = Result<Option<(String, String)>, KvpError>> + Send + 'static {
+        self.run_query(move |query| async move { query.kvp_enumerate(pool, index).await })
+    }
+
+    /// Sets a string key/value pair in a guest KVP pool.
+    pub fn kvp_set(
+        &self,
+        pool: KvpPool,
+        key: String,
+        value: String,
+    ) -> impl Future<Output = Result<(), KvpError>> + Send + 'static {
+        self.run_query(move |query| async move { query.kvp_set(pool, key, value).await })
+    }
+
+    /// Deletes a key from a guest KVP pool.
+    pub fn kvp_delete(
+        &self,
+        pool: KvpPool,
+        key: String,
+    ) -> impl Future<Output = Result<(), KvpError>> + Send + 'static {
+        self.run_query(move |query| async move { query.kvp_delete(pool, key).await })
+    }
+
+    /// Reads a guest network adapter's IP configuration via KVP IC v5.
+    pub fn kvp_get_ip_info(
+        &self,
+        mac_address: String,
+    ) -> impl Future<Output = Result<FormattedKvpIpInfo, KvpError>> + Send + 'static {
+        self.run_query(move |query| async move { query.kvp_get_ip_info(mac_address).await })
+    }
+
+    /// Configures a guest network adapter's IP settings via KVP IC v5.
+    pub fn kvp_set_ip_info(
+        &self,
+        adapter_id: String,
+        info: FormattedKvpIpInfo,
+    ) -> impl Future<Output = Result<(), KvpError>> + Send + 'static {
+        self.run_query(move |query| async move { query.kvp_set_ip_info(adapter_id, info).await })
     }
 }
 

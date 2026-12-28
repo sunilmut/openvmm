@@ -11,6 +11,7 @@ use super::OpenVmmHyperVEvent;
 use super::OpenVmmHyperVEventKind;
 use super::OpenVmmHyperVOnCompleteFn;
 use super::OpenVmmHyperVOnEventFn;
+use super::OpenVmmHyperVOnResultFn;
 use super::ffi;
 use crate::trace::VmTrace;
 use crate::win32;
@@ -130,6 +131,23 @@ pub(super) fn op_completion(
     })
 }
 
+/// Returns the callback for an accepted call named `name` that reports only
+/// its `HRESULT` to `on_result`.
+pub(super) fn result_completion(
+    trace: Arc<VmTrace>,
+    name: &'static str,
+    on_result: OpenVmmHyperVOnResultFn,
+    context: HostContext,
+) -> HostCallback<(), impl Fn(Result<(), HRESULT>) + Send + 'static> {
+    HostCallback::new(trace, name, move |result| {
+        let hr = result.err().unwrap_or(win32::HR_OK);
+        // SAFETY: The caller of the accepting function guarantees that
+        // `on_result` is thread-safe and that `context` stays valid until it
+        // runs.
+        unsafe { on_result(context.get(), hr) }
+    })
+}
+
 /// Adapts a C event callback to a [`WorkerEventCallback`]. Converts each
 /// [`WorkerEvent`] to an [`OpenVmmHyperVEvent`] and passes it to `on_event`.
 pub(super) fn c_event_forwarder(
@@ -140,6 +158,7 @@ pub(super) fn c_event_forwarder(
     Arc::new(move |event: WorkerEvent| {
         let (kind, exit_code) = match event.kind {
             WorkerEventKind::GuestHalted => (OpenVmmHyperVEventKind::GuestHalted, None),
+            WorkerEventKind::GuestReset => (OpenVmmHyperVEventKind::GuestReset, None),
             WorkerEventKind::WorkerExited { exit_code } => {
                 (OpenVmmHyperVEventKind::WorkerExited, exit_code)
             }

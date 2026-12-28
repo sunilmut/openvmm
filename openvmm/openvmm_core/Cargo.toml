@@ -113,6 +113,7 @@ zerocopy.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 pal.workspace = true
+vmbus_proxy.workspace = true
 vpci.workspace = true
 vmgs_broker = { workspace = true, features = ["encryption"] }
 virt_whp = { workspace = true, optional = true }
