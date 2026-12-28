@@ -72,8 +72,10 @@ worker handle returned by `api.createWorker`.
    the worker over AF_UNIX TTRPC and creates the VM paused. The host then
    invokes `api.worker.start`, `api.worker.pause`, or `api.worker.resume` as
    needed. State-changing operations run in submission order.
-   `api.worker.queryState` uses a separate connection so it need not wait for
-   a long-running operation. `api.worker.getProcessId`,
+   `api.worker.queryState` uses a separate connection so it does not queue
+   behind the adapter's operations. `openvmm.exe` still handles requests one
+   at a time, so a query can wait for a VM create, pause, resume, or teardown
+   in progress. `api.worker.getProcessId`,
    `api.worker.duplicateProcessHandle`, and `api.worker.duplicateJobHandle`
    return immediately; the host owns each duplicated handle and closes it
    with `CloseHandle`. The job kills the worker when its last handle,
@@ -85,8 +87,11 @@ worker handle returned by `api.createWorker`.
    IC, to power off, reboot, or hibernate without tearing down the worker. It
    completes when the guest accepts the request, or with
    `HRESULT_FROM_WIN32(ERROR_NOT_READY)` when the guest cannot accept it yet.
-   A guest that then powers off raises a guest-halt event. Once
-   `api.createWorker` succeeds, the host owns the worker even if
+   A guest that then powers off raises a guest-halt event. Stopping is
+   terminal: after a shutdown or power-off, the worker rejects
+   `api.worker.initialize` and the other state operations with
+   `HRESULT_FROM_WIN32(ERROR_INVALID_STATE)`, while further stops succeed.
+   Once `api.createWorker` succeeds, the host owns the worker even if
    `api.worker.initialize` fails: it must invoke `api.worker.destroy` and wait
    for its completion, which follows all other operations and event
    callbacks. After destroying all workers, the host invokes
@@ -97,7 +102,9 @@ Accepted asynchronous operations invoke their completion callback exactly
 once, possibly before the call returns; rejected calls invoke none. Callback
 order can differ from operation order, so the host uses the supplied sequence
 numbers. Guest-halt and worker-exit notifications arrive through a separate
-event callback.
+event callback. If the VM fails inside a running `openvmm.exe`, the adapter
+terminates `openvmm.exe` with exit code 1067 (`ERROR_PROCESS_ABORTED`), so
+the host gets a worker-exit notification as for a crash.
 
 ## Load
 
@@ -126,11 +133,16 @@ The host must not unload the DLL while an adapter thread can still run its
 code. To unload, the host:
 
 1. Invokes `api.worker.destroy` for each worker and waits for its completion,
-   which is the worker's last callback.
+   which is the worker's last callback. The completion can run before the
+   `api.worker.destroy` call returns, so the host also waits for that call to
+   return.
 2. Invokes `api.closeContext` for each context from a thread that is not
    running an adapter callback, because an adapter thread cannot wait for
    itself to exit.
-3. Unloads the DLL only after `api.closeContext` succeeds for every context.
+3. Unloads the DLL only after `api.closeContext` succeeds for every context
+   and every adapter call on every host thread has returned.
+   `api.closeContext` tracks adapter threads, not host threads that are
+   still returning from an adapter call.
 
 A VM's IOCP thread (see [Queue model](#queue-model)) can still be running
 after the `worker.destroy` completion returns. The context keeps each thread's
@@ -206,14 +218,19 @@ its queue only when none is in flight. Cancellation can abort a queued or
 in-flight operation; destruction aborts remaining operations and waits for
 their callbacks before its own completion. `api.worker.queryState` bypasses
 these queues, using a separate per-VM RPC connection; its result is not
-ordered with state operations.
+ordered with state operations. `openvmm.exe` serves both connections one
+request at a time, so a query can still wait for a state change it is
+applying.
 
 The actor, queries, and event and completion callbacks all run on that VM's
 pool. A ready TTRPC call, process wait, or timer wakes the waiting task.
 Scheduling within a VM is cooperative, so a blocking callback can stall that
 VM. Other VMs run independently, and their callbacks can run concurrently.
 A panic ends only the task that raised it. That task's pending callback
-reports `E_UNEXPECTED` or `E_ABORT`.
+reports `E_UNEXPECTED` or `E_ABORT`. If a panic ends the VM's pool itself,
+later calls for that VM cannot start a task, so they invoke their callback
+with `E_ABORT` on the calling host thread before returning. A host must not
+hold a lock across an adapter call when the callback takes the same lock.
 
 The pool and its thread exit after the last driver and task are dropped;
 [Unload](#unload) describes how the host waits for them.

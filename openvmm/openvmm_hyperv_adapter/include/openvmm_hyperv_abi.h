@@ -63,9 +63,10 @@ typedef enum OpenVmmHyperVGuestPowerOp {
 
 // Kind of an unsolicited worker event (`OpenVmmHyperVEvent.kind`).
 typedef enum OpenVmmHyperVEventKind {
-    // The guest halted on its own, outside a host-requested stop.
+    // The guest halted on its own, or during a host-requested stop that failed.
     OpenVmmHyperVEventKind_GuestHalted = 1,
-    // The `openvmm.exe` worker process exited.
+    // The `openvmm.exe` worker process exited. The adapter terminates it with
+    // exit code 1067 (`ERROR_PROCESS_ABORTED`) when its VM fails.
     OpenVmmHyperVEventKind_WorkerExited = 2,
     // The guest rebooted; the VM was reset in place and keeps running.
     OpenVmmHyperVEventKind_GuestReset = 3,
@@ -134,7 +135,10 @@ typedef struct OpenVmmHyperVEvent {
 // Callbacks run on the worker's IOCP thread and can run concurrently for
 // different workers. Implementations must be thread-safe and non-blocking,
 // and must not call `closeContext` or unload the adapter. Pointer arguments
-// are valid only for the duration of the call.
+// are valid only for the duration of the call. If the worker's IOCP thread
+// has died after an internal panic, a call that would invoke a callback
+// instead invokes it with E_ABORT on the calling thread before returning, so
+// a host must not hold a lock across an adapter call that its callback takes.
 
 // Unsolicited worker events. Never runs after the worker's `worker.destroy`
 // completion has been invoked.
@@ -292,7 +296,9 @@ typedef struct OpenVmmHyperVWorkerApiV1 {
     OpenVmmHyperVOpFn resume;
 
     // Requests ACPI shutdown and waits for the guest to halt, or tears the VM
-    // down when `force != 0`.
+    // down when `force != 0`. Stopping is terminal: afterwards `initialize`
+    // and the other state operations fail with
+    // `HRESULT_FROM_WIN32(ERROR_INVALID_STATE)`, and further stops succeed.
     HRESULT(WINAPI* shutdown)(
         OpenVmmHyperVWorker* worker,
         uint8_t force,
@@ -431,7 +437,9 @@ typedef struct OpenVmmHyperVApiV1 {
     //
     // Any failure leaves the context valid. While this function runs, and
     // after it returns S_OK, the host must not pass the context to any
-    // function. The DLL may be unloaded once every context is closed.
+    // function. The DLL may be unloaded once every context is closed and
+    // every adapter call on every host thread, including `worker.destroy`,
+    // has returned.
     HRESULT(WINAPI* closeContext)(
         OpenVmmHyperVContext* context,
         HANDLE* waitHandle);

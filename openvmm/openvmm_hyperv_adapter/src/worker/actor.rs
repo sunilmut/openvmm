@@ -18,6 +18,7 @@ use super::rpc::call_with_timeout;
 use super::rpc::graceful_shutdown;
 use super::rpc::guest_shutdown;
 use super::rpc::initialize_vm;
+use super::rpc::probe_vm_state;
 use super::rpc::save_vm;
 use super::rpc::teardown_vm;
 use super::rpc::wait_or_kill_process_async;
@@ -27,6 +28,8 @@ use super::types::OpError;
 use super::types::OpFailure;
 use super::types::OpId;
 use super::types::OpRejected;
+use super::types::QueryError;
+use super::types::VmState;
 use super::types::WorkerEvent;
 use super::types::WorkerEventCallback;
 use super::types::WorkerEventKind;
@@ -67,12 +70,22 @@ struct WorkerActorStatus {
     /// Set once VM creation is attempted because an aborted RPC may succeed remotely.
     needs_teardown: bool,
     halted: bool,
-    /// Suppresses a guest-halt event during or after a host-requested stop.
+    /// Marks a guest halt during a host-requested stop as expected. The halt is
+    /// reported only if the stop fails.
     expected_stop: bool,
-    /// A guest halt arrived while Start or Resume was in flight. Its event is
+    /// A guest halt arrived while an operation was in flight. Its event is
     /// emitted once that operation finishes, so the halt follows the
-    /// operation's completion in sequence order.
+    /// operation's completion in sequence order. A successful stop drops it.
     halt_deferred: bool,
+    /// A stop tore down the VM. Stopping is terminal: the VM cannot be
+    /// initialized again.
+    torn_down: bool,
+    /// A stop that tears down the VM has been started. `openvmm.exe` finishes
+    /// a teardown even when the operation fails or is cancelled, so a VM that
+    /// later turns out to be gone counts as stopped.
+    teardown_requested: bool,
+    /// How many times `WaitVM` was restarted after a transient failure.
+    wait_vm_rearms: u32,
     last_dequeued: OpId,
     next_sequence: u64,
     control_open: bool,
@@ -203,6 +216,17 @@ pub(super) enum CreateRequest {
 }
 
 type OpFuture = Pin<Box<dyn Future<Output = Result<(), OpFailure>> + Send>>;
+type ProbeFuture = Pin<Box<dyn Future<Output = Result<VmState, QueryError>> + Send>>;
+
+/// How many times `WaitVM` is restarted after it fails while the VM still
+/// exists, before the worker is treated as failed.
+const MAX_WAIT_VM_REARMS: u32 = 3;
+/// Delay before the first VM state check after `WaitVM` fails. It doubles
+/// with each restart.
+const WAIT_VM_PROBE_DELAY: Duration = Duration::from_millis(100);
+/// Exit code used to kill `openvmm.exe` when its VM fails, so the host sees
+/// `WorkerExited` as for a crash. Matches `ERROR_PROCESS_ABORTED`.
+const VM_FAILED_EXIT_CODE: u32 = 1067;
 
 struct InFlight {
     op_id: OpId,
@@ -215,6 +239,7 @@ enum Wake {
     Control(Option<WorkerControl>),
     ProcessExited,
     WaitVm(Result<(), mesh_rpc::service::Status>),
+    VmProbe(Result<VmState, QueryError>),
     GuestReset(Result<vmservice::WaitGuestResetResponse, mesh_rpc::service::Status>),
     IcStatus(Result<vmservice::WaitIcStatusChangeResponse, mesh_rpc::service::Status>),
     OpDone(Result<(), OpFailure>),
@@ -236,6 +261,8 @@ struct WorkerActor {
     watch_guest_reset: bool,
     /// Outstanding `WaitVM` call; resolves when the guest halts.
     wait_vm: Option<mesh_rpc::client::Call<()>>,
+    /// VM state check started after `WaitVM` failed.
+    vm_probe: Option<ProbeFuture>,
     halt_waiters: Vec<mesh::OneshotSender<()>>,
     /// Outstanding `WaitGuestReset` long-poll.
     guest_reset: Option<mesh_rpc::client::Call<vmservice::WaitGuestResetResponse>>,
@@ -282,6 +309,7 @@ impl WorkerActor {
             save_torn_down: None,
             abandoned_staging: Arc::default(),
             wait_vm: None,
+            vm_probe: None,
             halt_waiters: Vec::new(),
             in_flight: None,
             cancelled: BTreeSet::new(),
@@ -305,6 +333,7 @@ impl WorkerActor {
                 Wake::Control(None) => self.status.control_open = false,
                 Wake::ProcessExited => self.on_process_exited(),
                 Wake::WaitVm(res) => self.on_wait_vm(res),
+                Wake::VmProbe(res) => self.on_vm_probe(res),
                 Wake::GuestReset(res) => self.on_guest_reset(res),
                 Wake::IcStatus(res) => self.on_ic_status(res),
                 Wake::OpDone(res) => self.finish_op(res),
@@ -408,6 +437,12 @@ impl WorkerActor {
             if let Poll::Ready(res) = Pin::new(call).poll(cx) {
                 self.wait_vm = None;
                 return Poll::Ready(Wake::WaitVm(res));
+            }
+        }
+        if let Some(probe) = &mut self.vm_probe {
+            if let Poll::Ready(res) = probe.as_mut().poll(cx) {
+                self.vm_probe = None;
+                return Poll::Ready(Wake::VmProbe(res));
             }
         }
         if let Some(call) = &mut self.guest_reset {
@@ -547,6 +582,7 @@ impl WorkerActor {
                 self.reject_unless_created()?;
                 // Saving tears the VM down, so the resulting halt is expected.
                 self.status.expected_stop = true;
+                self.status.teardown_requested = true;
                 let torn_down = Arc::new(AtomicBool::new(false));
                 self.save_torn_down = Some(torn_down.clone());
                 Box::pin(save_vm(
@@ -564,6 +600,9 @@ impl WorkerActor {
     fn build_initialize_op(&mut self, client: Arc<Client>) -> Result<OpFuture, OpRejected> {
         if self.status.process_exited {
             return Err(OpRejected::ProcessExited);
+        }
+        if self.status.torn_down {
+            return Err(OpRejected::TornDown);
         }
         let req = self
             .create_req
@@ -602,9 +641,14 @@ impl WorkerActor {
     }
 
     fn build_graceful_shutdown_op(&mut self, client: Arc<Client>) -> Result<OpFuture, OpRejected> {
+        if self.status.torn_down && !self.status.process_exited {
+            // Stopping is idempotent, as for a forced stop.
+            return Ok(Box::pin(async { Ok(()) }));
+        }
         self.reject_unless_created()?;
         let halted = self.register_halt_waiter()?;
         self.status.expected_stop = true;
+        self.status.teardown_requested = true;
         Ok(Box::pin(graceful_shutdown(
             client,
             self.driver.clone(),
@@ -619,6 +663,7 @@ impl WorkerActor {
             // Already torn down (or nothing left to tear down): stopping is idempotent.
             Box::pin(async { Ok(()) })
         } else {
+            self.status.teardown_requested = true;
             let trace = self.trace.clone();
             Box::pin(async move { teardown_vm(&client, &trace).await })
         }
@@ -755,21 +800,29 @@ impl WorkerActor {
 
     fn on_vm_created(&mut self) {
         self.vm_alive.store(true, Ordering::Release);
-        self.wait_vm = Some(self.client.call().start(vmservice::Vm::WaitVm, ()));
+        self.arm_wait_vm();
         if self.watch_guest_reset {
             self.arm_guest_reset();
         }
         self.arm_ic_status();
     }
 
+    fn arm_wait_vm(&mut self) {
+        self.wait_vm = Some(self.client.call().start(vmservice::Vm::WaitVm, ()));
+    }
+
     /// Marks the VM as gone and drops everything that only makes sense while
-    /// it exists.
+    /// it exists. Stopping is terminal, so a later Initialize is rejected.
     fn on_vm_torn_down(&mut self) {
         self.status.vm_created = false;
         self.status.needs_teardown = false;
+        self.status.halt_deferred = false;
+        self.status.torn_down = true;
+        self.create_req = None;
         self.vm_alive.store(false, Ordering::Release);
         self.ic_cache.close();
         self.wait_vm = None;
+        self.vm_probe = None;
         self.guest_reset = None;
         self.ic_status = None;
         self.halt_waiters.clear();
@@ -863,17 +916,24 @@ impl WorkerActor {
                 let stopping = self.status.expected_stop
                     || self.in_flight.as_ref().is_some_and(|f| f.op.stops_vm());
                 if stopping {
+                    // A successful stop drops this halt in `on_vm_torn_down`.
+                    // If the stop fails, the VM is still created and halted,
+                    // so the halt is reported after the failure.
                     self.trace.info("Guest halted during host-requested stop");
-                } else if self
+                    self.status.halt_deferred = true;
+                } else if let Some(in_flight) = self
                     .in_flight
                     .as_ref()
-                    .is_some_and(|f| matches!(f.op, WorkerOp::Start | WorkerOp::Resume))
+                    .filter(|f| !matches!(f.op, WorkerOp::Reset))
                 {
                     // Report the halt after the operation, or a host that
                     // orders by sequence would end up treating the VM as
-                    // running.
-                    self.trace
-                        .info("Guest halted (WaitVM completed) during Start/Resume");
+                    // running or paused. A reset is excluded: it moves a
+                    // halted VM back to paused, so the halt must come first.
+                    self.trace.info(format_args!(
+                        "Guest halted (WaitVM completed) during {}",
+                        in_flight.op.name()
+                    ));
                     self.status.halt_deferred = true;
                 } else {
                     self.trace.info("Guest halted (WaitVM completed)");
@@ -885,11 +945,77 @@ impl WorkerActor {
                 // the halt.
                 self.halt_waiters.clear();
                 if self.status.vm_created && !self.status.process_exited {
+                    // `openvmm.exe` fails `WaitVM` when the VM is torn down
+                    // and when its VM worker stops; a broken connection fails
+                    // it too. The VM state tells these apart.
                     self.trace
-                        .warn(format_args!("WaitVM terminated unexpectedly: {status:?}"));
+                        .warn(format_args!("WaitVM failed: {status:?}; checking VM state"));
+                    let delay = WAIT_VM_PROBE_DELAY * 2u32.pow(self.status.wait_vm_rearms);
+                    self.vm_probe = Some(Box::pin(probe_vm_state(
+                        self.client.clone(),
+                        self.driver.clone(),
+                        delay,
+                    )));
                 }
             }
         }
+    }
+
+    /// Acts on the VM state read after `WaitVM` failed.
+    fn on_vm_probe(&mut self, res: Result<VmState, QueryError>) {
+        if !self.status.vm_created || self.status.process_exited {
+            return;
+        }
+        let stop_in_flight = self.in_flight.as_ref().is_some_and(|f| f.op.stops_vm());
+        match res {
+            Ok(VmState::Uninitialized) if stop_in_flight || self.status.teardown_requested => {
+                // A stop that failed or was cancelled still tore down the VM.
+                // If a stop is in flight, it completes as usual.
+                self.trace.info("VM was torn down by a host-requested stop");
+                self.on_vm_torn_down();
+            }
+            Ok(VmState::Uninitialized) => {
+                self.fail_worker("the VM stopped without a host request");
+            }
+            Ok(state) if self.status.wait_vm_rearms < MAX_WAIT_VM_REARMS => {
+                self.status.wait_vm_rearms += 1;
+                self.trace.info(format_args!(
+                    "VM is {state:?}; restarting WaitVM (attempt {})",
+                    self.status.wait_vm_rearms
+                ));
+                self.arm_wait_vm();
+            }
+            Ok(state) => {
+                self.fail_worker(format_args!(
+                    "WaitVM keeps failing while the VM is {state:?}"
+                ));
+            }
+            Err(err) => {
+                self.fail_worker(format_args!(
+                    "VM state unavailable after WaitVM failed: {}",
+                    ErrorChain(&err)
+                ));
+            }
+        }
+    }
+
+    /// Kills `openvmm.exe` so the host sees `WorkerExited`, as it would for a
+    /// crash, after the VM failed in a way the worker cannot recover from.
+    fn fail_worker(&mut self, reason: impl std::fmt::Display) {
+        self.trace
+            .error(format_args!("{reason}; terminating openvmm.exe"));
+        if let Some(wait) = &self.process_wait {
+            match wait.get().kill(VM_FAILED_EXIT_CODE) {
+                // The process-exit wake reports `WorkerExited`.
+                Ok(()) => return,
+                Err(err) => self
+                    .trace
+                    .error(format_args!("failed to terminate openvmm.exe: {err}")),
+            }
+        }
+        // There is no process to wait on (test connections), or it could not
+        // be killed: report the worker as gone now.
+        self.on_process_exited();
     }
 
     fn on_process_exited(&mut self) {
@@ -910,7 +1036,10 @@ impl WorkerActor {
         self.status.needs_teardown = false;
         self.vm_alive.store(false, Ordering::Release);
         self.ic_cache.close();
+        // `WorkerExited` supersedes a halt held back for the in-flight op.
+        self.status.halt_deferred = false;
         self.wait_vm = None;
+        self.vm_probe = None;
         self.guest_reset = None;
         self.ic_status = None;
         self.halt_waiters.clear();
@@ -949,6 +1078,9 @@ impl WorkerActor {
 
     async fn cleanup(mut self) {
         self.wait_vm = None;
+        // The probe holds a client reference that must be gone before the
+        // client is unwrapped below.
+        self.vm_probe = None;
         self.guest_reset = None;
         self.ic_status = None;
         self.vm_alive.store(false, Ordering::Release);

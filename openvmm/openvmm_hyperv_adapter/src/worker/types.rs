@@ -148,12 +148,13 @@ impl WorkerOp {
 /// Unsolicited worker event kinds.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum WorkerEventKind {
-    /// The guest halted on its own, outside a host-requested stop.
+    /// The guest halted on its own, or during a host-requested stop that failed.
     GuestHalted,
     /// The guest rebooted and OpenVMM reset the VM in place; it is running
     /// again. Only reported when the VM is not configured to stop on reset.
     GuestReset,
-    /// `openvmm.exe` exited while the worker was still in use.
+    /// `openvmm.exe` exited while the worker was still in use. The worker
+    /// terminates it when its VM fails.
     WorkerExited {
         /// Process exit code, if it could be read.
         exit_code: Option<u32>,
