@@ -91,10 +91,26 @@ pub struct VmbusPipePartition {
     hvsocket_address_info: Option<std::fs::File>,
 }
 
+/// Default Hyper-V socket security descriptors for a partition, as SDDL.
+///
+/// `None` keeps the VMMS defaults that vmwp gets. HCS callers such as
+/// hcsshim set these through `HvSocketConfig` in the compute system document.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HvsocketSecurity<'a> {
+    /// Who may bind (listen) on this VM's ID from the host.
+    pub default_bind_sddl: Option<&'a str>,
+    /// Who may connect from the host to services in this VM.
+    pub default_connect_sddl: Option<&'a str>,
+}
+
 impl VmbusPipePartition {
     /// Opens `\\.\VMBusPipe\partition\{<vm_id>}`, attaches `vmbus_handle`, and
     /// enables `AF_HYPERV` Hyper-V Sockets for `vm_id`.
-    pub fn new(vm_id: Guid, vmbus_handle: BorrowedHandle<'_>) -> std::io::Result<Self> {
+    pub fn new(
+        vm_id: Guid,
+        vmbus_handle: BorrowedHandle<'_>,
+        security: HvsocketSecurity<'_>,
+    ) -> std::io::Result<Self> {
         use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
         use windows::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
         use windows::Win32::Storage::FileSystem::SECURITY_ANONYMOUS;
@@ -144,7 +160,7 @@ impl VmbusPipePartition {
         // Mirror the vmwp GuestInterface IC (`ConfigureServices`): without an
         // address-info entry and default ACLs, host connects to this VM fail
         // with WSAEADDRNOTAVAIL or WSAEWOULDBLOCK.
-        let hvsocket_address_info = Some(Self::configure_hvsocket(vmbus_handle)?);
+        let hvsocket_address_info = Some(Self::configure_hvsocket(vmbus_handle, security)?);
 
         Ok(Self {
             file,
@@ -154,8 +170,12 @@ impl VmbusPipePartition {
 
     /// Opens the per-VM `hvsocketcontrol.sys` address-info handle (keyed by the
     /// VMBus handle so the driver derives the VM ID itself) and applies the
-    /// same default bind/connect ACLs that VMMS configures for vmwp.
-    fn configure_hvsocket(vmbus_handle: BorrowedHandle<'_>) -> std::io::Result<std::fs::File> {
+    /// default bind/connect ACLs from `security`, or the ones VMMS configures
+    /// for vmwp.
+    fn configure_hvsocket(
+        vmbus_handle: BorrowedHandle<'_>,
+        security: HvsocketSecurity<'_>,
+    ) -> std::io::Result<std::fs::File> {
         use std::os::windows::fs::OpenOptionsExt;
         use windows::Win32::Foundation::HLOCAL;
         use windows::Win32::Foundation::LocalFree;
@@ -215,8 +235,12 @@ impl VmbusPipePartition {
         // Same defaults VMMS gives vmwp: deny transient binds, allow SYSTEM,
         // Administrators, and Hyper-V Administrators to connect. Always allow
         // the VM's own worker SID to bind and connect.
-        let mut bind_sddl = String::from("D:P(D;;FA;;;WD)");
-        let mut connect_sddl = String::from("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;HA)");
+        let mut bind_sddl = String::from(security.default_bind_sddl.unwrap_or("D:P(D;;FA;;;WD)"));
+        let mut connect_sddl = String::from(
+            security
+                .default_connect_sddl
+                .unwrap_or("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;HA)"),
+        );
         if let Some(vm_sid) = current_process_vm_sid() {
             let ace = format!("(A;;FA;;;{vm_sid})");
             bind_sddl.push_str(&ace);

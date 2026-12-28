@@ -588,6 +588,14 @@ pub struct VmbusConfig {
     pub vmbusproxy_handle: Option<vmbus_proxy::ProxyHandle>,
     #[cfg(windows)]
     pub windows_hvsock_vm_id: Option<Guid>,
+    /// Default host bind SDDL for `windows_hvsock_vm_id`. `None` keeps the
+    /// VMMS default.
+    #[cfg(windows)]
+    pub windows_hvsock_bind_sddl: Option<String>,
+    /// Default host connect SDDL for `windows_hvsock_vm_id`. `None` keeps the
+    /// VMMS default.
+    #[cfg(windows)]
+    pub windows_hvsock_connect_sddl: Option<String>,
     pub vtl2_redirect: bool,
 }
 

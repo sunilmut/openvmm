@@ -385,6 +385,10 @@ impl PetriVmConfigOpenVmm {
                     vmbusproxy_handle: None,
                     #[cfg(windows)]
                     windows_hvsock_vm_id: None,
+                    #[cfg(windows)]
+                    windows_hvsock_bind_sddl: None,
+                    #[cfg(windows)]
+                    windows_hvsock_connect_sddl: None,
                 }),
                 Some(ged),
                 Some(ged_send),
@@ -743,6 +747,10 @@ impl PetriVmConfigOpenVmm {
                     vmbusproxy_handle: None,
                     #[cfg(windows)]
                     windows_hvsock_vm_id: None,
+                    #[cfg(windows)]
+                    windows_hvsock_bind_sddl: None,
+                    #[cfg(windows)]
+                    windows_hvsock_connect_sddl: None,
                 })
             },
             vtl2_vmbus,
