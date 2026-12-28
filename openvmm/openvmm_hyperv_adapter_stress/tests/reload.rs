@@ -156,6 +156,9 @@ unsafe fn calls<'a>(context: *mut c_void) -> &'a Calls {
     unsafe { &*context.cast::<Calls>() }
 }
 
+/// # Safety
+///
+/// `context` must point to the cycle's live [`Calls`].
 unsafe extern "system" fn on_complete(context: *mut c_void, op_id: u64, hr: HRESULT, _seq: u64) {
     // SAFETY: `context` is the cycle's `Calls`, which outlives the worker.
     unsafe { calls(context) }.update(|inner| {
@@ -163,11 +166,17 @@ unsafe extern "system" fn on_complete(context: *mut c_void, op_id: u64, hr: HRES
     });
 }
 
+/// # Safety
+///
+/// `context` must point to the cycle's live [`Calls`].
 unsafe extern "system" fn on_destroyed(context: *mut c_void, _op_id: u64, hr: HRESULT, _seq: u64) {
     // SAFETY: As above.
     unsafe { calls(context) }.update(|inner| inner.destroyed = Some(hr));
 }
 
+/// # Safety
+///
+/// `context` must point to the cycle's live [`Calls`].
 unsafe extern "system" fn on_state(
     context: *mut c_void,
     hr: HRESULT,
@@ -177,6 +186,9 @@ unsafe extern "system" fn on_state(
     unsafe { calls(context) }.update(|inner| inner.state = Some(hr));
 }
 
+/// # Safety
+///
+/// Ignores both arguments, so any values are allowed.
 unsafe extern "system" fn on_event(_context: *mut c_void, _event: *const OpenVmmHyperVEvent) {}
 
 /// Strings shared by every cycle.
