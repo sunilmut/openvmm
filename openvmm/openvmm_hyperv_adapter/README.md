@@ -413,13 +413,17 @@ cargo clippy -p openvmm_hyperv_adapter --no-deps --all-targets -- -D warnings
 cargo doc --no-deps -p openvmm_hyperv_adapter
 cargo test -p openvmm_hyperv_adapter
 cargo build -p openvmm_hyperv_adapter
+cargo test -p openvmm_hyperv_adapter_stress --test stress --test reload -- --ignored
 cargo build --profile hyperv-adapter-release -p openvmm_hyperv_adapter
 ```
 
-Setting `OPENVMM_HYPERV_ADAPTER_ALLOW_UNSIGNED_WORKER=1` in the host process
-lets the adapter launch an unsigned worker: it turns off the worker image
-check and the non-Microsoft image mitigation. Only builds with debug
-assertions read this variable. Builds without debug
+The `openvmm_hyperv_adapter_stress` tests are `#[ignore]`d. The reload test
+loads the DLL from next to `mock_openvmm.exe` (or `OPENVMM_HYPERV_ADAPTER_DLL`),
+so build the adapter before running it. Both tests launch an unsigned mock
+worker. To allow it, they set `OPENVMM_HYPERV_ADAPTER_ALLOW_UNSIGNED_WORKER=1`
+in their own process, which turns off the worker image check and the
+non-Microsoft image mitigation. Only builds with debug assertions read this
+variable, so run those tests without `--release`. Builds without debug
 assertions, including `hyperv-adapter-release`, always enforce the checks. To
 run `openvmm.exe` under the adapter on a test machine, turn on test signing and
 sign it with a Microsoft test certificate.

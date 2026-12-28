@@ -7,7 +7,7 @@ default-members = ["openvmm/openvmm"]
 members = [
   # openvmm
   "openvmm/openvmm",
-  "openvmm/openvmm_hyperv_adapter",
+  "openvmm/openvmm_hyperv_adapter_stress",
   # openvmm_vhost
   "openvmm_vhost/openvmm_vhost",
   # repo tooling
@@ -108,6 +108,7 @@ openvmm_build_info = { path = "openvmm/openvmm_build_info" }
 openvmm_defs = { path = "openvmm/openvmm_defs" }
 openvmm_entry = { path = "openvmm/openvmm_entry" }
 openvmm_helpers = { path = "openvmm/openvmm_helpers" }
+openvmm_hyperv_adapter = { path = "openvmm/openvmm_hyperv_adapter" }
 openvmm_hypervisors = { path = "openvmm/openvmm_hypervisors" }
 openvmm_pcat_locator = { path = "openvmm/openvmm_pcat_locator" }
 openvmm_resources = { path = "openvmm/openvmm_resources" }
