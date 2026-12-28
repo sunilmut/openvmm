@@ -136,6 +136,7 @@ pub(super) async fn save_vm(
     vm_sid: Option<String>,
     trace: Arc<VmTrace>,
     torn_down: Arc<AtomicBool>,
+    teardown_issued: Arc<AtomicBool>,
     abandoned: Arc<Mutex<Vec<PathBuf>>>,
 ) -> Result<(), OpFailure> {
     win32::reject_reparse_point(&destination_dir).map_err(SaveError::DestinationReparsePoint)?;
@@ -190,7 +191,7 @@ pub(super) async fn save_vm(
             resp.snapshot_id
         ));
 
-        teardown_vm(&client, &trace).await?;
+        teardown_vm(&client, &trace, &teardown_issued).await?;
         torn_down.store(true, Ordering::Release);
 
         if destination_dir.exists() {
@@ -279,9 +280,10 @@ pub(super) async fn graceful_shutdown(
     driver: DefaultDriver,
     halted: mesh::OneshotReceiver<()>,
     trace: Arc<VmTrace>,
+    teardown_issued: Arc<AtomicBool>,
 ) -> Result<(), OpFailure> {
     let halted = match poll_halt(halted).await {
-        HaltPoll::Halted => return teardown_vm(&client, &trace).await,
+        HaltPoll::Halted => return teardown_vm(&client, &trace, &teardown_issued).await,
         HaltPoll::WatcherEnded => return Err(OpFailure::HaltWatcherEnded),
         HaltPoll::Pending(halted) => halted,
     };
@@ -289,7 +291,9 @@ pub(super) async fn graceful_shutdown(
     if let Err(status) = request_acpi_shutdown(&client).await {
         if status.code == mesh_rpc::service::Code::FailedPrecondition as i32 {
             match poll_halt(halted).await {
-                HaltPoll::Halted => return teardown_vm(&client, &trace).await,
+                HaltPoll::Halted => {
+                    return teardown_vm(&client, &trace, &teardown_issued).await;
+                }
                 HaltPoll::WatcherEnded => return Err(OpFailure::HaltWatcherEnded),
                 HaltPoll::Pending(_) => {}
             }
@@ -298,7 +302,7 @@ pub(super) async fn graceful_shutdown(
     }
 
     wait_for_guest_halt(&driver, halted).await?;
-    teardown_vm(&client, &trace).await
+    teardown_vm(&client, &trace, &teardown_issued).await
 }
 
 enum HaltPoll {
@@ -350,8 +354,16 @@ async fn wait_for_guest_halt(
 /// teardown even when the reply is lost or the call is cancelled. So when
 /// `TeardownVM` fails, the VM state decides: a VM that is already gone counts
 /// as torn down, which lets a retried stop succeed.
-pub(super) async fn teardown_vm(client: &Client, trace: &VmTrace) -> Result<(), OpFailure> {
+///
+/// Sets `issued` before sending `TeardownVM`, so the actor knows that a VM
+/// found gone later was torn down on request.
+pub(super) async fn teardown_vm(
+    client: &Client,
+    trace: &VmTrace,
+    issued: &AtomicBool,
+) -> Result<(), OpFailure> {
     trace.info("TeardownVM");
+    issued.store(true, Ordering::Release);
     let status = match client
         .call()
         .timeout(Some(RPC_CALL_TIMEOUT))

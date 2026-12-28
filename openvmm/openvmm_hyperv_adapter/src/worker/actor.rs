@@ -80,10 +80,12 @@ struct WorkerActorStatus {
     /// A stop tore down the VM. Stopping is terminal: the VM cannot be
     /// initialized again.
     torn_down: bool,
-    /// A stop that tears down the VM has been started. `openvmm.exe` finishes
-    /// a teardown even when the operation fails or is cancelled, so a VM that
-    /// later turns out to be gone counts as stopped.
-    teardown_requested: bool,
+    /// Set by `teardown_vm` once it sends `TeardownVM`. `openvmm.exe`
+    /// finishes a teardown even when the operation fails or is cancelled, so
+    /// a VM that later turns out to be gone counts as stopped. A stop that
+    /// fails or is cancelled before sending it, such as a graceful shutdown
+    /// the guest refused, leaves this clear.
+    teardown_issued: Arc<AtomicBool>,
     /// How many times `WaitVM` was restarted after a transient failure.
     wait_vm_rearms: u32,
     last_dequeued: OpId,
@@ -612,6 +614,18 @@ impl WorkerActor {
         Ok(())
     }
 
+    /// Like `reject_unless_created`, but also rejects a halted VM.
+    /// `openvmm.exe` accepts pause and resume after a halt and leaves the VM
+    /// halted, so their completion, sequenced after the halt event, would
+    /// tell the host the VM is running or paused. A reset clears the halt.
+    fn reject_unless_running(&self) -> Result<(), OpRejected> {
+        self.reject_unless_created()?;
+        if self.status.halted {
+            return Err(OpRejected::Halted);
+        }
+        Ok(())
+    }
+
     fn build_op(&mut self, op: &WorkerOp) -> Result<OpFuture, OpRejected> {
         let client = self.client.clone();
         Ok(match op {
@@ -633,7 +647,6 @@ impl WorkerActor {
                 self.reject_unless_created()?;
                 // Saving tears the VM down, so the resulting halt is expected.
                 self.status.expected_stop = true;
-                self.status.teardown_requested = true;
                 let torn_down = Arc::new(AtomicBool::new(false));
                 self.save_torn_down = Some(torn_down.clone());
                 Box::pin(save_vm(
@@ -642,6 +655,7 @@ impl WorkerActor {
                     self.vm_sid.clone(),
                     self.trace.clone(),
                     torn_down,
+                    self.status.teardown_issued.clone(),
                     self.abandoned_staging.clone(),
                 ))
             }
@@ -664,7 +678,7 @@ impl WorkerActor {
     }
 
     fn build_resume_op(&self, client: Arc<Client>) -> Result<OpFuture, OpRejected> {
-        self.reject_unless_created()?;
+        self.reject_unless_running()?;
         Ok(Box::pin(call_empty(
             client,
             vmservice::Vm::ResumeVm,
@@ -673,7 +687,7 @@ impl WorkerActor {
     }
 
     fn build_pause_op(&self, client: Arc<Client>) -> Result<OpFuture, OpRejected> {
-        self.reject_unless_created()?;
+        self.reject_unless_running()?;
         Ok(Box::pin(call_empty(
             client,
             vmservice::Vm::PauseVm,
@@ -699,12 +713,12 @@ impl WorkerActor {
         self.reject_unless_created()?;
         let halted = self.register_halt_waiter()?;
         self.status.expected_stop = true;
-        self.status.teardown_requested = true;
         Ok(Box::pin(graceful_shutdown(
             client,
             self.driver.clone(),
             halted,
             self.trace.clone(),
+            self.status.teardown_issued.clone(),
         )))
     }
 
@@ -714,9 +728,9 @@ impl WorkerActor {
             // Already torn down (or nothing left to tear down): stopping is idempotent.
             Box::pin(async { Ok(()) })
         } else {
-            self.status.teardown_requested = true;
             let trace = self.trace.clone();
-            Box::pin(async move { teardown_vm(&client, &trace).await })
+            let issued = self.status.teardown_issued.clone();
+            Box::pin(async move { teardown_vm(&client, &trace, &issued).await })
         }
     }
 
@@ -755,6 +769,7 @@ impl WorkerActor {
             WorkerOp::Shutdown { .. } | WorkerOp::PowerOff | WorkerOp::Save { .. } => {
                 self.on_vm_torn_down()
             }
+            WorkerOp::Reset => self.on_vm_reset(),
             _ => {}
         }
         let sequence = self.next_sequence();
@@ -860,6 +875,18 @@ impl WorkerActor {
 
     fn arm_wait_vm(&mut self) {
         self.wait_vm = Some(self.client.call().start(vmservice::Vm::WaitVm, ()));
+    }
+
+    /// `ResetVM` returns a halted VM to paused. Forget the halt so the VM can
+    /// be started again, and watch for the next one: the `WaitVM` that
+    /// reported the halt has finished.
+    fn on_vm_reset(&mut self) {
+        if std::mem::take(&mut self.status.halted)
+            && self.wait_vm.is_none()
+            && self.vm_probe.is_none()
+        {
+            self.arm_wait_vm();
+        }
     }
 
     /// Marks the VM as gone and drops everything that only makes sense while
@@ -1018,8 +1045,9 @@ impl WorkerActor {
             return;
         }
         let stop_in_flight = self.in_flight.as_ref().is_some_and(|f| f.op.stops_vm());
+        let teardown_issued = self.status.teardown_issued.load(Ordering::Acquire);
         match res {
-            Ok(VmState::Uninitialized) if stop_in_flight || self.status.teardown_requested => {
+            Ok(VmState::Uninitialized) if stop_in_flight || teardown_issued => {
                 // A stop that failed or was cancelled still tore down the VM.
                 // If a stop is in flight, it completes as usual.
                 self.trace.info("VM was torn down by a host-requested stop");
