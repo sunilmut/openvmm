@@ -11,13 +11,14 @@
 //! threads, private memory, and loaded modules change across cycles, and how
 //! many loader references the reloads leave on `ws2_32.dll` and `vmsif.dll`.
 //!
-//! Build the DLL first with `cargo build -p openvmm_hyperv_adapter` (a build
+//! Build the DLL first with
+//! `cargo build --profile hyperv-adapter-dev -p openvmm_hyperv_adapter` (a build
 //! with debug assertions, which accepts the unsigned `mock_openvmm` when the
 //! test sets `OPENVMM_HYPERV_ADAPTER_ALLOW_UNSIGNED_WORKER`), then run
 //! `cargo test -p openvmm_hyperv_adapter_stress --test reload -- --ignored
 //! --nocapture`. `OPENVMM_HYPERV_RELOAD_CYCLES` (default 100) sets the number
-//! of cycles, and `OPENVMM_HYPERV_ADAPTER_DLL` the DLL path (default: next to
-//! `mock_openvmm.exe`).
+//! of cycles, and `OPENVMM_HYPERV_ADAPTER_DLL` the DLL path (default: the
+//! `hyperv-adapter-dev` directory beside the test's profile directory).
 
 #![cfg(windows)]
 // UNSAFETY: Loading the adapter DLL and calling its C ABI.
@@ -582,7 +583,15 @@ fn release_all(name: &str, limit: u32) -> Option<u32> {
 
 fn adapter_dll_path() -> PathBuf {
     std::env::var_os(DLL_ENV).map_or_else(
-        || Path::new(env!("CARGO_BIN_EXE_mock_openvmm")).with_file_name(DLL_NAME),
+        || {
+            // target/<profile>/mock_openvmm.exe -> target/hyperv-adapter-dev/
+            Path::new(env!("CARGO_BIN_EXE_mock_openvmm"))
+                .parent()
+                .and_then(Path::parent)
+                .expect("mock_openvmm is in a target profile directory")
+                .join("hyperv-adapter-dev")
+                .join(DLL_NAME)
+        },
         PathBuf::from,
     )
 }
