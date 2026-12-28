@@ -296,7 +296,7 @@ fn read_fixed_wide_string(buf: &[u16]) -> Result<String, HRESULT> {
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum OpenVmmHyperVEventKind {
-    /// The guest halted on its own, outside a host-requested stop.
+    /// The guest halted on its own, or during a host-requested stop that failed.
     GuestHalted = 1,
     /// The `openvmm.exe` worker process exited.
     WorkerExited = 2,
