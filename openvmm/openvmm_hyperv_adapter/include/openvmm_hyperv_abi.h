@@ -44,9 +44,10 @@ typedef enum OpenVmmHyperVVmState {
 // separately.
 typedef enum OpenVmmHyperVSerialPipeMode {
     // Match Hyper-V semantics: connect as a named-pipe client when the pipe
-    // already exists; otherwise create the pipe server.
+    // already exists; otherwise create the pipe server atomically with an
+    // explicit SDDL.
     OpenVmmHyperVSerialPipeMode_Auto = 0,
-    // Always create the named pipe as a server (`FILE_CREATE`).
+    // Always create the named pipe as a server (`FILE_CREATE` + atomic SDDL).
     OpenVmmHyperVSerialPipeMode_ServerOnly = 1,
     // Always connect as a client to an already-created named pipe server.
     OpenVmmHyperVSerialPipeMode_ClientOnly = 2,

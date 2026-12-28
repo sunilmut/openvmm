@@ -933,6 +933,10 @@ message SerialConfig {
         // When true, connect to an existing pipe/socket as a client instead of
         // creating a new server listener.
         bool connect = 3;
+        // Optional Windows SDDL security descriptor string applied atomically
+        // when creating a Windows named-pipe server (`connect = false`).
+        // Ignored on non-Windows hosts or when empty.
+        string windows_security_descriptor = 4;
     }
     repeated Config ports = 3;
 }

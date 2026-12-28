@@ -116,6 +116,8 @@ pub enum LaunchError {
         #[source]
         source: io::Error,
     },
+    #[error("failed to build the serial pipe SDDL")]
+    SerialPipeSddl(#[source] io::Error),
 }
 
 impl LaunchError {
@@ -546,6 +548,7 @@ impl SpawnedWorker {
 
 fn build_vm_create_request(
     config: &WorkerConfig,
+    vm_sid: Option<&str>,
 ) -> Result<vmservice::CreateVmRequest, LaunchError> {
     let mode = config.serial_pipe_mode;
     let roles = SerialPipeRoles {
@@ -558,7 +561,8 @@ fn build_vm_create_request(
             roles.com1, roles.com2,
         ));
     }
-    Ok(config.to_create_vm_request(roles)?)
+    let pipe_sddl = win32::build_serial_pipe_sddl(vm_sid).map_err(LaunchError::SerialPipeSddl)?;
+    Ok(config.to_create_vm_request(roles, &pipe_sddl)?)
 }
 
 impl ActorStart {
@@ -568,7 +572,7 @@ impl ActorStart {
         paths: WorkerLaunchPaths,
         spawned: SpawnedWorker,
     ) -> Result<Self, LaunchError> {
-        let create_req = build_vm_create_request(config)?;
+        let create_req = build_vm_create_request(config, paths.vm_sid.as_deref())?;
         let mut init_guard = ChildInitGuard {
             process_wait: Some(spawned.process_wait),
             job_handle: Some(spawned.job_handle),

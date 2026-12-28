@@ -290,10 +290,10 @@ pub struct SerialPipeRoles {
 pub enum SerialPipeMode {
     /// Match Hyper-V's `CreateSerialNamedPipe`: connect as a client when the
     /// named pipe already exists (for example, when a host agent listens on
-    /// it), otherwise create the named pipe server.
+    /// it), otherwise create the named pipe server atomically with an SDDL.
     #[default]
     Auto,
-    /// Always create the named pipe as a server (`FILE_CREATE`).
+    /// Always create the named pipe as a server (`FILE_CREATE` + atomic SDDL).
     ServerOnly,
     /// Always connect as a client to an already-existing named pipe server.
     ClientOnly,
@@ -933,20 +933,23 @@ impl WorkerConfig {
     /// Translates this configuration into an `openvmm_ttrpc_vmservice::CreateVmRequest`.
     ///
     /// `roles` selects how `openvmm.exe` opens each COM port's pipe.
+    /// `pipe_sddl` is the security descriptor of each pipe that `openvmm.exe`
+    /// creates as a server.
     pub fn to_create_vm_request(
         &self,
         roles: SerialPipeRoles,
+        pipe_sddl: &str,
     ) -> Result<vmservice::CreateVmRequest, ConfigError> {
         self.validate()?;
 
         Ok(vmservice::CreateVmRequest {
-            config: Some(self.vm_config(roles)),
+            config: Some(self.vm_config(roles, pipe_sddl)),
             log_id: self.trace.vm_id.clone(),
         })
     }
 
     /// Builds the TTRPC `VmConfig`. The caller must have validated `self`.
-    fn vm_config(&self, roles: SerialPipeRoles) -> vmservice::VmConfig {
+    fn vm_config(&self, roles: SerialPipeRoles, pipe_sddl: &str) -> vmservice::VmConfig {
         vmservice::VmConfig {
             memory_config: Some(vmservice::MemoryConfig {
                 memory_mb: self.memory_mb,
@@ -957,7 +960,7 @@ impl WorkerConfig {
                 ..Default::default()
             }),
             devices_config: self.devices_config(),
-            serial_config: self.serial_config(roles),
+            serial_config: self.serial_config(roles, pipe_sddl),
             boot_config: Some(vmservice::vm_config::BootConfig::Uefi(vmservice::Uefi {
                 firmware_path: validated_utf8(&self.firmware_path),
                 initial_variables: self.initial_variables(),
@@ -1017,21 +1020,27 @@ impl WorkerConfig {
     }
 
     /// Builds the COM1 and COM2 ports, or `None` when neither is configured.
-    fn serial_config(&self, roles: SerialPipeRoles) -> Option<vmservice::SerialConfig> {
-        // TODO: pass a Windows security descriptor for each pipe server that
-        // `openvmm.exe` creates, once `SerialConfig` supports one. Until then
-        // the COM1 and COM2 pipes get the default named-pipe DACL instead of
-        // access limited to `LocalSystem` and the VM's account.
+    fn serial_config(
+        &self,
+        roles: SerialPipeRoles,
+        pipe_sddl: &str,
+    ) -> Option<vmservice::SerialConfig> {
         let ports: Vec<_> = [
             (0, &self.com1_pipe_path, roles.com1),
             (1, &self.com2_pipe_path, roles.com2),
         ]
         .into_iter()
         .filter_map(|(port, path, role)| {
+            let connect = role == SerialPipeRole::Client;
             Some(vmservice::serial_config::Config {
                 port,
                 socket_path: validated_utf8(path.as_ref()?),
-                connect: role == SerialPipeRole::Client,
+                connect,
+                windows_security_descriptor: if connect {
+                    String::new()
+                } else {
+                    pipe_sddl.to_owned()
+                },
             })
         })
         .collect();

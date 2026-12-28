@@ -44,6 +44,7 @@ const ZERO_GUID: &str = "00000000-0000-0000-0000-000000000000";
 // Sample serial ports.
 const COM1_PIPE: &str = r"\\.\pipe\Ubuntu-com1";
 const COM2_PIPE: &str = r"\\.\pipe\Ubuntu-com2";
+const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GRGW;;;BA)";
 
 // Sample storage.
 const DISK_VHDX: &str = r"C:\vhds\ubuntu\bionic.VHDX";
@@ -151,7 +152,7 @@ fn translate(vm: Value) -> vmservice::VmConfig {
 fn translate_with_roles(vm: Value, roles: SerialPipeRoles) -> vmservice::VmConfig {
     parse(vm)
         .expect("valid VM")
-        .to_create_vm_request(roles)
+        .to_create_vm_request(roles, PIPE_SDDL)
         .expect("valid request")
         .config
         .expect("vm config")
@@ -414,7 +415,7 @@ fn missing_or_zero_topology_is_rejected() {
 fn request_carries_log_id_memory_and_processors() {
     let request = parse(sample_vm())
         .expect("sample VM parses")
-        .to_create_vm_request(SerialPipeRoles::default())
+        .to_create_vm_request(SerialPipeRoles::default(), PIPE_SDDL)
         .expect("valid request");
     let vm = request.config.expect("vm config");
 
@@ -788,7 +789,7 @@ fn request_carries_the_uefi_boot_config() {
 
 // Test: COM1 and COM2 from the sample document.
 // Expected: COM1 is port 0 and COM2 is port 1, each on its document pipe.
-// Neither connects as a client.
+// Neither connects as a client, so both carry the pipe security descriptor.
 #[test]
 fn request_carries_com1_and_com2_pipes() {
     let serial = translate(sample_vm()).serial_config.expect("serial");
@@ -799,6 +800,8 @@ fn request_carries_com1_and_com2_pipes() {
         .map(|p| (p.port, p.socket_path.as_str(), p.connect))
         .collect();
     assert_eq!(summary, [(0, COM1_PIPE, false), (1, COM2_PIPE, false)]);
+    assert_eq!(serial.ports[0].windows_security_descriptor, PIPE_SDDL);
+    assert_eq!(serial.ports[1].windows_security_descriptor, PIPE_SDDL);
 }
 
 // Test: Requests where only one port connects as a client.
@@ -825,6 +828,10 @@ fn client_role_applies_per_port() {
 
         let connects: Vec<_> = serial.ports.iter().map(|p| p.connect).collect();
         assert_eq!(connects, expected, "{com1:?} {com2:?}");
+        for port in &serial.ports {
+            let expected_sddl = if port.connect { "" } else { PIPE_SDDL };
+            assert_eq!(port.windows_security_descriptor, expected_sddl);
+        }
     }
 }
 
@@ -849,7 +856,7 @@ fn com2_without_com1_yields_only_port_1() {
 fn document_without_devices_yields_no_devices_or_serial_config() {
     let request = parse(json!({}))
         .expect("Devices is optional")
-        .to_create_vm_request(SerialPipeRoles::default())
+        .to_create_vm_request(SerialPipeRoles::default(), PIPE_SDDL)
         .expect("valid request");
     let vm = request.config.expect("vm config");
 
@@ -979,7 +986,7 @@ fn non_utf8_paths_are_rejected() {
     let mut cfg = parse(sample_vm()).expect("sample VM parses");
     cfg.scsi_disks[0].host_path = bad_path;
     assert_error_contains(
-        cfg.to_create_vm_request(SerialPipeRoles::default()),
+        cfg.to_create_vm_request(SerialPipeRoles::default(), PIPE_SDDL),
         ERR_SCSI_PATH_UTF8,
     );
 }
@@ -993,14 +1000,14 @@ fn building_a_request_revalidates_the_config() {
 
     cfg.memory_mb = 0;
     assert_error_contains(
-        cfg.to_create_vm_request(SerialPipeRoles::default()),
+        cfg.to_create_vm_request(SerialPipeRoles::default(), PIPE_SDDL),
         ERR_ZERO_MEMORY,
     );
 
     cfg.memory_mb = MEMORY_MB;
     cfg.processor_count = 0;
     assert_error_contains(
-        cfg.to_create_vm_request(SerialPipeRoles::default()),
+        cfg.to_create_vm_request(SerialPipeRoles::default(), PIPE_SDDL),
         ERR_ZERO_PROCESSORS,
     );
 }

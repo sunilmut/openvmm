@@ -504,6 +504,21 @@ fn dacl_of(sd: &LocalSecurityDescriptor) -> io::Result<*mut ACL> {
     Ok(dacl)
 }
 
+/// Builds the DACL for a COM pipe server that `openvmm.exe` creates, allowing
+/// `LocalSystem`, the VM SID when present, and read/write access for
+/// `BUILTIN\Administrators`.
+pub fn build_serial_pipe_sddl(vm_sid: Option<&str>) -> io::Result<String> {
+    match vm_sid {
+        Some(sid) => {
+            if !is_valid_sid_string(sid) {
+                return Err(HelperError::InvalidVmSid.into());
+            }
+            Ok(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})(A;;GRGW;;;BA)"))
+        }
+        None => Ok("D:P(A;;GA;;;SY)(A;;GRGW;;;BA)".to_owned()),
+    }
+}
+
 /// A spawned worker child process and its owning Job Object (`KILL_ON_JOB_CLOSE`).
 pub struct SpawnedProcess {
     /// The child process; closing the last handle does not terminate it.

@@ -38,6 +38,7 @@ use crate::cli_args::ProvisionCondition;
 use crate::meshworker::VmmMesh;
 use crate::meshworker::WorkerMode;
 use crate::serial_io::bind_serial;
+use crate::serial_io::bind_serial_with_sddl;
 use crate::serial_io::connect_serial;
 use crate::serial_io::file_serial;
 use crate::vm_controller::GuestPowerActions;
@@ -1335,8 +1336,17 @@ impl VmService {
             let pc = ports
                 .get_mut(port.port as usize)
                 .context("invalid serial port")?;
-            let (serial_fn, action) = open_socket_backend(port.connect);
-            *pc = Some(serial_fn(port.socket_path.as_ref()).with_context(|| {
+            let (backend, action) = if port.connect {
+                (connect_serial(port.socket_path.as_ref()), "connect to")
+            } else {
+                let sddl = (!port.windows_security_descriptor.is_empty())
+                    .then_some(port.windows_security_descriptor.as_str());
+                (
+                    bind_serial_with_sddl(port.socket_path.as_ref(), sddl),
+                    "bind",
+                )
+            };
+            *pc = Some(backend.with_context(|| {
                 format!("failed to {} serial socket: {}", action, port.socket_path)
             })?);
         }
