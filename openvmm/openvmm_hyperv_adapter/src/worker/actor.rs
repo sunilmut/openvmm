@@ -234,14 +234,25 @@ struct InFlight {
     fut: OpFuture,
 }
 
+/// The event returned by [`WorkerActor::poll_wake`] for [`WorkerActor::run`]
+/// to handle.
 enum Wake {
+    /// A cancel or destroy request, or `None` once the control channel closed.
     Control(Option<WorkerControl>),
+    /// `openvmm.exe` exited.
     ProcessExited,
+    /// The outstanding `WaitVM` call finished: `Ok` when the guest halted, an
+    /// error otherwise.
     WaitVm(Result<(), mesh_rpc::service::Status>),
+    /// The VM state read after `WaitVM` failed.
     VmProbe(Result<VmState, QueryError>),
+    /// The outstanding `WaitGuestReset` long-poll finished.
     GuestReset(Result<vmservice::WaitGuestResetResponse, mesh_rpc::service::Status>),
+    /// The outstanding `WaitIcStatusChange` long-poll finished.
     IcStatus(Result<vmservice::WaitIcStatusChangeResponse, mesh_rpc::service::Status>),
+    /// The in-flight operation finished.
     OpDone(Result<(), OpFailure>),
+    /// The next queued operation, or `None` once the worker handle is gone.
     Request(Option<WorkerRpc>),
 }
 
@@ -258,10 +269,18 @@ struct WorkerActor {
     vm_alive: Arc<AtomicBool>,
     vm_sid: Option<String>,
     watch_guest_reset: bool,
-    /// Outstanding `WaitVM` call; resolves when the guest halts.
+    /// Outstanding `WaitVM` call, the only way the actor learns of a guest
+    /// halt. Started by `on_vm_created` and restarted by `on_vm_probe`;
+    /// `poll_wake` clears it when the call finishes. It succeeds when the
+    /// guest halts. It fails when the VM is torn down, when the VM worker
+    /// inside `openvmm.exe` stops, or when the connection breaks;
+    /// `on_vm_probe` tells these apart. Graceful shutdown needs it to see the
+    /// halt (see `register_halt_waiter`).
     wait_vm: Option<mesh_rpc::client::Call<()>>,
     /// VM state check started after `WaitVM` failed.
     vm_probe: Option<ProbeFuture>,
+    /// Graceful shutdowns waiting for the guest to halt. Signalled when
+    /// `WaitVM` succeeds and dropped, failing the waits, when it fails.
     halt_waiters: Vec<mesh::OneshotSender<()>>,
     /// Outstanding `WaitGuestReset` long-poll.
     guest_reset: Option<mesh_rpc::client::Call<vmservice::WaitGuestResetResponse>>,
@@ -275,6 +294,9 @@ struct WorkerActor {
     /// Staging directories of failed or abandoned saves, removed again once
     /// `openvmm.exe` has exited.
     abandoned_staging: Arc<Mutex<Vec<PathBuf>>>,
+    /// The one operation being run. `poll_wake` reads no further requests
+    /// while it is set; it is cleared only by `finish_op` and
+    /// `abort_in_flight`, which both answer its caller.
     in_flight: Option<InFlight>,
     /// Cancel requests for operations that are still queued.
     cancelled: BTreeSet<OpId>,
@@ -282,7 +304,11 @@ struct WorkerActor {
     trace: Arc<VmTrace>,
     /// Removes the RPC endpoint and runtime directory when dropped.
     runtime: RuntimeDirGuard,
+    /// Operations in submission order. Read only while no operation is in
+    /// flight.
     req_rx: mesh::Receiver<WorkerRpc>,
+    /// Cancel and destroy requests. Read at any time, ahead of everything
+    /// else.
     control_rx: mesh::Receiver<WorkerControl>,
 }
 
@@ -361,6 +387,29 @@ impl WorkerActor {
         }
     }
 
+    /// Returns the next event for `run` to handle.
+    ///
+    /// Each call polls every pending source, so each one that is not ready
+    /// registers `cx`'s waker and any of them can wake the actor. The first
+    /// ready source wins and later ones are left for the next call, which
+    /// `run` makes right after handling the event. The order matters:
+    ///
+    /// 1. Control requests come first, so a cancel or destroy wins over an
+    ///    operation that completes at the same time.
+    /// 2. Process exit comes before `WaitVM`. A dead `openvmm.exe` also fails
+    ///    `WaitVM`; handling the exit first clears `wait_vm`, so that failure
+    ///    is not taken for a VM failure.
+    /// 3. `WaitVM` comes before the in-flight operation. When a guest halt
+    ///    and a completion are ready together, `on_wait_vm` still sees the
+    ///    operation in flight and defers the halt, so the halt event follows
+    ///    the completion in sequence order. It also releases the halt
+    ///    waiters a graceful shutdown is blocked on.
+    /// 4. The VM state probe, which exists only after `WaitVM` failed.
+    /// 5. The `WaitGuestReset` and `WaitIcStatusChange` long-polls. They only
+    ///    report guest events and never change the actor's VM state.
+    /// 6. The in-flight operation, or else the next request. Requests are
+    ///    read only while no operation is in flight, so operations run one at
+    ///    a time in submission order and `begin_op` never replaces one.
     fn poll_wake(&mut self, cx: &mut Context<'_>) -> Poll<Wake> {
         if self.status.control_open {
             if let Poll::Ready(msg) = self.control_rx.poll_next_unpin(cx) {
@@ -436,6 +485,8 @@ impl WorkerActor {
     }
 
     fn begin_op(&mut self, rpc: Rpc<(OpId, WorkerOp), Result<u64, OpError>>) {
+        // `poll_wake` reads requests only while no operation is in flight.
+        assert!(self.in_flight.is_none(), "operation already in flight");
         let ((op_id, op), rpc) = rpc.split();
         self.status.last_dequeued = op_id;
         if self.take_cancelled(op_id) {
