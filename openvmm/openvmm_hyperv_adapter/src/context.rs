@@ -5,9 +5,10 @@
 //!
 //! `createContext` returns an [`AdapterContext`] to the host as an opaque
 //! `OpenVmmHyperVContext`. Every worker, trace, and runtime thread created
-//! from the context holds a reference to it. The adapter keeps no global state
-//! of its own, so once `closeContext` succeeds for every context, the host can
-//! unload the DLL.
+//! from the context holds a reference to it. Apart from the passive debugger
+//! tables in `crate::debug`, the adapter keeps no global state of its own, so
+//! once `closeContext` succeeds for every context, the host can unload the
+//! DLL.
 
 use crate::magic::HandleKind;
 use crate::magic::HandleMagic;
@@ -39,6 +40,7 @@ impl AdapterContext {
     /// Creates a context and registers the host's ETW provider for it.
     /// Returns an `Arc` because the host's handle is a reference to it.
     pub fn new(host: &HostProvider) -> Arc<Self> {
+        crate::debug::context_created();
         Arc::new(Self {
             magic: HandleMagic::new(HandleKind::Context),
             etw: HostEtw::new(host),
@@ -56,6 +58,12 @@ impl AdapterContext {
     /// Succeeds only when the context has no workers and no threads left.
     pub fn join_stopped(&self) -> Result<(), CloseError> {
         self.runtime.join_stopped(&self.etw)
+    }
+}
+
+impl Drop for AdapterContext {
+    fn drop(&mut self) {
+        crate::debug::context_dropped();
     }
 }
 

@@ -9,13 +9,15 @@
 //! worker and drives it over TTRPC on a Win32 `AF_UNIX` socket
 //! (`openvmm_ttrpc_vmservice`). It connects COM1 and COM2 to the host's named
 //! pipes. All state lives in host-owned contexts, so the host can unload the
-//! DLL after it closes them.
+//! DLL after it closes them. The debugger tables (`debug`) are passive memory
+//! and do not change that.
 
 #![cfg(windows)]
 
 pub mod abi;
 mod config;
 mod context;
+mod debug;
 mod error;
 mod hcs_schema;
 mod magic;

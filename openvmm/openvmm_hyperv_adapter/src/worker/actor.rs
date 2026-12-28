@@ -32,6 +32,7 @@ use super::types::WorkerEventCallback;
 use super::types::WorkerEventKind;
 use super::types::WorkerOp;
 use crate::config::GuestPowerOp;
+use crate::debug;
 use crate::error::ErrorChain;
 use crate::runtime::spawn_contained;
 use crate::trace::VmTrace;
@@ -292,6 +293,7 @@ impl WorkerActor {
         if self.status.vm_created {
             self.on_vm_created();
         }
+        self.publish_debug();
         let destroy = loop {
             match std::future::poll_fn(|cx| self.poll_wake(cx)).await {
                 Wake::Control(Some(WorkerControl::Cancel(op_id))) => self.cancel(op_id),
@@ -305,10 +307,12 @@ impl WorkerActor {
                 Wake::Request(Some(WorkerRpc::Op(rpc))) => self.begin_op(rpc),
                 // The handle was dropped without `destroy`.
                 Wake::Request(None) => break None,
-            }
+            };
+            self.publish_debug();
         };
 
         self.trace.info("Destroy: tearing down worker");
+        self.set_debug_phase(debug::phase::DESTROYING);
         self.abort_in_flight(AbortReason::Destroyed);
         while let Ok(WorkerRpc::Op(rpc)) = self.req_rx.try_recv() {
             let ((op_id, op), rpc) = rpc.split();
@@ -322,9 +326,64 @@ impl WorkerActor {
             );
         }
         self.event_tx = None;
+        self.publish_debug();
+        let trace = self.trace.clone();
         self.cleanup().await;
+        if let Some(slot) = trace.debug() {
+            slot.set_phase(debug::phase::DESTROYED, debug::now());
+        }
         if let Some(rpc) = destroy {
             rpc.complete(());
+        }
+    }
+
+    /// Copies the actor's status to its debugger slot.
+    fn publish_debug(&self) {
+        let Some(slot) = self.trace.debug() else {
+            return;
+        };
+        let status = &self.status;
+        let ic = self.ic_cache.get();
+        let mut bits = slot.flags.load(Ordering::Relaxed) & debug::flags::EXIT_CODE;
+        for (set, bit) in [
+            (status.vm_created, debug::flags::VM_CREATED),
+            (status.process_exited, debug::flags::PROCESS_EXITED),
+            (status.halted, debug::flags::HALTED),
+            (status.expected_stop, debug::flags::EXPECTED_STOP),
+            (status.needs_teardown, debug::flags::NEEDS_TEARDOWN),
+            (status.control_open, debug::flags::CONTROL_OPEN),
+            (ic.is_some(), debug::flags::IC_VALID),
+            (
+                ic.is_some_and(|ic| ic.kvp_connected),
+                debug::flags::KVP_CONNECTED,
+            ),
+            (
+                ic.is_some_and(|ic| ic.shutdown_connected),
+                debug::flags::SHUTDOWN_CONNECTED,
+            ),
+        ] {
+            if set {
+                bits |= bit;
+            }
+        }
+        slot.flags.store(bits, Ordering::Relaxed);
+        if let Some(ic) = ic {
+            slot.heartbeat
+                .store(ic.heartbeat.status as u32, Ordering::Relaxed);
+            slot.app_state
+                .store(ic.heartbeat.app_state as u32, Ordering::Relaxed);
+        }
+        slot.ic_generation
+            .store(self.ic_generation, Ordering::Relaxed);
+        slot.guest_resets
+            .store(self.guest_resets_seen as u32, Ordering::Relaxed);
+        slot.sequence
+            .store(status.next_sequence - 1, Ordering::Relaxed);
+    }
+
+    fn set_debug_phase(&self, phase: u32) {
+        if let Some(slot) = self.trace.debug() {
+            slot.set_phase(phase, debug::now());
         }
     }
 
@@ -386,6 +445,15 @@ impl WorkerActor {
     /// Traces `err` and completes the operation with it.
     fn fail_op(&self, rpc: Rpc<(), Result<u64, OpError>>, err: OpError) {
         self.trace.error(ErrorChain(&err));
+        if let Some(slot) = self.trace.debug() {
+            let (op_id, op) = match &err {
+                OpError::Aborted { op_id, op, .. }
+                | OpError::Rejected { op_id, op, .. }
+                | OpError::Failed { op_id, op, .. } => (*op_id, *op),
+                OpError::ActorEnded { op_id } => (*op_id, "?"),
+            };
+            slot.end_op(op_id, op, err.hr(), debug::now());
+        }
         rpc.complete(Err(err));
     }
 
@@ -414,6 +482,14 @@ impl WorkerActor {
             .info(format_args!("Op {op_id}: {} begin", op.name()));
         match self.build_op(&op) {
             Ok(fut) => {
+                if let Some(slot) = self.trace.debug() {
+                    slot.begin_op(
+                        op_id,
+                        op.name(),
+                        debug::now(),
+                        op.timeout().as_millis() as u64,
+                    );
+                }
                 let fut = with_op_timeout(&self.driver, op.timeout(), fut);
                 self.in_flight = Some(InFlight {
                     op_id,
@@ -588,6 +664,9 @@ impl WorkerActor {
             "Op {op_id}: {} completed (#{sequence})",
             op.name()
         ));
+        if let Some(slot) = self.trace.debug() {
+            slot.end_op(op_id, op.name(), 0, debug::now());
+        }
         rpc.complete(Ok(sequence));
     }
 
@@ -797,6 +876,11 @@ impl WorkerActor {
         );
         self.trace
             .info(format_args!("openvmm.exe exited (exit code: {exit_code})"));
+        if let (Some(slot), Some(code)) = (self.trace.debug(), exit_code.0) {
+            slot.exit_code.store(code, Ordering::Relaxed);
+            slot.flags
+                .fetch_or(debug::flags::EXIT_CODE, Ordering::Relaxed);
+        }
         self.status.vm_created = false;
         self.status.needs_teardown = false;
         self.vm_alive.store(false, Ordering::Release);

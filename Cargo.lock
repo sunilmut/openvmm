@@ -6477,6 +6477,7 @@ dependencies = [
  "guid",
  "mesh",
  "mesh_rpc",
+ "openvmm_hyperv_adapter_debug",
  "openvmm_ttrpc_vmservice",
  "pal",
  "pal_async",
@@ -6491,6 +6492,14 @@ dependencies = [
  "win_etw_provider",
  "windows-result 0.4.0",
  "windows-sys 0.61.0",
+]
+
+[[package]]
+name = "openvmm_hyperv_adapter_debug"
+version = "0.0.0"
+dependencies = [
+ "test_with_tracing",
+ "zerocopy",
 ]
 
 [[package]]
@@ -6510,6 +6519,16 @@ dependencies = [
  "unicycle",
  "unix_socket",
  "windows-sys 0.61.0",
+]
+
+[[package]]
+name = "openvmm_hyperv_dbgext"
+version = "0.0.0"
+dependencies = [
+ "openvmm_hyperv_adapter_debug",
+ "test_with_tracing",
+ "windows 0.62.0",
+ "zerocopy",
 ]
 
 [[package]]

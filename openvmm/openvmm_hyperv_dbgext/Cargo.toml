@@ -1,0 +1,27 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "openvmm_hyperv_dbgext"
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(windows)'.dependencies]
+openvmm_hyperv_adapter_debug.workspace = true
+
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_Debug_Extensions",
+] }
+zerocopy.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+test_with_tracing.workspace = true
+windows = { workspace = true, features = ["Win32_System_Threading"] }
+
+[lints]
+workspace = true

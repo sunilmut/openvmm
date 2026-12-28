@@ -292,6 +292,14 @@ one for each launch.
   launch's `run\<nonce>\` directory, so a later launch does not overwrite
   the log.
 - **Threads:** Each VM's IOCP thread is named `openvmm-hyperv-<VmId>`.
+- **Debugger:** The adapter also keeps its recent state in passive memory
+  tables that it exports as `OPENVMM_HYPERV_DEBUG`. They hold one slot per
+  worker (phase, flags, PID, operation counts, the operation in flight,
+  the last result, paths, and heartbeat) and a ring of the last 512
+  diagnostic messages. Writing them costs a few atomic stores and never
+  blocks; nothing reads them in the process. The
+  [`openvmm_hyperv_dbgext`](../openvmm_hyperv_dbgext/README.md) WinDbg
+  extension decodes them in a live host process or a full dump.
 
 ## Security and isolation
 
@@ -365,6 +373,8 @@ one for each launch.
 - [src/runtime.rs](src/runtime.rs), [src/trace.rs](src/trace.rs), and
   [src/win32.rs](src/win32.rs): per-VM async runtime, ETW diagnostics,
   process launch, and Windows security helpers.
+  [src/debug.rs](src/debug.rs) exports the debugger tables, whose layout is
+  in the `openvmm_hyperv_adapter_debug` crate.
   [Worker tests](src/worker/tests.rs) use a
   [mock VM service](src/worker/test_support.rs).
 

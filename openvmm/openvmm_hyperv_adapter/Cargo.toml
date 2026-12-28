@@ -10,6 +10,7 @@ rust-version.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(windows)'.dependencies]
+openvmm_hyperv_adapter_debug.workspace = true
 openvmm_ttrpc_vmservice.workspace = true
 vmswitch.workspace = true
 

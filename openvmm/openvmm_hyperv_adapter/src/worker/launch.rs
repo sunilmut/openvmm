@@ -421,6 +421,12 @@ impl WorkerLaunchPaths {
         config
             .trace
             .info(format_args!("  SocketPath={}", self.dir_guard.endpoint()));
+        if let Some(slot) = config.trace.debug() {
+            slot.socket_path
+                .set_fmt(format_args!("{}", self.dir_guard.endpoint()));
+            slot.worker_log
+                .set_fmt(format_args!("{}", self.worker_log_path.display()));
+        }
     }
 
     fn log_identity(&self, config: &WorkerConfig) {

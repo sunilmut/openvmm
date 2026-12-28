@@ -45,6 +45,7 @@ pub use types::*;
 
 use crate::config::KvpPool;
 use crate::config::WorkerConfig;
+use crate::debug;
 use crate::error::ErrorChain;
 use crate::trace::VmTrace;
 use crate::win32;
@@ -64,6 +65,7 @@ use rpc::QueryClient;
 use std::os::windows::io::AsHandle as _;
 use std::os::windows::io::OwnedHandle;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::HANDLE;
 
@@ -155,6 +157,10 @@ impl OpenVmmWorker {
         name_suffix: &str,
     ) -> Self {
         let components = ActorComponents::new(&driver, init, on_event, name_suffix);
+        if let Some(slot) = components.trace.debug() {
+            slot.pid.store(process_id, Ordering::Relaxed);
+            slot.set_phase(debug::phase::LAUNCHED, debug::now());
+        }
         Self {
             process_id,
             process_handle: process_handle.map(Arc::new),
@@ -255,6 +261,9 @@ impl OpenVmmWorker {
         submit.last_op_id += 1;
         let op_id = submit.last_op_id;
         let rpc = submit.tx.call(WorkerRpc::Op, (op_id, op));
+        if let Some(slot) = self.trace.debug() {
+            slot.ops_submitted.fetch_add(1, Ordering::Relaxed);
+        }
         let pending = PendingOp {
             op_id,
             rpc,

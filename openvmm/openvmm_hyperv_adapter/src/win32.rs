@@ -18,12 +18,14 @@
 //!   mitigations.
 //! - Polling and wait-only duplication of handles, so that `closeContext` can
 //!   hand the host a runtime thread to wait for.
+//! - The calling thread's ID, recorded with each debugger diagnostic.
 
 // UNSAFETY: Calling Windows C APIs not wrapped directly by `pal::windows`
 // (`WaitNamedPipeW`, `SetSecurityInfo`, `GetSecurityDescriptorDacl`,
 // `GetFileInformationByHandle`, `LookupPrivilegeValueW`, `DuplicateTokenEx`,
 // `AdjustTokenPrivileges`, `WaitForSingleObject`, `GetExitCodeProcess`,
-// `DuplicateHandle`), and converting raw handles to and from owned ones.
+// `DuplicateHandle`, `GetCurrentThreadId`), and converting raw handles to and
+// from owned ones.
 #![expect(unsafe_code)]
 
 use pal::windows::job::Job;
@@ -100,6 +102,7 @@ use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
 use windows_sys::Win32::System::Pipes::NMPWAIT_NOWAIT;
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 use windows_sys::core::HRESULT;
@@ -698,6 +701,12 @@ pub fn create_worker_stderr_log(path: &Path) -> io::Result<std::fs::File> {
     verify_opened(&file, path, ExpectedFile::SingleLinkFile)?;
     file.set_len(0)?;
     Ok(file)
+}
+
+/// Returns the ID of the calling thread.
+pub fn current_thread_id() -> u32 {
+    // SAFETY: `GetCurrentThreadId` has no preconditions.
+    unsafe { GetCurrentThreadId() }
 }
 
 /// Returns whether `object` is signaled, without waiting. The handle needs

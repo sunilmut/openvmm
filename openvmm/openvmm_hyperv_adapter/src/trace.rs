@@ -20,7 +20,10 @@
 //! events.
 
 use crate::context::AdapterContext;
+use crate::debug;
+use crate::debug::DebugSlot;
 use guid::Guid;
+use openvmm_hyperv_adapter_debug::Slot;
 use std::fmt::Display;
 use std::sync::Arc;
 use win_etw_provider::EtwProvider;
@@ -249,18 +252,28 @@ impl HostEtw {
     }
 }
 
-/// Writes events for one VM to its context's provider.
+/// Writes events for one VM to its context's provider and to the debugger
+/// tables.
 pub struct VmTrace {
     /// The VM ID written with each event, or empty for events that belong to
     /// no VM.
     pub vm_id: String,
     context: Arc<AdapterContext>,
+    debug: Option<DebugSlot>,
 }
 
 impl VmTrace {
     /// Creates a trace that writes events for `vm_id` to `context`'s provider.
+    /// A trace for a VM also claims a debugger slot.
     pub fn new(context: Arc<AdapterContext>, vm_id: String) -> Self {
-        Self { vm_id, context }
+        let debug = (!vm_id.is_empty())
+            .then(|| DebugSlot::claim(&vm_id, Arc::as_ptr(&context) as usize))
+            .flatten();
+        Self {
+            vm_id,
+            context,
+            debug,
+        }
     }
 
     /// Returns the context that this trace belongs to.
@@ -268,19 +281,38 @@ impl VmTrace {
         &self.context
     }
 
+    /// Returns the VM's debugger slot, if it got one.
+    pub fn debug(&self) -> Option<&'static Slot> {
+        self.debug.as_ref().map(DebugSlot::slot)
+    }
+
     /// Writes an informational event.
     pub fn info(&self, message: impl Display) {
-        self.context.etw.write(&self.vm_id, Level::INFO, message);
+        self.write(Level::INFO, debug::LEVEL_INFO, message);
     }
 
     /// Writes a warning event.
     pub fn warn(&self, message: impl Display) {
-        self.context.etw.write(&self.vm_id, Level::WARN, message);
+        self.write(Level::WARN, debug::LEVEL_WARN, message);
     }
 
     /// Writes an error event.
     pub fn error(&self, message: impl Display) {
-        self.context.etw.write(&self.vm_id, Level::ERROR, message);
+        self.write(Level::ERROR, debug::LEVEL_ERROR, message);
+    }
+
+    fn write(&self, level: Level, debug_level: u32, message: impl Display) {
+        // Without a slot, the ring entry cannot name the VM, so the text does.
+        if self.debug.is_none() && !self.vm_id.is_empty() {
+            debug::record(
+                None,
+                debug_level,
+                format_args!("[{}] {message}", self.vm_id),
+            );
+        } else {
+            debug::record(self.debug.as_ref(), debug_level, format_args!("{message}"));
+        }
+        self.context.etw.write(&self.vm_id, level, message);
     }
 }
 

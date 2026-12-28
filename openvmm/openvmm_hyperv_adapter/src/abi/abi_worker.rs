@@ -94,7 +94,13 @@ impl AbiWorker {
     /// Converts the worker into the handle returned to the host. The host
     /// owns it until it calls `worker.destroy`.
     pub(super) fn into_handle(self) -> *mut OpenVmmHyperVWorker {
-        Box::into_raw(Box::new(self)).cast()
+        let slot = self.worker.trace().debug();
+        let handle: *mut OpenVmmHyperVWorker = Box::into_raw(Box::new(self)).cast();
+        if let Some(slot) = slot {
+            slot.handle
+                .store(handle as usize as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        handle
     }
 
     /// Returns the worker behind a handle, or `None` if it is null. Fails fast
