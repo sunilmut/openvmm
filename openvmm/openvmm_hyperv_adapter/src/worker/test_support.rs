@@ -201,6 +201,14 @@ impl MockHandlerState {
                 self.counters.save_dirs.lock().push(req.destination_dir);
                 self.hung_saves.push(resp);
             }
+            vmservice::Vm::ResetVm((), resp) => {
+                // Like `openvmm.exe`, a reset returns a halted VM to paused.
+                if self.halted {
+                    self.halted = false;
+                    self.state = vmservice::VmState::Paused;
+                }
+                resp.send(Ok(()));
+            }
             _ => {}
         }
         true
