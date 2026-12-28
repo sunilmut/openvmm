@@ -298,7 +298,8 @@ fn read_fixed_wide_string(buf: &[u16]) -> Result<String, HRESULT> {
 pub enum OpenVmmHyperVEventKind {
     /// The guest halted on its own, or during a host-requested stop that failed.
     GuestHalted = 1,
-    /// The `openvmm.exe` worker process exited.
+    /// The `openvmm.exe` worker process exited. The adapter terminates it with
+    /// exit code 1067 (`ERROR_PROCESS_ABORTED`) when its VM fails.
     WorkerExited = 2,
     /// The guest rebooted; the VM was reset in place and keeps running.
     GuestReset = 3,
