@@ -616,8 +616,8 @@ fn primary_launch_token(token: BorrowedHandle<'_>) -> io::Result<OwnedHandle> {
 /// Spawns `exe_path` with `args` inside a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
 /// Job Object using `pal::windows::process::Builder`, inheriting only `NUL`
 /// (stdin/stdout) and `stderr` (typically a per-launch log file, so no
-/// parent-side reader has to stay alive), with
-/// [`ChildProcessPolicy::Disallow`] and defense-in-depth process mitigations.
+/// parent-side reader has to stay alive), with `DETACHED_PROCESS`,
+/// [`ChildProcessPolicy::Disallow`], and defense-in-depth process mitigations.
 ///
 /// When `worker_token` is `Some`, duplicates it to a Primary token and launches
 /// via `CreateProcessAsUserW` under that token (e.g., Hyper-V's per-VM
@@ -634,16 +634,13 @@ pub fn spawn_worker_process(
 
     let primary_token = worker_token.map(primary_launch_token).transpose()?;
 
-    // TODO: launch with `DETACHED_PROCESS` once `pal::windows::process::Builder`
-    // supports it. Without it, a console-less host such as a Windows service
-    // gives the worker a hidden console and its own `conhost.exe`.
-    //
     // TODO: call `env_clear` and pass only the variables `openvmm.exe` needs.
     // The worker currently inherits the host environment, even when it runs
     // under a per-VM token.
     let mut builder = ProcessBuilder::from_args(exe_path, args);
     builder
         .current_directory(current_dir)
+        .detached_process(true)
         .stdin(Stdio::Null)
         .stdout(Stdio::Null)
         .stderr(Stdio::Handle(stderr))
