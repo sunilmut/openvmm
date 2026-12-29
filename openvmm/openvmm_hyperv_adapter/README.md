@@ -43,7 +43,10 @@ Process and identity boundaries (per VM):
   defined in [the ABI header](include/openvmm_hyperv_abi.h) and implemented in
   [src/abi.rs](src/abi.rs) and [src/abi/](src/abi). Keep the host-side
   declaration in sync with this header and deploy the DLL with a matching
-  host.
+  host. Version 1 is frozen once it first ships with a host. After that, a
+  change to any function signature or structure layout needs a new ABI
+  version; the version check is the only thing that stops an older host from
+  calling through a mismatched table.
 - **Adapter-to-worker boundary:** The DLL and `openvmm.exe` are built from the
   same workspace. Their `mesh_rpc` / `openvmm_ttrpc_vmservice` protocol over
   Win32 `AF_UNIX` TTRPC is private and evolves in lockstep, not as a separate
