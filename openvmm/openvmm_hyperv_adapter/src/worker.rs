@@ -134,8 +134,9 @@ impl OpenVmmWorker {
         let vm_sid = prepare_log_directory(&config)?;
         let paths = WorkerLaunchPaths::new(&config, vm_sid)?;
         paths.log_summary(&config);
+        let create_req = paths.vm_create_request(&config)?;
         let spawned = SpawnedWorker::launch(&config, &paths)?;
-        let start = ActorStart::new(&config, paths, spawned)?;
+        let start = ActorStart::new(&config, paths, spawned, create_req)?;
         Ok(Self::start_actor(
             start.process_id,
             Some(start.process_handle),
@@ -205,11 +206,11 @@ impl OpenVmmWorker {
             driver,
             ActorInit {
                 process_wait: None,
-                job: None,
+                job: launch::ChildKillGuard::new(None, trace.clone()),
                 switch_ports: Vec::new(),
                 create_req: None,
+                runtime: launch::RuntimeDirGuard::endpoint_only(endpoint, trace.clone()),
                 trace,
-                runtime: launch::RuntimeDirGuard::endpoint_only(endpoint),
                 vm_sid: None,
                 watch_guest_reset: true,
             },
