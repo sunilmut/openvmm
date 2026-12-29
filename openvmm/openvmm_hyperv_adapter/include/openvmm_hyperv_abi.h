@@ -13,6 +13,11 @@
 #include <stdint.h>
 #include <windows.h>
 
+// Version 1 is frozen once this header first ships with a host. After that,
+// any change to a function signature or to a structure's layout or meaning
+// needs a new version, so that a host built against an older header fails
+// `OpenVmmHyperVGetApi` with `E_NOINTERFACE` instead of calling through a
+// mismatched function table.
 #define OPENVMM_HYPERV_ABI_VERSION_1 1u
 #define OPENVMM_HYPERV_GET_API_EXPORT_NAME "OpenVmmHyperVGetApi"
 
