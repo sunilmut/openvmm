@@ -374,6 +374,44 @@ fn smbios_config_from_cli(
     })
 }
 
+/// Parses a `--flexiov-umed dll=<path>,clsid=<guid>[,config=<file>]` value.
+#[cfg(windows)]
+fn flexiov_umed_handle(
+    spec: &str,
+    processor_count: u32,
+) -> anyhow::Result<Resource<vm_resource::kind::PciDeviceHandleKind>> {
+    let mut dll_path = None;
+    let mut clsid = None;
+    let mut configuration = Vec::new();
+    for opt in spec.split(',') {
+        let (key, value) = opt.split_once('=').context("expected key=value")?;
+        match key {
+            "dll" => dll_path = Some(value.to_owned()),
+            "clsid" => clsid = Some(value.parse().context("invalid clsid")?),
+            "config" => {
+                configuration = fs_err::read_to_string(value)?
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(String::from)
+                    .collect();
+            }
+            _ => anyhow::bail!("unknown option '{key}'"),
+        }
+    }
+    let vm_id = Guid::new_random();
+    Ok(flexiov_resources::FlexIovUmedHandle {
+        dll_path: dll_path.context("missing dll")?,
+        clsid: clsid.context("missing clsid")?,
+        configuration,
+        instance_id: Guid::new_random(),
+        vm_name: vm_id.to_string(),
+        vm_id,
+        processor_count,
+    }
+    .into_resource())
+}
+
 async fn vm_config_from_command_line(
     spawner: impl Spawn,
     mesh: &VmmMesh,
@@ -1927,6 +1965,23 @@ async fn vm_config_from_command_line(
     }
 
     let mut virtio_devices = Vec::new();
+
+    #[cfg(windows)]
+    for spec in &opt.flexiov_umed {
+        let resource = flexiov_umed_handle(spec, opt.processors)
+            .with_context(|| format!("invalid --flexiov-umed '{spec}'"))?;
+        vpci_devices.push(VpciDeviceConfig {
+            vtl: DeviceVtl::Vtl0,
+            instance_id: Guid::new_random(),
+            resource,
+            vnode: None,
+        });
+    }
+    #[cfg(not(windows))]
+    if !opt.flexiov_umed.is_empty() {
+        anyhow::bail!("--flexiov-umed is only supported on Windows");
+    }
+
     let mut add_virtio_device =
         |bus, resource: Resource<VirtioDeviceHandle>, pcie_devices: &mut Vec<_>| match bus {
             VirtioBusCli::Auto => {

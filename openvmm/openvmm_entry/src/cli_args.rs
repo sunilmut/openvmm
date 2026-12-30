@@ -1101,6 +1101,14 @@ flags:
     #[clap(long)]
     pub mana: Vec<NicConfigCli>,
 
+    /// attach a PCI device emulated by a Hyper-V FlexIOV UMED over VPCI
+    /// (Windows only; experimental)
+    ///
+    /// Format: `dll=<path>,clsid=<guid>[,config=<file>]`, where the optional
+    /// config file holds one UMED configuration string per line.
+    #[clap(long, hide = true)]
+    pub flexiov_umed: Vec<String>,
+
     /// use a specific hypervisor interface, with optional backend-specific
     /// parameters.
     ///

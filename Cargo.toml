@@ -57,8 +57,6 @@ members = [
   "petri/petri-tool",
   "support/sandbox_profiler",
   "vm/devices/get/test_igvm_agent_rpc_server",
-  # FlexIOV UMED host spike; no consumer yet.
-  "vm/devices/flexiov/flexiov_umed",
   "vm/devices/storage/openvmm-img",
   "vm/devices/tpm/tpm_guest_tests",
   "vm/loader/igvmfilegen",
@@ -272,6 +270,8 @@ ipmi_kcs = { path = "vm/devices/chipset/ipmi_kcs" }
 ipmi_protocol = { path = "vm/devices/chipset/ipmi_protocol" }
 firmware_pcat = { path = "vm/devices/firmware/firmware_pcat" }
 firmware_uefi = { path = "vm/devices/firmware/firmware_uefi" }
+flexiov_resources = { path = "vm/devices/flexiov/flexiov_resources" }
+flexiov_umed = { path = "vm/devices/flexiov/flexiov_umed" }
 firmware_uefi_custom_vars = { path = "vm/devices/firmware/firmware_uefi_custom_vars" }
 firmware_uefi_resources = { path = "vm/devices/firmware/firmware_uefi_resources" }
 uefi_nvram_storage = { path = "vm/devices/firmware/uefi_nvram_storage" }

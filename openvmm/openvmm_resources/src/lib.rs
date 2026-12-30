@@ -86,6 +86,8 @@ vm_resource::register_static_resolvers! {
 
     // PCI devices
     cxl::test::resolver::CxlTestDeviceResolver,
+    #[cfg(windows)]
+    flexiov_umed::resolver::FlexIovUmedResolver,
     gdma::resolver::GdmaDeviceResolver,
     nvme::resolver::NvmeControllerResolver,
     nvme_test::resolver::NvmeFaultControllerResolver,

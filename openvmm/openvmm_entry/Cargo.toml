@@ -113,6 +113,7 @@ sandbox.workspace = true
 [target.'cfg(windows)'.dependencies]
 disk_physical.workspace = true
 disk_vhdmp.workspace = true
+flexiov_resources.workspace = true
 vmswitch.workspace = true
 virt_whp.workspace = true
 vmbus_proxy.workspace = true

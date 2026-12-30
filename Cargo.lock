@@ -2353,15 +2353,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "flexiov_resources"
+version = "0.0.0"
+dependencies = [
+ "guid",
+ "mesh",
+ "vm_resource",
+]
+
+[[package]]
 name = "flexiov_umed"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "chipset_device",
+ "flexiov_resources",
+ "guestmem",
  "guid",
+ "inspect",
+ "mesh_rpc",
+ "openvmm_ttrpc_vmservice",
+ "pal_async",
  "parking_lot",
+ "pci_core",
+ "pci_resources",
  "test_with_tracing",
  "thiserror 2.0.16",
+ "tracelimit",
  "tracing",
+ "vm_resource",
+ "vmcore",
  "windows 0.62.0",
  "windows-core 0.62.0",
 ]
@@ -6328,6 +6349,7 @@ dependencies = [
  "disk_physical",
  "disk_vhdmp",
  "firmware_uefi_resources",
+ "flexiov_resources",
  "floppy_resources",
  "framebuffer",
  "fs-err",
@@ -6596,6 +6618,7 @@ dependencies = [
  "disklayer_sqlite",
  "disklayer_vhdx",
  "firmware_uefi",
+ "flexiov_umed",
  "gdma",
  "guest_crash_device",
  "guest_emulation_device",

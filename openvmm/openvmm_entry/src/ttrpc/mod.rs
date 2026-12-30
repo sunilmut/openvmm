@@ -3906,7 +3906,39 @@ async fn build_pci_device(
         }
         Kind::Nvme(nvme) => build_nvme_controller(nvme, registry).await?,
         Kind::Vfio(vfio) => build_vfio_device(vfio, iommufds)?,
+        Kind::FlexiovUmed(umed) => build_flexiov_umed_device(umed)?,
     })
+}
+
+#[cfg(windows)]
+fn build_flexiov_umed_device(
+    umed: vmservice::FlexIovUmedDevice,
+) -> anyhow::Result<Resource<PciDeviceHandleKind>> {
+    let vmservice::FlexIovUmedDevice {
+        dll_path,
+        clsid,
+        configuration,
+        vm_name,
+        vm_id,
+        processor_count,
+    } = umed;
+    Ok(flexiov_resources::FlexIovUmedHandle {
+        dll_path,
+        clsid: clsid.parse().context("invalid UMED CLSID")?,
+        configuration,
+        instance_id: Guid::new_random(),
+        vm_name,
+        vm_id: vm_id.parse().context("invalid VM ID")?,
+        processor_count,
+    }
+    .into_resource())
+}
+
+#[cfg(not(windows))]
+fn build_flexiov_umed_device(
+    _umed: vmservice::FlexIovUmedDevice,
+) -> anyhow::Result<Resource<PciDeviceHandleKind>> {
+    anyhow::bail!("FlexIOV UMED devices are only supported on Windows")
 }
 
 /// Builds a VFIO-assigned host PCI device resource from the proto `VfioDevice`.

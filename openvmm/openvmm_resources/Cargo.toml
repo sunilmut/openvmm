@@ -127,6 +127,7 @@ virt_kvm = { workspace = true, optional = true }
 virt_mshv = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
+flexiov_umed.workspace = true
 net_dio.workspace = true
 virt_whp = { workspace = true, optional = true }
 

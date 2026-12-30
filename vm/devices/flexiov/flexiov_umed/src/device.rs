@@ -218,6 +218,11 @@ pub struct UmedDevice {
     initialized: bool,
 }
 
+// SAFETY: UMEDs are free-threaded in-process COM servers; vmwp calls them
+// from arbitrary threads, so their interface pointers may move across
+// threads.
+unsafe impl Send for UmedDevice {}
+
 impl UmedDevice {
     /// Loads the UMED DLL at `path` and creates an instance of `clsid`.
     ///

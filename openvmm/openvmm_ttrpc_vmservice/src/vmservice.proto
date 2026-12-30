@@ -373,6 +373,8 @@ message PcieDeviceKind {
         NvmeConfig   nvme   = 2;
         // A host PCI device assigned to the guest via VFIO.
         VfioDevice   vfio   = 3;
+        // A Windows FlexIOV UMED device.
+        FlexIovUmedDevice flexiov_umed = 4;
     }
 }
 
@@ -666,6 +668,23 @@ message VfioDevice {
     // unavailable iommufd support are errors, not a fallback to legacy VFIO.
     // Applies to both boot-time attachment and AddPcieDevice.
     optional string iommufd_id = 3;
+}
+
+// A Windows PCI device emulated by a Hyper-V FlexIOV user mode emulator
+// (UMED) loaded into the VMM process.
+message FlexIovUmedDevice {
+    // Path to the UMED DLL.
+    string dll_path = 1;
+    // The UMED's COM class ID.
+    string clsid = 2;
+    // UMED-specific configuration strings.
+    repeated string configuration = 3;
+    // VM name reported to the UMED. Azure sets this to the container ID.
+    string vm_name = 4;
+    // VM ID reported to the UMED.
+    string vm_id = 5;
+    // Processor count reported to the UMED.
+    uint32 processor_count = 6;
 }
 
 // A host iommufd context for Linux VFIO cdev assignment. This does not

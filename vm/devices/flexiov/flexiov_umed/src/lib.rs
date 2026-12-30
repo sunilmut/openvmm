@@ -17,7 +17,9 @@
 
 mod bindings;
 mod device;
+pub mod pci;
 mod platform;
+pub mod resolver;
 
 pub use device::BAR_COUNT;
 pub use device::BarSelector;
