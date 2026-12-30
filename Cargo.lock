@@ -2366,6 +2366,7 @@ name = "flexiov_umed"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chipset_device",
  "flexiov_resources",
  "guestmem",
@@ -2377,6 +2378,7 @@ dependencies = [
  "parking_lot",
  "pci_core",
  "pci_resources",
+ "power_resources",
  "test_with_tracing",
  "thiserror 2.0.16",
  "tracelimit",

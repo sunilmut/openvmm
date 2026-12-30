@@ -13,6 +13,7 @@
 use crate::BAR_COUNT;
 use crate::BarSelector;
 use crate::CriticalErrorKind;
+use crate::DeviceDetails;
 use crate::FiovPlatform;
 use crate::UmedDevice;
 use crate::UmedError;
@@ -37,6 +38,8 @@ use pci_core::spec::hwid::ClassCode;
 use pci_core::spec::hwid::HardwareIds;
 use pci_core::spec::hwid::ProgrammingInterface;
 use pci_core::spec::hwid::Subclass;
+use power_resources::PowerRequest;
+use power_resources::PowerRequestClient;
 use std::path::Path;
 use std::sync::Arc;
 use thiserror::Error;
@@ -60,6 +63,8 @@ pub struct FlexIovPciDeviceConfig<'a> {
     pub configuration: &'a [String],
     /// VM metadata reported to the UMED.
     pub vm_info: VmInformation,
+    /// Client for powering off or crashing the VM on fatal UMED errors.
+    pub power_request: PowerRequestClient,
 }
 
 /// An error creating a [`FlexIovPciDevice`].
@@ -76,6 +81,9 @@ pub enum NewDeviceError {
         /// The probed BAR value.
         probed: u32,
     },
+    /// The UMED reported a different device after being reinitialized.
+    #[error("UMED device details changed after reinitialization")]
+    DetailsChanged,
 }
 
 /// A PCI device emulated by a FlexIOV UMED.
@@ -84,12 +92,23 @@ pub struct FlexIovPciDevice {
     cfg_space: ConfigSpaceType0Emulator,
     #[inspect(skip)]
     umed: UmedDevice,
+    /// False if the UMED failed to reinitialize after a reset.
+    umed_ready: bool,
     running: bool,
+    #[inspect(skip)]
+    platform: Arc<Platform>,
+    #[inspect(skip)]
+    vm_info: VmInformation,
+    #[inspect(skip)]
+    configuration: Vec<String>,
+    #[inspect(skip)]
+    details: DeviceDetails,
 }
 
 struct Platform {
     guest_memory: GuestMemory,
     msi: MsiTarget,
+    power_request: PowerRequestClient,
 }
 
 impl FiovPlatform for Platform {
@@ -107,6 +126,12 @@ impl FiovPlatform for Platform {
 
     fn signal_critical_error(&self, kind: CriticalErrorKind) {
         tracelimit::error_ratelimited!(?kind, "UMED critical error");
+        // Hyper-V powers off the VM for unrecoverable errors and pauses it
+        // for recoverable ones. OpenVMM has no critical pause state, so a
+        // recoverable error leaves the VM running.
+        if kind == CriticalErrorKind::Unrecoverable {
+            self.power_request.power_request(PowerRequest::PowerOff);
+        }
     }
 
     fn clear_critical_error(&self, kind: CriticalErrorKind) {
@@ -115,11 +140,27 @@ impl FiovPlatform for Platform {
 
     fn initiate_machine_check(&self, reason: &str) {
         tracelimit::error_ratelimited!(reason, "UMED requested a machine check");
+        // Hyper-V injects a machine check so the guest bugchecks. OpenVMM
+        // cannot inject one, so crash the VM instead.
+        self.power_request
+            .power_request(PowerRequest::TripleFault { vp: 0 });
     }
 }
 
 fn bar_len(mask: u64) -> u64 {
     (!mask).wrapping_add(1)
+}
+
+/// Initializes and configures a loaded or torn-down UMED.
+fn initialize_umed(
+    umed: &mut UmedDevice,
+    platform: &Arc<Platform>,
+    vm_info: &VmInformation,
+    configuration: &[String],
+) -> Result<DeviceDetails, NewDeviceError> {
+    umed.initialize(platform.clone(), vm_info.clone())?;
+    umed.set_configuration(configuration)?;
+    Ok(umed.device_details()?)
 }
 
 /// Builds the BAR layout from the UMED's probed BAR values.
@@ -182,11 +223,10 @@ impl FlexIovPciDevice {
         let platform = Arc::new(Platform {
             guest_memory: dma_target.guest_memory().clone(),
             msi: dma_target.msi_target().clone(),
+            power_request: config.power_request,
         });
         let mut umed = UmedDevice::load(config.dll_path, config.clsid)?;
-        umed.initialize(platform, config.vm_info)?;
-        umed.set_configuration(config.configuration)?;
-        let details = umed.device_details()?;
+        let details = initialize_umed(&mut umed, &platform, &config.vm_info, config.configuration)?;
         tracing::info!(?details, "UMED device details");
         let bars = device_bars(&details.probed_bars, register_mmio)?;
         let pnp = details.pnp_id;
@@ -208,11 +248,44 @@ impl FlexIovPciDevice {
         Ok(Self {
             cfg_space,
             umed,
+            umed_ready: true,
             running: false,
+            platform,
+            vm_info: config.vm_info,
+            configuration: config.configuration.to_vec(),
+            details,
         })
     }
 
+    /// Tears down and reinitializes the UMED, as Hyper-V does on VM reset.
+    fn reinitialize_umed(&mut self) -> Result<(), NewDeviceError> {
+        self.umed_ready = false;
+        if let Err(err) = self.umed.teardown() {
+            tracing::warn!(
+                error = &err as &dyn std::error::Error,
+                "UMED teardown failed during reset"
+            );
+        }
+        let details = initialize_umed(
+            &mut self.umed,
+            &self.platform,
+            &self.vm_info,
+            &self.configuration,
+        )?;
+        // The BARs and PCI identity are fixed when the device is created.
+        if details != self.details {
+            tracing::error!(old = ?self.details, new = ?details, "UMED details changed");
+            return Err(NewDeviceError::DetailsChanged);
+        }
+        self.umed_ready = true;
+        tracing::info!("UMED reinitialized after reset");
+        Ok(())
+    }
+
     fn read_umed_config(&self, offset: u16) -> u32 {
+        if !self.umed_ready {
+            return !0;
+        }
         self.umed.read_config(offset).unwrap_or_else(|err| {
             tracelimit::warn_ratelimited!(
                 offset,
@@ -224,6 +297,9 @@ impl FlexIovPciDevice {
     }
 
     fn write_umed_config(&self, offset: u16, value: ByteEnabledDwordWrite) {
+        if !self.umed_ready {
+            return;
+        }
         let value = if value.is_full() {
             value.merge(0)
         } else {
@@ -254,7 +330,7 @@ impl FlexIovPciDevice {
 
 impl ChangeDeviceState for FlexIovPciDevice {
     fn start(&mut self) {
-        if self.running {
+        if self.running || !self.umed_ready {
             return;
         }
         match self.umed.start() {
@@ -279,7 +355,20 @@ impl ChangeDeviceState for FlexIovPciDevice {
     }
 
     async fn reset(&mut self) {
+        assert!(!self.running, "reset while running");
         self.cfg_space.reset();
+        // Like Hyper-V, re-create the emulator state rather than relying on
+        // the UMED to reset itself. If that fails the device is unusable, so
+        // power off the VM, as a failed Hyper-V device reset would.
+        if let Err(err) = self.reinitialize_umed() {
+            tracing::error!(
+                error = &err as &dyn std::error::Error,
+                "failed to reinitialize UMED after reset, powering off"
+            );
+            self.platform
+                .power_request
+                .power_request(PowerRequest::PowerOff);
+        }
     }
 
     async fn teardown(mut self) {
@@ -308,6 +397,10 @@ impl MmioIntercept for FlexIovPciDevice {
         let Some((bar, offset)) = self.cfg_space.find_bar(addr) else {
             return IoResult::Err(IoError::InvalidRegister);
         };
+        if !self.umed_ready {
+            data.fill(!0);
+            return IoResult::Ok;
+        }
         if let Err(err) = self.umed.read_bar(BarSelector::Bar(bar), offset, data) {
             tracelimit::warn_ratelimited!(
                 bar,
@@ -324,6 +417,9 @@ impl MmioIntercept for FlexIovPciDevice {
         let Some((bar, offset)) = self.cfg_space.find_bar(addr) else {
             return IoResult::Err(IoError::InvalidRegister);
         };
+        if !self.umed_ready {
+            return IoResult::Ok;
+        }
         if let Err(err) = self.umed.write_bar(BarSelector::Bar(bar), offset, data) {
             tracelimit::warn_ratelimited!(
                 bar,
@@ -384,5 +480,41 @@ impl SaveRestore for FlexIovPciDevice {
 
     fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
         match state {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parking_lot::Mutex;
+    use test_with_tracing::test;
+
+    fn platform() -> (Platform, Arc<Mutex<Vec<PowerRequest>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let platform = Platform {
+            guest_memory: GuestMemory::empty(),
+            msi: MsiTarget::disconnected(),
+            power_request: {
+                let requests = requests.clone();
+                (move |req| requests.lock().push(req)).into()
+            },
+        };
+        (platform, requests)
+    }
+
+    #[test]
+    fn critical_errors_drive_power_requests() {
+        let (platform, requests) = platform();
+        platform.signal_critical_error(CriticalErrorKind::Recoverable);
+        platform.clear_critical_error(CriticalErrorKind::Recoverable);
+        platform.signal_critical_error(CriticalErrorKind::Unknown(7));
+        assert!(requests.lock().is_empty());
+
+        platform.signal_critical_error(CriticalErrorKind::Unrecoverable);
+        platform.initiate_machine_check("test");
+        assert_eq!(
+            *requests.lock(),
+            [PowerRequest::PowerOff, PowerRequest::TripleFault { vp: 0 }]
+        );
     }
 }

@@ -37,6 +37,7 @@ fn main() -> anyhow::Result<()> {
                         vm_name: vm_name.clone(),
                         vm_id: vm_id.clone(),
                         processor_count: processors.parse().context("invalid processor count")?,
+                        instance_id: instance_id.to_string(),
                     },
                 )),
             }),
