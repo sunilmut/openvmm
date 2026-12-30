@@ -1267,6 +1267,7 @@ impl WorkerConfig {
                             vm_name: self.trace.vm_id.clone(),
                             vm_id: self.trace.vm_id.clone(),
                             processor_count: self.processor_count,
+                            instance_id: dev.instance_id.to_string(),
                         },
                     )),
                 }),

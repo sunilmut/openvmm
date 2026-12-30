@@ -1168,6 +1168,7 @@ fn flexiov_device_is_sent_as_a_vpci_umed() {
             assert_eq!(umed.configuration, ["QUEUECOUNT=2", "NAMESPACE=MDC"]);
             assert_eq!(umed.vm_id, VM_ID);
             assert_eq!(umed.processor_count, PROCESSOR_COUNT);
+            assert_eq!(umed.instance_id, FLEXIOV_INSTANCE);
         }
         other => panic!("unexpected VPCI device: {other:?}"),
     }

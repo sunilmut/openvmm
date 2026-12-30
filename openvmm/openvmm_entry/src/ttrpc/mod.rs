@@ -3941,12 +3941,18 @@ fn build_flexiov_umed_device(
         vm_name,
         vm_id,
         processor_count,
+        instance_id,
     } = umed;
+    let instance_id = if instance_id.is_empty() {
+        Guid::new_random()
+    } else {
+        instance_id.parse().context("invalid UMED instance ID")?
+    };
     Ok(flexiov_resources::FlexIovUmedHandle {
         dll_path,
         clsid: clsid.parse().context("invalid UMED CLSID")?,
         configuration,
-        instance_id: Guid::new_random(),
+        instance_id,
         vm_name,
         vm_id: vm_id.parse().context("invalid VM ID")?,
         processor_count,

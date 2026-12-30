@@ -378,6 +378,7 @@ fn smbios_config_from_cli(
 #[cfg(windows)]
 fn flexiov_umed_handle(
     spec: &str,
+    instance_id: Guid,
     processor_count: u32,
 ) -> anyhow::Result<Resource<vm_resource::kind::PciDeviceHandleKind>> {
     let mut dll_path = None;
@@ -404,7 +405,7 @@ fn flexiov_umed_handle(
         dll_path: dll_path.context("missing dll")?,
         clsid: clsid.context("missing clsid")?,
         configuration,
-        instance_id: Guid::new_random(),
+        instance_id,
         vm_name: vm_id.to_string(),
         vm_id,
         processor_count,
@@ -1968,11 +1969,12 @@ async fn vm_config_from_command_line(
 
     #[cfg(windows)]
     for spec in &opt.flexiov_umed {
-        let resource = flexiov_umed_handle(spec, opt.processors)
+        let instance_id = Guid::new_random();
+        let resource = flexiov_umed_handle(spec, instance_id, opt.processors)
             .with_context(|| format!("invalid --flexiov-umed '{spec}'"))?;
         vpci_devices.push(VpciDeviceConfig {
             vtl: DeviceVtl::Vtl0,
-            instance_id: Guid::new_random(),
+            instance_id,
             resource,
             vnode: None,
         });

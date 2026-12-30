@@ -695,6 +695,9 @@ message FlexIovUmedDevice {
     string vm_id = 5;
     // Processor count reported to the UMED.
     uint32 processor_count = 6;
+    // Device instance ID reported to the UMED. This should match the VPCI
+    // instance ID. If empty, a random ID is used.
+    string instance_id = 7;
 }
 
 // A host iommufd context for Linux VFIO cdev assignment. This does not
