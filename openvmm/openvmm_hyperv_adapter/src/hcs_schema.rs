@@ -154,6 +154,22 @@ pub struct HcsDevices {
     pub network_adapters: BTreeMap<String, HcsNetworkAdapter>,
     /// Hyper-V socket settings.
     pub hv_socket: Option<HcsHvSocket>,
+    /// Map of FlexIOV device key (instance GUID) to device config.
+    pub flexible_iov: BTreeMap<String, HcsFlexibleIoDevice>,
+}
+
+/// HCS `Devices.FlexibleIov[name]`: a PCI device emulated by a FlexIOV user
+/// mode emulator (UMED).
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct HcsFlexibleIoDevice {
+    /// COM class ID of the emulator.
+    pub emulator_id: Option<String>,
+    /// Where the emulator runs: `Internal` (in the VM worker process, the
+    /// default), `External`, or `ExternalRestricted`.
+    pub hosting_model: Option<String>,
+    /// Emulator-specific configuration strings.
+    pub configuration: Vec<String>,
 }
 
 /// HCS `Devices.HvSocket`.

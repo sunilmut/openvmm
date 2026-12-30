@@ -1124,3 +1124,22 @@ fn open_worker_image_blocks_writes_and_renames() {
         Some(SPEC_ERROR_SHARING_VIOLATION)
     );
 }
+
+// Test: The in-box ShellLink class, registered with a REG_EXPAND_SZ path, and
+// a class ID that is not registered.
+// Expected: The registered path is expanded to an absolute DLL path, and the
+// unregistered class reports not found.
+#[test]
+fn inproc_server_path_reads_machine_registration() {
+    let shell_link: guid::Guid = guid::guid!("00021401-0000-0000-c000-000000000046");
+    let missing: guid::Guid = guid::guid!("0badc0de-1111-2222-3333-444444444444");
+
+    let path = inproc_server_path(&shell_link).expect("ShellLink is registered");
+
+    assert!(path.is_absolute(), "{}", path.display());
+    assert!(!path.to_string_lossy().contains('%'), "{}", path.display());
+    assert_eq!(
+        inproc_server_path(&missing).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+}

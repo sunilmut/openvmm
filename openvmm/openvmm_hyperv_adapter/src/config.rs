@@ -35,6 +35,8 @@ use thiserror::Error;
 const PLAIN_GUID_LEN: usize = 36;
 /// Most synthetic NICs accepted from one HCS document.
 const MAX_NIC_COUNT: usize = 64;
+/// Most FlexIOV devices accepted from one HCS document.
+const MAX_FLEXIOV_COUNT: usize = 16;
 /// Most SCSI disks accepted from one HCS document: one per 8-bit LUN, because
 /// the OpenVMM server attaches every disk to one controller.
 const MAX_SCSI_DISKS: usize = u8::MAX as usize + 1;
@@ -279,6 +281,45 @@ pub enum ConfigError {
         /// Port GUID.
         port_id: Guid,
     },
+    /// A FlexIOV device key or `EmulatorId` is not a valid GUID.
+    #[error("invalid FlexibleIov '{key}' {field}")]
+    FlexIovGuid {
+        /// Device key in `Devices.FlexibleIov`.
+        key: String,
+        /// Field name.
+        field: &'static str,
+        /// Why parsing failed.
+        #[source]
+        source: GuidError,
+    },
+    /// A FlexIOV device asks for an out-of-process emulator.
+    #[error("FlexibleIov '{key}' HostingModel '{model}' is not supported (expected Internal)")]
+    UnsupportedFlexIovHostingModel {
+        /// Device key in `Devices.FlexibleIov`.
+        key: String,
+        /// Requested hosting model.
+        model: String,
+    },
+    /// A FlexIOV emulator has no usable machine-wide COM registration.
+    #[error("FlexibleIov '{key}' emulator {emulator_id} is not registered")]
+    FlexIovEmulatorNotRegistered {
+        /// Device key in `Devices.FlexibleIov`.
+        key: String,
+        /// Emulator class ID.
+        emulator_id: Guid,
+        /// Why the lookup failed.
+        #[source]
+        source: io::Error,
+    },
+    /// A FlexIOV emulator is registered with a relative or non-UTF-8 path.
+    #[error("FlexibleIov '{key}' emulator DLL path must be an absolute UTF-8 path")]
+    FlexIovDllPath {
+        /// Device key in `Devices.FlexibleIov`.
+        key: String,
+    },
+    /// The HCS document has more FlexIOV devices than supported.
+    #[error("too many FlexibleIov devices (max {MAX_FLEXIOV_COUNT})")]
+    TooManyFlexIovDevices,
 }
 
 /// Validates that `vm_id` is a GUID without braces.
@@ -437,6 +478,20 @@ pub struct NicConfig {
     pub port_id: Guid,
 }
 
+/// PCI device emulated by an in-process FlexIOV user mode emulator (UMED)
+/// and exposed to the guest over VPCI.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct FlexIovDeviceConfig {
+    /// Guest-visible VPCI instance ID.
+    pub instance_id: Guid,
+    /// Emulator COM class ID.
+    pub emulator_id: Guid,
+    /// Absolute path to the emulator DLL, from its COM registration.
+    pub dll_path: PathBuf,
+    /// Emulator-specific configuration strings.
+    pub configuration: Vec<String>,
+}
+
 /// Optional SMBIOS Type 1 (System Information) overrides from HCS `Chipset`.
 ///
 /// A `None` field keeps the OpenVMM default for that string.
@@ -490,6 +545,8 @@ pub struct WorkerConfig {
     pub smbios_system: Option<SmbiosSystemConfig>,
     /// Synthetic VMBus NICs attached to Hyper-V VMSwitch DIO ports.
     pub nics: Vec<NicConfig>,
+    /// FlexIOV UMED devices exposed over VPCI.
+    pub flexiov_devices: Vec<FlexIovDeviceConfig>,
     /// Optional default Hyper-V socket bind SDDL for this VM.
     pub hvsocket_bind_sddl: Option<String>,
     /// Optional default Hyper-V socket connect SDDL for this VM.
@@ -819,6 +876,64 @@ impl NicConfig {
     }
 }
 
+impl FlexIovDeviceConfig {
+    /// Converts the HCS FlexIOV devices, finding each emulator DLL with
+    /// `resolve_dll`.
+    ///
+    /// Only in-process (`Internal`) emulators are supported, because
+    /// `openvmm.exe` loads the emulator itself.
+    fn list_from_hcs(
+        devices: BTreeMap<String, hcs_schema::HcsFlexibleIoDevice>,
+        resolve_dll: impl Fn(&Guid) -> io::Result<PathBuf>,
+    ) -> Result<Vec<Self>, ConfigError> {
+        if devices.len() > MAX_FLEXIOV_COUNT {
+            return Err(ConfigError::TooManyFlexIovDevices);
+        }
+
+        devices
+            .into_iter()
+            .map(|(key, device)| {
+                let flexiov_guid =
+                    |field: &'static str, source: GuidError| ConfigError::FlexIovGuid {
+                        key: key.clone(),
+                        field,
+                        source,
+                    };
+                let instance_id =
+                    parse_non_zero_guid(key.trim()).map_err(|e| flexiov_guid("key", e))?;
+                let emulator_id =
+                    parse_non_zero_guid(trimmed(device.emulator_id.as_deref()).unwrap_or_default())
+                        .map_err(|e| flexiov_guid("EmulatorId", e))?;
+                if let Some(model) = trimmed(device.hosting_model.as_deref()) {
+                    if !model.eq_ignore_ascii_case("Internal") {
+                        return Err(ConfigError::UnsupportedFlexIovHostingModel {
+                            key,
+                            model: model.to_owned(),
+                        });
+                    }
+                }
+                let dll_path = resolve_dll(&emulator_id).map_err(|source| {
+                    ConfigError::FlexIovEmulatorNotRegistered {
+                        key: key.clone(),
+                        emulator_id,
+                        source,
+                    }
+                })?;
+                if !dll_path.is_absolute() || dll_path.to_str().is_none() {
+                    return Err(ConfigError::FlexIovDllPath { key });
+                }
+
+                Ok(Self {
+                    instance_id,
+                    emulator_id,
+                    dll_path,
+                    configuration: device.configuration,
+                })
+            })
+            .collect()
+    }
+}
+
 impl WorkerConfig {
     /// Builds a validated [`WorkerConfig`] by combining host-controlled launch
     /// parameters with a UTF-8 Windows HCS `ComputeSystem` JSON document. The
@@ -857,6 +972,8 @@ impl WorkerConfig {
         let com2_pipe_path = com_pipe_from_hcs(&devices, "1");
         let scsi_disks = ScsiDiskConfig::list_from_hcs(&trace, devices.scsi)?;
         let nics = NicConfig::list_from_hcs(devices.network_adapters)?;
+        let flexiov_devices =
+            FlexIovDeviceConfig::list_from_hcs(devices.flexible_iov, win32::inproc_server_path)?;
         let hvsocket = devices.hv_socket.and_then(|h| h.hv_socket_config);
         let (hvsocket_bind_sddl, hvsocket_connect_sddl) = hvsocket.map_or((None, None), |c| {
             (
@@ -881,6 +998,7 @@ impl WorkerConfig {
             stop_on_reset: vm.stop_on_reset,
             smbios_system,
             nics,
+            flexiov_devices,
             hvsocket_bind_sddl,
             hvsocket_connect_sddl,
             worker_process_token: host.worker_process_token,
@@ -1115,19 +1233,46 @@ impl WorkerConfig {
         })
     }
 
-    /// Builds the SCSI and NIC configuration, or `None` when the VM has neither.
+    /// Builds the SCSI, NIC, and VPCI configuration, or `None` when the VM has
+    /// none of them.
     fn devices_config(&self) -> Option<vmservice::DevicesConfig> {
         let scsi_disks = self.scsi_disk_requests();
         let nic_config = self.nic_requests();
+        let vpci_devices = self.vpci_device_requests();
 
-        if scsi_disks.is_empty() && nic_config.is_empty() {
+        if scsi_disks.is_empty() && nic_config.is_empty() && vpci_devices.is_empty() {
             return None;
         }
         Some(vmservice::DevicesConfig {
             scsi_disks,
             nic_config,
+            vpci_devices,
             ..Default::default()
         })
+    }
+
+    /// Builds the TTRPC VPCI devices, one per FlexIOV emulator.
+    ///
+    /// The emulator sees the VM ID as both the VM name and ID.
+    fn vpci_device_requests(&self) -> Vec<vmservice::VpciDeviceConfig> {
+        self.flexiov_devices
+            .iter()
+            .map(|dev| vmservice::VpciDeviceConfig {
+                device: Some(vmservice::PcieDeviceKind {
+                    kind: Some(vmservice::pcie_device_kind::Kind::FlexiovUmed(
+                        vmservice::FlexIovUmedDevice {
+                            dll_path: validated_utf8(&dev.dll_path),
+                            clsid: dev.emulator_id.to_string(),
+                            configuration: dev.configuration.clone(),
+                            vm_name: self.trace.vm_id.clone(),
+                            vm_id: self.trace.vm_id.clone(),
+                            processor_count: self.processor_count,
+                        },
+                    )),
+                }),
+                instance_id: dev.instance_id.to_string(),
+            })
+            .collect()
     }
 
     /// Builds the TTRPC SCSI disks.

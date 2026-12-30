@@ -2105,6 +2105,26 @@ impl VmService {
                     }
                 }
             }
+
+            for vpci in devices_config.vpci_devices {
+                anyhow::ensure!(!req_config.disable_vmbus, "VPCI devices require VMBus");
+                let instance_id = vpci
+                    .instance_id
+                    .parse()
+                    .context("invalid VPCI instance ID")?;
+                let resource = build_pci_device(
+                    vpci.device.context("missing VPCI device")?,
+                    &registry,
+                    &iommufds,
+                )
+                .await?;
+                config.vpci_devices.push(VpciDeviceConfig {
+                    vtl: DeviceVtl::Vtl0,
+                    instance_id,
+                    resource,
+                    vnode: None,
+                });
+            }
         }
 
         if let Some(hvsocket_config) = req_config.hvsocket_config {

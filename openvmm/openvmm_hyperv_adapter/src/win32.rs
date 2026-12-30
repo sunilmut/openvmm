@@ -24,8 +24,8 @@
 // (`WaitNamedPipeW`, `SetSecurityInfo`, `GetSecurityDescriptorDacl`,
 // `GetFileInformationByHandle`, `LookupPrivilegeValueW`, `DuplicateTokenEx`,
 // `AdjustTokenPrivileges`, `WaitForSingleObject`, `GetExitCodeProcess`,
-// `DuplicateHandle`, `GetCurrentThreadId`), and converting raw handles to and
-// from owned ones.
+// `DuplicateHandle`, `GetCurrentThreadId`, `RegGetValueW`), and converting
+// raw handles to and from owned ones.
 #![expect(unsafe_code)]
 
 use pal::windows::job::Job;
@@ -776,6 +776,55 @@ pub fn try_get_exit_code(process: BorrowedHandle<'_>) -> io::Result<Option<u32>>
 /// Encodes an `OsStr` as a NUL-terminated UTF-16 vector.
 pub fn encode_wide_nul(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Returns the machine-wide in-process COM server path registered for
+/// `clsid` (`HKLM\SOFTWARE\Classes\CLSID\{clsid}\InprocServer32`), with
+/// environment variables expanded.
+///
+/// Reads `HKLM` rather than `HKCR` so that a per-user registration cannot
+/// redirect the DLL that the worker loads.
+pub fn inproc_server_path(clsid: &guid::Guid) -> io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt as _;
+    use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
+    use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+    use windows_sys::Win32::System::Registry::RRF_RT_REG_EXPAND_SZ;
+    use windows_sys::Win32::System::Registry::RRF_RT_REG_SZ;
+    use windows_sys::Win32::System::Registry::RegGetValueW;
+
+    let subkey = encode_wide_nul(OsStr::new(&format!(
+        "SOFTWARE\\Classes\\CLSID\\{{{clsid}}}\\InprocServer32"
+    )));
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+    let mut buf: Vec<u16> = vec![0; 260];
+    loop {
+        let mut size = u32::try_from(buf.len() * 2).map_err(|_| io::ErrorKind::InvalidData)?;
+        // SAFETY: `subkey` is NUL-terminated, a null value name reads the
+        // default value, and `buf` is writable for `size` bytes.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                ptr::null(),
+                flags,
+                ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        match status {
+            0 => {
+                let len = (size as usize / 2).min(buf.len());
+                let value = &buf[..len];
+                let end = value.iter().position(|&c| c == 0).unwrap_or(value.len());
+                return Ok(PathBuf::from(std::ffi::OsString::from_wide(&value[..end])));
+            }
+            ERROR_MORE_DATA if (size as usize / 2) > buf.len() => {
+                buf.resize(size as usize / 2, 0);
+            }
+            err => return Err(io::Error::from_raw_os_error(err as i32)),
+        }
+    }
 }
 
 mod signing;

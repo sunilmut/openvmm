@@ -361,6 +361,16 @@ message DevicesConfig {
     // Single-port console devices, enumerated by the guest as hvc0, hvc1, and
     // so on in list order.
     repeated VirtioConsoleConfig virtio_consoles = 6;
+    // PCI devices exposed to VTL0 over VPCI from VM start.
+    repeated VpciDeviceConfig vpci_devices = 7;
+}
+
+// A PCI device exposed to the guest over VPCI.
+message VpciDeviceConfig {
+    // The device to attach.
+    PcieDeviceKind device = 1;
+    // Guest-visible VPCI instance ID. Must be unique within the VM.
+    string instance_id = 2;
 }
 
 // An endpoint PCIe device function. Attached behind a port in the topology

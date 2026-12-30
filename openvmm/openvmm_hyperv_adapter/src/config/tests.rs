@@ -1128,3 +1128,88 @@ fn building_a_request_revalidates_the_config() {
         ERR_ZERO_PROCESSORS,
     );
 }
+
+// Sample FlexIOV emulator. The class ID is not registered on any machine.
+const FLEXIOV_INSTANCE: &str = "33333333-2222-3333-4444-555555555555";
+const FLEXIOV_EMULATOR: &str = "7ee2e239-4a72-4367-97db-d079d9a96d59";
+const FLEXIOV_UNREGISTERED: &str = "0badc0de-1111-2222-3333-444444444444";
+const FLEXIOV_DLL: &str = r"C:\Windows\System32\umed.dll";
+
+/// Converts `devices` with a resolver that maps every class ID to `dll`.
+fn flexiov_list(devices: Value, dll: &str) -> Result<Vec<FlexIovDeviceConfig>, ConfigError> {
+    let devices = serde_json::from_value(devices).expect("valid FlexibleIov map");
+    FlexIovDeviceConfig::list_from_hcs(devices, |_| Ok(PathBuf::from(dll)))
+}
+
+// Test: An in-process FlexIOV emulator with configuration strings.
+// Expected: The key becomes the VPCI instance ID and the emulator is sent to
+// the worker as a UMED device with the VM's ID and processor count.
+#[test]
+fn flexiov_device_is_sent_as_a_vpci_umed() {
+    let devices = json!({ FLEXIOV_INSTANCE: {
+        "EmulatorId": FLEXIOV_EMULATOR,
+        "HostingModel": "Internal",
+        "Configuration": ["QUEUECOUNT=2", "NAMESPACE=MDC"],
+    } });
+    let mut cfg = parse(json!({})).expect("valid VM");
+    cfg.flexiov_devices = flexiov_list(devices, FLEXIOV_DLL).expect("valid device");
+
+    let request = cfg
+        .to_create_vm_request(SerialPipeRoles::default(), PIPE_SDDL, None)
+        .expect("request");
+    let vpci = request.config.unwrap().devices_config.unwrap().vpci_devices;
+
+    assert_eq!(vpci.len(), 1);
+    assert_eq!(vpci[0].instance_id, FLEXIOV_INSTANCE);
+    match vpci[0].device.as_ref().and_then(|d| d.kind.as_ref()) {
+        Some(vmservice::pcie_device_kind::Kind::FlexiovUmed(umed)) => {
+            assert_eq!(umed.dll_path, FLEXIOV_DLL);
+            assert_eq!(umed.clsid, FLEXIOV_EMULATOR);
+            assert_eq!(umed.configuration, ["QUEUECOUNT=2", "NAMESPACE=MDC"]);
+            assert_eq!(umed.vm_id, VM_ID);
+            assert_eq!(umed.processor_count, PROCESSOR_COUNT);
+        }
+        other => panic!("unexpected VPCI device: {other:?}"),
+    }
+}
+
+// Test: FlexIOV devices with an out-of-process hosting model, a missing
+// emulator ID, a malformed key, or a relative registered DLL path.
+// Expected: Each is rejected with an error that names the problem.
+#[test]
+fn unusable_flexiov_devices_are_rejected() {
+    let device = |model: &str| json!({ "EmulatorId": FLEXIOV_EMULATOR, "HostingModel": model });
+    let cases = [
+        (
+            json!({ FLEXIOV_INSTANCE: device("External") }),
+            FLEXIOV_DLL,
+            "HostingModel 'External'",
+        ),
+        (json!({ FLEXIOV_INSTANCE: {} }), FLEXIOV_DLL, "EmulatorId"),
+        (
+            json!({ "not-a-guid": device("Internal") }),
+            FLEXIOV_DLL,
+            "'not-a-guid' key",
+        ),
+        (
+            json!({ FLEXIOV_INSTANCE: device("Internal") }),
+            "umed.dll",
+            "absolute UTF-8 path",
+        ),
+    ];
+
+    for (devices, dll, expected) in cases {
+        assert_error_contains(flexiov_list(devices, dll), expected);
+    }
+}
+
+// Test: A FlexIOV emulator whose class ID has no COM registration.
+// Expected: The VM is rejected instead of starting without the device.
+#[test]
+fn unregistered_flexiov_emulator_is_rejected() {
+    let vm = json!({ "Devices": { "FlexibleIov": { FLEXIOV_INSTANCE: {
+        "EmulatorId": FLEXIOV_UNREGISTERED,
+    } } } });
+
+    assert_error_contains(parse(vm), "is not registered");
+}
