@@ -9,6 +9,12 @@
 //! from offset 0x40 up (including the UMED's MSI-X and PCIe capabilities) are
 //! forwarded to the UMED. BAR accesses are forwarded to the UMED by BAR
 //! index and offset.
+//!
+//! A UMED that requires hardware is given a virtual function allocated from
+//! its host provider. The hypervisor device for the virtual function then
+//! remaps the device's interrupts, and the BAR ranges that the provider
+//! exposes directly are mapped into the guest while memory decoding is
+//! enabled. Accesses to the rest of the BARs are still emulated by the UMED.
 
 // UNSAFETY: Building RAM aperture pointers into the guest memory mapping.
 #![expect(unsafe_code)]
@@ -19,6 +25,7 @@ use crate::CriticalErrorKind;
 use crate::DeviceDetails;
 use crate::FiovDeviceCapabilities;
 use crate::FiovPlatform;
+use crate::HardwareLuids;
 use crate::RamMapping;
 use crate::UmedDevice;
 use crate::UmedError;
@@ -46,8 +53,14 @@ use pci_core::spec::hwid::ClassCode;
 use pci_core::spec::hwid::HardwareIds;
 use pci_core::spec::hwid::ProgrammingInterface;
 use pci_core::spec::hwid::Subclass;
+use pci_resources::VpciHardwareAllocation;
+use pci_resources::VpciHardwareBacking;
+use pci_resources::VpciHardwareDevice;
 use power_resources::PowerRequest;
 use power_resources::PowerRequestClient;
+use std::fs::File;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsHandle;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -80,6 +93,8 @@ pub struct FlexIovPciDeviceConfig<'a> {
     pub vm_info: VmInformation,
     /// Client for powering off or crashing the VM on fatal UMED errors.
     pub power_request: PowerRequestClient,
+    /// Host hardware backing, for UMEDs that require hardware.
+    pub vpci_hardware: Option<&'a dyn VpciHardwareBacking>,
 }
 
 /// An error creating a [`FlexIovPciDevice`].
@@ -99,6 +114,111 @@ pub enum NewDeviceError {
     /// The UMED reported a different device after being reinitialized.
     #[error("UMED device details changed after reinitialization")]
     DetailsChanged,
+    /// The UMED requires hardware, but the partition cannot provide it.
+    #[error("UMED requires hardware, which this partition does not support")]
+    HardwareUnavailable,
+    /// The UMED requested hardware in a way that is not supported.
+    #[error("unsupported UMED hardware request: {0}")]
+    UnsupportedHardwareRequest(&'static str),
+    /// Hardware could not be attached.
+    #[error("failed to attach hardware")]
+    Hardware(#[source] anyhow::Error),
+}
+
+/// Host hardware attached to the UMED.
+struct Hardware {
+    device: Box<dyn VpciHardwareDevice>,
+    luids: HardwareLuids,
+    /// The physical function, opened for the UMED.
+    physical_function: File,
+}
+
+/// Opens the physical function device interface, as Hyper-V does for the
+/// UMED.
+fn open_physical_function(path: &str) -> std::io::Result<File> {
+    const FILE_ALL_ACCESS: u32 = 0x1f01ff;
+    const FILE_SHARE_READ_WRITE: u32 = 3;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .access_mode(FILE_ALL_ACCESS)
+        .share_mode(FILE_SHARE_READ_WRITE)
+        .custom_flags(FILE_FLAG_OVERLAPPED)
+        .open(path)
+}
+
+/// Allocates the UMED's requested hardware and adds it to the UMED.
+fn add_hardware(
+    umed: &UmedDevice,
+    capabilities: Option<FiovDeviceCapabilities>,
+    backing: Option<&dyn VpciHardwareBacking>,
+) -> Result<(Box<dyn VpciHardwareAllocation>, HardwareLuids, File), NewDeviceError> {
+    let backing = backing.ok_or(NewDeviceError::HardwareUnavailable)?;
+    if capabilities.is_some_and(|c| c.sriov_provider()) {
+        return Err(NewDeviceError::UnsupportedHardwareRequest(
+            "SR-IOV provider",
+        ));
+    }
+    let request = umed
+        .requested_hardware(0)?
+        .ok_or(NewDeviceError::UnsupportedHardwareRequest("no request"))?;
+    if umed.requested_hardware(1)?.is_some() {
+        return Err(NewDeviceError::UnsupportedHardwareRequest(
+            "multiple requests",
+        ));
+    }
+    tracing::info!(
+        provider = %request.provider,
+        resources = request.resources,
+        "allocating UMED hardware"
+    );
+    let allocation = backing
+        .allocate(request.provider, &request.config)
+        .map_err(NewDeviceError::Hardware)?;
+    let info = allocation.info();
+    let luids = HardwareLuids {
+        pf: info.physical_function_id,
+        vf: info.virtual_function_id,
+    };
+    let physical_function = open_physical_function(&info.physical_function_path)
+        .with_context(|| format!("failed to open {}", info.physical_function_path))
+        .map_err(NewDeviceError::Hardware)?;
+    tracing::info!(
+        pf = luids.pf,
+        vf = luids.vf,
+        vf_index = info.virtual_function_index,
+        "adding hardware to UMED"
+    );
+    umed.add_hardware(physical_function.as_handle(), luids)?;
+    Ok((allocation, luids, physical_function))
+}
+
+/// Tells the UMED that its hardware is being removed and waits for it to
+/// stop using the hardware.
+fn begin_remove_hardware(umed: &UmedDevice, luids: HardwareLuids) {
+    if let Err(err) = umed.notify_begin_remove(luids) {
+        tracing::warn!(
+            error = &err as &dyn std::error::Error,
+            "UMED hardware removal notification failed"
+        );
+    }
+    if let Err(err) = umed.wait_for_remove(luids) {
+        tracing::warn!(
+            error = &err as &dyn std::error::Error,
+            "UMED failed to release hardware"
+        );
+    }
+}
+
+/// Tells the UMED that its hardware has been removed.
+fn end_remove_hardware(umed: &UmedDevice, luids: HardwareLuids) {
+    if let Err(err) = umed.notify_removed(luids) {
+        tracing::warn!(
+            error = &err as &dyn std::error::Error,
+            "UMED hardware removed notification failed"
+        );
+    }
 }
 
 /// A PCI device emulated by a FlexIOV UMED.
@@ -126,6 +246,8 @@ pub struct FlexIovPciDevice {
     vm_info: VmInformation,
     #[inspect(skip)]
     configuration: Vec<String>,
+    #[inspect(with = "|h| h.as_ref().map(|h| format!(\"{:?}\", h.luids))")]
+    hardware: Option<Hardware>,
 }
 
 #[derive(Default, Inspect)]
@@ -225,21 +347,22 @@ fn bar_len(mask: u64) -> u64 {
 }
 
 /// Initializes and configures a loaded or torn-down UMED, then queries its
-/// capabilities, as Hyper-V does.
+/// capabilities, as Hyper-V does. Returns whether the UMED requires hardware.
 fn initialize_umed(
     umed: &mut UmedDevice,
     platform: &Arc<Platform>,
     vm_info: &VmInformation,
     configuration: &[String],
-) -> Result<(DeviceDetails, Option<FiovDeviceCapabilities>), NewDeviceError> {
+) -> Result<(Option<FiovDeviceCapabilities>, bool), NewDeviceError> {
     umed.initialize(platform.clone(), vm_info.clone())?;
     umed.set_configuration(configuration)?;
+    let hardware_required = umed.is_hardware_required()?;
     let capabilities = umed.capabilities()?;
     platform.apertures_allowed.store(
         !capabilities.is_some_and(|c| c.restricted_memory_access()),
         Ordering::Relaxed,
     );
-    Ok((umed.device_details()?, capabilities))
+    Ok((capabilities, hardware_required))
 }
 
 /// Builds the BAR layout from the UMED's probed BAR values.
@@ -306,16 +429,71 @@ impl FlexIovPciDevice {
             apertures_allowed: AtomicBool::new(true),
             stats: PlatformStats::default(),
         });
+        let mut vm_info = config.vm_info;
         let mut umed = UmedDevice::load(config.dll_path, config.clsid)?;
-        let (details, capabilities) =
-            initialize_umed(&mut umed, &platform, &config.vm_info, config.configuration)?;
-        tracing::info!(
-            ?details,
-            ?capabilities,
-            restricted_memory_access = config.vm_info.restricted_memory_access,
-            "UMED device details"
-        );
-        let bars = device_bars(&details.probed_bars, register_mmio)?;
+        let (mut capabilities, hardware_required) =
+            initialize_umed(&mut umed, &platform, &vm_info, config.configuration)?;
+        // WHP partition memory is not in VID's memory-block GPA range list,
+        // so kernel-mode FlexIOV drivers cannot lock it (LockChildRange fails
+        // with STATUS_VID_INVALID_CHILD_GPA_PAGE_SET). Have hardware-backed
+        // UMEDs use restricted memory access, which goes through the
+        // hypervisor instead. Whether hardware is needed is only known after
+        // initialization, so reinitialize with the new setting.
+        if hardware_required && !vm_info.restricted_memory_access {
+            vm_info.restricted_memory_access = true;
+            umed.teardown()?;
+            let (new_capabilities, still_required) =
+                initialize_umed(&mut umed, &platform, &vm_info, config.configuration)?;
+            if !still_required {
+                return Err(NewDeviceError::UnsupportedHardwareRequest(
+                    "hardware requirement changed with restricted memory access",
+                ));
+            }
+            capabilities = new_capabilities;
+        }
+        // A UMED that requires hardware must have it before reporting its
+        // device details.
+        let allocation = hardware_required
+            .then(|| add_hardware(&umed, capabilities, config.vpci_hardware))
+            .transpose()?;
+        let layout = umed
+            .device_details()
+            .map_err(NewDeviceError::from)
+            .and_then(|details| {
+                tracing::info!(
+                    ?details,
+                    ?capabilities,
+                    hardware_required,
+                    restricted_memory_access = vm_info.restricted_memory_access,
+                    "UMED device details"
+                );
+                let bars = device_bars(&details.probed_bars, register_mmio)?;
+                Ok((details, bars))
+            });
+        let (layout, hardware) = match allocation {
+            None => (layout?, None),
+            Some((allocation, luids, physical_function)) => {
+                let r = layout.and_then(|(details, bars)| {
+                    let device = allocation
+                        .create_device(&details.probed_bars)
+                        .map_err(NewDeviceError::Hardware)?;
+                    Ok((
+                        (details, bars),
+                        Some(Hardware {
+                            device,
+                            luids,
+                            physical_function,
+                        }),
+                    ))
+                });
+                if r.is_err() {
+                    begin_remove_hardware(&umed, luids);
+                    end_remove_hardware(&umed, luids);
+                }
+                r?
+            }
+        };
+        let (details, bars) = layout;
         let pnp = details.pnp_id;
         let cfg_space = ConfigSpaceType0Emulator::new(
             HardwareIds {
@@ -344,27 +522,44 @@ impl FlexIovPciDevice {
             reset_count: 0,
             range_changes: 0,
             platform,
-            vm_info: config.vm_info,
+            vm_info,
             configuration: config.configuration.to_vec(),
+            hardware,
         })
     }
 
     /// Tears down and reinitializes the UMED, as Hyper-V does on VM reset.
+    /// Attached hardware is kept and added to the reinitialized UMED.
     fn reinitialize_umed(&mut self) -> Result<(), NewDeviceError> {
         self.umed_ready = false;
         self.reset_count += 1;
+        if let Some(hw) = &mut self.hardware {
+            begin_remove_hardware(&self.umed, hw.luids);
+            hw.device.disable_mmio();
+            end_remove_hardware(&self.umed, hw.luids);
+        }
         if let Err(err) = self.umed.teardown() {
             tracing::warn!(
                 error = &err as &dyn std::error::Error,
                 "UMED teardown failed during reset"
             );
         }
-        let (details, capabilities) = initialize_umed(
+        let (capabilities, hardware_required) = initialize_umed(
             &mut self.umed,
             &self.platform,
             &self.vm_info,
             &self.configuration,
         )?;
+        if hardware_required != self.hardware.is_some() {
+            return Err(NewDeviceError::UnsupportedHardwareRequest(
+                "hardware requirement changed after reset",
+            ));
+        }
+        if let Some(hw) = &self.hardware {
+            self.umed
+                .add_hardware(hw.physical_function.as_handle(), hw.luids)?;
+        }
+        let details = self.umed.device_details()?;
         self.capabilities = capabilities;
         // The BARs and PCI identity are fixed when the device is created.
         if details != self.details {
@@ -406,6 +601,33 @@ impl FlexIovPciDevice {
                 error = &err as &dyn std::error::Error,
                 "UMED config write failed"
             );
+        }
+    }
+
+    /// Maps or unmaps directly accessible hardware BAR ranges to match the
+    /// command register's memory space enable.
+    fn update_hardware_mmio(&mut self) {
+        if self.hardware.is_none() {
+            return;
+        }
+        let enabled = self
+            .read_header(COMMAND_STATUS)
+            .is_ok_and(|v| v & COMMAND_MEMORY != 0);
+        let bars: Vec<_> = (0..BAR_COUNT as u8)
+            .filter_map(|bar| Some((bar, self.cfg_space.bar_address(bar)?)))
+            .collect();
+        let Some(hw) = &mut self.hardware else {
+            return;
+        };
+        if enabled {
+            if let Err(err) = hw.device.enable_mmio(&bars) {
+                tracelimit::error_ratelimited!(
+                    error = err.as_ref() as &dyn std::error::Error,
+                    "failed to map hardware BARs, accesses will be emulated"
+                );
+            }
+        } else {
+            hw.device.disable_mmio();
         }
     }
 
@@ -467,6 +689,12 @@ impl ChangeDeviceState for FlexIovPciDevice {
 
     async fn teardown(mut self) {
         self.stop().await;
+        if let Some(hw) = self.hardware.take() {
+            begin_remove_hardware(&self.umed, hw.luids);
+            // Unmaps, powers down, and releases the hardware.
+            drop(hw.device);
+            end_remove_hardware(&self.umed, hw.luids);
+        }
         if let Err(err) = self.umed.teardown() {
             tracing::error!(
                 error = &err as &dyn std::error::Error,
@@ -495,6 +723,11 @@ impl MmioIntercept for FlexIovPciDevice {
             data.fill(!0);
             return IoResult::Ok;
         }
+        if let Some(hw) = &mut self.hardware {
+            if hw.device.mmio_read(bar, offset, data) {
+                return IoResult::Ok;
+            }
+        }
         if let Err(err) = self.umed.read_bar(BarSelector::Bar(bar), offset, data) {
             tracelimit::warn_ratelimited!(
                 bar,
@@ -513,6 +746,11 @@ impl MmioIntercept for FlexIovPciDevice {
         };
         if !self.umed_ready {
             return IoResult::Ok;
+        }
+        if let Some(hw) = &mut self.hardware {
+            if hw.device.mmio_write(bar, offset, data) {
+                return IoResult::Ok;
+            }
         }
         if let Err(err) = self.umed.write_bar(BarSelector::Bar(bar), offset, data) {
             tracelimit::warn_ratelimited!(
@@ -573,6 +811,7 @@ impl PciConfigSpace for FlexIovPciDevice {
                 self.write_umed_config(offset, value);
                 let r = self.cfg_space.write_byte_enabled(offset, value);
                 if range_change {
+                    self.update_hardware_mmio();
                     if let Err(err) = self.umed.end_range_change() {
                         tracelimit::warn_ratelimited!(
                             error = &err as &dyn std::error::Error,

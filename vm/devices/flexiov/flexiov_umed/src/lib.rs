@@ -13,6 +13,10 @@
 //! through RAM apertures that pin a range of the guest memory mapping. As in
 //! Hyper-V, apertures are refused for UMEDs that report
 //! `RestrictedMemoryAccess`. RAM notifications are not implemented.
+//!
+//! UMEDs that require hardware are always given restricted memory access:
+//! kernel-mode FlexIOV drivers cannot lock WHP partition memory, so they must
+//! access guest memory through the hypervisor.
 
 #![cfg(windows)]
 
@@ -26,6 +30,8 @@ pub use device::BAR_COUNT;
 pub use device::BarSelector;
 pub use device::DeviceDetails;
 pub use device::FiovDeviceCapabilities;
+pub use device::HardwareLuids;
+pub use device::HardwareRequest;
 pub use device::PnpId;
 pub use device::UmedDevice;
 pub use device::UmedError;

@@ -15,11 +15,15 @@ use crate::bindings::VPCI_PNP_ID;
 use crate::platform::new_platform_services;
 use guid::Guid;
 use std::ffi::c_void;
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::BorrowedHandle;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use thiserror::Error;
 use windows::Win32::Foundation::E_NOTIMPL;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::LUID;
 use windows::Win32::System::Com::IClassFactory;
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::LibraryLoader::GetProcAddress;
@@ -47,6 +51,9 @@ pub const BAR_COUNT: usize = 6;
 
 /// Maximum length of a single intercepted BAR access.
 const MAX_BAR_ACCESS: usize = 8;
+
+/// Maximum size of a hardware request's configuration, as in Hyper-V.
+const MAX_HARDWARE_CONFIG: usize = 0x1000;
 
 /// An error from a UMED operation.
 #[derive(Debug, Error)]
@@ -143,6 +150,46 @@ impl FiovDeviceCapabilities {
     /// The UMED can run without arbitrary-duration guest memory apertures.
     pub fn restricted_memory_access(&self) -> bool {
         self.0 & (1 << 14) != 0
+    }
+}
+
+/// Hardware requested by a UMED through `GetRequestedHardware`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardwareRequest {
+    /// The FlexIOV provider (PF driver interface) to allocate from.
+    pub provider: Guid,
+    /// The maximum number of resources the UMED can use.
+    pub max_resources: u32,
+    /// The number of resources the UMED requests.
+    pub resources: u32,
+    /// Provider-specific allocation configuration.
+    pub config: Vec<u8>,
+}
+
+/// The physical function and virtual function backing a device, identified
+/// by the LUIDs that the VPCI stack assigned to them.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct HardwareLuids {
+    /// The physical function LUID.
+    pub pf: u64,
+    /// The virtual function LUID.
+    pub vf: u64,
+}
+
+fn luid(value: u64) -> LUID {
+    LUID {
+        LowPart: value as u32,
+        HighPart: (value >> 32) as i32,
+    }
+}
+
+impl HardwareLuids {
+    fn pf_luid(&self) -> LUID {
+        luid(self.pf)
+    }
+
+    fn vf_luid(&self) -> LUID {
+        luid(self.vf)
     }
 }
 
@@ -365,6 +412,89 @@ impl UmedDevice {
                 sub_system_id: pnp.SubSystemID,
             },
             probed_bars,
+        })
+    }
+
+    /// Returns the `index`th hardware request, or `None` once the UMED has
+    /// no more requests.
+    pub fn requested_hardware(&self, index: u32) -> Result<Option<HardwareRequest>, UmedError> {
+        let mut config = vec![0u8; MAX_HARDWARE_CONFIG];
+        let mut config_len = MAX_HARDWARE_CONFIG as u32;
+        let mut provider = GUID::zeroed();
+        let mut max_resources = 0;
+        let mut resources = 0;
+        // SAFETY: all out pointers are valid, and `config` holds
+        // `config_len` bytes.
+        call("GetRequestedHardware", unsafe {
+            self.device.GetRequestedHardware(
+                index,
+                &mut config_len,
+                &mut provider,
+                &mut max_resources,
+                &mut resources,
+                config.as_mut_ptr().cast(),
+            )
+        })?;
+        if provider == GUID::zeroed() {
+            return Ok(None);
+        }
+        let config_len = config_len as usize;
+        if config_len > config.len() {
+            return Err(UmedError::MalformedOutput {
+                method: "GetRequestedHardware",
+            });
+        }
+        config.truncate(config_len);
+        Ok(Some(HardwareRequest {
+            provider: provider.into(),
+            max_resources,
+            resources,
+            config,
+        }))
+    }
+
+    /// Gives the UMED a handle to the physical device that owns the
+    /// allocated virtual function.
+    pub fn add_hardware(
+        &self,
+        device: BorrowedHandle<'_>,
+        hardware: HardwareLuids,
+    ) -> Result<(), UmedError> {
+        let mut pf = hardware.pf_luid();
+        let mut vf = hardware.vf_luid();
+        // SAFETY: `device` is a valid handle for the duration of the call,
+        // and the LUID pointers are valid. The UMED duplicates the handle
+        // if it needs to keep it.
+        call("AddHardwareToDevice", unsafe {
+            self.device
+                .AddHardwareToDevice(HANDLE(device.as_raw_handle()), &mut pf, &mut vf)
+        })
+    }
+
+    /// Notifies the UMED that the hardware is about to be removed.
+    pub fn notify_begin_remove(&self, hardware: HardwareLuids) -> Result<(), UmedError> {
+        // SAFETY: no pointer arguments.
+        optional_call("NotifyBeginDeviceRemove", unsafe {
+            self.device
+                .NotifyBeginDeviceRemove(hardware.pf_luid(), hardware.vf_luid())
+        })
+    }
+
+    /// Waits for the UMED to stop using the hardware.
+    pub fn wait_for_remove(&self, hardware: HardwareLuids) -> Result<(), UmedError> {
+        // SAFETY: no pointer arguments.
+        optional_call("WaitForDeviceToRemove", unsafe {
+            self.device
+                .WaitForDeviceToRemove(hardware.pf_luid(), hardware.vf_luid())
+        })
+    }
+
+    /// Notifies the UMED that the hardware has been removed.
+    pub fn notify_removed(&self, hardware: HardwareLuids) -> Result<(), UmedError> {
+        // SAFETY: no pointer arguments.
+        optional_call("NotifyDeviceRemoved", unsafe {
+            self.device
+                .NotifyDeviceRemoved(hardware.pf_luid(), hardware.vf_luid())
         })
     }
 

@@ -1007,6 +1007,77 @@ fn x86_iommu_for_rc(
     }
 }
 
+/// Host hardware that a user-mode device emulator can attach to a VPCI
+/// device.
+#[cfg(all(windows, feature = "virt_whp"))]
+struct VpciHardwareSlot(virt_whp::vpci_hardware::VpciHardwareSlot);
+
+#[cfg(not(all(windows, feature = "virt_whp")))]
+enum VpciHardwareSlot {}
+
+impl VpciHardwareSlot {
+    /// Returns a slot for the VPCI device with `instance_id`, if the
+    /// partition supports hardware-backed VPCI devices.
+    fn new(partition: &dyn HvlitePartition, vtl: Vtl, instance_id: guid::Guid) -> Option<Self> {
+        #[cfg(all(windows, feature = "virt_whp"))]
+        {
+            let partition = partition as &dyn std::any::Any;
+            partition.downcast_ref::<virt_whp::WhpPartition>().map(|p| {
+                Self(p.new_vpci_hardware_slot(
+                    vtl,
+                    vmm_core::device_builder::vpci_device_id(instance_id),
+                ))
+            })
+        }
+        #[cfg(not(all(windows, feature = "virt_whp")))]
+        {
+            let _ = (partition, vtl, instance_id);
+            None
+        }
+    }
+
+    /// Returns the hypervisor device for attached hardware, which must be the
+    /// VPCI bus's interrupt target.
+    fn device(&self) -> Option<Arc<dyn crate::partition::VpciDevice>> {
+        #[cfg(all(windows, feature = "virt_whp"))]
+        {
+            self.0
+                .device()
+                .map(|d| d as Arc<dyn crate::partition::VpciDevice>)
+        }
+        #[cfg(not(all(windows, feature = "virt_whp")))]
+        match *self {}
+    }
+
+    fn backing(&self) -> &dyn pci_resources::VpciHardwareBacking {
+        #[cfg(all(windows, feature = "virt_whp"))]
+        {
+            &self.0
+        }
+        #[cfg(not(all(windows, feature = "virt_whp")))]
+        match *self {}
+    }
+}
+
+/// Creates the hypervisor device for a VPCI bus: the hardware-backed device
+/// if hardware was attached while resolving the device, otherwise a virtual
+/// device.
+fn new_vpci_bus_device(
+    partition: &dyn HvlitePartition,
+    vtl: Vtl,
+    device_id: u64,
+    hardware: Option<&VpciHardwareSlot>,
+) -> anyhow::Result<(
+    Arc<dyn pci_core::msi::SignalMsi>,
+    vmcore::vpci_msi::VpciInterruptMapper,
+)> {
+    let device = match hardware.and_then(|h| h.device()) {
+        Some(device) => device,
+        None => partition.new_virtual_device(vtl, device_id)?,
+    };
+    Ok((device.clone(), device.interrupt_mapper()))
+}
+
 /// Helper to determine the SMMU shared state for a given root complex.
 ///
 /// Returns `None` when no SMMU covers `rc_idx`.
@@ -2863,6 +2934,7 @@ impl InitializedVm {
                             .clone()
                             .into_doorbell_registration(Vtl::Vtl0),
                         shared_mem_mapper: Some(mapper),
+                        vpci_hardware: None,
                     },
                     chipset_builder,
                     port_name.clone(),
@@ -3074,6 +3146,8 @@ impl InitializedVm {
                         DeviceVtl::Vtl1 => Vtl::Vtl1,
                         DeviceVtl::Vtl2 => Vtl::Vtl2,
                     };
+                    let hardware =
+                        VpciHardwareSlot::new(partition.as_ref(), vtl, dev_cfg.instance_id);
 
                     vmm_core::device_builder::build_vpci_device(
                         vmm_core::device_builder::PciDeviceResolveContext {
@@ -3084,6 +3158,7 @@ impl InitializedVm {
                                 .clone()
                                 .into_doorbell_registration(vtl),
                             shared_mem_mapper: Some(&mapper),
+                            vpci_hardware: hardware.as_ref().map(|h| h.backing()),
                         },
                         vmbus.control(),
                         &chipset_builder,
@@ -3098,15 +3173,12 @@ impl InitializedVm {
                         },
                         gm.clone(),
                         |device_id| {
-                            let hv_device = partition.new_virtual_device(
-                                match dev_cfg.vtl {
-                                    DeviceVtl::Vtl0 => Vtl::Vtl0,
-                                    DeviceVtl::Vtl1 => Vtl::Vtl1,
-                                    DeviceVtl::Vtl2 => Vtl::Vtl2,
-                                },
+                            new_vpci_bus_device(
+                                partition.as_ref(),
+                                vtl,
                                 device_id,
-                            )?;
-                            Ok((hv_device.clone(), hv_device.interrupt_mapper()))
+                                hardware.as_ref(),
+                            )
                         },
                     )
                     .await?;
@@ -4305,6 +4377,7 @@ impl LoadedVm {
                                                     None
                                                 },
                                                 shared_mem_mapper: acpi_slot.is_none().then_some(&mapper),
+                                                vpci_hardware: None,
                                             },
                                         )
                                         .await
@@ -4442,6 +4515,11 @@ impl LoadedVm {
                                 .as_ref()
                                 .context("VTL0 VMBus is not available")?;
                             let mapper = self.inner.memory_manager.device_memory_mapper();
+                            let hardware = VpciHardwareSlot::new(
+                                self.inner.partition.as_ref(),
+                                Vtl::Vtl0,
+                                instance_id,
+                            );
                             let device = vmm_core::device_builder::build_dynamic_vpci_device(
                                 vmm_core::device_builder::PciDeviceResolveContext {
                                     driver_source: &self.inner.driver_source,
@@ -4453,6 +4531,7 @@ impl LoadedVm {
                                         .clone()
                                         .into_doorbell_registration(Vtl::Vtl0),
                                     shared_mem_mapper: Some(&mapper),
+                                    vpci_hardware: hardware.as_ref().map(|h| h.backing()),
                                 },
                                 vmbus.control(),
                                 &self.inner.chipset_devices,
@@ -4464,11 +4543,12 @@ impl LoadedVm {
                                 },
                                 self.inner.gm.clone(),
                                 |device_id| {
-                                    let hv_device = self
-                                        .inner
-                                        .partition
-                                        .new_virtual_device(Vtl::Vtl0, device_id)?;
-                                    Ok((hv_device.clone(), hv_device.interrupt_mapper()))
+                                    new_vpci_bus_device(
+                                        self.inner.partition.as_ref(),
+                                        Vtl::Vtl0,
+                                        device_id,
+                                        hardware.as_ref(),
+                                    )
                                 },
                             )
                             .await?;

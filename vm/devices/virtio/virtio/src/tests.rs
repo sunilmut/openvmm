@@ -1608,6 +1608,7 @@ async fn pci_pmem_requires_mapper_before_backend_resolution(driver: DefaultDrive
                 driver_source: &driver_source,
                 doorbell_registration: None,
                 shared_mem_mapper: None,
+                vpci_hardware: None,
             },
         )
         .await;
