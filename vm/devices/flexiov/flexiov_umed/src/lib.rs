@@ -9,9 +9,10 @@
 //! `IFiovDevice::Initialize`: guest memory access, MSI delivery, power
 //! services, and VM information.
 //!
-//! Only the restricted-memory-access model is supported: guest memory is
-//! accessed through `ReadRamBytes`/`WriteRamBytes`, and RAM apertures and RAM
-//! notifications are not implemented.
+//! Guest memory is accessed through `ReadRamBytes`/`WriteRamBytes`, or
+//! through RAM apertures that pin a range of the guest memory mapping. As in
+//! Hyper-V, apertures are refused for UMEDs that report
+//! `RestrictedMemoryAccess`. RAM notifications are not implemented.
 
 #![cfg(windows)]
 
@@ -30,6 +31,7 @@ pub use device::UmedDevice;
 pub use device::UmedError;
 pub use platform::CriticalErrorKind;
 pub use platform::FiovPlatform;
+pub use platform::RamMapping;
 pub use platform::VmInformation;
 
 #[cfg(test)]
@@ -47,12 +49,15 @@ mod tests {
     use guid::Guid;
     use parking_lot::Mutex;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
     use test_with_tracing::test;
     use windows::Win32::Foundation::E_INVALIDARG;
     use windows::Win32::Foundation::E_NOTIMPL;
     use windows_core::BOOL;
     use windows_core::BSTR;
     use windows_core::GUID;
+    use windows_core::IUnknown;
     use windows_core::Interface;
 
     const MEMORY_SIZE: usize = 0x1000;
@@ -62,6 +67,7 @@ mod tests {
         memory: Mutex<Vec<u8>>,
         msis: Mutex<Vec<(u64, u32)>>,
         errors: Mutex<Vec<(bool, CriticalErrorKind)>>,
+        live_apertures: Arc<AtomicUsize>,
     }
 
     impl TestPlatform {
@@ -98,6 +104,27 @@ mod tests {
             let range = Self::range(memory.len(), gpa, data.len())?;
             memory[range].copy_from_slice(data);
             Ok(())
+        }
+
+        fn map_guest_ram(
+            &self,
+            gpa: u64,
+            len: u64,
+            _access: guestmem::AccessType,
+        ) -> anyhow::Result<RamMapping> {
+            let mut memory = self.memory.lock();
+            let range = Self::range(memory.len(), gpa, len.try_into()?)?;
+            let ptr = memory[range].as_mut_ptr();
+            self.live_apertures.fetch_add(1, Ordering::SeqCst);
+            struct Release(Arc<AtomicUsize>);
+            impl Drop for Release {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            // SAFETY: the test memory is never resized, so `ptr` stays valid
+            // for the life of the platform, which outlives the aperture.
+            Ok(unsafe { RamMapping::new(ptr, Box::new(Release(self.live_apertures.clone()))) })
         }
 
         fn deliver_msi(&self, address: u64, data: u32) {
@@ -157,14 +184,34 @@ mod tests {
         let hr = unsafe { memory.ReadRamBytes(MEMORY_SIZE as u64 - 4, 8, buf.as_mut_ptr()) };
         assert_eq!(hr, E_INVALIDARG);
 
-        // Apertures are unsupported in the restricted memory model.
+        // Apertures map the platform memory directly and stay pinned until
+        // released.
         let mut map = std::ptr::null_mut();
         let mut aperture = std::ptr::null_mut();
         // SAFETY: out pointers are valid.
-        let hr = unsafe {
-            memory.CreateRamApertureFromByteRange(0, 0x1000, BOOL(0), &mut map, &mut aperture)
-        };
-        assert_eq!(hr, E_NOTIMPL);
+        unsafe {
+            memory
+                .CreateRamApertureFromByteRange(0x100, 5, BOOL(0), &mut map, &mut aperture)
+                .unwrap();
+        }
+        assert_eq!(
+            map.cast::<u8>(),
+            platform.memory.lock()[0x100..].as_mut_ptr()
+        );
+        assert_eq!(platform.live_apertures.load(Ordering::SeqCst), 1);
+        // SAFETY: the aperture returned an owned IUnknown reference.
+        drop(unsafe { IUnknown::from_raw(aperture) });
+        assert_eq!(platform.live_apertures.load(Ordering::SeqCst), 0);
+
+        // Out-of-range and empty apertures are rejected.
+        for (gpa, len) in [(MEMORY_SIZE as u64 - 4, 8), (0, 0)] {
+            // SAFETY: out pointers are valid.
+            let hr = unsafe {
+                memory.CreateRamApertureFromByteRange(gpa, len, BOOL(1), &mut map, &mut aperture)
+            };
+            assert_eq!(hr, E_INVALIDARG);
+        }
+        assert_eq!(platform.live_apertures.load(Ordering::SeqCst), 0);
     }
 
     #[test]

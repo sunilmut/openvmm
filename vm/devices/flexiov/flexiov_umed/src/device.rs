@@ -19,6 +19,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use thiserror::Error;
+use windows::Win32::Foundation::E_NOTIMPL;
 use windows::Win32::System::Com::IClassFactory;
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::LibraryLoader::GetProcAddress;
@@ -87,6 +88,15 @@ pub enum UmedError {
 
 fn call(method: &'static str, hr: HRESULT) -> Result<(), UmedError> {
     hr.ok().map_err(|err| UmedError::Call { method, err })
+}
+
+/// Like [`call`], but treats `E_NOTIMPL` as success for notifications that
+/// a UMED may ignore.
+fn optional_call(method: &'static str, hr: HRESULT) -> Result<(), UmedError> {
+    if hr == E_NOTIMPL {
+        return Ok(());
+    }
+    call(method, hr)
 }
 
 /// The PCI identity reported by `GetVirtualDeviceDetails`.
@@ -422,6 +432,23 @@ impl UmedDevice {
         // SAFETY: no pointer arguments.
         call("WriteConfigSpace", unsafe {
             self.device.WriteConfigSpace(offset.into(), value)
+        })
+    }
+
+    /// Notifies the UMED that the device's BAR mappings are about to change.
+    /// Guest MMIO to the device is blocked until [`Self::end_range_change`].
+    pub fn begin_range_change(&self) -> Result<(), UmedError> {
+        // SAFETY: no pointer arguments.
+        optional_call("VpsPausedForRangeChangeBegin", unsafe {
+            self.device.VpsPausedForRangeChangeBegin()
+        })
+    }
+
+    /// Notifies the UMED that the device's BAR mappings finished changing.
+    pub fn end_range_change(&self) -> Result<(), UmedError> {
+        // SAFETY: no pointer arguments.
+        optional_call("VpsPausedForRangeChangeEnd", unsafe {
+            self.device.VpsPausedForRangeChangeEnd()
         })
     }
 

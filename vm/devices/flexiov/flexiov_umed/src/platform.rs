@@ -17,6 +17,7 @@ use crate::bindings::IVmFiovPowerServices_Impl;
 use crate::bindings::IVmFiovVirtualMachineInformation;
 use crate::bindings::IVmFiovVirtualMachineInformation_Impl;
 use crate::bindings::vm_property;
+use guestmem::AccessType;
 use guid::Guid;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -29,6 +30,7 @@ use windows_core::BSTR;
 use windows_core::GUID;
 use windows_core::HRESULT;
 use windows_core::IUnknown;
+use windows_core::Interface;
 use windows_core::implement;
 
 /// Severity of a critical error reported by a UMED.
@@ -55,6 +57,38 @@ impl From<u32> for CriticalErrorKind {
     }
 }
 
+/// A host mapping of a guest RAM range, returned by
+/// [`FiovPlatform::map_guest_ram`]. The range stays mapped and pinned until
+/// this is dropped.
+pub struct RamMapping {
+    ptr: *mut u8,
+    _owner: Box<dyn Send + Sync>,
+}
+
+// SAFETY: the pointer refers to guest RAM that may be accessed from any
+// thread; `owner` keeps it mapped.
+unsafe impl Send for RamMapping {}
+// SAFETY: see above.
+unsafe impl Sync for RamMapping {}
+
+impl RamMapping {
+    /// Creates a mapping for `ptr`, which stays valid while `owner` is alive.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be valid for reads (and writes, if write access was
+    /// requested) of the mapped length, from any thread, until `owner` is
+    /// dropped.
+    pub unsafe fn new(ptr: *mut u8, owner: Box<dyn Send + Sync>) -> Self {
+        Self { ptr, _owner: owner }
+    }
+
+    /// Returns the host address of the start of the range.
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+}
+
 /// VM services a UMED calls back into.
 ///
 /// Methods may be called concurrently from arbitrary UMED threads.
@@ -63,6 +97,15 @@ pub trait FiovPlatform: Send + Sync {
     fn read_guest_memory(&self, gpa: u64, data: &mut [u8]) -> anyhow::Result<()>;
     /// Writes guest physical memory.
     fn write_guest_memory(&self, gpa: u64, data: &[u8]) -> anyhow::Result<()>;
+    /// Maps and pins `len` bytes of guest RAM at `gpa` for direct access, for
+    /// `CreateRamApertureFromByteRange`.
+    ///
+    /// `access` is advisory: a read-only mapping is not guaranteed to fault
+    /// on writes, since the UMED is trusted in-process code.
+    fn map_guest_ram(&self, gpa: u64, len: u64, access: AccessType) -> anyhow::Result<RamMapping> {
+        let _ = (gpa, len, access);
+        anyhow::bail!("RAM apertures are not supported")
+    }
     /// Delivers an MSI to the guest.
     fn deliver_msi(&self, address: u64, data: u32);
     /// Returns whether the VM handles critical errors reported by the UMED.
@@ -116,6 +159,13 @@ struct PlatformServices {
     info: VmInformation,
 }
 
+/// The COM object returned for a RAM aperture. Releasing the last reference
+/// unmaps the range.
+#[implement]
+struct RamAperture {
+    _mapping: RamMapping,
+}
+
 fn buffer_len(byte_count: u64) -> Result<usize, HRESULT> {
     usize::try_from(byte_count).map_err(|_| E_INVALIDARG)
 }
@@ -125,12 +175,42 @@ impl IVmFiovGuestMemoryAccess_Impl for PlatformServices_Impl {
         &self,
         gpa: u64,
         byte_count: u64,
-        _write_protected: BOOL,
-        _map_address: *mut *mut c_void,
-        _aperture: *mut *mut c_void,
+        write_protected: BOOL,
+        map_address: *mut *mut c_void,
+        aperture: *mut *mut c_void,
     ) -> HRESULT {
-        tracing::warn!(gpa, byte_count, "UMED requested unsupported RAM aperture");
-        E_NOTIMPL
+        if map_address.is_null() || aperture.is_null() {
+            return E_POINTER;
+        }
+        if byte_count == 0 {
+            return E_INVALIDARG;
+        }
+        let access = if write_protected.as_bool() {
+            AccessType::Read
+        } else {
+            AccessType::Write
+        };
+        let mapping = match self.platform.map_guest_ram(gpa, byte_count, access) {
+            Ok(mapping) => mapping,
+            Err(err) => {
+                tracelimit::warn_ratelimited!(
+                    gpa,
+                    byte_count,
+                    error = err.as_ref() as &dyn std::error::Error,
+                    "UMED RAM aperture failed"
+                );
+                return E_INVALIDARG;
+            }
+        };
+        let ptr = mapping.as_ptr();
+        let token: IUnknown = RamAperture { _mapping: mapping }.into();
+        // SAFETY: both out pointers are non-null and provided by the caller,
+        // which takes ownership of the aperture reference.
+        unsafe {
+            map_address.write(ptr.cast());
+            aperture.write(token.into_raw());
+        }
+        S_OK
     }
 
     unsafe fn ReadRamBytes(&self, gpa: u64, byte_count: u64, buffer: *mut u8) -> HRESULT {

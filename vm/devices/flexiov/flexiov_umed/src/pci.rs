@@ -10,14 +10,20 @@
 //! forwarded to the UMED. BAR accesses are forwarded to the UMED by BAR
 //! index and offset.
 
+// UNSAFETY: Building RAM aperture pointers into the guest memory mapping.
+#![expect(unsafe_code)]
+
 use crate::BAR_COUNT;
 use crate::BarSelector;
 use crate::CriticalErrorKind;
 use crate::DeviceDetails;
+use crate::FiovDeviceCapabilities;
 use crate::FiovPlatform;
+use crate::RamMapping;
 use crate::UmedDevice;
 use crate::UmedError;
 use crate::VmInformation;
+use anyhow::Context as _;
 use chipset_device::ChipsetDevice;
 use chipset_device::io::IoError;
 use chipset_device::io::IoResult;
@@ -26,7 +32,9 @@ use chipset_device::mmio::RegisterMmioIntercept;
 use chipset_device::pci::ByteEnabledDwordRead;
 use chipset_device::pci::ByteEnabledDwordWrite;
 use chipset_device::pci::PciConfigSpace;
+use guestmem::AccessType;
 use guestmem::GuestMemory;
+use inspect::Inspect;
 use inspect::InspectMut;
 use pci_core::cfg_space_emu::BarMemoryKind;
 use pci_core::cfg_space_emu::ConfigSpaceType0Emulator;
@@ -41,7 +49,11 @@ use pci_core::spec::hwid::Subclass;
 use power_resources::PowerRequest;
 use power_resources::PowerRequestClient;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use thiserror::Error;
 use vmcore::device_state::ChangeDeviceState;
 use vmcore::save_restore::RestoreError;
@@ -50,8 +62,11 @@ use vmcore::save_restore::SaveRestore;
 use vmcore::save_restore::SavedStateNotSupported;
 
 const COMMAND_STATUS: u16 = 0x04;
+/// Memory space enable in the command register.
+const COMMAND_MEMORY: u32 = 1 << 1;
 const CAPABILITIES_PTR: u16 = 0x34;
 const HEADER_END: u16 = 0x40;
+const PAGE_SIZE: u64 = 4096;
 
 /// Parameters for creating a [`FlexIovPciDevice`].
 pub struct FlexIovPciDeviceConfig<'a> {
@@ -92,23 +107,66 @@ pub struct FlexIovPciDevice {
     cfg_space: ConfigSpaceType0Emulator,
     #[inspect(skip)]
     umed: UmedDevice,
+    #[inspect(with = "|p| p.display().to_string()")]
+    dll_path: PathBuf,
+    #[inspect(display)]
+    clsid: guid::Guid,
     /// False if the UMED failed to reinitialize after a reset.
     umed_ready: bool,
     running: bool,
-    #[inspect(skip)]
+    #[inspect(debug)]
+    details: DeviceDetails,
+    #[inspect(debug)]
+    capabilities: Option<FiovDeviceCapabilities>,
+    reset_count: u64,
+    range_changes: u64,
+    #[inspect(flatten, with = "|p| &p.stats")]
     platform: Arc<Platform>,
     #[inspect(skip)]
     vm_info: VmInformation,
     #[inspect(skip)]
     configuration: Vec<String>,
-    #[inspect(skip)]
-    details: DeviceDetails,
+}
+
+#[derive(Default, Inspect)]
+struct PlatformStats {
+    critical_errors: AtomicU64,
+    machine_checks: AtomicU64,
+    apertures_created: AtomicU64,
+    apertures_failed: AtomicU64,
 }
 
 struct Platform {
     guest_memory: GuestMemory,
     msi: MsiTarget,
     power_request: PowerRequestClient,
+    /// Cleared when the UMED reports `RestrictedMemoryAccess`, which, as in
+    /// Hyper-V, disallows RAM apertures.
+    apertures_allowed: AtomicBool,
+    stats: PlatformStats,
+}
+
+impl Platform {
+    fn map_ram(&self, gpa: u64, len: u64, access: AccessType) -> anyhow::Result<RamMapping> {
+        anyhow::ensure!(
+            self.apertures_allowed.load(Ordering::Relaxed),
+            "UMED reported restricted memory access"
+        );
+        let (base, size) = self
+            .guest_memory
+            .full_mapping()
+            .context("guest memory has no linear mapping")?;
+        let end = gpa
+            .checked_add(len)
+            .filter(|&end| end <= size as u64)
+            .context("range is outside guest memory")?;
+        let gpns: Vec<u64> = (gpa / PAGE_SIZE..end.div_ceil(PAGE_SIZE)).collect();
+        let locked = self.guest_memory.lock_user_gpns(access, &gpns)?;
+        // SAFETY: `gpa + len` is within the linear mapping of `size` bytes at
+        // `base`, and the pages are locked, so they stay mapped until
+        // `locked` is dropped.
+        Ok(unsafe { RamMapping::new(base.add(gpa as usize), Box::new(locked)) })
+    }
 }
 
 impl FiovPlatform for Platform {
@@ -120,12 +178,26 @@ impl FiovPlatform for Platform {
         Ok(self.guest_memory.write_at(gpa, data)?)
     }
 
+    fn map_guest_ram(&self, gpa: u64, len: u64, access: AccessType) -> anyhow::Result<RamMapping> {
+        let r = self.map_ram(gpa, len, access);
+        let counter = if r.is_ok() {
+            &self.stats.apertures_created
+        } else {
+            &self.stats.apertures_failed
+        };
+        if counter.fetch_add(1, Ordering::Relaxed) == 0 && r.is_ok() {
+            tracing::info!(gpa, len, ?access, "UMED created first RAM aperture");
+        }
+        r
+    }
+
     fn deliver_msi(&self, address: u64, data: u32) {
         self.msi.signal_msi(address, data);
     }
 
     fn signal_critical_error(&self, kind: CriticalErrorKind) {
         tracelimit::error_ratelimited!(?kind, "UMED critical error");
+        self.stats.critical_errors.fetch_add(1, Ordering::Relaxed);
         // Hyper-V powers off the VM for unrecoverable errors and pauses it
         // for recoverable ones. OpenVMM has no critical pause state, so a
         // recoverable error leaves the VM running.
@@ -140,6 +212,7 @@ impl FiovPlatform for Platform {
 
     fn initiate_machine_check(&self, reason: &str) {
         tracelimit::error_ratelimited!(reason, "UMED requested a machine check");
+        self.stats.machine_checks.fetch_add(1, Ordering::Relaxed);
         // Hyper-V injects a machine check so the guest bugchecks. OpenVMM
         // cannot inject one, so crash the VM instead.
         self.power_request
@@ -151,16 +224,22 @@ fn bar_len(mask: u64) -> u64 {
     (!mask).wrapping_add(1)
 }
 
-/// Initializes and configures a loaded or torn-down UMED.
+/// Initializes and configures a loaded or torn-down UMED, then queries its
+/// capabilities, as Hyper-V does.
 fn initialize_umed(
     umed: &mut UmedDevice,
     platform: &Arc<Platform>,
     vm_info: &VmInformation,
     configuration: &[String],
-) -> Result<DeviceDetails, NewDeviceError> {
+) -> Result<(DeviceDetails, Option<FiovDeviceCapabilities>), NewDeviceError> {
     umed.initialize(platform.clone(), vm_info.clone())?;
     umed.set_configuration(configuration)?;
-    Ok(umed.device_details()?)
+    let capabilities = umed.capabilities()?;
+    platform.apertures_allowed.store(
+        !capabilities.is_some_and(|c| c.restricted_memory_access()),
+        Ordering::Relaxed,
+    );
+    Ok((umed.device_details()?, capabilities))
 }
 
 /// Builds the BAR layout from the UMED's probed BAR values.
@@ -224,10 +303,18 @@ impl FlexIovPciDevice {
             guest_memory: dma_target.guest_memory().clone(),
             msi: dma_target.msi_target().clone(),
             power_request: config.power_request,
+            apertures_allowed: AtomicBool::new(true),
+            stats: PlatformStats::default(),
         });
         let mut umed = UmedDevice::load(config.dll_path, config.clsid)?;
-        let details = initialize_umed(&mut umed, &platform, &config.vm_info, config.configuration)?;
-        tracing::info!(?details, "UMED device details");
+        let (details, capabilities) =
+            initialize_umed(&mut umed, &platform, &config.vm_info, config.configuration)?;
+        tracing::info!(
+            ?details,
+            ?capabilities,
+            restricted_memory_access = config.vm_info.restricted_memory_access,
+            "UMED device details"
+        );
         let bars = device_bars(&details.probed_bars, register_mmio)?;
         let pnp = details.pnp_id;
         let cfg_space = ConfigSpaceType0Emulator::new(
@@ -248,30 +335,37 @@ impl FlexIovPciDevice {
         Ok(Self {
             cfg_space,
             umed,
+            dll_path: config.dll_path.to_owned(),
+            clsid: config.clsid,
             umed_ready: true,
             running: false,
+            details,
+            capabilities,
+            reset_count: 0,
+            range_changes: 0,
             platform,
             vm_info: config.vm_info,
             configuration: config.configuration.to_vec(),
-            details,
         })
     }
 
     /// Tears down and reinitializes the UMED, as Hyper-V does on VM reset.
     fn reinitialize_umed(&mut self) -> Result<(), NewDeviceError> {
         self.umed_ready = false;
+        self.reset_count += 1;
         if let Err(err) = self.umed.teardown() {
             tracing::warn!(
                 error = &err as &dyn std::error::Error,
                 "UMED teardown failed during reset"
             );
         }
-        let details = initialize_umed(
+        let (details, capabilities) = initialize_umed(
             &mut self.umed,
             &self.platform,
             &self.vm_info,
             &self.configuration,
         )?;
+        self.capabilities = capabilities;
         // The BARs and PCI identity are fixed when the device is created.
         if details != self.details {
             tracing::error!(old = ?self.details, new = ?details, "UMED details changed");
@@ -457,10 +551,36 @@ impl PciConfigSpace for FlexIovPciDevice {
     fn pci_cfg_write(&mut self, offset: u16, value: ByteEnabledDwordWrite) -> IoResult {
         match offset {
             COMMAND_STATUS => {
+                // Toggling memory space enable maps or unmaps the BARs. Tell
+                // the UMED, as Hyper-V does when it pauses VPs for an MMIO
+                // range change.
+                let range_change = self.umed_ready
+                    && match self.read_header(offset) {
+                        Ok(current) => (current ^ value.merge(current)) & COMMAND_MEMORY != 0,
+                        Err(_) => false,
+                    };
+                if range_change {
+                    self.range_changes += 1;
+                    if let Err(err) = self.umed.begin_range_change() {
+                        tracelimit::warn_ratelimited!(
+                            error = &err as &dyn std::error::Error,
+                            "UMED range change begin failed"
+                        );
+                    }
+                }
                 // The UMED tracks the command register (memory decode, bus
                 // master) and owns the status register.
                 self.write_umed_config(offset, value);
-                self.cfg_space.write_byte_enabled(offset, value)
+                let r = self.cfg_space.write_byte_enabled(offset, value);
+                if range_change {
+                    if let Err(err) = self.umed.end_range_change() {
+                        tracelimit::warn_ratelimited!(
+                            error = &err as &dyn std::error::Error,
+                            "UMED range change end failed"
+                        );
+                    }
+                }
+                r
             }
             HEADER_END.. => {
                 self.write_umed_config(offset, value);
@@ -498,6 +618,8 @@ mod tests {
                 let requests = requests.clone();
                 (move |req| requests.lock().push(req)).into()
             },
+            apertures_allowed: AtomicBool::new(true),
+            stats: PlatformStats::default(),
         };
         (platform, requests)
     }
@@ -516,5 +638,20 @@ mod tests {
             *requests.lock(),
             [PowerRequest::PowerOff, PowerRequest::TripleFault { vp: 0 }]
         );
+        let stats = &platform.stats;
+        assert_eq!(stats.critical_errors.load(Ordering::Relaxed), 3);
+        assert_eq!(stats.machine_checks.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn restricted_umed_gets_no_apertures() {
+        let (platform, _) = platform();
+        platform.apertures_allowed.store(false, Ordering::Relaxed);
+        let err = platform
+            .map_guest_ram(0, 0x1000, AccessType::Write)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("restricted"), "{err:#}");
+        assert_eq!(platform.stats.apertures_failed.load(Ordering::Relaxed), 1);
     }
 }

@@ -75,7 +75,14 @@ impl AsyncResolveResource<PciDeviceHandleKind, FlexIovUmedHandle> for FlexIovUme
                     processor_count,
                     device_instance_id: instance_id,
                     assigned_to_hcl: false,
-                    restricted_memory_access: true,
+                    // Hyper-V restricts guest memory access for hierarchical
+                    // and isolated VMs, which OpenVMM does not host UMEDs in.
+                    // Restrict it here only if apertures cannot be created.
+                    restricted_memory_access: input
+                        .dma_target
+                        .guest_memory()
+                        .full_mapping()
+                        .is_none(),
                     vm_version: None,
                 },
                 power_request,
