@@ -6999,9 +6999,11 @@ dependencies = [
 name = "pci_resources"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
  "chipset_device",
  "chipset_device_resources",
  "guestmem",
+ "guid",
  "pci_core",
  "vm_resource",
  "vmcore",
@@ -10655,6 +10657,7 @@ dependencies = [
  "build_rs_guest_arch",
  "chipset_device",
  "guestmem",
+ "guid",
  "hv1_emulator",
  "hv1_hypercall",
  "hv1_structs",
@@ -10666,8 +10669,10 @@ dependencies = [
  "pal_event",
  "parking_lot",
  "pci_core",
+ "pci_resources",
  "range_map_vec",
  "sparse_mmap",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracelimit",
  "tracing",
@@ -11596,6 +11601,7 @@ dependencies = [
  "futures",
  "futures-concurrency",
  "guestmem",
+ "guid",
  "hcl_compat_uefi_nvram_storage",
  "hvdef",
  "hyperv_dump",

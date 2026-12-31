@@ -17,6 +17,7 @@ mod synic;
 mod vm_state;
 mod vp;
 mod vp_state;
+pub mod vpci_hardware;
 mod vtl2;
 
 cfg_select! {
@@ -2051,6 +2052,16 @@ impl WhpPartition {
         );
         device::Device::new_physical(self.inner.clone(), vtl, device_id, resource)
             .for_op("assign physical device")
+    }
+
+    /// Returns a slot through which a user-mode device emulator can attach
+    /// host hardware to the VPCI device with `device_id`.
+    pub fn new_vpci_hardware_slot(
+        &self,
+        vtl: Vtl,
+        device_id: u64,
+    ) -> vpci_hardware::VpciHardwareSlot {
+        vpci_hardware::VpciHardwareSlot::new(self.inner.clone(), vtl, device_id)
     }
 
     // Validate that everything is in the reset state.

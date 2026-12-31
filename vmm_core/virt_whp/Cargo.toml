@@ -13,6 +13,7 @@ hv1_hypercall.workspace = true
 hv1_structs.workspace = true
 hvdef.workspace = true
 pci_core.workspace = true
+pci_resources.workspace = true
 memory_range = { workspace = true, features = ["inspect"] }
 vm_topology = { workspace = true, features = ["inspect"] }
 guestmem.workspace = true
@@ -22,6 +23,7 @@ virt_support_apic.workspace = true
 whp.workspace = true
 x86defs.workspace = true
 
+guid.workspace = true
 inspect = { workspace = true, features = ["std"] }
 inspect_counters.workspace = true
 mesh.workspace = true
@@ -47,6 +49,9 @@ virt_support_aarch64emu.workspace = true
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 virt_support_x86emu.workspace = true
 x86emu.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+test_with_tracing.workspace = true
 
 [build-dependencies]
 build_rs_guest_arch.workspace = true

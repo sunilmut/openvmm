@@ -60,6 +60,31 @@ impl Device {
         })
     }
 
+    /// Creates a physically backed device whose configuration space is
+    /// emulated in user mode. Interrupts use logical (remapped) delivery.
+    pub(super) fn new_emulator(
+        partition: Arc<WhpPartitionInner>,
+        vtl: Vtl,
+        device_id: u64,
+        resource: &whp::VpciResource,
+        probed_bars: [u32; 6],
+    ) -> Result<Self, whp::WHvError> {
+        partition.vtlp(vtl).whp.create_emulator_device(
+            device_id,
+            resource,
+            whp::abi::WHvCreateVpciDeviceFlagPhysicallyBacked
+                | whp::abi::WHvCreateVpciDeviceFlagUseLogicalInterrupts,
+            None,
+            &whp::abi::WHV_VPCI_PROBED_BARS { Value: probed_bars },
+        )?;
+        Ok(Device {
+            partition,
+            vtl,
+            device_id,
+            interrupts: Default::default(),
+        })
+    }
+
     pub(super) fn _new_virtual(
         partition: Arc<WhpPartitionInner>,
         vtl: Vtl,
@@ -94,6 +119,10 @@ impl Device {
 
     fn device(&self) -> whp::Device<'_> {
         self.partition.vtlp(self.vtl).whp.device(self.device_id)
+    }
+
+    pub(crate) fn whp_device(&self) -> whp::Device<'_> {
+        self.device()
     }
 }
 

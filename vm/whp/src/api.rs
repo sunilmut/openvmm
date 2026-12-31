@@ -394,4 +394,21 @@ pal::delayload!("WinHvPlatform.dll" {
     pub fn WHvResumePartitionTime(
         Partition: WHV_PARTITION_HANDLE,
     ) -> HRESULT;
+
+    pub fn WHvCreateVpciDevice3(
+        Partition: WHV_PARTITION_HANDLE,
+        LogicalDeviceId: u64,
+        TargetVtl: u8,
+        VpciResource: HANDLE,
+        Flags: WHV_CREATE_VPCI_DEVICE_FLAGS,
+        NotificationEventHandle: HANDLE,
+        EmulatorProbedBars: *const WHV_VPCI_PROBED_BARS,
+    ) -> HRESULT;
+
+    pub fn WHvGetVpciResourceAllocatedHardware(
+        VpciResource: HANDLE,
+        Buffer: *mut WHV_VPCI_ALLOCATED_HARDWARE,
+        BufferSizeInBytes: u32,
+        WrittenSizeInBytes: *mut u32,
+    ) -> HRESULT;
 });

@@ -38,6 +38,8 @@ pub struct PciDeviceResolveContext<'a> {
     pub doorbell_registration: Option<Arc<dyn DoorbellRegistration>>,
     /// An object with which to register shared memory regions.
     pub shared_mem_mapper: Option<&'a dyn guestmem::MemoryMapper>,
+    /// Host hardware that can back a VPCI device.
+    pub vpci_hardware: Option<&'a dyn pci_resources::VpciHardwareBacking>,
 }
 
 /// A dynamically created VPCI bus and its underlying PCI device.
@@ -60,6 +62,11 @@ impl DynamicVpciDevice {
         self.vpci_unit.remove().await;
         self.pci_unit.remove().await;
     }
+}
+
+/// Returns the hypervisor device ID for the VPCI device with `instance_id`.
+pub fn vpci_device_id(instance_id: guid::Guid) -> u64 {
+    (instance_id.data2 as u64) << 16 | (instance_id.data3 as u64 & 0xfff8)
 }
 
 /// Resolves a PCI device resource and dynamically creates a VPCI bus to host it.
@@ -98,6 +105,7 @@ pub async fn build_dynamic_vpci_device(
                             driver_source,
                             doorbell_registration: ctx.doorbell_registration,
                             shared_mem_mapper: ctx.shared_mem_mapper,
+                            vpci_hardware: ctx.vpci_hardware,
                         },
                     )
                     .await
@@ -107,7 +115,7 @@ pub async fn build_dynamic_vpci_device(
         )
         .await?;
 
-    let device_id = (instance_id.data2 as u64) << 16 | (instance_id.data3 as u64 & 0xfff8);
+    let device_id = vpci_device_id(instance_id);
     let mut pending_offer = None;
     let vpci_unit = chipset_devices
         .add_dyn_device(
@@ -197,7 +205,7 @@ pub async fn build_vpci_device(
     let device = resolve_and_add_pci_device(device_builder, ctx, &dma_target).await?;
 
     {
-        let device_id = (instance_id.data2 as u64) << 16 | (instance_id.data3 as u64 & 0xfff8);
+        let device_id = vpci_device_id(instance_id);
         let vpci_bus_name = format!("vpci:{instance_id}");
         chipset_builder
             .arc_mutex_device(vpci_bus_name)
@@ -265,6 +273,7 @@ pub async fn resolve_and_add_pci_device(
                         driver_source: ctx.driver_source,
                         doorbell_registration: ctx.doorbell_registration,
                         shared_mem_mapper: ctx.shared_mem_mapper,
+                        vpci_hardware: ctx.vpci_hardware,
                     },
                 )
                 .await

@@ -8,11 +8,14 @@ rust-version.workspace = true
 
 [dependencies]
 chipset_device.workspace = true
+guid.workspace = true
 chipset_device_resources.workspace = true
 pci_core.workspace = true
 guestmem.workspace = true
 vm_resource.workspace = true
 vmcore.workspace = true
+
+anyhow.workspace = true
 
 [lints]
 workspace = true

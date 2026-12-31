@@ -912,6 +912,36 @@ impl Partition {
         }
     }
 
+    /// Creates a physically backed device whose config space is owned by a
+    /// user-mode device emulator (such as a FlexIOV UMED).
+    ///
+    /// `probed_bars` are the BARs, as probed with all ones, that the emulator
+    /// exposes to the guest. The VSP uses them to collect the MMIO ranges that
+    /// the hardware provider allows to be mapped directly.
+    ///
+    /// Requires a WinHvPlatform.dll that exports `WHvCreateVpciDevice3`.
+    pub fn create_emulator_device(
+        &self,
+        id: u64,
+        resource: &VpciResource,
+        flags: abi::WHV_CREATE_VPCI_DEVICE_FLAGS,
+        event: Option<RawHandle>,
+        probed_bars: &abi::WHV_VPCI_PROBED_BARS,
+    ) -> Result<()> {
+        // SAFETY: all pointers are valid for the duration of the call.
+        unsafe {
+            check_hresult(api::WHvCreateVpciDevice3(
+                self.handle,
+                id,
+                0,
+                resource.0.as_raw_handle(),
+                flags,
+                event.unwrap_or(null_mut()),
+                probed_bars,
+            ))
+        }
+    }
+
     pub fn delete_device(&self, id: u64) -> Result<()> {
         unsafe { check_hresult(api::WHvDeleteVpciDevice(self.handle, id)) }
     }
@@ -987,6 +1017,61 @@ impl VpciResource {
             Ok(Self(OwnedHandle::from_raw_handle(handle)))
         }
     }
+
+    /// Returns the hardware that a FlexIOV provider allocated for this
+    /// resource.
+    ///
+    /// Requires a WinHvPlatform.dll that exports
+    /// `WHvGetVpciResourceAllocatedHardware`.
+    pub fn allocated_hardware(&self) -> Result<VpciAllocatedHardware> {
+        let mut hw = abi::WHV_VPCI_ALLOCATED_HARDWARE {
+            PhysicalFunctionId: LUID {
+                LowPart: 0,
+                HighPart: 0,
+            },
+            VirtualFunctionId: LUID {
+                LowPart: 0,
+                HighPart: 0,
+            },
+            VirtualFunctionIndex: 0,
+            Reserved: 0,
+            PhysicalFunctionPath: [0; abi::WHV_VPCI_MAX_DEVICE_PATH_SIZE_IN_CHARS],
+        };
+        // SAFETY: the buffer is valid and correctly sized.
+        unsafe {
+            check_hresult(api::WHvGetVpciResourceAllocatedHardware(
+                self.0.as_raw_handle(),
+                &mut hw,
+                size_of_val(&hw) as u32,
+                null_mut(),
+            ))?;
+        }
+        let luid = |l: LUID| (l.LowPart as u64) | ((l.HighPart as u32 as u64) << 32);
+        let len = hw
+            .PhysicalFunctionPath
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(hw.PhysicalFunctionPath.len());
+        Ok(VpciAllocatedHardware {
+            physical_function_id: luid(hw.PhysicalFunctionId),
+            virtual_function_id: luid(hw.VirtualFunctionId),
+            virtual_function_index: hw.VirtualFunctionIndex,
+            physical_function_path: String::from_utf16_lossy(&hw.PhysicalFunctionPath[..len]),
+        })
+    }
+}
+
+/// Hardware allocated by a FlexIOV provider for a [`VpciResource`].
+#[derive(Debug, Clone)]
+pub struct VpciAllocatedHardware {
+    /// LUID of the physical function.
+    pub physical_function_id: u64,
+    /// LUID of the virtual function, if any.
+    pub virtual_function_id: u64,
+    /// Index of the virtual function, if any.
+    pub virtual_function_index: u16,
+    /// NT path of the physical function's device interface.
+    pub physical_function_path: String,
 }
 
 impl AsHandle for VpciResource {

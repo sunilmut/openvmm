@@ -904,6 +904,20 @@ pub struct WHV_VPCI_PROBED_BARS {
     pub Value: [u32; 6],
 }
 
+pub const WHV_VPCI_MAX_DEVICE_PATH_SIZE_IN_CHARS: usize = 256;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WHV_VPCI_ALLOCATED_HARDWARE {
+    pub PhysicalFunctionId: LUID,
+    pub VirtualFunctionId: LUID,
+    pub VirtualFunctionIndex: u16,
+    pub Reserved: u16,
+    pub PhysicalFunctionPath: [u16; WHV_VPCI_MAX_DEVICE_PATH_SIZE_IN_CHARS],
+}
+
+const _: () = assert!(size_of::<WHV_VPCI_ALLOCATED_HARDWARE>() == 532);
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WHV_VPCI_MMIO_RANGE_FLAGS(pub u32);

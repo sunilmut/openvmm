@@ -22,6 +22,9 @@ pub(super) struct MappedRange {
     range: MemoryRange,
     writable: bool,
     exec: bool,
+    /// Device memory mapped by [`VtlPartition::map_device_range`] at a
+    /// guest-chosen address, rather than host-managed memory.
+    device: bool,
 }
 
 /// Trait implemented by underlying partition implementations for mapping and
@@ -230,7 +233,7 @@ impl MemoryMapper for WhpMemoryMapper {
                 writable,
                 executable: exec,
             };
-            overlays.lock().map_range(partition, mapping);
+            overlays.lock().map_range(partition, mapping)?;
         } else {
             // SAFETY: caller guarantees `data` is a valid pointer
             // describing `size` bytes until this range is unmapped.
@@ -384,6 +387,11 @@ impl VtlPartition {
     ) -> anyhow::Result<()> {
         let range = MemoryRange::new(addr..addr + size as u64);
         let mut ranges = self.ranges.write();
+        // Device ranges are placed by the guest, so fail rather than assert
+        // if host memory would overlap one.
+        if let Some(r) = ranges.iter().find(|r| r.device && r.range.overlaps(&range)) {
+            anyhow::bail!("range {range} overlaps device range {}", r.range);
+        }
         assert!(
             ranges
                 .iter()
@@ -400,8 +408,60 @@ impl VtlPartition {
             range,
             writable,
             exec,
+            device: false,
         });
 
+        Ok(())
+    }
+
+    /// Maps device memory at a guest-chosen address. Fails if the range is
+    /// invalid or overlaps any mapped range.
+    ///
+    /// # Safety
+    /// `data` must be valid for `size` bytes until the range is unmapped with
+    /// [`Self::unmap_device_range`].
+    pub(crate) unsafe fn map_device_range(
+        &self,
+        data: *mut u8,
+        size: u64,
+        addr: u64,
+        writable: bool,
+    ) -> anyhow::Result<()> {
+        let end = addr
+            .checked_add(size)
+            .context("device range overflows the address space")?;
+        let range = MemoryRange::try_new(addr..end)?;
+        let len = usize::try_from(size)?;
+        let mut ranges = self.ranges.write();
+        if let Some(r) = ranges.iter().find(|r| r.range.overlaps(&range)) {
+            anyhow::bail!("device range {range} overlaps mapped range {}", r.range);
+        }
+
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            self.mapper
+                .map_range(&self.whp, None, data, len, addr, writable, false)?;
+        }
+
+        ranges.push(MappedRange {
+            range,
+            writable,
+            exec: false,
+            device: true,
+        });
+
+        Ok(())
+    }
+
+    /// Unmaps a range mapped by [`Self::map_device_range`].
+    pub(crate) fn unmap_device_range(&self, addr: u64, size: u64) -> anyhow::Result<()> {
+        let mut ranges = self.ranges.write();
+        let index = ranges
+            .iter()
+            .position(|r| r.device && r.range.start() == addr && r.range.len() == size)
+            .context("device range not mapped")?;
+        self.mapper.unmap_range(&self.whp, addr, size)?;
+        ranges.swap_remove(index);
         Ok(())
     }
 
@@ -414,7 +474,12 @@ impl VtlPartition {
         let mut ranges = self.ranges.write();
 
         self.mapper.unmap_range(&self.whp, addr, size)?;
+        // Device ranges are owned and unmapped by their device, which may
+        // have placed them anywhere, so leave them alone.
         ranges.retain(|r| {
+            if r.device {
+                return true;
+            }
             assert!(range.contains(&r.range) || !range.overlaps(&r.range));
             !range.contains(&r.range)
         });
@@ -600,7 +665,7 @@ pub(crate) struct EmulatedOverlayState {
 }
 
 impl EmulatedOverlayState {
-    fn map_range(&mut self, p: &dyn SimpleMemoryMap, mapping: Mapping) {
+    fn map_range(&mut self, p: &dyn SimpleMemoryMap, mapping: Mapping) -> anyhow::Result<()> {
         let index = self
             .mappings
             .binary_search_by_key(&mapping.range.start(), |m| m.range.end() - 1)
@@ -611,6 +676,7 @@ impl EmulatedOverlayState {
 
         let mut gpa = mapping.range.start();
         let end = mapping.range.end();
+        let mut mapped = Vec::new();
         while gpa < end {
             let o_index = self
                 .overlays
@@ -621,7 +687,7 @@ impl EmulatedOverlayState {
                 .get(o_index)
                 .map(|o| std::cmp::min(o.gpa, end))
                 .unwrap_or(end);
-            unsafe {
+            let r = unsafe {
                 p.map_range(
                     None,
                     mapping
@@ -632,14 +698,24 @@ impl EmulatedOverlayState {
                     mapping.writable,
                     mapping.executable,
                 )
-                .expect("cannot handle mapping failure");
+            };
+            if let Err(err) = r {
+                // Device mappings are placed by the guest and may be rejected,
+                // so undo any partial mapping and fail.
+                for (gpa, len) in mapped {
+                    p.unmap_range(gpa, len)
+                        .expect("cannot handle unmap failure");
+                }
+                return Err(err);
             }
+            mapped.push((gpa, this_end - gpa));
 
             // Skip the overlay page.
             gpa = this_end + HV_PAGE_SIZE;
         }
 
         self.mappings.insert(index, mapping);
+        Ok(())
     }
 
     fn unmap_range(&mut self, p: &dyn SimpleMemoryMap, gpa: u64, len: u64) {
@@ -883,7 +959,7 @@ pub(crate) mod x86 {
             self.ranges
                 .read()
                 .iter()
-                .any(|r| r.writable == writable && r.range.contains(&range))
+                .any(|r| !r.device && r.writable == writable && r.range.contains(&range))
         }
 
         fn gpa_backing_type(&self, gpa: u64) -> GpaBackingType {
@@ -916,5 +992,81 @@ pub(crate) mod x86 {
                 backing_type
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EmulatedOverlayState;
+    use super::Mapping;
+    use super::Overlay;
+    use super::SimpleMemoryMap;
+    use hvdef::HV_PAGE_SIZE;
+    use memory_range::MemoryRange;
+    use parking_lot::Mutex;
+    use sparse_mmap::alloc::Allocation;
+    use sparse_mmap::alloc::SharedMem;
+    use std::os::windows::prelude::*;
+    use std::sync::Arc;
+    use test_with_tracing::test;
+
+    /// Records mapped ranges and fails to map at `fail_gpa`.
+    struct FakeMap {
+        fail_gpa: u64,
+        mapped: Mutex<Vec<(u64, u64)>>,
+    }
+
+    impl SimpleMemoryMap for FakeMap {
+        unsafe fn map_range(
+            &self,
+            _process: Option<BorrowedHandle<'_>>,
+            _data: *mut u8,
+            size: usize,
+            addr: u64,
+            _writable: bool,
+            _exec: bool,
+        ) -> anyhow::Result<()> {
+            anyhow::ensure!(addr != self.fail_gpa, "map failed");
+            self.mapped.lock().push((addr, size as u64));
+            Ok(())
+        }
+
+        fn unmap_range(&self, addr: u64, size: u64) -> anyhow::Result<()> {
+            let mut mapped = self.mapped.lock();
+            let index = mapped
+                .iter()
+                .position(|&r| r == (addr, size))
+                .expect("unmapping an unmapped range");
+            mapped.remove(index);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn overlay_map_failure_rolls_back() {
+        // An overlay page at 0x1000 splits the mapping into two chunks, and
+        // the second chunk fails to map.
+        let p = FakeMap {
+            fail_gpa: 2 * HV_PAGE_SIZE,
+            mapped: Mutex::new(Vec::new()),
+        };
+        let mut state = EmulatedOverlayState::default();
+        state.overlays.push(Overlay {
+            gpa: HV_PAGE_SIZE,
+            mem: Arc::new(SharedMem::new(
+                Allocation::new(HV_PAGE_SIZE as usize).unwrap(),
+            )),
+            writable: true,
+            executable: false,
+        });
+        let mapping = Mapping {
+            range: MemoryRange::new(0..4 * HV_PAGE_SIZE),
+            data: std::ptr::null_mut(),
+            writable: true,
+            executable: false,
+        };
+        state.map_range(&p, mapping).unwrap_err();
+        assert!(p.mapped.lock().is_empty());
+        assert!(state.mappings.is_empty());
     }
 }
