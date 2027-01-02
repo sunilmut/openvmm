@@ -1018,9 +1018,10 @@ impl OpenhclConfig {
     /// Builds the OpenHCL settings, or `None` when the VM does not run
     /// OpenHCL.
     ///
-    /// OpenHCL is selected by `SecuritySettings.Isolation.IsOpenHCL`, and its
-    /// IGVM file comes from `Chipset.FirmwareFile`. OpenVMM does not isolate
-    /// OpenHCL VMs, so an isolation type other than `Disabled` is rejected.
+    /// OpenHCL is selected by `SecuritySettings.Isolation.IsOpenHCL` or
+    /// `HclEnabled`, and its IGVM file comes from `Chipset.FirmwareFile`.
+    /// OpenVMM does not isolate OpenHCL VMs, so an isolation type other than
+    /// `Disabled` or `GuestStateOnly` is rejected.
     fn from_hcs(
         firmware_file: Option<hcs_schema::HcsFirmwareFile>,
         security: Option<hcs_schema::HcsSecuritySettings>,
@@ -1038,7 +1039,7 @@ impl OpenhclConfig {
             Some(v) => return Err(ConfigError::UnsupportedMessageRedirection(v.to_owned())),
         };
 
-        if isolation.is_open_hcl != Some(true) {
+        if isolation.is_open_hcl != Some(true) && isolation.hcl_enabled != Some(true) {
             if firmware_file.is_some() {
                 return Err(ConfigError::FirmwareFileWithoutOpenhcl);
             }
@@ -1049,7 +1050,9 @@ impl OpenhclConfig {
         }
 
         if let Some(isolation_type) = trimmed(isolation.isolation_type.as_deref()) {
-            if !isolation_type.eq_ignore_ascii_case("Disabled") {
+            if !isolation_type.eq_ignore_ascii_case("Disabled")
+                && !isolation_type.eq_ignore_ascii_case("GuestStateOnly")
+            {
                 return Err(ConfigError::UnsupportedOpenhclIsolation(
                     isolation_type.to_owned(),
                 ));

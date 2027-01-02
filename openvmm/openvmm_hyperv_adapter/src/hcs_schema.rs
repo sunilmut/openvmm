@@ -83,6 +83,9 @@ pub struct HcsSecuritySettings {
 pub struct HcsIsolationSettings {
     /// Guest isolation type, such as `Disabled` or `SecureNestedPaging`.
     pub isolation_type: Option<String>,
+    /// Whether the VM runs a paravisor from `Chipset.FirmwareFile`. VMMS
+    /// sets this for VMs configured with `Set-VMFirmwareFile`.
+    pub hcl_enabled: Option<bool>,
     /// Whether the VM runs the OpenHCL paravisor from
     /// `Chipset.FirmwareFile`.
     #[serde(rename = "IsOpenHCL")]

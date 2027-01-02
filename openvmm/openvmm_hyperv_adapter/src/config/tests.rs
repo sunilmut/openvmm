@@ -1243,25 +1243,33 @@ fn openhcl_vm() -> Value {
     })
 }
 
-// Test: A VM that runs OpenHCL.
+// Test: A VM that runs OpenHCL, selected either by `IsOpenHCL` or by the
+// `HclEnabled`/`GuestStateOnly` pair that VMMS emits for paravisor VMs.
 // Expected: The worker boots the IGVM file with the OpenHCL personality, the
 // command line without its NUL, the VTL2 settings bytes, and VMBus
 // redirection.
 #[test]
 fn openhcl_vm_boots_the_igvm_file() {
-    match translate(openhcl_vm()).boot_config.expect("boot") {
-        vmservice::vm_config::BootConfig::Igvm(igvm) => {
-            assert_eq!(igvm.igvm_path, OPENHCL_IGVM);
-            assert_eq!(
-                igvm.personality(),
-                vmservice::igvm_boot::Personality::Openhcl
-            );
-            let openhcl = igvm.openhcl.expect("OpenHCL settings");
-            assert_eq!(openhcl.command_line, OPENHCL_CMDLINE);
-            assert_eq!(openhcl.vtl2_settings, OPENHCL_VTL2_SETTINGS);
-            assert!(openhcl.vmbus_redirect);
+    let mut vmms_vm = openhcl_vm();
+    vmms_vm["SecuritySettings"]["Isolation"]["IsolationType"] = json!("GuestStateOnly");
+    vmms_vm["SecuritySettings"]["Isolation"]["IsOpenHCL"] = Value::Null;
+    vmms_vm["SecuritySettings"]["Isolation"]["HclEnabled"] = json!(true);
+
+    for vm in [openhcl_vm(), vmms_vm] {
+        match translate(vm).boot_config.expect("boot") {
+            vmservice::vm_config::BootConfig::Igvm(igvm) => {
+                assert_eq!(igvm.igvm_path, OPENHCL_IGVM);
+                assert_eq!(
+                    igvm.personality(),
+                    vmservice::igvm_boot::Personality::Openhcl
+                );
+                let openhcl = igvm.openhcl.expect("OpenHCL settings");
+                assert_eq!(openhcl.command_line, OPENHCL_CMDLINE);
+                assert_eq!(openhcl.vtl2_settings, OPENHCL_VTL2_SETTINGS);
+                assert!(openhcl.vmbus_redirect);
+            }
+            other => panic!("unexpected boot config: {other:?}"),
         }
-        other => panic!("unexpected boot config: {other:?}"),
     }
 }
 
