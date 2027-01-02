@@ -1214,3 +1214,138 @@ fn unregistered_flexiov_emulator_is_rejected() {
 
     assert_error_contains(parse(vm), "is not registered");
 }
+
+// Sample OpenHCL settings.
+const OPENHCL_IGVM: &str = r"C:\test\openhcl.bin";
+const OPENHCL_CMDLINE: &str = "OPENHCL_ENABLE_VTL2_GPA_POOL=512";
+const OPENHCL_VTL2_SETTINGS: &[u8] = b"\x0a\x03abc";
+
+/// Standard base64 of `bytes`.
+fn base64(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// A VM that runs OpenHCL with VMBus redirection and VTL2 settings.
+fn openhcl_vm() -> Value {
+    json!({
+        "Chipset": { "FirmwareFile": {
+            "File": OPENHCL_IGVM,
+            // VMMS may keep the terminating NUL of the command line.
+            "Parameters": base64(format!("{OPENHCL_CMDLINE}\0").as_bytes()),
+        } },
+        "SecuritySettings": { "Isolation": {
+            "IsolationType": "Disabled",
+            "IsOpenHCL": true,
+            "Vtl2Settings": base64(OPENHCL_VTL2_SETTINGS),
+        } },
+        "Devices": { "VMBus": { "MessageRedirection": "RedirectToVtl2" } },
+    })
+}
+
+// Test: A VM that runs OpenHCL.
+// Expected: The worker boots the IGVM file with the OpenHCL personality, the
+// command line without its NUL, the VTL2 settings bytes, and VMBus
+// redirection.
+#[test]
+fn openhcl_vm_boots_the_igvm_file() {
+    match translate(openhcl_vm()).boot_config.expect("boot") {
+        vmservice::vm_config::BootConfig::Igvm(igvm) => {
+            assert_eq!(igvm.igvm_path, OPENHCL_IGVM);
+            assert_eq!(
+                igvm.personality(),
+                vmservice::igvm_boot::Personality::Openhcl
+            );
+            let openhcl = igvm.openhcl.expect("OpenHCL settings");
+            assert_eq!(openhcl.command_line, OPENHCL_CMDLINE);
+            assert_eq!(openhcl.vtl2_settings, OPENHCL_VTL2_SETTINGS);
+            assert!(openhcl.vmbus_redirect);
+        }
+        other => panic!("unexpected boot config: {other:?}"),
+    }
+}
+
+// Test: OpenHCL settings that the worker cannot honor, and OpenHCL-only
+// settings on a VM without OpenHCL.
+// Expected: Each is rejected instead of silently changing the VM.
+#[test]
+fn unusable_openhcl_settings_are_rejected() {
+    let with = |pointer: &str, value: Value| {
+        let mut vm = openhcl_vm();
+        *vm.pointer_mut(pointer).expect("field exists") = value;
+        vm
+    };
+    let mut secure_boot = openhcl_vm();
+    secure_boot["Chipset"]["Uefi"] = json!({ "SecureBootTemplateId": TEMPLATE_ID_WINDOWS });
+    let mut no_openhcl = openhcl_vm();
+    no_openhcl["SecuritySettings"] = json!({});
+    let mut redirect_only = no_openhcl.clone();
+    redirect_only["Chipset"] = json!({});
+
+    let cases = [
+        (
+            with(
+                "/SecuritySettings/Isolation/IsolationType",
+                json!("SecureNestedPaging"),
+            ),
+            "IsolationType 'SecureNestedPaging'",
+        ),
+        (
+            with("/Chipset/FirmwareFile/File", json!("")),
+            "requires Chipset.FirmwareFile.File",
+        ),
+        (
+            with("/Chipset/FirmwareFile/File", json!("openhcl.bin")),
+            "absolute UTF-8 path",
+        ),
+        (
+            with("/Chipset/FirmwareFile/Parameters", json!("not base64!")),
+            "Parameters is not valid base64",
+        ),
+        (
+            with("/Chipset/FirmwareFile/Parameters", json!(base64(b"\xff"))),
+            "Parameters must be UTF-8",
+        ),
+        (
+            with("/SecuritySettings/Isolation/Vtl2Settings", json!("***")),
+            "Vtl2Settings is not valid base64",
+        ),
+        (
+            with("/Devices/VMBus/MessageRedirection", json!("Sideways")),
+            "MessageRedirection 'Sideways'",
+        ),
+        (secure_boot, "UEFI Secure Boot"),
+        (no_openhcl, "FirmwareFile is only supported with OpenHCL"),
+        (redirect_only, "RedirectToVtl2 requires OpenHCL"),
+    ];
+
+    for (vm, expected) in cases {
+        assert_error_contains(parse(vm), expected);
+    }
+}
+
+// Test: FlexIOV devices that target VTL0, VTL2, and an unsupported VTL.
+// Expected: VTL0 and VTL2 map to the matching VPCI VTL, VTL2 is accepted only
+// with OpenHCL, and any other VTL is rejected.
+#[test]
+fn flexiov_target_vtl_selects_the_vpci_vtl() {
+    let devices =
+        |vtl: u8| json!({ FLEXIOV_INSTANCE: { "EmulatorId": FLEXIOV_EMULATOR, "TargetVtl": vtl } });
+    let vpci_vtl = |vm: Value, vtl: u8| {
+        let mut cfg = parse(vm).expect("valid VM");
+        cfg.flexiov_devices = flexiov_list(devices(vtl), FLEXIOV_DLL).expect("valid device");
+        cfg.to_create_vm_request(SerialPipeRoles::default(), PIPE_SDDL, None)
+            .map(|r| r.config.unwrap().devices_config.unwrap().vpci_devices[0].vtl())
+    };
+
+    assert_eq!(
+        vpci_vtl(json!({}), 0).expect("VTL0 request"),
+        vmservice::DeviceVtl::DeviceVtl0
+    );
+    assert_eq!(
+        vpci_vtl(openhcl_vm(), 2).expect("VTL2 request"),
+        vmservice::DeviceVtl::DeviceVtl2
+    );
+    assert_error_contains(vpci_vtl(json!({}), 2), "TargetVtl 2 requires OpenHCL");
+    assert_error_contains(flexiov_list(devices(1), FLEXIOV_DLL), "TargetVtl 1");
+}

@@ -320,6 +320,53 @@ pub enum ConfigError {
     /// The HCS document has more FlexIOV devices than supported.
     #[error("too many FlexibleIov devices (max {MAX_FLEXIOV_COUNT})")]
     TooManyFlexIovDevices,
+    /// A FlexIOV device asks for a VTL other than 0 or 2.
+    #[error("FlexibleIov '{key}' TargetVtl {vtl} is not supported (expected 0 or 2)")]
+    UnsupportedFlexIovTargetVtl {
+        /// Device key in `Devices.FlexibleIov`.
+        key: String,
+        /// Requested VTL.
+        vtl: u8,
+    },
+    /// A FlexIOV device targets VTL2, but the VM does not run OpenHCL.
+    #[error("FlexibleIov '{key}' TargetVtl 2 requires OpenHCL")]
+    FlexIovVtl2WithoutOpenhcl {
+        /// Device key in `Devices.FlexibleIov`.
+        key: String,
+    },
+    /// An OpenHCL VM has no IGVM file.
+    #[error("OpenHCL requires Chipset.FirmwareFile.File")]
+    MissingOpenhclFirmwareFile,
+    /// A custom firmware file is set, but the VM does not run OpenHCL.
+    #[error("Chipset.FirmwareFile is only supported with OpenHCL")]
+    FirmwareFileWithoutOpenhcl,
+    /// The OpenHCL IGVM path is relative or not UTF-8.
+    #[error("OpenHCL firmware file must be an absolute UTF-8 path")]
+    OpenhclFirmwarePath,
+    /// The OpenHCL firmware command line is not UTF-8.
+    #[error("Chipset.FirmwareFile.Parameters must be UTF-8")]
+    FirmwareParametersNotUtf8,
+    /// A base64 field does not decode.
+    #[error("{field} is not valid base64")]
+    InvalidBase64 {
+        /// Field name.
+        field: &'static str,
+        /// Why decoding failed.
+        #[source]
+        source: base64::DecodeError,
+    },
+    /// OpenHCL is combined with guest isolation.
+    #[error("OpenHCL with IsolationType '{0}' is not supported")]
+    UnsupportedOpenhclIsolation(String),
+    /// OpenHCL is combined with UEFI Secure Boot.
+    #[error("OpenHCL with UEFI Secure Boot is not supported")]
+    OpenhclSecureBoot,
+    /// `Devices.VMBus.MessageRedirection` has an unknown value.
+    #[error("unsupported VMBus MessageRedirection '{0}'")]
+    UnsupportedMessageRedirection(String),
+    /// VMBus redirection is requested, but the VM does not run OpenHCL.
+    #[error("VMBus MessageRedirection RedirectToVtl2 requires OpenHCL")]
+    MessageRedirectionWithoutOpenhcl,
 }
 
 /// Validates that `vm_id` is a GUID without braces.
@@ -490,6 +537,30 @@ pub struct FlexIovDeviceConfig {
     pub dll_path: PathBuf,
     /// Emulator-specific configuration strings.
     pub configuration: Vec<String>,
+    /// VTL the device is exposed to.
+    pub target_vtl: TargetVtl,
+}
+
+/// The VTL a device is exposed to.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum TargetVtl {
+    /// The guest OS.
+    Vtl0,
+    /// The OpenHCL paravisor.
+    Vtl2,
+}
+
+/// OpenHCL paravisor boot settings.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct OpenhclConfig {
+    /// Absolute host path to the OpenHCL IGVM file.
+    pub igvm_path: PathBuf,
+    /// Paravisor command line.
+    pub command_line: String,
+    /// VTL2 settings passed to the paravisor unchanged. Empty means none.
+    pub vtl2_settings: Vec<u8>,
+    /// Whether VTL0 VMBus connections are redirected to VTL2.
+    pub vmbus_redirect: bool,
 }
 
 /// Optional SMBIOS Type 1 (System Information) overrides from HCS `Chipset`.
@@ -547,6 +618,9 @@ pub struct WorkerConfig {
     pub nics: Vec<NicConfig>,
     /// FlexIOV UMED devices exposed over VPCI.
     pub flexiov_devices: Vec<FlexIovDeviceConfig>,
+    /// OpenHCL paravisor settings. When set, the VM boots the OpenHCL IGVM
+    /// file instead of `firmware_path`.
+    pub openhcl: Option<OpenhclConfig>,
     /// Optional default Hyper-V socket bind SDDL for this VM.
     pub hvsocket_bind_sddl: Option<String>,
     /// Optional default Hyper-V socket connect SDDL for this VM.
@@ -922,16 +996,99 @@ impl FlexIovDeviceConfig {
                 if !dll_path.is_absolute() || dll_path.to_str().is_none() {
                     return Err(ConfigError::FlexIovDllPath { key });
                 }
+                let target_vtl = match device.target_vtl.unwrap_or(0) {
+                    0 => TargetVtl::Vtl0,
+                    2 => TargetVtl::Vtl2,
+                    vtl => return Err(ConfigError::UnsupportedFlexIovTargetVtl { key, vtl }),
+                };
 
                 Ok(Self {
                     instance_id,
                     emulator_id,
                     dll_path,
                     configuration: device.configuration,
+                    target_vtl,
                 })
             })
             .collect()
     }
+}
+
+impl OpenhclConfig {
+    /// Builds the OpenHCL settings, or `None` when the VM does not run
+    /// OpenHCL.
+    ///
+    /// OpenHCL is selected by `SecuritySettings.Isolation.IsOpenHCL`, and its
+    /// IGVM file comes from `Chipset.FirmwareFile`. OpenVMM does not isolate
+    /// OpenHCL VMs, so an isolation type other than `Disabled` is rejected.
+    fn from_hcs(
+        firmware_file: Option<hcs_schema::HcsFirmwareFile>,
+        security: Option<hcs_schema::HcsSecuritySettings>,
+        vm_bus: Option<hcs_schema::HcsVmBus>,
+    ) -> Result<Option<Self>, ConfigError> {
+        let isolation = security.and_then(|s| s.isolation).unwrap_or_default();
+        let vmbus_redirect = match trimmed(
+            vm_bus
+                .as_ref()
+                .and_then(|v| v.message_redirection.as_deref()),
+        ) {
+            None => false,
+            Some(v) if v.eq_ignore_ascii_case("None") => false,
+            Some(v) if v.eq_ignore_ascii_case("RedirectToVtl2") => true,
+            Some(v) => return Err(ConfigError::UnsupportedMessageRedirection(v.to_owned())),
+        };
+
+        if isolation.is_open_hcl != Some(true) {
+            if firmware_file.is_some() {
+                return Err(ConfigError::FirmwareFileWithoutOpenhcl);
+            }
+            if vmbus_redirect {
+                return Err(ConfigError::MessageRedirectionWithoutOpenhcl);
+            }
+            return Ok(None);
+        }
+
+        if let Some(isolation_type) = trimmed(isolation.isolation_type.as_deref()) {
+            if !isolation_type.eq_ignore_ascii_case("Disabled") {
+                return Err(ConfigError::UnsupportedOpenhclIsolation(
+                    isolation_type.to_owned(),
+                ));
+            }
+        }
+
+        let firmware_file = firmware_file.unwrap_or_default();
+        let igvm_path = trimmed(firmware_file.file.as_deref())
+            .ok_or(ConfigError::MissingOpenhclFirmwareFile)?
+            .into();
+        let parameters = decode_base64(
+            "Chipset.FirmwareFile.Parameters",
+            firmware_file.parameters.as_deref(),
+        )?;
+        let command_line = String::from_utf8(parameters)
+            .map_err(|_| ConfigError::FirmwareParametersNotUtf8)?
+            .trim_end_matches('\0')
+            .to_owned();
+        let vtl2_settings = decode_base64(
+            "SecuritySettings.Isolation.Vtl2Settings",
+            isolation.vtl2_settings.as_deref(),
+        )?;
+
+        Ok(Some(Self {
+            igvm_path,
+            command_line,
+            vtl2_settings,
+            vmbus_redirect,
+        }))
+    }
+}
+
+/// Decodes an optional standard base64 field. A missing field is empty.
+fn decode_base64(field: &'static str, value: Option<&str>) -> Result<Vec<u8>, ConfigError> {
+    use base64::Engine;
+
+    base64::engine::general_purpose::STANDARD
+        .decode(value.unwrap_or_default().trim())
+        .map_err(|source| ConfigError::InvalidBase64 { field, source })
 }
 
 impl WorkerConfig {
@@ -962,12 +1119,18 @@ impl WorkerConfig {
             SecureBootTemplate::from_chipset(vm.chipset.as_ref())?;
         validate_vm_id(&host.vm_id)?;
         let trace = Arc::new(VmTrace::new(context.clone(), host.vm_id));
-        let smbios_system = vm
-            .chipset
-            .and_then(|chipset| SmbiosSystemConfig::from_chipset(&trace, chipset));
+        let mut chipset = vm.chipset;
+        let firmware_file = chipset.as_mut().and_then(|c| c.firmware_file.take());
+        let smbios_system =
+            chipset.and_then(|chipset| SmbiosSystemConfig::from_chipset(&trace, chipset));
 
         // `Devices` is optional in HCS; a missing object means no devices.
-        let devices = vm.devices.unwrap_or_default();
+        let mut devices = vm.devices.unwrap_or_default();
+        let openhcl =
+            OpenhclConfig::from_hcs(firmware_file, vm.security_settings, devices.vm_bus.take())?;
+        if openhcl.is_some() && secure_boot_enabled {
+            return Err(ConfigError::OpenhclSecureBoot);
+        }
         let com1_pipe_path = com_pipe_from_hcs(&devices, "0");
         let com2_pipe_path = com_pipe_from_hcs(&devices, "1");
         let scsi_disks = ScsiDiskConfig::list_from_hcs(&trace, devices.scsi)?;
@@ -999,6 +1162,7 @@ impl WorkerConfig {
             smbios_system,
             nics,
             flexiov_devices,
+            openhcl,
             hvsocket_bind_sddl,
             hvsocket_connect_sddl,
             worker_process_token: host.worker_process_token,
@@ -1031,6 +1195,19 @@ impl WorkerConfig {
             return Err(ConfigError::RelativeLogDirectory);
         }
         self.validate_log_directory()?;
+        if let Some(openhcl) = &self.openhcl {
+            if !openhcl.igvm_path.is_absolute() || openhcl.igvm_path.to_str().is_none() {
+                return Err(ConfigError::OpenhclFirmwarePath);
+            }
+        } else if let Some(dev) = self
+            .flexiov_devices
+            .iter()
+            .find(|dev| dev.target_vtl == TargetVtl::Vtl2)
+        {
+            return Err(ConfigError::FlexIovVtl2WithoutOpenhcl {
+                key: dev.instance_id.to_string(),
+            });
+        }
 
         self.validate_scsi_disks()?;
         // TODO: accept remote `\\server\pipe\...` paths, which Hyper-V allows,
@@ -1188,16 +1365,32 @@ impl WorkerConfig {
             }),
             devices_config: self.devices_config(),
             serial_config: self.serial_config(roles, pipe_sddl),
-            boot_config: Some(vmservice::vm_config::BootConfig::Uefi(vmservice::Uefi {
-                firmware_path: validated_utf8(&self.firmware_path),
-                initial_variables: self.initial_variables(),
-                secure_boot_enabled: self.secure_boot_enabled,
-            })),
+            boot_config: Some(self.boot_config()),
             hvsocket_config,
             guest_power_actions: self.guest_power_actions(),
             smbios_config: self.smbios_config(),
             ..Default::default()
         })
+    }
+
+    /// Builds the boot configuration: OpenHCL IGVM when configured, else UEFI.
+    fn boot_config(&self) -> vmservice::vm_config::BootConfig {
+        match &self.openhcl {
+            Some(openhcl) => vmservice::vm_config::BootConfig::Igvm(vmservice::IgvmBoot {
+                igvm_path: validated_utf8(&openhcl.igvm_path),
+                personality: vmservice::igvm_boot::Personality::Openhcl as i32,
+                openhcl: Some(vmservice::OpenhclConfig {
+                    vtl2_settings: openhcl.vtl2_settings.clone(),
+                    vmbus_redirect: openhcl.vmbus_redirect,
+                    command_line: openhcl.command_line.clone(),
+                }),
+            }),
+            None => vmservice::vm_config::BootConfig::Uefi(vmservice::Uefi {
+                firmware_path: validated_utf8(&self.firmware_path),
+                initial_variables: self.initial_variables(),
+                secure_boot_enabled: self.secure_boot_enabled,
+            }),
+        }
     }
 
     /// Translates this configuration into a `CreateVmRequest`. See
@@ -1272,6 +1465,10 @@ impl WorkerConfig {
                     )),
                 }),
                 instance_id: dev.instance_id.to_string(),
+                vtl: match dev.target_vtl {
+                    TargetVtl::Vtl0 => vmservice::DeviceVtl::DeviceVtl0,
+                    TargetVtl::Vtl2 => vmservice::DeviceVtl::DeviceVtl2,
+                } as i32,
             })
             .collect()
     }

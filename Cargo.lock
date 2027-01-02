@@ -6510,6 +6510,7 @@ dependencies = [
 name = "openvmm_hyperv_adapter"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "futures",
  "getrandom 0.4.2",
  "guid",

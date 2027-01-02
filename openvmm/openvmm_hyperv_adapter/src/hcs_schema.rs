@@ -7,9 +7,10 @@
 //! The module has two parts:
 //!
 //! - Deserialization DTOs for the subset of the public HCS schema
-//!   (`SchemaVersion 2.x`) that the adapter consumes. Unknown fields, such as
-//!   `Owner`, `DisplayName`, `VideoMonitor`, `VMBus`, or future schema
-//!   additions, are ignored so that newer Windows releases keep working.
+//!   (`SchemaVersion 2.x`) that the adapter consumes, plus the VMMS
+//!   `FlexibleIov[*].TargetVtl` extension. Unknown fields, such as `Owner`,
+//!   `DisplayName`, `VideoMonitor`, or future schema additions, are ignored
+//!   so that newer Windows releases keep working.
 //! - [`parse_hcs_virtual_machine`], which bounds the payload size, skips a
 //!   UTF-8 byte order mark, checks the schema version, and returns the
 //!   document's `VirtualMachine` object.
@@ -64,6 +65,30 @@ pub struct HcsVirtualMachine {
     pub chipset: Option<HcsChipset>,
     /// Virtual devices (SCSI, COM ports, synthetic network adapters, etc.).
     pub devices: Option<HcsDevices>,
+    /// Security settings, including OpenHCL paravisor selection.
+    pub security_settings: Option<HcsSecuritySettings>,
+}
+
+/// HCS `VirtualMachine.SecuritySettings`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct HcsSecuritySettings {
+    /// Isolation and paravisor settings.
+    pub isolation: Option<HcsIsolationSettings>,
+}
+
+/// HCS `SecuritySettings.Isolation`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct HcsIsolationSettings {
+    /// Guest isolation type, such as `Disabled` or `SecureNestedPaging`.
+    pub isolation_type: Option<String>,
+    /// Whether the VM runs the OpenHCL paravisor from
+    /// `Chipset.FirmwareFile`.
+    #[serde(rename = "IsOpenHCL")]
+    pub is_open_hcl: Option<bool>,
+    /// Base64-encoded VTL2 settings for the paravisor.
+    pub vtl2_settings: Option<String>,
 }
 
 /// HCS `ComputeTopology`.
@@ -107,6 +132,18 @@ pub struct HcsChipset {
     /// has no `UUID`.
     #[serde(rename = "BiosGUID")]
     pub bios_guid: Option<String>,
+    /// Custom IGVM firmware, used for OpenHCL.
+    pub firmware_file: Option<HcsFirmwareFile>,
+}
+
+/// HCS `Chipset.FirmwareFile`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct HcsFirmwareFile {
+    /// Host path of the IGVM file.
+    pub file: Option<String>,
+    /// Base64-encoded UTF-8 firmware command line.
+    pub parameters: Option<String>,
 }
 
 /// HCS `Chipset.Uefi`.
@@ -156,6 +193,17 @@ pub struct HcsDevices {
     pub hv_socket: Option<HcsHvSocket>,
     /// Map of FlexIOV device key (instance GUID) to device config.
     pub flexible_iov: BTreeMap<String, HcsFlexibleIoDevice>,
+    /// VMBus settings.
+    #[serde(rename = "VMBus")]
+    pub vm_bus: Option<HcsVmBus>,
+}
+
+/// HCS `Devices.VMBus`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct HcsVmBus {
+    /// `None` or `RedirectToVtl2`.
+    pub message_redirection: Option<String>,
 }
 
 /// HCS `Devices.FlexibleIov[name]`: a PCI device emulated by a FlexIOV user
@@ -170,6 +218,9 @@ pub struct HcsFlexibleIoDevice {
     pub hosting_model: Option<String>,
     /// Emulator-specific configuration strings.
     pub configuration: Vec<String>,
+    /// VTL the device is assigned to: 0 (the default) or 2. This is a
+    /// VMMS extension; the public HCS schema has no such field.
+    pub target_vtl: Option<u8>,
 }
 
 /// HCS `Devices.HvSocket`.

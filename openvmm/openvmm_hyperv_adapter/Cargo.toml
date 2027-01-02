@@ -20,6 +20,7 @@ mesh_rpc.workspace = true
 pal.workspace = true
 pal_async.workspace = true
 
+base64.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 parking_lot.workspace = true
