@@ -380,6 +380,7 @@ fn flexiov_umed_handle(
     spec: &str,
     instance_id: Guid,
     processor_count: u32,
+    vtl: DeviceVtl,
 ) -> anyhow::Result<Resource<vm_resource::kind::PciDeviceHandleKind>> {
     let mut dll_path = None;
     let mut clsid = None;
@@ -409,6 +410,7 @@ fn flexiov_umed_handle(
         vm_name: vm_id.to_string(),
         vm_id,
         processor_count,
+        assigned_to_hcl: vtl == DeviceVtl::Vtl2,
     }
     .into_resource())
 }
@@ -1970,7 +1972,7 @@ async fn vm_config_from_command_line(
     #[cfg(windows)]
     for spec in &opt.flexiov_umed {
         let instance_id = Guid::new_random();
-        let resource = flexiov_umed_handle(spec, instance_id, opt.processors)
+        let resource = flexiov_umed_handle(spec, instance_id, opt.processors, DeviceVtl::Vtl0)
             .with_context(|| format!("invalid --flexiov-umed '{spec}'"))?;
         vpci_devices.push(VpciDeviceConfig {
             vtl: DeviceVtl::Vtl0,

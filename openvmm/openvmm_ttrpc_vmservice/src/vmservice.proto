@@ -131,7 +131,8 @@ service VM {
     rpc Quit(google.protobuf.Empty) returns (google.protobuf.Empty);
 }
 
-// Note: VTL assignment is not modeled yet; all devices are assumed to be VTL0.
+// Note: VTL assignment is modeled only for VpciDeviceConfig; all other devices
+// are VTL0.
 
 // Request a cooperative guest power-state change in a running VM through the selected
 // mechanism. No fallback to another mechanism or hard power-off is performed.
@@ -203,12 +204,32 @@ message IgvmBoot {
         PERSONALITY_LINUX_DIRECT = 1;
         // Reserved for UEFI IGVM boot.
         PERSONALITY_UEFI = 2;
+        // The OpenHCL paravisor runs in VTL2 and boots UEFI in VTL0.
+        // Requires `openhcl`; not supported with isolation.
+        PERSONALITY_OPENHCL = 3;
     }
 
     // Path to the IGVM file on the host.
     string igvm_path = 1;
     // Guest boot environment.
     Personality personality = 2;
+    // OpenHCL settings. Required for PERSONALITY_OPENHCL and invalid for
+    // other personalities.
+    OpenhclConfig openhcl = 3;
+}
+
+// Settings for a VM booted with the OpenHCL paravisor.
+message OpenhclConfig {
+    // VTL2 settings in any encoding that OpenHCL accepts (JSON or protobuf
+    // `Vtl2Settings`, including Hyper-V namespace chunks), passed to the
+    // paravisor unchanged through the guest emulation device. Empty means no
+    // settings.
+    bytes vtl2_settings = 1;
+    // Redirect VTL0 VMBus connections to VTL2, so that the paravisor relays
+    // VTL0 VMBus devices.
+    bool vmbus_redirect = 2;
+    // Paravisor command line.
+    string command_line = 3;
 }
 
 // AMD SEV-SNP isolation configuration.
@@ -361,8 +382,18 @@ message DevicesConfig {
     // Single-port console devices, enumerated by the guest as hvc0, hvc1, and
     // so on in list order.
     repeated VirtioConsoleConfig virtio_consoles = 6;
-    // PCI devices exposed to VTL0 over VPCI from VM start.
+    // PCI devices exposed over VPCI from VM start.
     repeated VpciDeviceConfig vpci_devices = 7;
+}
+
+// The virtual trust level a device is exposed to.
+enum DeviceVtl {
+    // Unspecified; treated as DEVICE_VTL_0.
+    DEVICE_VTL_UNSPECIFIED = 0;
+    // The guest OS.
+    DEVICE_VTL_0 = 1;
+    // The paravisor. Requires IgvmBoot.PERSONALITY_OPENHCL.
+    DEVICE_VTL_2 = 2;
 }
 
 // A PCI device exposed to the guest over VPCI.
@@ -371,6 +402,8 @@ message VpciDeviceConfig {
     PcieDeviceKind device = 1;
     // Guest-visible VPCI instance ID. Must be unique within the VM.
     string instance_id = 2;
+    // The VTL whose VMBus offers the device.
+    DeviceVtl vtl = 3;
 }
 
 // An endpoint PCIe device function. Attached behind a port in the topology

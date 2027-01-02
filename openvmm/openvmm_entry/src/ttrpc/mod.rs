@@ -105,12 +105,14 @@ use openvmm_defs::config::PciePortConfig;
 use openvmm_defs::config::PcieRootComplexConfig;
 use openvmm_defs::config::PcieSwitchConfig;
 use openvmm_defs::config::ProcessorTopologyConfig;
+use openvmm_defs::config::UartId;
 use openvmm_defs::config::UefiConsoleMode;
 use openvmm_defs::config::VirtioBus;
 use openvmm_defs::config::VmbusConfig;
 use openvmm_defs::config::VpAssignment;
 use openvmm_defs::config::VpciDeviceConfig;
 use openvmm_defs::config::Vtl2BaseAddressType;
+use openvmm_defs::config::Vtl2Config;
 use openvmm_defs::rpc::PcieRemovalMode;
 use openvmm_defs::rpc::VmRpc;
 use openvmm_defs::worker::GuestRamSource;
@@ -126,6 +128,7 @@ use pal_async::task::Spawn;
 use pal_async::task::Task;
 use sandbox::profiles::SandboxRole;
 use scsidisk_resources::SimpleScsiDiskHandle;
+use serial_16550_resources::ComPort;
 use std::fs::File;
 use std::future::Future;
 use std::path::Path;
@@ -1648,7 +1651,7 @@ impl VmService {
             );
         }
 
-        let vmgs = build_vmgs(req_config.vmgs.take()).await?;
+        let mut vmgs = build_vmgs(req_config.vmgs.take()).await?;
         let iommufds = IommufdContexts::new(std::mem::take(&mut req_config.iommufds))?;
 
         // Snapshot the registry so devices can resolve resources passed in
@@ -1716,6 +1719,7 @@ impl VmService {
 
         // The boot configuration also determines the base chipset, since the
         // firmware and the device model have to agree on the platform.
+        let mut openhcl = None;
         let (load_mode, base_chipset_type, uefi_config, igvm_path) = match req_config
             .boot_config
             .take()
@@ -1750,26 +1754,55 @@ impl VmService {
                     None,
                 )
             }
-            vmservice::vm_config::BootConfig::Igvm(boot) => {
+            vmservice::vm_config::BootConfig::Igvm(mut boot) => {
                 if smbios_requested {
                     bail!("VM-service IGVM boot does not support SMBIOS overrides");
                 }
-                if !matches!(isolation, Some(IsolationType::Snp { .. })) {
-                    bail!("VM-service IGVM boot currently supports only SNP isolation");
+                let is_openhcl = boot.personality() == vmservice::igvm_boot::Personality::Openhcl;
+                if is_openhcl {
+                    if isolation.is_some() {
+                        bail!("VM-service OpenHCL boot does not support isolation");
+                    }
+                    if req_config.disable_hv || req_config.disable_vmbus {
+                        bail!("VM-service OpenHCL boot requires Hyper-V enlightenments and VMBus");
+                    }
+                } else {
+                    if boot.openhcl.is_some() {
+                        bail!("OpenHCL settings require the OpenHCL IGVM personality");
+                    }
+                    if !matches!(isolation, Some(IsolationType::Snp { .. })) {
+                        bail!("VM-service IGVM boot currently supports only SNP isolation");
+                    }
                 }
-                let base_chipset_type = match boot.personality() {
+                let (base_chipset_type, personality) = match boot.personality() {
                     vmservice::igvm_boot::Personality::Unspecified => {
                         bail!(
                             "unspecified or invalid IGVM personality {}",
                             boot.personality
                         )
                     }
-                    vmservice::igvm_boot::Personality::LinuxDirect => {
-                        vm_manifest_builder::BaseChipsetType::EnlightenedLinuxDirect
-                    }
+                    vmservice::igvm_boot::Personality::LinuxDirect => (
+                        vm_manifest_builder::BaseChipsetType::EnlightenedLinuxDirect,
+                        IgvmPersonality::LinuxDirect,
+                    ),
                     vmservice::igvm_boot::Personality::Uefi => {
                         bail!("VM-service IGVM boot with UEFI personality is not yet supported");
                     }
+                    vmservice::igvm_boot::Personality::Openhcl => (
+                        vm_manifest_builder::BaseChipsetType::HclHost,
+                        IgvmPersonality::Openhcl,
+                    ),
+                };
+                let (cmdline, vtl2_base_address) = if is_openhcl {
+                    let config = boot
+                        .openhcl
+                        .take()
+                        .context("OpenHCL IGVM boot requires OpenHCL settings")?;
+                    let cmdline = config.command_line.clone();
+                    openhcl = Some(config);
+                    (cmdline, Vtl2BaseAddressType::MemoryLayout { size: None })
+                } else {
+                    (String::new(), Vtl2BaseAddressType::File)
                 };
                 let igvm_path = PathBuf::from(&boot.igvm_path);
                 let file = File::open(&igvm_path)
@@ -1777,10 +1810,12 @@ impl VmService {
                 (
                     LoadMode::Igvm {
                         file,
-                        cmdline: String::new(),
-                        vtl2_base_address: Vtl2BaseAddressType::File,
-                        com_serial: None,
-                        personality: IgvmPersonality::LinuxDirect,
+                        cmdline,
+                        vtl2_base_address,
+                        // OpenHCL logs to COM3, as on the command line.
+                        com_serial: (is_openhcl && ports[2].is_some())
+                            .then_some(UartId::Com(ComPort::Com3)),
+                        personality,
                     },
                     base_chipset_type,
                     None,
@@ -1917,6 +1952,12 @@ impl VmService {
             .unwrap_or(1);
         let arch = parse_arch_topology_overrides(req_config.processor_config.as_ref())?;
 
+        // With OpenHCL, the paravisor owns the guest state through the GED.
+        let ged_vmgs = openhcl
+            .is_some()
+            .then(|| vmgs.take().unwrap_or(VmgsResource::Ephemeral));
+        let vmbus_redirect = openhcl.as_ref().is_some_and(|c| c.vmbus_redirect);
+
         let mut config = Config {
             // TODO: devices, other stuff
             load_mode,
@@ -1941,7 +1982,12 @@ impl VmService {
                 with_hv: !req_config.disable_hv,
                 with_isolation: isolation,
                 nested_virt: req_config.nested_virt,
-                ..Default::default()
+                // The VTL0 alias map is disabled because hardware-backed VPCI
+                // devices map guest memory at its VTL0 addresses.
+                with_vtl2: openhcl.is_some().then_some(Vtl2Config {
+                    vtl0_alias_map: false,
+                    late_map_vtl0_memory: None,
+                }),
             },
             #[cfg(windows)]
             kernel_vmnics: vec![],
@@ -1950,8 +1996,11 @@ impl VmService {
             vga_firmware: None,
             vtl2_gfx: false,
             virtio_devices: vec![],
-            vmbus: (!req_config.disable_vmbus).then(VmbusConfig::default),
-            vtl2_vmbus: None,
+            vmbus: (!req_config.disable_vmbus).then(|| VmbusConfig {
+                vtl2_redirect: vmbus_redirect,
+                ..Default::default()
+            }),
+            vtl2_vmbus: openhcl.is_some().then(VmbusConfig::default),
             vmbus_devices: vec![],
             #[cfg(windows)]
             vpci_resources: vec![],
@@ -1998,6 +2047,60 @@ impl VmService {
             } else {
                 (None, None, None)
             };
+
+        let ged_rpc = if let Some(openhcl) = openhcl {
+            let (send, guest_request_recv) = mesh::channel();
+            config.vmbus_devices.extend([
+                (
+                    DeviceVtl::Vtl2,
+                    get_resources::gel::GuestEmulationLogHandle.into_resource(),
+                ),
+                (
+                    DeviceVtl::Vtl2,
+                    get_resources::ged::GuestEmulationDeviceHandle {
+                        firmware: get_resources::ged::GuestFirmwareConfig::Uefi {
+                            enable_vpci_boot: false,
+                            firmware_debug: false,
+                            enable_memory_protections: false,
+                            disable_frontpage: false,
+                            console_mode: if com1_configured {
+                                get_resources::ged::UefiConsoleMode::COM1
+                            } else {
+                                get_resources::ged::UefiConsoleMode::Default
+                            },
+                            default_boot_always_attempt: false,
+                        },
+                        com1: false,
+                        com2: false,
+                        serial_tx_only: false,
+                        vtl2_settings: (!openhcl.vtl2_settings.is_empty())
+                            .then_some(openhcl.vtl2_settings),
+                        vmbus_redirection: openhcl.vmbus_redirect,
+                        vmgs: ged_vmgs.context("missing OpenHCL guest state")?,
+                        framebuffer: None,
+                        guest_request_recv,
+                        tpm_version: None,
+                        firmware_event_send: None,
+                        ipmi_sel_event_send: None,
+                        secure_boot_enabled: false,
+                        secure_boot_template: get_resources::ged::GuestSecureBootTemplateType::None,
+                        enable_battery: false,
+                        enable_ipmi: false,
+                        enable_hibernation: false,
+                        no_persistent_secrets: true,
+                        igvm_attest_test_config: None,
+                        test_gsp_by_id: false,
+                        efi_diagnostics_log_level: Default::default(),
+                        force_dma_bounce_enabled: false,
+                        smbios: Default::default(),
+                    }
+                    .into_resource(),
+                ),
+            ]);
+            Some(send)
+        } else {
+            None
+        };
 
         let mut scsi_rpc = None;
         let mut consomme_rpc = std::collections::HashMap::new();
@@ -2108,6 +2211,18 @@ impl VmService {
 
             for vpci in devices_config.vpci_devices {
                 anyhow::ensure!(!req_config.disable_vmbus, "VPCI devices require VMBus");
+                let vtl = match vpci.vtl() {
+                    vmservice::DeviceVtl::Unspecified | vmservice::DeviceVtl::DeviceVtl0 => {
+                        DeviceVtl::Vtl0
+                    }
+                    vmservice::DeviceVtl::DeviceVtl2 => {
+                        anyhow::ensure!(
+                            config.vtl2_vmbus.is_some(),
+                            "VTL2 VPCI devices require OpenHCL boot"
+                        );
+                        DeviceVtl::Vtl2
+                    }
+                };
                 let instance_id = vpci
                     .instance_id
                     .parse()
@@ -2116,10 +2231,11 @@ impl VmService {
                     vpci.device.context("missing VPCI device")?,
                     &registry,
                     &iommufds,
+                    vtl,
                 )
                 .await?;
                 config.vpci_devices.push(VpciDeviceConfig {
-                    vtl: DeviceVtl::Vtl0,
+                    vtl,
                     instance_id,
                     resource,
                     vnode: None,
@@ -2236,7 +2352,7 @@ impl VmService {
             gdb_worker: None,
             diag_inspector: None,
             vtl2_settings: None,
-            ged_rpc: None,
+            ged_rpc,
             vm_rpc: send.clone(),
             paravisor_diag: None,
             igvm_path,
@@ -2884,8 +3000,13 @@ impl VmService {
         let registry = self.registry.clone();
         Ok(async move {
             let vmservice::AddPcieDeviceRequest { port_name, device } = request;
-            let resource =
-                build_pci_device(device.context("missing device")?, &registry, &iommufds).await?;
+            let resource = build_pci_device(
+                device.context("missing device")?,
+                &registry,
+                &iommufds,
+                DeviceVtl::Vtl0,
+            )
+            .await?;
             worker_rpc
                 .call_failable(VmRpc::AddPcieDevice, (port_name, resource))
                 .await
@@ -2989,6 +3110,7 @@ impl VmService {
                 request.device.context("missing device")?,
                 &registry,
                 &iommufds,
+                DeviceVtl::Vtl0,
             )
             .await?;
             worker_rpc
@@ -3789,7 +3911,7 @@ async fn build_pcie_topology(
 
     let mut devices = Vec::new();
     for (port_name, device) in pending_devices {
-        let resource = build_pci_device(device, registry, iommufds).await?;
+        let resource = build_pci_device(device, registry, iommufds, DeviceVtl::Vtl0).await?;
         devices.push(PcieDeviceConfig {
             port_name,
             resource,
@@ -3916,6 +4038,7 @@ async fn build_pci_device(
     device: vmservice::PcieDeviceKind,
     registry: &ResourceRegistry,
     iommufds: &IommufdContexts,
+    vtl: DeviceVtl,
 ) -> anyhow::Result<Resource<PciDeviceHandleKind>> {
     use vmservice::pcie_device_kind::Kind;
     let vmservice::PcieDeviceKind { kind } = device;
@@ -3926,13 +4049,14 @@ async fn build_pci_device(
         }
         Kind::Nvme(nvme) => build_nvme_controller(nvme, registry).await?,
         Kind::Vfio(vfio) => build_vfio_device(vfio, iommufds)?,
-        Kind::FlexiovUmed(umed) => build_flexiov_umed_device(umed)?,
+        Kind::FlexiovUmed(umed) => build_flexiov_umed_device(umed, vtl)?,
     })
 }
 
 #[cfg(windows)]
 fn build_flexiov_umed_device(
     umed: vmservice::FlexIovUmedDevice,
+    vtl: DeviceVtl,
 ) -> anyhow::Result<Resource<PciDeviceHandleKind>> {
     let vmservice::FlexIovUmedDevice {
         dll_path,
@@ -3956,6 +4080,7 @@ fn build_flexiov_umed_device(
         vm_name,
         vm_id: vm_id.parse().context("invalid VM ID")?,
         processor_count,
+        assigned_to_hcl: vtl == DeviceVtl::Vtl2,
     }
     .into_resource())
 }
@@ -3963,6 +4088,7 @@ fn build_flexiov_umed_device(
 #[cfg(not(windows))]
 fn build_flexiov_umed_device(
     _umed: vmservice::FlexIovUmedDevice,
+    _vtl: DeviceVtl,
 ) -> anyhow::Result<Resource<PciDeviceHandleKind>> {
     anyhow::bail!("FlexIOV UMED devices are only supported on Windows")
 }
@@ -7127,9 +7253,13 @@ mod tests {
                 let registry = ResourceRegistry::default();
                 let iommufds = IommufdContexts::default();
                 if hotplug {
-                    let resource =
-                        futures::executor::block_on(build_pci_device(device, &registry, &iommufds))
-                            .unwrap();
+                    let resource = futures::executor::block_on(build_pci_device(
+                        device,
+                        &registry,
+                        &iommufds,
+                        DeviceVtl::Vtl0,
+                    ))
+                    .unwrap();
                     assert_eq!(resource.id(), "virtio");
                 } else {
                     let config = snp_pcie_config(device);

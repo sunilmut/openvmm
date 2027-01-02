@@ -63,6 +63,7 @@ impl AsyncResolveResource<PciDeviceHandleKind, FlexIovUmedHandle> for FlexIovUme
             vm_name,
             vm_id,
             processor_count,
+            assigned_to_hcl,
         } = resource;
         let device = FlexIovPciDevice::new(
             FlexIovPciDeviceConfig {
@@ -74,7 +75,7 @@ impl AsyncResolveResource<PciDeviceHandleKind, FlexIovUmedHandle> for FlexIovUme
                     vm_id,
                     processor_count,
                     device_instance_id: instance_id,
-                    assigned_to_hcl: false,
+                    assigned_to_hcl,
                     // Hyper-V restricts guest memory access for hierarchical
                     // and isolated VMs, which OpenVMM does not host UMEDs in.
                     // Restrict it here only if apertures cannot be created;

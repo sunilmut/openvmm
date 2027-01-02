@@ -29,6 +29,9 @@ pub struct FlexIovUmedHandle {
     pub vm_id: Guid,
     /// The processor count reported to the UMED.
     pub processor_count: u32,
+    /// Whether the device is assigned to VTL2 (the paravisor) rather than
+    /// VTL0, as reported to the UMED.
+    pub assigned_to_hcl: bool,
 }
 
 impl ResourceId<PciDeviceHandleKind> for FlexIovUmedHandle {
