@@ -1688,9 +1688,11 @@ impl VmService {
             guest_arch = "aarch64" => vm_manifest_builder::MachineArch::Aarch64,
         };
 
-        // Build SMBIOS identity for direct Linux or UEFI boot.
+        // Build SMBIOS identity for direct Linux or UEFI boot. OpenHCL
+        // delivers it to its UEFI through the GED instead.
         let smbios_requested = req_config.smbios_config.is_some();
         let smbios = Box::new(smbios_config_from_proto(req_config.smbios_config.take())?);
+        let mut ged_smbios = openvmm_defs::config::SmbiosConfig::default();
 
         let isolation = match req_config.isolation_config.take() {
             // Unset isolation config defaults to no isolation
@@ -1755,11 +1757,9 @@ impl VmService {
                 )
             }
             vmservice::vm_config::BootConfig::Igvm(mut boot) => {
-                if smbios_requested {
-                    bail!("VM-service IGVM boot does not support SMBIOS overrides");
-                }
                 let is_openhcl = boot.personality() == vmservice::igvm_boot::Personality::Openhcl;
                 if is_openhcl {
+                    ged_smbios = *smbios;
                     if isolation.is_some() {
                         bail!("VM-service OpenHCL boot does not support isolation");
                     }
@@ -1767,6 +1767,9 @@ impl VmService {
                         bail!("VM-service OpenHCL boot requires Hyper-V enlightenments and VMBus");
                     }
                 } else {
+                    if smbios_requested {
+                        bail!("VM-service IGVM boot does not support SMBIOS overrides");
+                    }
                     if boot.openhcl.is_some() {
                         bail!("OpenHCL settings require the OpenHCL IGVM personality");
                     }
@@ -2092,7 +2095,7 @@ impl VmService {
                         test_gsp_by_id: false,
                         efi_diagnostics_log_level: Default::default(),
                         force_dma_bounce_enabled: false,
-                        smbios: Default::default(),
+                        smbios: ged_smbios,
                     }
                     .into_resource(),
                 ),

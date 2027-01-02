@@ -1008,7 +1008,8 @@ message VMConfig {
 
     // SMBIOS (DMI) identity overrides. Applied to whichever boot type is
     // selected; note that PCAT boot honors only the system UUID and serial
-    // number. IGVM boot does not support these overrides.
+    // number. IGVM boot supports these overrides only for the OpenHCL
+    // personality, which passes them to its UEFI.
     SMBIOSConfig smbios_config = 13;
 
     optional string crash_dump_path = 14;
