@@ -3003,6 +3003,7 @@ impl VmService {
         let registry = self.registry.clone();
         Ok(async move {
             let vmservice::AddPcieDeviceRequest { port_name, device } = request;
+            // PCIe ports exist only in VTL0. VTL2 devices use `vpci_devices`.
             let resource = build_pci_device(
                 device.context("missing device")?,
                 &registry,
@@ -3914,6 +3915,7 @@ async fn build_pcie_topology(
 
     let mut devices = Vec::new();
     for (port_name, device) in pending_devices {
+        // PCIe ports exist only in VTL0. VTL2 devices use `vpci_devices`.
         let resource = build_pci_device(device, registry, iommufds, DeviceVtl::Vtl0).await?;
         devices.push(PcieDeviceConfig {
             port_name,
